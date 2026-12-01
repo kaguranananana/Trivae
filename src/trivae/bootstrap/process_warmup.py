@@ -6,8 +6,7 @@ from __future__ import annotations
 def warm_tqdm_multiprocessing_lock() -> None:
     """提前创建 tqdm multiprocessing lock，修复 Textual TUI 下嵌入模型加载失败。
 
-    触发条件与根因（完整实测证据见
-    `.trellis/tasks/08-27-tui-embedding-fds-warmup/research/root-cause-tui-fds-to-keep.md`）：
+    触发条件与根因（2026-08-27 实测归档于 Git tag `archive/pre-trellis-cleanup`）：
 
     - Textual ``App`` 启动时把 ``sys.stdout`` / ``sys.stderr`` 替换为
       ``textual.app._PrintCapture``，其 ``fileno()`` 返回 ``-1`` 而不是抛异常。

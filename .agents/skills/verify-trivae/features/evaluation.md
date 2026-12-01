@@ -25,4 +25,4 @@
 
 - Case 格式通过只证明合同有效。目录校验只读顶层 JSON。默认流程不执行 `eval run`、Benchmark、Judge 或 LangSmith 同步。
 - 仓库已有 `trivae eval benchmark retrieval-score` 对照检索指标，依赖匹配的环境清单、数据索引和标注 Case。合成检索回归不需要准备这些材料。
-- 真数据实验使用 [正式 Evaluation 的工作库流程](../../../../docs/evaluation.md#本地验证入口)，每次运行独立使用 APFS 写时复制工作库。
+- 真数据实验使用 [正式 Evaluation 的工作库流程](../../../../docs/evaluation/overview.md#本地验证入口)，每次运行独立使用 APFS 写时复制工作库。

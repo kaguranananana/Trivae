@@ -218,7 +218,8 @@ def test_static_prompt_responsibility_mapping_covers_exact_production_wording():
     from pathlib import Path
 
     root = Path(__file__).parents[1]
-    matrix = (root / ".trellis/tasks/10-05-prompt-policy-audit/prompt-responsibility-matrix.md").read_text()
+    fixture_dir = root / "tests/fixtures/prompt-policy-audit"
+    matrix = (fixture_dir / "prompt-responsibility-matrix.md").read_text()
     original = (root / "tests/fixtures/prompt-policy-audit-baseline.py").read_text().splitlines()
     rows = [re.split(r"(?<!\\)\|", line)[1:-1] for line in matrix.splitlines() if re.match(r"\| P\d+ \|", line)]
     assert len(rows) == 92
@@ -243,9 +244,7 @@ def test_static_prompt_responsibility_mapping_covers_exact_production_wording():
     # 候选机械片段必须由相应规则实际引用，不只靠Rule ID名称或总行覆盖。
     import json
 
-    manifest = json.loads(
-        (root / ".trellis/tasks/10-05-prompt-policy-audit/research/optimization-candidates.json").read_text()
-    )
+    manifest = json.loads((fixture_dir / "optimization-candidates.json").read_text())
     quoted_by_rule = {fields[0].strip(): fields[1].strip().replace("<br>", "\n").replace("\\|", "|") for fields in rows}
     preceding = []
     for item in manifest:

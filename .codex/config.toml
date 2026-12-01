@@ -1,2 +1,2 @@
-# Codex project context; no automatic Trellis workflow hooks or fixed agent depth.
+# Codex project context.
 project_doc_fallback_filenames = ["AGENTS.md"]

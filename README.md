@@ -24,7 +24,7 @@ Trivae 是一个面向 **QQ 群聊历史** 的本地优先智能检索工具。�
 
 ![Trivae 整理近期技术讨论并持续追问](docs/assets/product-discussions.jpg)
 
-以上为真实运行的 Web UI 截图，展示内容经过选择，未展开聊天成员身份及原始消息来源。具体输入和运行条件见[预览说明](docs/product-preview.md)。
+以上为真实运行的 Web UI 截图，展示内容经过选择，未展开聊天成员身份及原始消息来源。具体输入和运行条件见[预览说明](docs/reference/product-preview.md)。
 
 ## 能做什么
 
@@ -66,7 +66,7 @@ TRIVIAE_ROUTER_JEV_ENABLED=false
 
 如使用 ChatGPT OAuth，可先执行 `uv run trivae auth login --provider chatgpt` 完成授权，并在 `.env` 中设置 `TRIVAE_MODEL_ID=gpt-plus`。
 
-这里的 `TRIVIAE_ROUTER_JEV_ENABLED` 是现有配置的历史拼写，用于关闭可选的独立 Router 实验；主模型仍正常工作。其他模型、配置优先级及排障说明见[配置指南](docs/configuration.md)。
+这里的 `TRIVIAE_ROUTER_JEV_ENABLED` 是现有配置的历史拼写，用于关闭可选的独立 Router 实验；主模型仍正常工作。其他模型、配置优先级及排障说明见[配置指南](docs/guides/configuration.md)。
 
 ### 3. 导入聊天记录
 
@@ -91,7 +91,7 @@ uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 
 打开 **http://127.0.0.1:8710**，选择聊天范围后输入问题；在回答中展开 Sources 检查原始依据。终端也可以运行 `uv run trivae chat --database data/trivae.sqlite3`。
 
-更多环境选项、手动重建索引与故障排查见[完整上手指南](docs/getting-started.md)。
+更多环境选项、手动重建索引与故障排查见[完整上手指南](docs/guides/getting-started.md)。
 
 ## 工作原理
 
@@ -112,7 +112,7 @@ flowchart TD
     E --> O["回答、Sources 与 Trace"]
 ```
 
-Router / Planner 负责决策和指导，实际工具执行共用同一个 Runtime。对于不确定的结论，系统保留检索范围、截断和引用降级信息；**有来源不等于语义结论一定正确**。详细边界见[架构设计](docs/architecture.md)。
+Router / Planner 负责决策和指导，实际工具执行共用同一个 Runtime。对于不确定的结论，系统保留检索范围、截断和引用降级信息；**有来源不等于语义结论一定正确**。详细边界见[架构设计](docs/architecture/overview.md)。
 
 ## 评测与验证
 
@@ -126,27 +126,30 @@ pnpm -C web test
 pnpm -C web build
 ```
 
-评测流程与结论边界见[Evaluation](docs/evaluation.md)；最近一次有记录的验证和仍待覆盖的场景见[项目状态](docs/PROJECT_STATUS.md)。
+评测流程与结论边界见[Evaluation](docs/evaluation/overview.md)；最近一次有记录的验证和仍待覆盖的场景见[项目状态](docs/PROJECT_STATUS.md)。
 
 ## 文档导航
 
+完整分类索引（含现行文档与历史归档）见[文档总目录](docs/README.md)。
+
 | 文档 | 适合什么时候阅读 |
 | --- | --- |
-| [安装与使用](docs/getting-started.md) | 第一次运行、导入数据、重建索引 |
-| [配置与排障](docs/configuration.md) | 调整模型、OAuth、索引与真实链路 |
-| [系统架构](docs/architecture.md) | 理解 Agent、工具、存储和引用流程 |
-| [Evaluation](docs/evaluation.md) | 了解测试用例、Trace 与对照评测 |
+| [安装与使用](docs/guides/getting-started.md) | 第一次运行、导入数据、重建索引 |
+| [配置与排障](docs/guides/configuration.md) | 调整模型、OAuth、索引与真实链路 |
+| [系统架构](docs/architecture/overview.md) | 理解 Agent、工具、存储和引用流程 |
+| [Evaluation](docs/evaluation/overview.md) | 了解测试用例、Trace 与对照评测 |
 | [当前项目状态](docs/PROJECT_STATUS.md) | 确认已验证能力和限制 |
-| [增量索引](docs/semantic-incremental-index.md) | 理解数据更新和向量复用 |
-| [自动导入](docs/qce-auto-import.md) | 配置本机定时同步 |
-| [开发记录](docs/DEVLOG.md) | 查找历史实验与设计演进 |
+| [增量索引](docs/architecture/semantic-incremental-index.md) | 理解数据更新和向量复用 |
+| [自动导入](docs/guides/qce-auto-import.md) | 配置本机定时同步 |
+| [群聊邮件晚报](docs/guides/daily-digest.md) | 配置每日群聊总结与邮件发送 |
+| [开发记录](docs/DEVLOG.md) | 查看近期开发与评测增量记录 |
 
 ## 当前范围与隐私
 
 - **数据接入**：目前面向 QQChatExporter JSON，不是通用聊天平台导入器；媒体元素可保留来源结构，但**不提供 OCR 或语音转写**。
 - **本地优先，不等于离线**：原始聊天、索引与会话主要保存在本机；模型调用仍可能把问题、会话上下文和相关检索结果发送至配置的 Provider，启用 Jev 时还会涉及 OpenRouter。
 - **部署边界**：当前 Web 服务面向本机使用，尚无公网多用户认证与租户隔离；请勿直接作为公开服务部署。
-- **授权说明**：仓库当前未提供根目录 `LICENSE` 文件。源码公开可见不代表自动授予复用或再分发许可；第三方来源见[相关声明](docs/third-party-notices.md)。
+- **授权说明**：仓库当前未提供根目录 `LICENSE` 文件。源码公开可见不代表自动授予复用或再分发许可；第三方来源见[相关声明](docs/reference/third-party-notices.md)。
 
 ## 致谢
 

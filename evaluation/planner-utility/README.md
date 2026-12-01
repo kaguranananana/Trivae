@@ -1,6 +1,6 @@
 # Planner-specific Utility Development Suite v1
 
-> 当前工程状态（2026-10-03）：沿用其中八条已暴露Case完成16次当前版本Standard/Planned检查，结论为限制使用、保留架构、路由继续保守。low/none研究与本轮engineering validation closed，无进一步付费Planner实验计划。下方Suite/人工裁决是历史身份，未改旧标签或GT；主代理的新来源复核不覆盖这些人工裁决。见[最终report](../../.trellis/tasks/10-02-planner-engineering-closure/report.md)。
+> 历史工程收口状态（2026-10-03）：沿用其中八条已暴露 Case 完成 16 次 Standard/Planned 检查，结论为限制使用、保留架构、路由继续保守。low/none 研究与本轮 engineering validation 已关闭，无进一步付费 Planner 实验计划；原收口报告归档于 Git 标签 `archive/pre-trellis-cleanup`。下方 Suite/人工裁决为历史身份，未改旧标签或 GT。
 
 `planner-utility-development@v1` 有 15 条 Case：11 条复用既有 Development CaseBundle，4 条新增但已暴露的 CaseBundle。所有 Case 绑定既有 `resume-benchmark-v1` Snapshot；这是 Development 子集，不是 fresh、blind 或 Holdout。`manifest-v1.json` 逐条标明来源与 workload slice。候选类型只说明要检验的任务结构，不是 expected route，也不是 treatment utility label。
 
@@ -81,4 +81,4 @@ uv run --extra dev python scripts/analyze_router_utility.py \
 
 v3 按 pinned Runtime fix 完成 6 组 paired observation / 12 个 run：`pu-dependent-mattpocock` 与 `dev-context-archify` 各 2 组，aggregation 与 verified-zero 各 1 组。Raw、Evaluation run/result 与 canonical Trace 为 12/12/12/12，一一对齐。实际 Provider invocation 44/102（Planner 6、Runtime 38、Jev 0）；计入失败 Planner invocation；DeepSeek returned cost unavailable。依 Trace 重建的累计本地 ledger 为 118（Planner 17、Runtime 99、Existing Router LLM 0、Jev 2）。
 
-v3 的 assistant pairwise review 在 `dev-context-archify` 两次都发现 Planned 恢复了 `好用`/安装使用上下文，而 Standard 两次都遗漏；这是单一 Development Case 上重复方向一致的 `planned_beneficial` supervision candidate。`pu-dependent-mattpocock` 两次仍由 Standard 给出更完整的 firsthand 反馈；两路都漏同一个人工 required-context marker。Aggregation 和 verified-zero 两组 control 均正确。此报告内的 assistant review 不修改已冻结的 v2 人工裁决，也不构成用户 adjudication、treatment-wide utility 或 generalization 结论。Jev 保持 `shadow`，未访问 Holdout。逐 pair 结果、Trace IDs、错误分类和质量检查见 [v3 validation](../../.trellis/tasks/archive/2026-09/09-27-planner-retrieval-degradation-v3/validation.md)。
+v3 的 assistant pairwise review 在 `dev-context-archify` 两次都发现 Planned 恢复了 `好用`/安装使用上下文，而 Standard 两次都遗漏；这是单一 Development Case 上重复方向一致的 `planned_beneficial` supervision candidate。`pu-dependent-mattpocock` 两次仍由 Standard 给出更完整的 firsthand 反馈；两路都漏同一个人工 required-context marker。Aggregation 和 verified-zero 两组 control 均正确。此报告内的 assistant review 不修改已冻结的 v2 人工裁决，也不构成用户 adjudication、treatment-wide utility 或 generalization 结论。Jev 保持 `shadow`，未访问 Holdout。逐 pair 结果、Trace IDs、错误分类和质量检查归档于 Git 标签 `archive/pre-trellis-cleanup`。

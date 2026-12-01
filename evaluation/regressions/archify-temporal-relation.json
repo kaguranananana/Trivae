@@ -1,6 +1,6 @@
 {
   "failure_id": "archify-frozen-low-r2-temporal-relation",
-  "source_artifact": ".trellis/tasks/10-02-archify-frozen-plan-replay/experiment/raw/dev-cite-archify-low-r2.json",
+  "source_artifact": "tests/fixtures/frozen-plan-replay/archify-low-r2-artifact.json",
   "source_execution_commit": "361a38e0dc78db4fdfe59b6969bfac454de59700",
   "source_run_id": "eval-run:dev-cite-archify:v1:frozen-plan-replay:c7eaa1058e7345adb5146632f5362b01",
   "case_id": "dev-cite-archify",

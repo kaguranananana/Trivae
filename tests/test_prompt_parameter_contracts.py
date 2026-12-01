@@ -41,7 +41,7 @@ HISTORICAL_PROMPT = runpy.run_path(str(Path(__file__).parent / "fixtures/prompt-
     "SYSTEM_PROMPT"
 ]
 
-TASK = Path(__file__).parents[1] / ".trellis/tasks/10-05-prompt-policy-audit"
+FIXTURE_DIR = Path(__file__).parent / "fixtures/prompt-policy-audit"
 
 
 class RecordingHandler:
@@ -111,12 +111,12 @@ def test_p02_schema_and_valid_context_keep_message_counts(adapter, name):
 
 def test_all_iteration_candidates_only_remove_declared_fragments():
     """每一步都从前一候选精确删一片段；其余正文、空白与顺序整体相等。"""
-    manifest = json.loads((TASK / "research/optimization-candidates.json").read_text())
+    manifest = json.loads((FIXTURE_DIR / "optimization-candidates.json").read_text())
     previous = HISTORICAL_PROMPT
     for item in manifest:
         assert previous.count(item["removed"]) == 1
         expected = previous.replace(item["removed"], "", 1)
-        assert (TASK / "research" / item["file"]).read_text() == expected
+        assert (FIXTURE_DIR / item["file"]).read_text() == expected
         previous = expected
 
 

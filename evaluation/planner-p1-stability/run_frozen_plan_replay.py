@@ -32,7 +32,7 @@ from trivae.query.planner import Plan, PlannerResult, SoftPlanner, render_plan_g
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter, _RunState
 
 CASE_ID = "dev-cite-archify"
-SOURCE = ROOT / ".trellis/tasks/10-02-planner-low-none-e2e/experiment/planner_reasoning_ab/e2e"
+SOURCE = ROOT / "tests/fixtures/frozen-plan-replay"
 
 
 def replay_order(seed: int) -> list[dict[str, Any]]:

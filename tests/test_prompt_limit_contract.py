@@ -25,7 +25,7 @@ REMOVED_LIMIT_RULE = (
     "limit must be a positive integer no greater than the trusted result limit\n"
     "shown by the tool schema, and "
 )
-CANDIDATE_PATH = Path(__file__).parents[1] / ".trellis/tasks/10-05-prompt-policy-audit/research/prompt-p01.txt"
+CANDIDATE_PATH = Path(__file__).parent / "fixtures/prompt-policy-audit/prompt-p01.txt"
 
 
 @pytest.fixture
