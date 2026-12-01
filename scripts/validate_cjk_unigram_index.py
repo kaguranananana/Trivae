@@ -31,7 +31,13 @@ def validate(source: Path, experiment: Path, output: Path) -> None:
     frozen = json.loads((source / "oracle-v2/frozen.json").read_text())
     expected = {row["case_id"]: row for row in json.loads((experiment / "results.json").read_text())["rows"]}
     # 迭代期源码尚未提交时也保存实际文件全文，不能把HEAD冒充唯一执行实现。
-    names = ("sqlite_lexical.py", "sqlite_lexical_text.py", "sqlite_read.py")
+    names = (
+        "sqlite_lexical.py",
+        "sqlite_lexical_text.py",
+        "sqlite_lexical_read.py",
+        "sqlite_read_helpers.py",
+        "sqlite_read.py",
+    )
     write_new(output / "protocol.json", {"model_requests": 0, "cases": frozen["cases"],
         "source": str(source), "candidate_experiment": str(experiment),
         "head": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),

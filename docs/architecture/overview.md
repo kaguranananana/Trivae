@@ -96,7 +96,7 @@ AnswerArtifact 将正文块、结论对应的 Evidence、Citation Binding 和局
 
 当前 Finalizer 先进行严格验证。局部字段或引用错误可按已有合同确定性移除、规范化，并输出 `degraded` 状态与诊断；有效正文可能被保留。来源归属、访问范围、消息身份、可信时间或覆盖事实冲突仍会阻止交付。这意味着**有回答不等于所有结论都通过证据验证**，也不意味着程序已经证明自然语言推断必然正确。
 
-检索覆盖与结论充分性同样分开：某条结论有充分证据，不代表已完整浏览全库；部分检索无命中，也不能直接变成“从未有人讨论”。当前零结果答案需要完整且为空的可信检索事实。相关合同见 [evidence.py](../../src/trivae/query/evidence.py) 与 [Evidence 测试](../../tests/test_evidence.py)。
+检索覆盖与结论充分性同样分开：某条结论有充分证据，不代表已完整浏览全库；部分检索无命中，也不能直接变成“从未有人讨论”。当前零结果答案需要完整且为空的可信检索事实。相关合同见 [evidence/](../../src/trivae/query/evidence/__init__.py) 与 [Evidence 测试](../../tests/test_evidence.py)。
 
 ## Trace 与质量诊断
 

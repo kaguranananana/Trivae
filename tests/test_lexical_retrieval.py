@@ -104,3 +104,24 @@ class LexicalRetrievalTests(StructuredRetrievalTests):
             LexicalQuery(keyword="")
         with self.assertRaises(InvalidRetrievalQuery):
             LexicalQuery(keyword="alpha", limit=None)
+
+    def test_missing_derived_meta_reports_lexical_index_error_before_canonical_revision(self) -> None:
+        """缺少 trivae_derived_meta 时，必须先抛出 LexicalIndexError 而非被 canonical_revision 抢先报错。"""
+
+        import sqlite3
+
+        from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
+
+        legacy_db = Path(self.temporary.name) / "legacy-fts.sqlite3"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(internal_message_id, content)")
+            conn.commit()
+        repo = SQLiteCanonicalReadRepository(legacy_db)
+        try:
+            query = LexicalQuery(keyword="alpha")
+            with self.assertRaisesRegex(LexicalIndexError, "rebuild the derived index"):
+                repo.count_lexical_hits(query)
+            with self.assertRaisesRegex(LexicalIndexError, "rebuild the derived index"):
+                repo.read_lexical_hits(query)
+        finally:
+            repo.close()

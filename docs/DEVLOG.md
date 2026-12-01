@@ -4,6 +4,16 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-01 · 增补单文件规模规范并拆分 4 个主干大文件
+
+- 在 [AGENTS.md](../AGENTS.md) 与 [REVIEW.md](../REVIEW.md) 增补单文件规模与存量防膨胀准则（新建常规生产模块原则上 ≤ 500 行；存量 > 600 行大文件禁止继续塞入独立新功能，按自然职责拆子包且不切碎直线主流程）。
+- 在隔离分支 `refactor/split-large-modules` 对 4 个主干巨石文件完成纯结构拆包（保持原导入路径、CLI 入口与测试/实验脚本 patch 契约不变）：
+  - `src/trivae/query/evidence.py`（3,603 行）→ `src/trivae/query/evidence/`（8 文件：`__init__.py`、`types.py`、`models.py`、`tool_records.py`、`zero_result.py`、`projection.py`、`finalization.py`、`recovery.py`），同步更新 [overview.md](architecture/overview.md) 链接。
+  - `src/trivae/interfaces/cli.py`（2,666 行）→ `src/trivae/interfaces/cli/`（7 文件：`__init__.py`、`parser.py`、`benchmark.py`、`evaluation.py`、`semantic.py`、`chat_display.py`、`chat.py`）。
+  - `src/trivae/query/runtime/openai_adapter.py`（2,182 → 1,130 行）→ 拆出 `runtime_projection.py`、`provider_models.py`、`runtime_hooks.py`。
+  - `src/trivae/data/storage/sqlite_read.py`（1,738 → 955 行）→ 拆出 `sqlite_read_helpers.py`、`sqlite_readonly_sql.py`、`sqlite_lexical_read.py`；同步更新 [validate_cjk_unigram_index.py](../scripts/validate_cjk_unigram_index.py) 源码快照清单，并在 [test_lexical_retrieval.py](../tests/test_lexical_retrieval.py) 补充旧词法库缺 `trivae_derived_meta` 时先报 `LexicalIndexError` 的回归测试。
+- 审查与验证：经 2 轮独立上下文 Codex `--deep` 审查收敛至 `0 Important`（第 1 轮拦截并修复 `eval@v2` baseline 引号修复补丁、旧词法索引错误优先级与快照漏存 3 项回归）；`uv run trivae --help`、`uv run ruff check src tests scripts/validate_cjk_unigram_index.py`、`uv run mypy src`（168 源文件）、`eval@v2` baseline/candidate wiring 自检与 `uv run pytest -q`（**1428 passed, 1 skipped**）均退出 0。
+
 ## 2026-12-01 · 重构项目文档结构、彻底退场 Trellis 并精简 Agent 指令
 
 - 清理已弃用的 Trellis 残留与过时配置：先在 `HEAD` 创建带注释 Git 标签 `archive/pre-trellis-cleanup` 保留完整历史，随后移除 `.trellis/`（2,019 个跟踪文件）、`.opencode/`、`.archify/`、3 个 Trellis Skill（`.agents/skills/trellis-*`）、与 `AGENTS.md` 重复的 `project-memory` Skill 及本地临时目录 `.zcode/`、`tmp/`；更新 `.codex/config.toml`（项目内 Skill 仅保留 `verify-trivae`）。
