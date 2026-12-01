@@ -6,7 +6,7 @@
 
 ## 2026-12-01 · 重构项目文档结构、彻底退场 Trellis 并精简 Agent 指令
 
-- 清理已弃用的 Trellis 残留与过时配置：先在 `HEAD` 创建带注释 Git 标签 `archive/pre-trellis-cleanup` 保留完整历史，随后移除 `.trellis/`（2,019 个跟踪文件）、`.opencode/`、`.archify/`、3 个 Trellis Skill（`.agents/skills/trellis-*`）及本地临时目录 `.zcode/`、`tmp/`；更新 `.codex/config.toml` 与 [project-memory](../.agents/skills/project-memory/SKILL.md)。
+- 清理已弃用的 Trellis 残留与过时配置：先在 `HEAD` 创建带注释 Git 标签 `archive/pre-trellis-cleanup` 保留完整历史，随后移除 `.trellis/`（2,019 个跟踪文件）、`.opencode/`、`.archify/`、3 个 Trellis Skill（`.agents/skills/trellis-*`）、与 `AGENTS.md` 重复的 `project-memory` Skill 及本地临时目录 `.zcode/`、`tmp/`；更新 `.codex/config.toml`（项目内 Skill 仅保留 `verify-trivae`）。
 - 测试解耦：将测试原本硬编码读取的 `.trellis` 历史工件精简迁入 `tests/fixtures/prompt-policy-audit/` 与 `tests/fixtures/frozen-plan-replay/`，同步更新 `tests/test_prompt_parameter_contracts.py`、`tests/test_prompt_limit_contract.py`、`tests/test_prompt_screening.py`、`evaluation/planner-p1-stability/run_frozen_plan_replay.py`、`evaluation/regressions/archify-temporal-relation.json` 及 `src/trivae/bootstrap/process_warmup.py` 注释。
 - 文档分层与指令重构：
   - 重写 [AGENTS.md](../AGENTS.md)（纯中文、去 Trellis 痕迹、增加仓库速查地图与真相源层级，并按用户要求移除常规开发后更新 `interview-docs/` 的约束）。
