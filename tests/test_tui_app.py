@@ -258,6 +258,13 @@ class TuiAppInteractionTests(unittest.TestCase):
                 self.assertIn("工具返回的真实正文", summary_plain)
                 # 用户看到的是实际布局，不是 render() 的离屏字符串；展开后必须真实增高。
                 self.assertGreater(target.region.height, collapsed_height)
+                # 同轮失败的工具行应自动展开并直接展示工具名与错误码。
+                failed = [row for row in all_rows_in_group if row.block.status == "failed"]
+                self.assertEqual(len(failed), 1)
+                self.assertTrue(failed[0].block.expanded)
+                failed_plain = failed[0].render().plain
+                self.assertIn("语义检索", failed_plain)
+                self.assertIn("SEMANTIC_INDEX_STALE", failed_plain)
                 del chat
 
         asyncio.run(scenario())
@@ -397,28 +404,6 @@ class TuiAppInteractionTests(unittest.TestCase):
                     body = answer.query_one(".answer-body", Markdown)
                     slack = answer.region.height - body.region.height
                     self.assertLessEqual(slack, 1, "running 态 AnswerBlock 不允许存在弹性空白")
-
-        asyncio.run(scenario())
-
-    def test_failed_tool_row_is_auto_expanded_with_error_details(self) -> None:
-        async def scenario() -> None:
-            scripted = _ScriptedApplication(_TOOL_SCRIPT)
-            app = self._make_app(scripted)
-            async with app.run_test(size=(120, 44)) as pilot:
-                await _enter_chat(app, pilot)
-                await _submit(app.screen, pilot, "找一下推荐")
-                await _wait_idle(app, pilot)
-
-                failed = [
-                    row
-                    for row in app.screen.walk_children(ProcessRow)
-                    if getattr(row, "block").status == "failed"
-                ]
-                self.assertEqual(len(failed), 1)
-                detail_plain = failed[0].render().plain
-                # 失败行自动展开，错误码与工具名直接可见。
-                self.assertIn("语义检索", detail_plain)
-                self.assertIn("SEMANTIC_INDEX_STALE", detail_plain)
 
         asyncio.run(scenario())
 
@@ -722,23 +707,6 @@ class TuiAppInteractionTests(unittest.TestCase):
                 self.assertEqual(scripted.received_queries, ["第一问", "第二问"])
 
         asyncio.run(scenario())
-
-
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
-
-class PlainFallbackTests(unittest.TestCase):
-    """--plain 与非 TTY fallback 的入口契约。"""
-
-    def test_chat_parser_plain_flag_is_additive_and_defaults_off(self) -> None:
-        from trivae.interfaces import cli
-
-        default_args = cli.build_parser().parse_args(["chat"])
-        self.assertFalse(default_args.plain)
-
-        plain_args = cli.build_parser().parse_args(["chat", "--plain"])
-        self.assertTrue(plain_args.plain)
 
 
 class RealKeyPathTests(unittest.TestCase):

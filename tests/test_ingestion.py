@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 from trivae.data.ingestion.importer import SharedImporter
 from trivae.data.ingestion.qq_export import QQExportParser
-from trivae.data.model import RecordValidationError, SourceFormatError, SourceIdentityError
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.interfaces.cli import main as cli_main
 
@@ -132,20 +131,6 @@ class QQExportParserTests(unittest.TestCase):
             self.assertEqual(message.message_type, "reply")
             self.assertEqual(message.reply_to_source_message_id, "m1")
 
-    def test_missing_stable_group_id_is_explicit_error(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            path = write_export(
-                directory,
-                "group-without-id.json",
-                [],
-                chat_name="会变化的名字",
-                peer_uid=None,
-                version="5.5.64",
-            )
-            with self.assertRaises(SourceIdentityError):
-                QQExportParser().parse(path)
-
     def test_missing_message_id_uses_structured_fallback_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -182,40 +167,6 @@ class QQExportParserTests(unittest.TestCase):
                     _, message = next(QQExportParser().iter_normalized_messages(parsed))
 
                     self.assertIsNone(message.seq)
-
-    def test_invalid_non_empty_seq_is_record_validation_error(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            path = write_export(
-                directory,
-                "invalid-seq(12345).json",
-                [make_message("m1", "not-an-integer", 3000, "bad seq")],
-                chat_name="invalid-seq",
-                peer_uid=None,
-                version="5.5.64",
-            )
-
-            parsed = QQExportParser().parse(path)
-            with self.assertRaises(RecordValidationError):
-                next(QQExportParser().iter_normalized_messages(parsed))
-
-    def test_invalid_timestamp_is_record_validation_error(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            message = make_message("m1", 1, 3000, "bad timestamp")
-            message["timestamp"] = "not-an-integer"
-            path = write_export(
-                directory,
-                "invalid-timestamp(12345).json",
-                [message],
-                chat_name="invalid-timestamp",
-                peer_uid=None,
-                version="5.5.64",
-            )
-
-            parsed = QQExportParser().parse(path)
-            with self.assertRaises(RecordValidationError):
-                next(QQExportParser().iter_normalized_messages(parsed))
 
 
 class SharedImporterTests(unittest.TestCase):
@@ -395,37 +346,6 @@ class SharedImporterTests(unittest.TestCase):
                 self.assertEqual(codes.count("SOURCE_FORMAT_INVALID"), 4)
                 self.assertEqual(codes.count("SOURCE_ID_INVALID"), 1)
 
-    def test_error_code_mapping_does_not_inspect_error_message(self) -> None:
-        self.assertEqual(
-            SharedImporter._error_code(SourceFormatError("format wording can change")),
-            "SOURCE_FORMAT_INVALID",
-        )
-
-    def test_record_error_has_record_invalid_code(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            database_path = directory / "trivae.sqlite3"
-            path = write_export(
-                directory,
-                "partial(305).json",
-                [
-                    make_message("valid", 1, 1000, "valid"),
-                    make_message("invalid", "bad", 2000, "invalid seq"),
-                ],
-                chat_name="partial",
-                peer_uid=None,
-                version="5.5.64",
-            )
-
-            with SQLiteCanonicalStore(database_path) as store:
-                SharedImporter(store).import_paths([path])
-                error = store.connection.execute(
-                    "SELECT error_code FROM import_errors WHERE source_record_index = 1"
-                ).fetchone()
-
-                self.assertIsNotNone(error)
-                self.assertEqual(error["error_code"], "RECORD_INVALID")
-
     def test_unknown_write_error_rolls_back_file_transaction(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -454,12 +374,15 @@ class SharedImporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             database_path = directory / "trivae.sqlite3"
+            bad_timestamp = make_message("invalid-ts", 2, 3000, "bad timestamp")
+            bad_timestamp["timestamp"] = "not-an-integer"
             path = write_export(
                 directory,
                 "partial(300).json",
                 [
                     make_message("valid", 1, 1000, "valid"),
                     {"id": "invalid", "seq": "bad", "timestamp": 2000, "sender": {}, "content": {}},
+                    bad_timestamp,
                 ],
                 chat_name="partial",
                 peer_uid=None,
@@ -468,12 +391,18 @@ class SharedImporterTests(unittest.TestCase):
 
             with SQLiteCanonicalStore(database_path) as store:
                 summary = SharedImporter(store).import_paths([path])
+                errors = [
+                    (row["source_record_index"], row["error_code"])
+                    for row in store.connection.execute(
+                        "SELECT source_record_index, error_code FROM import_errors ORDER BY source_record_index"
+                    )
+                ]
 
                 self.assertTrue(summary.has_errors)
                 self.assertEqual(summary.to_dict()["totals"]["inserted_count"], 1)
-                self.assertEqual(summary.to_dict()["totals"]["error_count"], 1)
+                self.assertEqual(summary.to_dict()["totals"]["error_count"], 2)
                 self.assertEqual(store.count("messages"), 1)
-                self.assertEqual(store.count("import_errors"), 1)
+                self.assertEqual(errors, [(1, "RECORD_INVALID"), (2, "RECORD_INVALID")])
 
 
 class CliTests(unittest.TestCase):

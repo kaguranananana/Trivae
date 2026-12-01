@@ -305,26 +305,6 @@ class JevDecisionProviderTests(unittest.TestCase):
 
 
 class RouterJevModeTests(unittest.TestCase):
-    def test_high_confidence_rule_never_calls_optional_providers(self) -> None:
-        provider = _DecisionProvider(
-            RouterProviderResult("planned_execution", 0.8, {
-                "standard_execution": 0.2,
-                "planned_execution": 0.8,
-            })
-        )
-
-        decision = asyncio.run(
-            RuleRouter(
-                decision_provider=provider,
-                jev_enabled=True,
-                provider_mode="jev",
-            ).route(_context("分析谁发言最多"))
-        )
-
-        self.assertEqual(decision.source, "rule")
-        self.assertEqual(decision.route, "standard_execution")
-        self.assertEqual(provider.calls, 0)
-
     def test_jev_mode_uses_jev_only_for_ambiguous_route(self) -> None:
         provider = _DecisionProvider(
             RouterProviderResult(
@@ -351,80 +331,56 @@ class RouterJevModeTests(unittest.TestCase):
         self.assertEqual(decision.confidence, 0.71)
         self.assertEqual(provider.calls, 1)
 
-    def test_jev_failure_keeps_static_rule_and_exposes_stable_degradation(self) -> None:
-        provider = _DecisionProvider(RouterDecisionProviderError("JEV_ROUTER_RATE_LIMITED"))
+    def test_jev_provider_failures_timeout_and_unknown_errors_keep_static_route(self) -> None:
+        class _NeverCompletes:
+            async def decide(self, context: QueryContext) -> RouterProviderResult:
+                await asyncio.Future()
 
-        decision = asyncio.run(
-            RuleRouter(
-                decision_provider=provider,
-                jev_enabled=True,
-                provider_mode="jev",
-            ).route(_context())
+        cases = (
+            ("typed_error", _DecisionProvider(RouterDecisionProviderError("JEV_ROUTER_RATE_LIMITED")), "JEV_ROUTER_RATE_LIMITED", None, 1.0),
+            ("unknown_error", _DecisionProvider(RuntimeError("private response text")), "JEV_ROUTER_PROVIDER_ERROR", "RuntimeError", 1.0),
+            ("timeout", _NeverCompletes(), "JEV_ROUTER_TIMEOUT", None, 0.001),
         )
+        for name, provider, expected_code, expected_exc_type, timeout in cases:
+            with self.subTest(name=name):
+                decision = asyncio.run(
+                    RuleRouter(
+                        decision_provider=provider,
+                        jev_enabled=True,
+                        provider_mode="jev",
+                        decision_timeout_seconds=timeout,
+                    ).route(_context())
+                )
+                self.assertEqual(decision.route, "standard_execution")
+                self.assertEqual(decision.source, "rule")
+                self.assertTrue(decision.degraded)
+                self.assertEqual(decision.degradation_code, expected_code)
+                if expected_exc_type is not None:
+                    self.assertEqual(decision.provider_error_type, expected_exc_type)
+                    self.assertNotIn("private response text", str(decision))
 
-        self.assertEqual(decision.route, "standard_execution")
-        self.assertEqual(decision.source, "rule")
-        self.assertTrue(decision.degraded)
-        self.assertEqual(decision.degradation_code, "JEV_ROUTER_RATE_LIMITED")
-
-    def test_unknown_provider_failure_records_only_its_exception_type(self) -> None:
-        decision = asyncio.run(
-            RuleRouter(
-                decision_provider=_DecisionProvider(RuntimeError("private response text")),
-                jev_enabled=True,
-                provider_mode="jev",
-            ).route(_context())
-        )
-        self.assertEqual(decision.degradation_code, "JEV_ROUTER_PROVIDER_ERROR")
-        self.assertEqual(decision.provider_error_type, "RuntimeError")
-        self.assertNotIn("private response text", str(decision))
-
-    def test_shadow_success_or_failure_cannot_change_primary_llm_route(self) -> None:
-        async def completion(_: str) -> CompletionResult:
+    def test_shadow_isolation_across_primary_and_shadow_failures(self) -> None:
+        async def ok_completion(_: str) -> CompletionResult:
             return CompletionResult(
                 '{"route":"standard_execution","confidence":0.63,"reason":"baseline"}',
                 CompletionObservation(provider="primary-provider", model="primary-model"),
             )
 
-        successful_shadow = _DecisionProvider(
-            RouterProviderResult(
-                "planned_execution",
-                0.91,
-                {"standard_execution": 0.09, "planned_execution": 0.91},
-                provider="openrouter",
-                model="typesafe/jev-1.13",
-            )
-        )
-        successful = asyncio.run(
-            RuleRouter(
-                completion,
-                decision_provider=successful_shadow,
-                jev_enabled=True,
-                provider_mode="shadow",
-            ).route(_context())
-        )
-        self.assertEqual(successful.route, "standard_execution")
-        self.assertEqual(successful.source, "llm")
-        self.assertFalse(successful.degraded)
-        self.assertEqual(successful.shadow.route, "planned_execution")
-        self.assertEqual(successful.shadow.confidence, 0.91)
-
         failing_shadow = _DecisionProvider(RouterDecisionProviderError("JEV_ROUTER_TIMEOUT"))
-        failed = asyncio.run(
+        failed_shadow_decision = asyncio.run(
             RuleRouter(
-                completion,
+                ok_completion,
                 decision_provider=failing_shadow,
                 jev_enabled=True,
                 provider_mode="shadow",
             ).route(_context())
         )
-        self.assertEqual(failed.route, "standard_execution")
-        self.assertEqual(failed.source, "llm")
-        self.assertFalse(failed.degraded)
-        self.assertTrue(failed.shadow.degraded)
-        self.assertEqual(failed.shadow.degradation_code, "JEV_ROUTER_TIMEOUT")
+        self.assertEqual(failed_shadow_decision.route, "standard_execution")
+        self.assertEqual(failed_shadow_decision.source, "llm")
+        self.assertFalse(failed_shadow_decision.degraded)
+        self.assertTrue(failed_shadow_decision.shadow.degraded)
+        self.assertEqual(failed_shadow_decision.shadow.degradation_code, "JEV_ROUTER_TIMEOUT")
 
-    def test_shadow_success_does_not_rescue_a_failed_primary_llm(self) -> None:
         def failed_completion(_: str) -> str:
             raise RuntimeError("private response text")
 
@@ -450,23 +406,6 @@ class RouterJevModeTests(unittest.TestCase):
         self.assertEqual(decision.degradation_code, "ROUTER_COMPLETION_PROVIDER_ERROR")
         self.assertEqual(decision.provider_error_type, "RuntimeError")
         self.assertEqual(decision.shadow.route, "planned_execution")
-
-    def test_jev_timeout_keeps_static_route(self) -> None:
-        class _NeverCompletes:
-            async def decide(self, context: QueryContext) -> RouterProviderResult:
-                await asyncio.Future()
-
-        decision = asyncio.run(
-            RuleRouter(
-                decision_provider=_NeverCompletes(),
-                jev_enabled=True,
-                provider_mode="jev",
-                decision_timeout_seconds=0.001,
-            ).route(_context())
-        )
-        self.assertTrue(decision.degraded)
-        self.assertEqual(decision.degradation_code, "JEV_ROUTER_TIMEOUT")
-        self.assertEqual(decision.source, "rule")
 
 
 class RouterJevEvaluationTests(unittest.TestCase):

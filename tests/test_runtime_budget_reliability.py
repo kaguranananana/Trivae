@@ -350,3 +350,137 @@ def test_sdk_incomplete_response_preserves_known_usage_lower_bound():
     assert result.usage["responses_without_usage"] == 1
     assert "input_tokens" not in result.usage
     assert result.tool_rounds == 1
+
+
+def test_parallel_temporal_windows_each_receive_evidence_within_original_pool(tmp_path):
+    """同轮多个时间窗在共享 16k 预算中均分得到正文，不被先执行者独占。"""
+    from tests.test_ingestion import make_message, write_export
+    from trivae.capabilities.recent_messages import RecentMessagesCapability
+    from trivae.capabilities.tools import RecentMessagesTool
+    from trivae.data.ingestion.importer import SharedImporter
+    from trivae.data.storage.sqlite import SQLiteCanonicalStore
+    from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
+    from trivae.retrieval.structured import StructuredRetrieval
+
+    base = 1_786_700_000_000
+    path = tmp_path / "temporal-batch.sqlite3"
+    export = write_export(
+        tmp_path,
+        "时间窗(900).json",
+        [
+            make_message(
+                str(index),
+                index,
+                base + index * 1000,
+                "讨论数据库事务和服务部署的实际经验。" * 3 + f"消息{index}",
+            )
+            for index in range(300)
+        ],
+        chat_name="时间窗",
+        peer_uid="900",
+        version="1",
+    )
+    store = SQLiteCanonicalStore(path)
+    SharedImporter(store).import_paths([export])
+    repository = SQLiteCanonicalReadRepository(path)
+    registry = CapabilityRegistry()
+    registry.register(RecentMessagesTool(RecentMessagesCapability(StructuredRetrieval(repository))))
+    first = {"start_timestamp": base, "end_timestamp": base + 300_000, "limit": 20}
+    windows = [
+        {"start_timestamp": base + index * 75_000, "end_timestamp": base + (index + 1) * 75_000, "limit": 65}
+        for index in range(4)
+    ]
+    final = json.dumps(
+        {
+            "claims": [
+                {
+                    "text": "所查窗口存在讨论消息。",
+                    "finding": "存在消息",
+                    "criterion": "返回了原始正文",
+                    "sufficiency": "partial",
+                    "sources": ["m1-1"],
+                    "limitations": [],
+                }
+            ],
+            "limitations": ["固定输出只检验预算、来源和协议，不证明主题覆盖完整。"],
+        },
+        ensure_ascii=False,
+    )
+    model = ScriptedModel(
+        [
+            ModelStep(output=[function_call("get_recent_messages", first, call_id="call-first")]),
+            ModelStep(
+                output=[
+                    function_call("get_recent_messages", args, call_id=f"call-window-{index}")
+                    for index, args in enumerate(windows)
+                ]
+            ),
+            ModelStep(output=[assistant_message(final)]),
+        ]
+    )
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    scope = ExecutionScope(max_results=5000)
+    try:
+        result = asyncio.run(
+            runtime.run(AgentRunRequest("分段检查整个时间窗", scope, available_capabilities=("get_recent_messages",)))
+        )
+        assert result.termination == "completed"
+        assert len(result.tool_calls) == 5
+        assert [call.error_code for call in result.tool_calls] == [None] * 5
+        assert result.tool_calls[0].model_result_projected_messages == 20
+        assert all(call.model_result_projected_messages > 0 for call in result.tool_calls[1:])
+        assert sum(record.query_scope_snapshot["total_hits"] for record in result.tool_results[1:]) == 300
+        assert sum(call.model_result_estimated_tokens for call in result.tool_calls) <= 16_000
+        finalize_answer(result.final_answer, run_id=result.run_id, tool_results=result.tool_results, scope=scope)
+    finally:
+        repository.close()
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "status,limitations",
+    [
+        ("ok", ("coverage:partial", "unexpanded_forward_content")),
+        ("error", ("tool_error:TOOL_RESULT_BUDGET_EXHAUSTED",)),
+    ],
+)
+def test_runtime_tool_completion_preserves_canonical_limitations(tmp_path, status, limitations):
+    """Runtime 的 canonical ToolResult 限制必须进入同一 Trace 事件。"""
+    from trivae.query.evidence import ToolResultRecord
+    from trivae.query.runtime.contracts import RuntimeEvent, RuntimeResult, RuntimeToolCall
+
+    record = ToolResultRecord(
+        run_id="run",
+        tool_call_id="run/tool-call/1",
+        tool_result_id="run/tool-call/1/result",
+        tool_name="lexical_search",
+        status=status,
+        scope_snapshot={},
+        query_scope_snapshot={},
+        limitations=limitations,
+    )
+    call = RuntimeToolCall(
+        "lexical_search", status, tool_call_id=record.tool_call_id, round=1, tool_result_id=record.tool_result_id
+    )
+
+    class Runtime:
+        async def stream(self, request):
+            yield RuntimeEvent(
+                "tool_completed", "fixture", "fixture", 1,
+                tool_call=call, tool_call_id=call.tool_call_id, tool_result=record, tool_round=1, run_id="run",
+            )
+            result = RuntimeResult(
+                "answer", "fixture", "fixture", "completed", (call,),
+                tool_rounds=1, run_id="run", tool_results=(record,),
+            )
+            yield RuntimeEvent("completed", "fixture", "fixture", 2, result=result, run_id="run")
+
+    store = SQLiteTraceStore(tmp_path / "trace.sqlite3")
+    collector = TraceCollector(store, trace_id="trace", request_id="request")
+    runtime = TraceableAgentRuntime(Runtime(), collector)
+    asyncio.run(runtime.run(AgentRunRequest("question", ExecutionScope())))
+    trace = project_trace(store.read_trace("trace"))
+    event = next(item for item in trace.timeline if item.operation == "runtime.tool.completed")
+    assert event.limitations == limitations
+    assert set(limitations) <= {value for item in trace.timeline for value in item.limitations}
+    store.close()

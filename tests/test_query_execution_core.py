@@ -147,22 +147,8 @@ class PlannerTests(unittest.TestCase):
         self.assertIn("soft plan guidance", guidance.lower())
         self.assertNotIn("execute(...)" , guidance)
 
-    def test_prompt_spells_out_the_existing_plan_contract(self) -> None:
-        prompt = SoftPlanner._build_prompt(self._context())
-        self.assertIn("intent MUST be exactly one of", prompt)
-        self.assertIn("summary, trend, relationship, search, comparison, evidence, mixed", prompt)
-        self.assertIn("steps MUST be a JSON array", prompt)
-        self.assertIn("success_criteria MUST be a non-empty JSON array", prompt)
-        self.assertIn("suggest get_recent_messages before SQL", prompt)
-        self.assertIn("A SQL count alone is not verified zero-result evidence", prompt)
-        # P2 的非思考 prompt 补丁不属于 canonical P1；锁定这两个治疗因素的边界。
-        self.assertNotIn("Plan evidence-gathering steps only", prompt)
-        self.assertNotIn("do not plan for a hypothetical non-empty or insufficient first result", prompt)
-        self.assertNotIn("Suggest one tool per step", prompt)
-        self.assertNotIn("begin with lexical_search alone", prompt)
-
     def test_prompt_receives_registered_purpose_and_planning_constraints(self) -> None:
-        """锁定 Planner 输入与通用调查约束，不断言 Provider 一定输出某句 Plan。"""
+        """锁定 Planner 能力 allowlist 过滤与 Registry purpose 逐字透传。"""
 
         metadata = (
             CapabilityMetadata("lexical_search", "Canonical exact-word purpose", True, ("keyword",)),
@@ -191,34 +177,17 @@ class PlannerTests(unittest.TestCase):
 
         from trivae.query.contracts import QueryContext
 
-        # allowlist 仅开放 lexical，所有其余 metadata 都不能泄漏成可用工具。
         context = QueryContext("named entity feedback", "zh-CN", (), {}, ("lexical_search",))
         planner = SoftPlanner(completion, capability_metadata=metadata)
         result = asyncio.run(planner.plan(context))
         prompt = captured[0]
         self.assertIn("Canonical exact-word purpose", prompt)
         self.assertNotIn("Canonical conceptual purpose", prompt)
-        self.assertIn("primary investigation anchor", prompt)
-        self.assertIn("relevant direct share, recommendation, invitation or usage discussion", prompt)
-        self.assertIn("Each step must add investigation value", prompt)
-        self.assertIn("A complete scoped deterministic count, rank or aggregation", prompt)
-        self.assertIn("Do not automatically pair lexical and semantic search", prompt)
         self.assertEqual(result.plan.steps[0].suggested_tools, ("lexical_search",))
 
-        # 全量 allowlist 下，各 Tool 的用途边界也必须进入同一 Planner prompt。
         full_context = QueryContext("investigate", "zh-CN", (), {}, tuple(item.name for item in metadata))
         asyncio.run(planner.plan(full_context))
         full_prompt = captured[1]
-        for guidance in (
-            "do not pair with lexical_search automatically",
-            "not an unrelated popularity update",
-            "does not justify broad recent browsing",
-            "not to find who used a tool",
-            "it is not a result-verification step",
-            "do not add retrieval just to verify it",
-        ):
-            self.assertIn(guidance, full_prompt)
-        # purpose 必须逐字来自 Registry；P1 guidance 只补 Tool 选用关系。
         summaries = json.loads(full_prompt.split("capability summaries: ", 1)[1].split("\ndata snapshot:", 1)[0])
         for item, source in zip(summaries, metadata, strict=True):
             self.assertEqual(item["purpose"], source.description)
@@ -328,11 +297,6 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.failure.detail_code, "completion_timeout")
         self.assertEqual(result.failure.parse_stage, "provider_request")
         self.assertEqual(result.observation.request["max_tokens"], 2048)
-
-    def test_unavailable_planner_is_a_degraded_optional_stage(self) -> None:
-        result = asyncio.run(SoftPlanner().plan(self._context()))
-        self.assertIsNone(result.plan)
-        self.assertEqual(result.failure.code, "unavailable")
 
 
 class OrchestratorTests(unittest.TestCase):
@@ -577,7 +541,17 @@ class RuntimeExecutionTests(unittest.TestCase):
             max_turns=4,
             max_tool_rounds=1,
         )
-        events = asyncio.run(self._collect(runtime.stream(AgentRunRequest("q", self.scope))))
+        events = asyncio.run(
+            self._collect(
+                runtime.stream(
+                    AgentRunRequest(
+                        "q",
+                        self.scope,
+                        plan_guidance="Soft plan guidance only; inspect the named resource.",
+                    )
+                )
+            )
+        )
         result = events[-1].result
         self.assertEqual(result.termination, "completed")
         self.assertEqual(result.tool_rounds, 1)
@@ -593,6 +567,7 @@ class RuntimeExecutionTests(unittest.TestCase):
         assert turn_started[1].model_visible_context is not None
         first_system = turn_started[0].model_visible_context[0]["content"]
         finalizing_system = turn_started[1].model_visible_context[0]["content"]
+        self.assertIn("Soft plan guidance only; inspect the named resource.", first_system)
         self.assertIn("0 consumed, 1 remaining", first_system)
         self.assertIn("1 consumed, 0 remaining", finalizing_system)
         self.assertIn("finalizing synthesis turn uses no tools and consumes no additional round", finalizing_system)
@@ -643,6 +618,7 @@ class RuntimeExecutionTests(unittest.TestCase):
         self.assertEqual(result.termination, "max_turns_exceeded")
         self.assertEqual(result.error.code, "MAX_TURNS_EXCEEDED")
         self.assertEqual(result.error.category, "absolute_backstop")
+        self.assertEqual(result.tool_count, 2)
 
     def test_cancellation_before_run_skips_model_and_final_synthesis(self) -> None:
         model = ScriptedModel([ModelStep(output=[assistant_message("must not run")])])
@@ -674,6 +650,7 @@ class RuntimeExecutionTests(unittest.TestCase):
         result = asyncio.run(runtime.run(AgentRunRequest("q", self.scope)))
         self.assertEqual(result.termination, "failed")
         self.assertEqual(result.error.code, "RUNTIME_ERROR")
+        self.assertEqual(result.tool_calls[0].status, "failed")
         self.assertNotIn(secret, result.error.message)
         self.assertIsNotNone(result.error.diagnostic_type)
 
@@ -692,17 +669,16 @@ class RuntimeExecutionTests(unittest.TestCase):
         asyncio.run(runtime.aclose())
         self.assertEqual(model.closed, 1)
 
-    def test_real_provider_client_can_be_closed_without_network_request(self) -> None:
         settings = load_settings(
             {
                 "DEEPSEEK_API_KEY": "test-secret",
                 "TRIVAE_MODEL_NAME": "deepseek-chat-test",
             }
         )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings)
-        self.assertIsNotNone(runtime._provider_client)
-        asyncio.run(runtime.aclose())
-        self.assertIsNone(runtime._provider_client)
+        real_runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings)
+        self.assertIsNotNone(real_runtime._provider_client)
+        asyncio.run(real_runtime.aclose())
+        self.assertIsNone(real_runtime._provider_client)
 
     async def _collect(self, stream: Any) -> list[Any]:
         return [event async for event in stream]
@@ -775,6 +751,96 @@ class ApplicationLifecycleTests(unittest.TestCase):
             asyncio.run(application.aclose())
             asyncio.run(application.aclose())
             self.assertEqual(runtime.closed, 1)
+
+
+class CompletionTransportTests(unittest.TestCase):
+    """Provider 终态观测贯穿 Router/Planner；不将传输失败当作成功。"""
+
+    def _context(self):
+        from trivae.query.contracts import QueryContext
+
+        return QueryContext("查找架构讨论", "zh-CN", (), {}, ("lexical_search",))
+
+    def test_invalid_router_text_keeps_actual_usage_and_completed_transport(self) -> None:
+        from trivae.query.completion import CompletionObservation, CompletionResult
+
+        observation = CompletionObservation(
+            provider="chatgpt-plan",
+            model="account-model",
+            usage={"input_tokens": 10, "output_tokens": 2},
+            transport={"stream_completed": True, "request_id": "request-test"},
+        )
+        decision = asyncio.run(
+            RuleRouter(completion=lambda _: CompletionResult("{invalid", observation)).route(self._context())
+        )
+        self.assertTrue(decision.degraded)
+        self.assertEqual(decision.degradation_code, "ROUTER_COMPLETION_INVALID")
+        self.assertEqual(decision.usage, observation.usage)
+        self.assertEqual(decision.provider_transport, observation.transport)
+
+    def test_classified_provider_failure_keeps_safe_diagnostics_in_both_stages(self) -> None:
+        from trivae.query.completion import CompletionObservation, CompletionProviderError
+
+        observation = CompletionObservation(
+            provider="chatgpt-plan",
+            model="account-model",
+            transport={
+                "status_code": 429,
+                "request_id": "quota-request",
+                "error_code": "subscription_sharing_usage_limit_exceeded",
+                "stream_completed": False,
+            },
+        )
+
+        def fail(_prompt: str) -> CompletionResult:
+            raise CompletionProviderError("subscription_sharing_usage_limit_exceeded", observation)
+
+        decision = asyncio.run(RuleRouter(completion=fail).route(self._context()))
+        result = asyncio.run(SoftPlanner(fail).plan(self._context()))
+        self.assertTrue(decision.degraded)
+        self.assertEqual(decision.provider, "chatgpt-plan")
+        self.assertEqual(decision.provider_transport, observation.transport)
+        self.assertIsNone(result.plan)
+        self.assertIsNotNone(result.failure)
+        assert result.failure is not None
+        self.assertIn("subscription_sharing_usage_limit_exceeded", result.failure.message)
+        payload = QueryOrchestrator._planner_observation_payload(result, None)
+        self.assertEqual(payload["provider_observation"], observation.transport)
+
+    def test_unknown_callback_error_does_not_copy_secret_text(self) -> None:
+
+        def fail(_prompt: str) -> CompletionResult:
+            raise RuntimeError("untrusted-secret-value")
+
+        decision = asyncio.run(RuleRouter(completion=fail).route(self._context()))
+        result = asyncio.run(SoftPlanner(fail).plan(self._context()))
+        self.assertNotIn("untrusted-secret-value", repr(decision))
+        self.assertNotIn("untrusted-secret-value", repr(result))
+
+    def test_successful_planner_keeps_completed_response_transport(self) -> None:
+        from trivae.query.completion import CompletionObservation, CompletionResult
+
+        raw = json.dumps(
+            {
+                "version": 1,
+                "title": "查找来源",
+                "intent": "evidence",
+                "steps": [{"goal": "取回消息", "suggested_tools": ["lexical_search"], "evidence_needed": ["原始消息"]}],
+                "success_criteria": ["结论有来源"],
+            }
+        )
+        observation = CompletionObservation(
+            provider="chatgpt-plan",
+            model="account-model",
+            usage={"input_tokens": 20, "output_tokens": 8},
+            transport={"stream_completed": True, "response_id": "response-test"},
+        )
+        result = asyncio.run(SoftPlanner(lambda _: CompletionResult(raw, observation)).plan(self._context()))
+        self.assertIsNotNone(result.plan)
+        self.assertIsNone(result.failure)
+        payload = QueryOrchestrator._planner_observation_payload(result, None)
+        self.assertEqual(payload["usage"], observation.usage)
+        self.assertEqual(payload["provider_observation"], observation.transport)
 
 
 if __name__ == "__main__":

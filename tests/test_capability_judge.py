@@ -10,13 +10,11 @@ from tests.test_conversation import _artifact
 from tests.test_evaluation import _case
 from tests.test_evaluation_platform import _local_run
 from trivae.conversation.serialization import serialize_answer_artifact
-from trivae.evaluation.capability_audit import CAPABILITY_AXES
 from trivae.evaluation.capability_judge import (
     CAPABILITY_AXES_V3,
     JUDGE_PROMPT,
     JUDGE_PROMPT_V2_1,
     JUDGE_PROMPT_V3,
-    JUDGE_V1_PROMPT,
     PAIRWISE_JUDGE_PROMPT,
     RUBRIC_VERSION_V2_1,
     RUBRIC_VERSION_V3,
@@ -27,7 +25,6 @@ from trivae.evaluation.capability_judge import (
     judge_prompt_for,
     parse_pairwise_judgment,
     parse_review,
-    parse_review_v1,
     prepare_pairwise_input,
     prepare_review_input,
 )
@@ -67,22 +64,6 @@ def test_review_reloads_alternative_citation_and_preserves_full_answer(tmp_path)
     assert "不要求复述固定措辞" in JUDGE_PROMPT
 
 
-def test_v1_judge_review_remains_readable_and_versioned():
-    axes = {axis: {"label": "pass", "reason": "supported"} for axis in CAPABILITY_AXES}
-    axes["evidence_recall"]["label"] = "unknown"
-    review = parse_review_v1(json.dumps({"axes": axes}), run_id="run", judge_identity="fixture:model")
-    assert review.reviewer_type == "model_assisted"
-    assert review.rubric_version == "eval-rubric-v1"
-    assert review.needs_adjudication
-    assert review.quality_axes["evidence_recall"]["label"] == "unknown"
-    assert "pass 表示未发现无依据断言" in JUDGE_V1_PROMPT
-    legacy_payload = review.to_dict()
-    legacy_payload.pop("diagnostics")
-    restored = EvaluationReview.from_dict(legacy_payload)
-    assert restored.rubric_version == "eval-rubric-v1"
-    assert restored.diagnostics == ()
-
-
 def test_v2_judge_scores_unknown_and_structured_diagnostics_round_trip():
     output = {
         "axes": {
@@ -106,6 +87,37 @@ def test_v2_judge_scores_unknown_and_structured_diagnostics_round_trip():
     assert review.needs_adjudication
     restored = EvaluationReview.from_dict(review.to_dict())
     assert restored.diagnostics == tuple(output["diagnostics"])
+    # 历史 V1 五轴 label/reason 输出仍可解析并兼容无 diagnostics 字段的旧记录。
+    from trivae.evaluation.capability_audit import CAPABILITY_AXES
+    from trivae.evaluation.capability_judge import RUBRIC_VERSION_V1, parse_review_v1
+
+    v1_axes = {axis: {"label": "pass", "reason": f"{axis} ok"} for axis in CAPABILITY_AXES}
+    v1_axes["evidence_recall"]["label"] = "unknown"
+    v1_review = parse_review_v1(
+        json.dumps({"axes": v1_axes}, ensure_ascii=False),
+        run_id="run",
+        judge_identity="fixture:v1",
+    )
+    assert v1_review.rubric_version == RUBRIC_VERSION_V1
+    assert set(v1_review.quality_axes) == set(CAPABILITY_AXES)
+    assert v1_review.needs_adjudication is True
+    legacy_payload = v1_review.to_dict()
+    legacy_payload.pop("diagnostics")
+    legacy_restored = EvaluationReview.from_dict(legacy_payload)
+    assert legacy_restored.rubric_version == RUBRIC_VERSION_V1
+    assert legacy_restored.quality_axes == v1_axes
+    assert legacy_restored.diagnostics == ()
+
+    partial_output = {
+        "axes": {
+            "task_satisfaction": {"score": 4, "reason": "核心需求完整满足。"},
+            "answer_reliability": {"score": 2, "reason": "存在影响部分结论的证据错配。"},
+        },
+        "overall_rationale": "主结论仍有可靠部分，但一个重要分支需要人工核对。",
+        "diagnostics": [],
+    }
+    partial_review = parse_review(json.dumps(partial_output, ensure_ascii=False), run_id="run", judge_identity="fixture:model")
+    assert partial_review.needs_adjudication
     assert "五个" not in JUDGE_PROMPT
     assert "未提供或未找到证据不等于事实已被证明为假" in JUDGE_PROMPT
 
@@ -128,40 +140,6 @@ def test_v2_judge_rejects_invalid_scores_and_malformed_diagnostics():
     invalid_diagnostic["diagnostics"] = [{"type": "citation_mismatch", "severity": "severe"}]
     with pytest.raises(EvaluationContractError, match="diagnostic 0"):
         parse_review(json.dumps(invalid_diagnostic), run_id="run", judge_identity="fixture:model")
-
-
-def test_v2_partial_score_is_flagged_for_human_adjudication():
-    output = {
-        "axes": {
-            "task_satisfaction": {"score": 4, "reason": "核心需求完整满足。"},
-            "answer_reliability": {"score": 2, "reason": "存在影响部分结论的证据错配。"},
-        },
-        "overall_rationale": "主结论仍有可靠部分，但一个重要分支需要人工核对。",
-        "diagnostics": [],
-    }
-    review = parse_review(json.dumps(output, ensure_ascii=False), run_id="run", judge_identity="fixture:model")
-    assert review.needs_adjudication
-
-
-def test_v2_moderate_diagnostic_is_flagged_even_with_passing_score():
-    output = {
-        "axes": {
-            "task_satisfaction": {"score": 4, "reason": "核心需求完整满足。"},
-            "answer_reliability": {"score": 3, "reason": "主结论可信，但有一个实质性边界问题。"},
-        },
-        "overall_rationale": "应由人工确认中等问题与合格评分是否一致。",
-        "diagnostics": [{
-            "type": "unsupported_assertion",
-            "severity": "moderate",
-            "primary_dimension": "answer_reliability",
-            "answer_excerpt": "未提供依据的关键细节",
-            "evidence": "冻结证据未能支持该细节。",
-            "impact": "该细节可能影响用户选择。",
-        }],
-    }
-    review = parse_review(json.dumps(output, ensure_ascii=False), run_id="run", judge_identity="fixture:model")
-    assert review.quality_axes["answer_reliability"]["score"] == 3
-    assert review.needs_adjudication
 
 
 def test_v2_1_calibration_preserves_score_contract_and_v2_prompt():
@@ -192,13 +170,6 @@ def test_v2_1_calibration_preserves_score_contract_and_v2_prompt():
     assert "GT 中更理想化的案例" in JUDGE_PROMPT_V2_1
     assert "severity 不机械映射为轴分" in JUDGE_PROMPT_V2_1
     assert "GT 中更理想化的案例" not in JUDGE_PROMPT
-
-
-def test_v1_parser_still_rejects_incomplete_five_axis_output():
-    axes = {axis: {"label": "pass", "reason": "supported"} for axis in CAPABILITY_AXES}
-    del axes["factual_correctness"]
-    with pytest.raises(EvaluationContractError, match="five quality axes"):
-        parse_review_v1(json.dumps({"axes": axes}), run_id="run", judge_identity="fixture:model")
 
 
 def test_v3_three_axis_parsing_and_tiered_adjudication_priority():

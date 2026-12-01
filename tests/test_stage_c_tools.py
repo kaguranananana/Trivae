@@ -407,6 +407,43 @@ class StageCToolsTests(unittest.TestCase):
         )
         self.assertIn("get_schema", next(tool for tool in agent.tools if tool.name == "execute_sql").description)
 
+    def test_execute_sql_rejects_second_statement_and_allows_literal_semicolon(self) -> None:
+        """真实 SDK→Capability→SQLite 拒绝多语句，同时允许字面量与尾分号。"""
+        import json
+
+        from agents.tool_context import ToolContext
+
+        from trivae.query.runtime.contracts import RuntimeContext
+        from trivae.query.runtime.openai_tools import ExecuteSQLSDKToolAdapter
+
+        app = self.application
+        tool = ExecuteSQLSDKToolAdapter(app.capability_registry).as_sdk_tool(trusted_max_results=10)
+        for index, sql in enumerate(
+            (
+                "SELECT COUNT(*) FROM messages; SELECT COUNT(*) FROM users",
+                "SELECT COUNT(*) FROM messages; DELETE FROM messages",
+            )
+        ):
+            context = RuntimeContext(
+                scope=ExecutionScope(max_results=10),
+                capability_registry=app.capability_registry,
+                available_capabilities=("execute_sql",),
+                run_id=f"single-statement-{index}",
+            )
+            context.allocate_tool_call_id("invalid")
+            wrapper = ToolContext(context=context, tool_name="execute_sql", tool_call_id="invalid", tool_arguments="{}")
+            response = asyncio.run(tool.on_invoke_tool(wrapper, json.dumps({"sql": sql})))
+            self.assertEqual(response["status"], "error")
+            self.assertEqual(response["error"]["code"], "SQL_MALFORMED")
+            self.assertIn("one statement at a time", response["error"]["message"])
+            count = self._execute("SELECT COUNT(*) AS total FROM messages")
+            self.assertEqual(count.status, "ok")
+            self.assertEqual(count.data.rows, ({"total": 8},))
+
+        literal = self._execute("SELECT ';' AS marker, COUNT(*) AS total FROM messages; -- single statement")
+        self.assertEqual(literal.status, "ok")
+        self.assertEqual(literal.data.rows, ({"marker": ";", "total": 8},))
+
 
 if __name__ == "__main__":
     unittest.main()

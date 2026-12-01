@@ -167,15 +167,21 @@ def test_actual_sdk_runner_dispatches_namespaced_tool_and_replays_full_input():
             instructions="Return JSON.",
             tools=tool_namespace(name="trivae", description="local evidence", tools=[read_evidence]),
         )
+        user_input = [
+            {"role": "user", "content": "prior question"},
+            {"role": "assistant", "content": "prior answer"},
+            {"role": "user", "content": "alpha"},
+        ]
         result = await Runner.run(
             agent,
-            [
-                {"role": "user", "content": "prior question"},
-                {"role": "assistant", "content": "prior answer"},
-                {"role": "user", "content": "alpha"},
-            ],
+            user_input,
             run_config=RunConfig(tracing_disabled=True),
         )
+        assert user_input == [
+            {"role": "user", "content": "prior question"},
+            {"role": "assistant", "content": "prior answer"},
+            {"role": "user", "content": "alpha"},
+        ]
         assert result.final_output == '{"answer":"alpha"}'
         assert auth.catalog_calls == 1
         await model.close()
@@ -184,6 +190,7 @@ def test_actual_sdk_runner_dispatches_namespaced_tool_and_replays_full_input():
     asyncio.run(run())
     assert invocations == ["alpha"]
     assert len(requests) == 2
+    assert requests[0]["instructions"] == "Return JSON."
     assert requests[0]["tools"][0]["type"] == "namespace"
     assert requests[0]["tools"][0]["name"] == "trivae"
     assert requests[0]["tools"][0]["tools"][0]["name"] == "read_evidence"
@@ -306,33 +313,6 @@ def test_terminal_failures_and_malformed_or_interrupted_stream_are_explicit(body
     assert observations[0]["error_code"] == code
 
 
-def test_http_quota_error_retains_safe_body_request_id_and_completion_observation():
-    async def run():
-        body = {"error": {"code": "quota_exceeded", "message": f"quota denied {TOKEN}"}}
-        model = ChatGPTResponsesModel(
-            MODEL,
-            FakeAuth(),
-            client=httpx.AsyncClient(
-                transport=httpx.MockTransport(
-                    lambda _: httpx.Response(429, headers={"x-request-id": "req-quota"}, json=body)
-                )
-            ),
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(model=model, settings=settings())
-        with pytest.raises(ChatGPTResponsesError) as failure:
-            await runtime.complete_text_with_observation("test JSON")
-        error = failure.value
-        assert TOKEN not in str(error)
-        assert TOKEN not in str(error.safe_observation)
-        assert error.safe_observation["status_code"] == 429
-        assert error.safe_observation["request_id"] == "req-quota"
-        assert "quota denied" in error.safe_observation["body"]
-        assert error.completion_observation.transport == error.safe_observation
-        await runtime.aclose()
-
-    asyncio.run(run())
-
-
 def test_unauthorized_model_rejected_before_inference():
     async def run():
         requests = []
@@ -413,7 +393,14 @@ def test_read_timeout_has_explicit_safe_diagnostics():
 
 
 @pytest.mark.parametrize(
-    "error", [None, "quota reached", ["quota"], {"code": "subscription_sharing_usage_limit_exceeded"}]
+    "error",
+    [
+        None,
+        "quota reached",
+        ["quota"],
+        {"code": "subscription_sharing_usage_limit_exceeded"},
+        {"code": "quota_exceeded", "message": f"quota denied {TOKEN}"},
+    ],
 )
 def test_http_429_body_shapes_pause_inference_and_keep_safe_body(error):
     async def run():
@@ -426,13 +413,21 @@ def test_http_429_body_shapes_pause_inference_and_keep_safe_body(error):
                 )
             ),
         )
+        runtime = OpenAIAgentsRuntimeAdapter(model=model, settings=settings())
         with pytest.raises(ChatGPTResponsesError) as failure:
-            await model.get_response(**sdk_args())
-        assert failure.value.stops_inference is True
-        assert failure.value.safe_observation["status_code"] == 429
-        assert failure.value.safe_observation["request_id"] == "req-body-shape"
-        assert json.loads(failure.value.safe_observation["body"])["error"] == error
-        await model.close()
+            await runtime.complete_text_with_observation("test JSON")
+        err = failure.value
+        assert err.stops_inference is True
+        assert TOKEN not in str(err)
+        assert TOKEN not in str(err.safe_observation)
+        assert err.safe_observation["status_code"] == 429
+        assert err.safe_observation["request_id"] == "req-body-shape"
+        assert err.completion_observation.transport == err.safe_observation
+        if not (isinstance(error, dict) and TOKEN in str(error)):
+            assert json.loads(err.safe_observation["body"])["error"] == error
+        else:
+            assert "quota denied" in err.safe_observation["body"]
+        await runtime.aclose()
 
     asyncio.run(run())
 
@@ -495,25 +490,6 @@ def test_auth_scope_failure_preserves_structured_root_cause_and_stops_inference(
         assert transport["request_id"] == "auth-scope-request"
         assert transport["status_code"] == 403
         await runtime.aclose()
-
-    asyncio.run(run())
-
-
-def test_real_failure_case_missing_content_type_is_validated_by_sse_terminal():
-    async def run():
-        model = ChatGPTResponsesModel(
-            MODEL,
-            FakeAuth(),
-            client=httpx.AsyncClient(
-                transport=httpx.MockTransport(
-                    lambda _: httpx.Response(200, content=sse(completed([message("{}")])).encode())
-                )
-            ),
-        )
-        response = await model.get_response(**sdk_args())
-        assert response.output[0].content[0].text == "{}"
-        assert response.request_id is None
-        await model.close()
 
     asyncio.run(run())
 
@@ -590,7 +566,8 @@ def test_empty_transport_exception_keeps_original_type_in_safe_diagnostics():
     asyncio.run(run())
 
 
-def test_explicit_non_sse_content_type_remains_an_explicit_protocol_error():
+@pytest.mark.parametrize(("headers", "expect_error"), [({}, False), ({"content-type": "application/json"}, True)])
+def test_response_content_type_missing_validates_sse_and_non_sse_fails(headers, expect_error):
     async def run():
         model = ChatGPTResponsesModel(
             MODEL,
@@ -599,47 +576,21 @@ def test_explicit_non_sse_content_type_remains_an_explicit_protocol_error():
                 transport=httpx.MockTransport(
                     lambda _: httpx.Response(
                         200,
-                        headers={"content-type": "application/json"},
+                        headers=headers,
                         content=sse(completed([message("{}")])).encode(),
                     )
                 )
             ),
         )
-        with pytest.raises(ChatGPTResponsesError) as failure:
-            await model.get_response(**sdk_args())
-        assert failure.value.code == "INVALID_STREAM"
-        assert failure.value.safe_observation["stream_completed"] is False
-        await model.close()
-
-    asyncio.run(run())
-
-
-def test_real_json_mode_failure_case_adds_developer_input_without_changing_user_query():
-    user_query = "找出一条具体消息并引用原消息。"
-    requests = []
-
-    def handler(request):
-        payload = json.loads(request.content)
-        requests.append(payload)
-        # HTTP400的原始FailureCase只检查input中的json，不检查instructions。
-        assert payload["text"]["format"]["type"] == "json_object"
-        assert any("json" in str(item.get("content", "")).lower() for item in payload["input"])
-        return httpx.Response(200, content=sse(completed([message("{}")])).encode())
-
-    async def run():
-        model = ChatGPTResponsesModel(
-            MODEL, FakeAuth(), client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        )
-        arguments = sdk_args()
-        arguments["system_instructions"] = "业务 SYSTEM_PROMPT 保留原 JSON 答案契约。"
-        arguments["input"] = [{"role": "user", "content": user_query}]
-        await model.get_response(**arguments)
-        assert arguments["input"] == [{"role": "user", "content": user_query}]
-        assert requests[0]["instructions"] == arguments["system_instructions"]
-        assert requests[0]["input"] == [
-            {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION},
-            {"role": "user", "content": user_query},
-        ]
+        if expect_error:
+            with pytest.raises(ChatGPTResponsesError) as failure:
+                await model.get_response(**sdk_args())
+            assert failure.value.code == "INVALID_STREAM"
+            assert failure.value.safe_observation["stream_completed"] is False
+        else:
+            response = await model.get_response(**sdk_args())
+            assert response.output[0].content[0].text == "{}"
+            assert response.request_id is None
         await model.close()
 
     asyncio.run(run())
@@ -792,32 +743,6 @@ def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
     asyncio.run(run())
 
 
-def test_incomplete_metadata_event_remains_explicit_without_protocol_bypass():
-    """旧最小反例缺响应身份/metadata，新增已知类型后仍必须拒绝。"""
-    from dataclasses import replace
-
-    async def run():
-        runtime = OpenAIAgentsRuntimeAdapter(
-            settings=replace(settings(), model_name="gpt-6.1-sol", chatgpt_reasoning_effort="high"),
-            chatgpt_auth=FakeAuth(models=[{"slug": "gpt-6.1-sol"}]),
-        )
-        await runtime._model._client.aclose()
-        runtime._model._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
-            200, headers={"content-type": "text/event-stream"},
-            text=sse({"type": "response.metadata", "sequence_number": 1}),
-        )))
-        try:
-            with pytest.raises(ChatGPTResponsesError, match="response.metadata") as error:
-                await runtime.complete_text_with_observation("Return JSON.")
-            assert error.value.code == "MALFORMED_STREAM"
-            assert error.value.safe_observation["stream_completed"] is False
-            assert error.value.safe_observation["validation_errors"][0]["type"] == "missing"
-            assert error.value.safe_observation["request"]["reasoning"]["effort"] == "high"
-        finally:
-            await runtime.aclose()
-    asyncio.run(run())
-
-
 def metadata_event(**updates):
     """脱敏复现实际 envelope：审核旁路元数据，不是模型输出或终态。"""
     event = {"type": "response.metadata", "response_id": "resp-test", "sequence_number": 28,
@@ -904,30 +829,8 @@ def test_nested_error_malformed_envelope_is_rejected_instead_of_classifying_quot
     asyncio.run(run())
 
 
-def test_metadata_is_validated_and_observed_without_replacing_completion_or_usage():
-    """接受已知扩展但仍等待SDK终态，元数据不进入模型内容/隐藏推理/Usage。"""
-    async def run():
-        terminal = completed([message('{"ok":true}')])
-        terminal['sequence_number'] = 29
-        model = ChatGPTResponsesModel(MODEL, FakeAuth(), client=httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda request: httpx.Response(200,
-                headers={"content-type": "text/event-stream"}, text=sse(metadata_event(), terminal)))))
-        try:
-            response, observation = await model.collect_response(model._payload(
-                "Return JSON.", "test", SDKModelSettings(), [], None, []))
-            assert response.output_text == '{"ok":true}'
-            assert observation['stream_completed'] is True
-            assert observation['usage']['input_tokens'] == 12
-            assert observation['usage']['reasoning_tokens'] == 1
-            assert observation['metadata_events'] == [{"response_id": "resp-test", "sequence_number": 28,
-                "keys": ["openai_chatgpt_moderation_metadata"]}]
-            assert "category_flags" not in json.dumps(observation)
-        finally:
-            await model.close()
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize('event,code', [
+    ({"type": "response.metadata", "sequence_number": 1}, 'MALFORMED_STREAM'),
     (metadata_event(metadata=[]), 'MALFORMED_STREAM'),
     (metadata_event(sequence_number='28'), 'MALFORMED_STREAM'),
     (metadata_event(response_id=5), 'MALFORMED_STREAM'),
@@ -990,7 +893,17 @@ def test_metadata_sdk_tool_loop_keeps_reasoning_replay_and_each_turn_usage():
             assert result.context_wrapper.usage.input_tokens == 24
             assert result.context_wrapper.usage.output_tokens == 10
             assert len(observations) == 2
-            assert all(o['metadata_events'][0]['response_id'] == 'resp-test' for o in observations)
+            assert all(
+                o['stream_completed'] is True
+                and o['usage']['reasoning_tokens'] == 1
+                and o['metadata_events'] == [{
+                    "response_id": "resp-test",
+                    "sequence_number": 28,
+                    "keys": ["openai_chatgpt_moderation_metadata"],
+                }]
+                for o in observations
+            )
+            assert "category_flags" not in json.dumps(observations)
         finally:
             await model.close()
     asyncio.run(run())

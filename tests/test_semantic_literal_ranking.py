@@ -255,6 +255,46 @@ class SemanticLiteralRankingTests(unittest.TestCase):
         self.assertIn("Exact Query", visible[0]["content"])
         self.assertNotIn("literal_message_ids", payload["data"]["metadata"]["details"])
 
+        # 非字面查询时，100 条容量按 dense rank 保留最高分范围，并在投影中保持时间顺序展示。
+        groups_dense = [
+            tuple(_message(110 - (rank - 1) * 10 + offset, "Related discussion") for offset in range(10))
+            for rank in range(1, 13)
+        ]
+        retrieval_dense, _, _ = _retrieval(groups_dense)
+        dense_result = retrieval_dense.search(
+            SemanticQuery(query="question", limit=12, context_before=0, context_after=0)
+        )
+        dense_ids = {m.internal_message_id for m in dense_result.expanded_messages}
+        self.assertEqual(len(dense_ids), 100)
+        self.assertTrue(dense_result.partial and dense_result.truncated)
+        self.assertTrue({f"session:m{i}" for i in range(110, 120)} <= dense_ids)
+        self.assertNotIn("session:m0", dense_ids)
+        self.assertEqual(
+            list(dense_result.expanded_messages),
+            sorted(dense_result.expanded_messages, key=lambda m: m.timestamp),
+        )
+        dense_env = ToolEnvelope("partial", dense_result, {"truncated": True}, None)
+        dense_rec = build_tool_result_record(
+            run_id="rank-test",
+            tool_call_id="rank-test/tool-call/1",
+            tool_result_id="rank-test/result",
+            tool_name="semantic_search",
+            envelope=dense_env,
+            scope=ExecutionScope(max_results=100),
+        )
+        original_ids = tuple(item.message.internal_message_id for item in dense_rec.message_items)
+        dense_proj = project_tool_result_for_model(dense_env, dense_rec, token_budget=5000)
+        self.assertEqual(tuple(item.message.internal_message_id for item in dense_rec.message_items), original_ids)
+        by_handle = {
+            f"m{dense_rec.model_scope_id}-{i + 1}": item.message.internal_message_id
+            for i, item in enumerate(dense_rec.message_items)
+        }
+        shown_handles = [source["source_id"] for source in dense_proj["provenance"]["message_sources"]]
+        visible_ids = {by_handle[h] for h in shown_handles}
+        self.assertTrue({f"session:m{i}" for i in range(110, 120)} <= visible_ids)
+        self.assertEqual([by_handle[h] for h in shown_handles], [mid for mid in original_ids if mid in visible_ids])
+        self.assertLessEqual(dense_proj["model_projection"]["estimated_tokens"], 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

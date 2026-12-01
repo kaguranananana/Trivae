@@ -184,8 +184,6 @@ class ProviderDeltaNormalizationTests(unittest.TestCase):
         self.assertEqual(summary, ("thinking_summary", "分析问题"))
         self.assertEqual(reasoning, ("reasoning_text", "继续分析"))
         self.assertEqual(answer, ("content", '{"content_blocks"'))
-
-    def test_provider_without_or_empty_reasoning_is_ignored(self) -> None:
         self.assertIsNone(OpenAIAgentsRuntimeAdapter._stream_delta(self._event("response.created")))
         self.assertIsNone(
             OpenAIAgentsRuntimeAdapter._stream_delta(self._event("response.reasoning_summary_text.delta", ""))
@@ -217,13 +215,6 @@ class AnswerDeltaClaimsSchemaTests(unittest.TestCase):
             ensure_ascii=False,
         )
         self.assertEqual(self._parse(raw), "第一条结论\n\n第二条\n多行")
-
-    def test_content_blocks_schema_still_streams(self) -> None:
-        raw = json.dumps(
-            {"content_blocks": [{"text": "块一", "block_id": "a"}, {"text": "块二", "block_id": "b"}]},
-            ensure_ascii=False,
-        )
-        self.assertEqual(self._parse(raw), "块一\n\n块二")
 
 
 class AnswerArtifactDeltaParserTests(unittest.TestCase):
@@ -605,12 +596,12 @@ class QueryStreamProjectionTests(unittest.TestCase):
                 text='{"content_blocks":[{"block_id":"final","text":"正式答案"}]}',
             )
         )
+        self.assertEqual([event.type for event in events if event.type == "answer.delta"], [])
         adapter.handle_runtime_event(RuntimeEvent("turn_completed", "test", "model", 7))
 
-        self.assertEqual(
-            [event.content for event in events if event.type == "answer.delta"],
-            ["正式答案"],
-        )
+        deltas = [event for event in events if event.type == "answer.delta"]
+        self.assertEqual([event.content for event in deltas], ["正式答案"])
+        self.assertFalse(deltas[0].provisional)
 
     def test_run_only_authoritative_answer_is_not_truncated_by_normal_trace_capture(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -654,6 +645,10 @@ class QueryStreamProjectionTests(unittest.TestCase):
             failed = next(event for event in events if event.type == "query.failed")
             self.assertEqual(failed.error_code, "SAFE_RUNTIME_FAILURE")
             self.assertEqual(failed.error_message, "agent runtime execution failed")
+            projection = application.read_trace(result.trace_id)
+            self.assertEqual(projection.terminal_status, "failed")
+            self.assertTrue(any(item.failure.error_code == "SAFE_RUNTIME_FAILURE" for item in projection.failures))
+            self.assertEqual(len(application.read_conversation(result.conversation_id).messages), 0)
             application.close()
 
 

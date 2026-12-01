@@ -392,30 +392,15 @@ def test_merge_reports_keeps_split_when_identity_mismatches(tmp_path: Path) -> N
     assert unavailable["metadata"]["full_available"] is False  # type: ignore[index]
     assert unavailable["splits"]["full"]["status"] == "unavailable"  # type: ignore[index]
 
-
-def test_unsealed_holdout_report_cannot_be_merged(tmp_path: Path) -> None:
-    """没有 holdout_sealed 标记的历史/半成品报告不能进入最终合并。"""
-
-    _freeze_record, _freeze_path, _suite, _case, variant = _freeze(tmp_path)
     _write_report_dir(
-        tmp_path / "development",
-        split="development",
-        environment=_manifest(),
-        variant=variant,
-        holdout_sealed=False,
-    )
-    _write_report_dir(
-        tmp_path / "holdout",
+        holdout_dir,
         split="holdout",
         environment=_manifest(),
         variant=variant,
         holdout_sealed=False,
     )
     with pytest.raises(EvaluationContractError, match="not sealed"):
-        merge_reports(
-            development_dir=tmp_path / "development",
-            holdout_dir=tmp_path / "holdout",
-        )
+        merge_reports(development_dir=development_dir, holdout_dir=holdout_dir)
 
 
 def test_merge_output_does_not_overwrite_existing_report(tmp_path: Path) -> None:

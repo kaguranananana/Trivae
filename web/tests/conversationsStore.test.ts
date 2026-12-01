@@ -73,37 +73,27 @@ describe('conversations store scoped fetch', () => {
     vi.unstubAllGlobals()
   })
 
-  it('requests scope_mode=all and keeps only all-scope conversations', async () => {
+  it('requests exact all and single-session selectors', async () => {
     const requests: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      requests.push(String(input))
-      if (String(input).startsWith('/api/conversations?')) {
+      const url = String(input)
+      requests.push(url)
+      if (url === '/api/conversations?scope_mode=all&limit=100') {
         return new Response(JSON.stringify([allSummary]))
       }
-      return new Response('{}', { status: 404 })
-    }))
-    const store = useConversationsStore()
-    await store.refresh({ kind: 'all' })
-
-    expect(requests[0]).toBe('/api/conversations?scope_mode=all&limit=100')
-    expect(store.conversations).toEqual([allSummary])
-    expect(store.loaded).toBe(true)
-    vi.unstubAllGlobals()
-  })
-
-  it('requests the exact single-session selector', async () => {
-    const requests: string[] = []
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      requests.push(String(input))
-      if (String(input).startsWith('/api/conversations?')) {
+      if (url === '/api/conversations?scope_mode=sessions&session_id=s1&limit=100') {
         return new Response(JSON.stringify([scopedSummary]))
       }
       return new Response('{}', { status: 404 })
     }))
     const store = useConversationsStore()
-    await store.refresh({ kind: 'session', sessionId: 's1' })
+    await store.refresh({ kind: 'all' })
+    expect(requests[0]).toBe('/api/conversations?scope_mode=all&limit=100')
+    expect(store.conversations).toEqual([allSummary])
+    expect(store.loaded).toBe(true)
 
-    expect(requests[0]).toBe('/api/conversations?scope_mode=sessions&session_id=s1&limit=100')
+    await store.refresh({ kind: 'session', sessionId: 's1' })
+    expect(requests[1]).toBe('/api/conversations?scope_mode=sessions&session_id=s1&limit=100')
     expect(store.conversations).toEqual([scopedSummary])
     vi.unstubAllGlobals()
   })

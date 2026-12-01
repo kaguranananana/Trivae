@@ -5,7 +5,6 @@ from __future__ import annotations
 from trivae.capabilities.contracts import (
     CapabilityContractError,
     CapabilityMetadata,
-    CapabilityScopeError,
     ExecutionScope,
     SearchMessagesInput,
 )
@@ -88,37 +87,6 @@ class SearchMessagesCapability:
             resolved_time_range=None if resolved_time_range is None else resolved_time_range.to_dict(),
         )
         return self.retrieval.search(query)
-
-    @staticmethod
-    def _effective_sessions(request: SearchMessagesInput, scope: ExecutionScope) -> tuple[str, ...] | None:
-        """显式 session filter 必须是 trusted scope 的子集。"""
-
-        if scope.allowed_session_ids is None:
-            return request.session_ids
-        if request.session_ids is None:
-            return scope.allowed_session_ids
-        allowed = set(scope.allowed_session_ids)
-        if not set(request.session_ids).issubset(allowed):
-            raise CapabilityScopeError("requested session is outside trusted data access scope")
-        return request.session_ids
-
-    @staticmethod
-    def _effective_start(request: SearchMessagesInput, scope: ExecutionScope) -> int | None:
-        """输入时间范围不能向 trusted scope 之前扩展。"""
-
-        start = request.start_timestamp if request.start_timestamp is not None else scope.start_timestamp
-        if scope.start_timestamp is not None and (start is None or start < scope.start_timestamp):
-            raise CapabilityScopeError("requested start timestamp is outside trusted scope")
-        return start
-
-    @staticmethod
-    def _effective_end(request: SearchMessagesInput, scope: ExecutionScope) -> int | None:
-        """输入时间范围不能向 trusted scope 之后扩展。"""
-
-        end = request.end_timestamp if request.end_timestamp is not None else scope.end_timestamp
-        if scope.end_timestamp is not None and (end is None or end > scope.end_timestamp):
-            raise CapabilityScopeError("requested end timestamp is outside trusted scope")
-        return end
 
 
 class LexicalSearchCapability(SearchMessagesCapability):

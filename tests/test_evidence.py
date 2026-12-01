@@ -219,49 +219,8 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(reference.value_snapshot, 182)
         self.assertEqual(reference.source_id, "aggregate:total_count")
 
-    def test_model_candidate_host_generates_artifact_identity_and_resolves_message_handle(self) -> None:
-        """模型只表达 claim/handle，Host 生成 Artifact IDs 并 hydrate 完整消息来源。"""
-
-        record = _record()
-        output = json.dumps(
-            {
-                "claims": [
-                    {
-                        "text": "当前结果包含该消息。",
-                        "finding": "canonical message is present",
-                        "criterion": "the source handle resolves in the current result",
-                        "sufficiency": "sufficient",
-                        "sources": ["m1-1"],
-                        "limitations": [],
-                    }
-                ],
-                "limitations": [],
-            },
-            ensure_ascii=False,
-        )
-
-        parsed = parse_model_answer_candidate(output)
-        self.assertIsInstance(parsed, ModelAnswerCandidate)
-        self.assertIsInstance(parsed.claims[0], ModelAnswerClaim)
-        finalized = finalize_answer(
-            output,
-            run_id=record.run_id,
-            tool_results=(record,),
-            scope=ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100),
-        )
-
-        self.assertEqual(finalized.content_blocks[0].block_id, "claim-1")
-        self.assertEqual(finalized.evidence_items[0].evidence_id, "e1")
-        reference = finalized.evidence_items[0].sources[0].reference
-        self.assertNotIsInstance(reference, SourceHandleReference)
-        self.assertIsInstance(reference, MessageSource)
-        assert isinstance(reference, MessageSource)
-        self.assertEqual(reference.tool_result_id, record.tool_result_id)
-        self.assertEqual(reference.internal_message_id, "qq:100:m1")
-        self.assertIsNotNone(reference.snapshot)
-
     def test_model_candidate_preserves_independent_answer_prose_and_citations(self) -> None:
-        """独立 finding 的用户正文保持完整，Evidence metadata 仍按 claim 分开绑定。"""
+        """独立 finding 的用户正文保持完整，Host 生成 Artifact IDs 并按 claim 绑定完整消息来源。"""
 
         first_record = _record()
         second_message = _message(
@@ -300,7 +259,9 @@ class EvidenceContractTests(unittest.TestCase):
             ensure_ascii=False,
         )
 
-        # 同一 candidate 的正文与 metadata 分别验证：不能为压缩 evidence 而丢掉第二个 finding。
+        parsed = parse_model_answer_candidate(output)
+        self.assertIsInstance(parsed, ModelAnswerCandidate)
+        self.assertIsInstance(parsed.claims[0], ModelAnswerClaim)
         artifact = finalize_answer(
             output,
             run_id=record.run_id,
@@ -311,9 +272,17 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertIn("主题一：说明参与者、起点和代表事实。", artifact.answer_text)
         self.assertIn("主题二：说明差异、后续发展和具体资源链接", artifact.answer_text)
         self.assertEqual(len(artifact.content_blocks), 2)
+        self.assertEqual(artifact.content_blocks[0].block_id, "claim-1")
+        self.assertEqual(artifact.evidence_items[0].evidence_id, "e1")
         self.assertEqual(tuple(item.finding for item in artifact.evidence_items), ("主题一事实", "主题二事实"))
         self.assertEqual(tuple(binding.content_block_id for binding in artifact.citation_bindings), ("claim-1", "claim-2"))
-        self.assertEqual(len(artifact.evidence_items[0].sources), 1)
+        reference = artifact.evidence_items[0].sources[0].reference
+        self.assertNotIsInstance(reference, SourceHandleReference)
+        self.assertIsInstance(reference, MessageSource)
+        assert isinstance(reference, MessageSource)
+        self.assertEqual(reference.tool_result_id, record.tool_result_id)
+        self.assertEqual(reference.internal_message_id, "qq:100:m1")
+        self.assertIsNotNone(reference.snapshot)
         self.assertEqual(len(artifact.evidence_items[1].sources), 1)
 
     def test_model_candidate_unknown_handle_fails_with_source_path(self) -> None:
@@ -345,19 +314,6 @@ class EvidenceContractTests(unittest.TestCase):
             )
         self.assertEqual(context.exception.code, "UNRESOLVED_SOURCE_HANDLE")
         self.assertEqual(context.exception.path, "evidence_items[0].sources[0].source")
-
-    def test_model_tool_projection_does_not_copy_full_message_provenance(self) -> None:
-        """Tool Result model projection保留语义字段和 handle，但不搬运内部 IDs。"""
-
-        record = _record()
-        envelope = ToolEnvelope("ok", None, {}, None)
-        projected = project_tool_result_for_model(envelope, record, token_budget=8_000)
-        serialized = json.dumps(projected, ensure_ascii=False)
-
-        self.assertEqual(projected["provenance"]["message_sources"], [])
-        self.assertNotIn("internal_message_id", serialized)
-        self.assertNotIn(record.tool_call_id, serialized)
-        self.assertIn("model_projection", projected)
 
     def test_expanded_messages_receive_current_run_provenance(self) -> None:
         """命中消息和 bounded context 都必须成为可验证的 source entry。"""
@@ -495,51 +451,6 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertNotIn("internal_message_id", serialized)
         self.assertNotIn("chunk-id-1", serialized)
         self.assertNotIn("index-identity-must-stay-host-side", serialized)
-
-    def test_mixed_tool_result_locator_remains_unresolved(self) -> None:
-        """不同 Tool Result 的父级 identity 与 message item 不得被拼成合法引用。"""
-
-        base_record = _record(run_id="run-mixed")
-        empty_record = replace(
-            base_record,
-            tool_call_id="run-mixed/tool-call/1",
-            tool_result_id="run-mixed/tool-call/1/result",
-            message_items=(),
-        )
-        message_record = replace(
-            base_record,
-            tool_call_id="run-mixed/tool-call/2",
-            tool_result_id="run-mixed/tool-call/2/result",
-        )
-        mixed_source = replace_source(
-            _message_source(message_record),
-            tool_call_id=empty_record.tool_call_id,
-            tool_result_id=empty_record.tool_result_id,
-        )
-
-        with self.assertRaises(AnswerFinalizationError) as raised:
-            validate_answer_artifact(
-                _artifact(mixed_source),
-                run_id="run-mixed",
-                tool_results=(empty_record, message_record),
-                scope=ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100),
-            )
-        self.assertEqual(raised.exception.code, "UNRESOLVED_MESSAGE_SOURCE")
-
-    def test_valid_artifact_has_claim_binding_and_three_state_semantics(self) -> None:
-        record = _record()
-        artifact = _artifact(_message_source(record))
-        validated = validate_answer_artifact(
-            artifact,
-            run_id=record.run_id,
-            tool_results=(record,),
-            scope=ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100),
-        )
-
-        self.assertEqual(validated.citation_bindings[0].evidence_ids, ("e1",))
-        self.assertEqual(validated.evidence_items[0].sources[0].relation, "supports")
-        self.assertEqual(validated.evidence_items[0].sufficiency, "sufficient")
-        self.assertEqual(validated.evidence_items[0].sources[0].reference.snapshot.session_display, "Trusted Session")
 
     def test_duplicate_ids_invalid_relation_and_invalid_sufficiency_are_explicit(self) -> None:
         source = EvidenceSource("supports", _message_source(_record()))
@@ -702,34 +613,24 @@ class GracefulFinalizationTests(unittest.TestCase):
         self.assertEqual(result.diagnostics.dropped_citation_count, 1)
 
     def test_one_invalid_citation_is_dropped_while_valid_citation_survives(self) -> None:
-        result = finalize_answer_gracefully(
-            self._candidate(sources=["m1-1", "m99-1"]),
-            run_id=self.record.run_id,
-            tool_results=(self.record,),
-            scope=self.scope,
-        )
-
-        self.assertEqual(result.diagnostics.status, "degraded")
-        self.assertEqual(result.diagnostics.dropped_citation_count, 1)
-        self.assertEqual(result.diagnostics.validated_citation_count, 1)
-        self.assertEqual(len(result.artifact.citation_bindings), 1)
-        self.assertEqual(len(result.artifact.evidence_items[0].sources), 1)
-        self.assertIsInstance(result.artifact.evidence_items[0].sources[0].reference, MessageSource)
-
-    def test_all_invalid_citations_keep_answer_but_do_not_look_grounded(self) -> None:
-        result = finalize_answer_gracefully(
-            self._candidate(sources=["m99-1"]),
-            run_id=self.record.run_id,
-            tool_results=(self.record,),
-            scope=self.scope,
-        )
-
-        self.assertEqual(result.diagnostics.status, "degraded")
-        self.assertEqual(result.artifact.answer_text, "当前答案保留了可读结论。")
-        self.assertEqual(result.artifact.citation_bindings, ())
-        self.assertEqual(result.artifact.evidence_items, ())
-        self.assertEqual(result.diagnostics.dropped_citation_count, 1)
-        self.assertEqual(result.diagnostics.validated_citation_count, 0)
+        for sources, expected_valid in ((["m1-1", "m99-1"], 1), (["m99-1"], 0)):
+            with self.subTest(sources=sources):
+                result = finalize_answer_gracefully(
+                    self._candidate(sources=sources),
+                    run_id=self.record.run_id,
+                    tool_results=(self.record,),
+                    scope=self.scope,
+                )
+                self.assertEqual(result.diagnostics.status, "degraded")
+                self.assertEqual(result.artifact.answer_text, "当前答案保留了可读结论。")
+                self.assertEqual(result.diagnostics.dropped_citation_count, 1)
+                self.assertEqual(result.diagnostics.validated_citation_count, expected_valid)
+                if expected_valid:
+                    self.assertEqual(len(result.artifact.citation_bindings), 1)
+                    self.assertIsInstance(result.artifact.evidence_items[0].sources[0].reference, MessageSource)
+                else:
+                    self.assertEqual(result.artifact.citation_bindings, ())
+                    self.assertEqual(result.artifact.evidence_items, ())
 
     def test_empty_answer_is_still_fatal(self) -> None:
         result = finalize_answer_gracefully(
@@ -833,44 +734,27 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(snapshot.timezone, "UTC")
         self.assertEqual(snapshot.excerpt, "canonical content")
 
-    def test_tool_record_bounds_long_message_and_preserves_truncation_fact(self) -> None:
-        scope = self.scope
-        result = StructuredMessageResult(
-            query=MessageQuery(session_ids=("qq:100",), limit=1),
-            strategy="structured",
-            messages=(_message(content="x" * 1_500),),
-            total_hits=1,
-            returned_count=1,
-            coverage=Coverage("complete", "canonical_store"),
-            partial=False,
-            truncated=False,
-            metadata=RetrievalMetadata(filters={}, ordering="timestamp ASC", latency_ms=0.0),
-        )
-        record = build_tool_result_record(
-            run_id="run-current",
-            tool_call_id="run-current/tool-call/1",
-            tool_result_id="run-current/tool-call/1/result",
-            tool_name="retrieve_messages",
-            envelope=ToolEnvelope("ok", result, {}, None),
-            scope=scope,
-        )
-        self.assertTrue(record.message_items[0].content_truncated)
-        self.assertEqual(len(record.message_items[0].message.normalized_content), 1_000)
-        validated = validate_answer_artifact(
-            _artifact(_message_source(record)),
-            run_id=record.run_id,
-            tool_results=(record,),
-            scope=scope,
-        )
-        snapshot = validated.evidence_items[0].sources[0].reference.snapshot
-        self.assertTrue(snapshot.excerpt_truncated)
-
     def test_fabricated_run_tool_result_item_and_old_run_fail(self) -> None:
+        empty_record = replace(
+            self.record,
+            tool_call_id="run-current/tool-call/2",
+            tool_result_id="run-current/tool-call/2/result",
+            message_items=(),
+        )
         cases = (
-            ("run_id", "INVALID_PROVENANCE", replace_source(_message_source(self.record), run_id="old")),
-            ("tool_result_id", "INVALID_PROVENANCE", replace_source(_message_source(self.record), tool_result_id="fake-result")),
-            ("result_item_id", "UNRESOLVED_MESSAGE_SOURCE", replace_source(_message_source(self.record), result_item_id="message/fake")),
-            ("message_id", "MESSAGE_SOURCE_MISMATCH", replace_source(_message_source(self.record), internal_message_id="qq:100:fake")),
+            ("run_id", "INVALID_PROVENANCE", replace(_message_source(self.record), run_id="old")),
+            ("tool_result_id", "INVALID_PROVENANCE", replace(_message_source(self.record), tool_result_id="fake-result")),
+            ("result_item_id", "UNRESOLVED_MESSAGE_SOURCE", replace(_message_source(self.record), result_item_id="message/fake")),
+            ("message_id", "MESSAGE_SOURCE_MISMATCH", replace(_message_source(self.record), internal_message_id="qq:100:fake")),
+            (
+                "mixed_tool_result",
+                "UNRESOLVED_MESSAGE_SOURCE",
+                replace(
+                    _message_source(self.record),
+                    tool_call_id=empty_record.tool_call_id,
+                    tool_result_id=empty_record.tool_result_id,
+                ),
+            ),
         )
         for name, expected_code, source in cases:
             with self.subTest(name=name):
@@ -878,21 +762,10 @@ class ProvenanceValidationTests(unittest.TestCase):
                     validate_answer_artifact(
                         _artifact(source),
                         run_id=self.record.run_id,
-                        tool_results=(self.record,),
+                        tool_results=(self.record, empty_record),
                         scope=self.scope,
                     )
                 self.assertEqual(raised.exception.code, expected_code)
-
-    def test_source_outside_execution_scope_fails_even_if_context_was_returned(self) -> None:
-        out_of_scope = _record(scope=self.scope, message=_message(timestamp=2_000))
-        with self.assertRaises(AnswerFinalizationError) as raised:
-            validate_answer_artifact(
-                _artifact(_message_source(out_of_scope)),
-                run_id=out_of_scope.run_id,
-                tool_results=(out_of_scope,),
-                scope=self.scope,
-            )
-        self.assertEqual(raised.exception.code, "SCOPE_VIOLATION")
 
     def test_structured_source_has_independent_locator_and_trusted_scope(self) -> None:
         source = StructuredSource(
@@ -955,13 +828,10 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "UNRESOLVED_STRUCTURED_SOURCE")
 
     def test_message_snapshot_keeps_trusted_urls_before_excerpt_truncation(self) -> None:
-        """URL 从完整 canonical message 提取，不能因 excerpt bound 被截掉。"""
+        """URL 从完整 canonical message 提取，即使出现在 1,000 字截断点之后也不能丢失。"""
 
         message = _message(
-            content=(
-                "资源 https://github.com/example/project，后面有很长的上下文。"
-                + ("x" * 1_200)
-            )
+            content=(("x" * 1_200) + " 资源 https://github.com/example/project，后面有补充。")
         )
         result = StructuredMessageResult(
             query=MessageQuery(session_ids=("qq:100",), limit=1),
@@ -982,6 +852,8 @@ class ProvenanceValidationTests(unittest.TestCase):
             envelope=ToolEnvelope("ok", result, {}, None),
             scope=self.scope,
         )
+        self.assertTrue(record.message_items[0].content_truncated)
+        self.assertEqual(len(record.message_items[0].message.normalized_content), 1_000)
         validated = validate_answer_artifact(
             _artifact(_message_source(record)),
             run_id=record.run_id,
@@ -995,70 +867,81 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(reference.snapshot.urls, ("https://github.com/example/project",))
         self.assertTrue(reference.snapshot.excerpt_truncated)
 
-    def test_extract_urls_deduplicates_and_strips_sentence_punctuation(self) -> None:
-        self.assertEqual(
-            extract_urls("https://example.com/a, https://example.com/a。 https://github.com/a/b"),
-            ("https://example.com/a", "https://github.com/a/b"),
-        )
-
-    def test_extract_urls_respects_chinese_and_fullwidth_boundaries(self) -> None:
-        """canonical URL 与中文正文、全角标点相邻时只保留 URL 本体。"""
-
-        text = (
-            "中文（https://github.com/example/repo）【https://example.net/a】"
-            "《https://example.org/b》“https://example.com/docs?x=a%20b#readme”，"
-            "资源https://example.org/path随后；https://example.org/c："
-            "https://example.org/d！https://example.org/e？结束。"
-        )
-        self.assertEqual(
-            extract_urls(text),
+    def test_extract_urls_deduplicates_strips_boundaries_and_enforces_bounds(self) -> None:
+        cases = (
             (
-                "https://github.com/example/repo",
-                "https://example.net/a",
-                "https://example.org/b",
-                "https://example.com/docs?x=a%20b#readme",
-                "https://example.org/path",
-                "https://example.org/c",
-                "https://example.org/d",
-                "https://example.org/e",
+                "dedup_and_punctuation",
+                "https://example.com/a, https://example.com/a。 https://github.com/a/b",
+                ("https://example.com/a", "https://github.com/a/b"),
+            ),
+            (
+                "chinese_and_fullwidth",
+                (
+                    "中文（https://github.com/example/repo）【https://example.net/a】"
+                    "《https://example.org/b》“https://example.com/docs?x=a%20b#readme”，"
+                    "资源https://example.org/path随后；https://example.org/c："
+                    "https://example.org/d！https://example.org/e？结束。"
+                ),
+                (
+                    "https://github.com/example/repo",
+                    "https://example.net/a",
+                    "https://example.org/b",
+                    "https://example.com/docs?x=a%20b#readme",
+                    "https://example.org/path",
+                    "https://example.org/c",
+                    "https://example.org/d",
+                    "https://example.org/e",
+                ),
+            ),
+            (
+                "balanced_markdown_parens",
+                "[说明](https://example.com/a_(nested))，以及 https://example.net/a",
+                ("https://example.com/a_(nested)", "https://example.net/a"),
+            ),
+            (
+                "reject_malformed_and_non_http",
+                (
+                    "ftp://example.com/file https://? https:///path "
+                    "https://example.com/%ZZ http://example.com:bad "
+                    "http://example.com/valid"
+                ),
+                ("http://example.com/valid",),
+            ),
+            (
+                "max_urls_bound",
+                " ".join(f"https://example.com/{index}" for index in range(MAX_SOURCE_URLS + 2)),
+                tuple(f"https://example.com/{index}" for index in range(MAX_SOURCE_URLS)),
+            ),
+            (
+                "max_url_chars_bound",
+                f"https://example.com/{'x' * MAX_SOURCE_URL_CHARS}",
+                (),
             ),
         )
-
-    def test_extract_urls_preserves_balanced_markdown_parentheses(self) -> None:
-        """Markdown 外层括号应被剥离，URL 自身成对括号必须保留。"""
-
-        self.assertEqual(
-            extract_urls("[说明](https://example.com/a_(nested))，以及 https://example.net/a"),
-            ("https://example.com/a_(nested)", "https://example.net/a"),
-        )
-
-    def test_extract_urls_rejects_malformed_and_non_http_urls(self) -> None:
-        """畸形候选不能进入 trusted URL，也不能阻止后续合法 URL 被提取。"""
-
-        self.assertEqual(
-            extract_urls(
-                "ftp://example.com/file https://? https:///path "
-                "https://example.com/%ZZ http://example.com:bad "
-                "http://example.com/valid"
-            ),
-            ("http://example.com/valid",),
-        )
-
-    def test_extract_urls_keeps_order_and_existing_bounds(self) -> None:
-        """提取结果保持首次出现顺序，并继续执行数量和字符上限。"""
-
-        candidates = " ".join(f"https://example.com/{index}" for index in range(MAX_SOURCE_URLS + 2))
-        self.assertEqual(
-            extract_urls(candidates),
-            tuple(f"https://example.com/{index}" for index in range(MAX_SOURCE_URLS)),
-        )
-        self.assertEqual(
-            extract_urls(f"https://example.com/{'x' * MAX_SOURCE_URL_CHARS}"),
-            (),
-        )
+        for name, text, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(extract_urls(text), expected)
 
     def test_tool_partial_and_evidence_sufficiency_remain_independent(self) -> None:
-        partial_record = _record(scope=self.scope, status="partial")
+        structured = StructuredMessageResult(
+            query=MessageQuery(session_ids=("qq:100",), limit=1),
+            strategy="structured",
+            messages=(_message(),),
+            total_hits=5,
+            returned_count=1,
+            coverage=Coverage("partial", "canonical_store"),
+            partial=True,
+            truncated=True,
+            metadata=RetrievalMetadata(filters={}, ordering="timestamp ASC", latency_ms=0.0),
+        )
+        partial_record = build_tool_result_record(
+            run_id="run-current",
+            tool_call_id="run-current/tool-call/1",
+            tool_result_id="run-current/tool-call/1/result",
+            tool_name="retrieve_messages",
+            envelope=ToolEnvelope("partial", structured, {"truncated": True}, None),
+            scope=self.scope,
+        )
         result = validate_answer_artifact(
             _artifact(_message_source(partial_record)),
             run_id=partial_record.run_id,
@@ -1066,23 +949,7 @@ class ProvenanceValidationTests(unittest.TestCase):
             scope=self.scope,
         )
         self.assertEqual(result.evidence_items[0].sufficiency, "sufficient")
-        self.assertEqual(partial_record.limitations, ("tool_result_partial",))
-
-
-def replace_source(source: MessageSource, **changes: str) -> MessageSource:
-    """测试只替换一个 locator，避免为 bad case 复制整份 source。"""
-
-    values = {
-        "run_id": source.run_id,
-        "tool_call_id": source.tool_call_id,
-        "tool_result_id": source.tool_result_id,
-        "result_item_id": source.result_item_id,
-        "session_id": source.session_id,
-        "internal_message_id": source.internal_message_id,
-        "snapshot": source.snapshot,
-    }
-    values.update(changes)
-    return MessageSource(**values)
+        self.assertIn("tool_result_partial", partial_record.limitations)
 
 
 class RuntimeEvidenceIntegrationTests(unittest.TestCase):
@@ -1429,6 +1296,199 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
                 )
             finally:
                 application.close()
+
+    def test_projection_compaction_emits_defaults_and_preserves_non_default_fields(self) -> None:
+        """投影精简通过 message_defaults 去除重复默认值，但保留非默认字段和完整引用身份。"""
+        base = _message()
+        messages = tuple(
+            replace(
+                base,
+                internal_message_id=f"qq:100:m{i}",
+                source_message_id=f"m{i}",
+                timestamp=1_000 + i,
+                seq=i,
+                normalized_content="长正文" * 300 if i == 0 else "项目反馈的完整正文",
+            )
+            for i in range(6)
+        )
+        messages = (
+            *messages,
+            replace(
+                base,
+                internal_message_id="qq:100:m31",
+                source_message_id="m31",
+                timestamp=1_031,
+                seq=31,
+                message_type="image",
+                normalized_content="图片资料 https://example.test/figure",
+            ),
+        )
+        data = RetrievalResult(
+            query=LexicalQuery(keyword="项目", limit=100, context_before=0, context_after=0),
+            filters={},
+            strategy="lexical",
+            hits=tuple(MessageHit(message, ("项目",), 1.0, "test") for message in messages),
+            expanded_messages=(),
+            total_hits=len(messages),
+            returned_messages=len(messages),
+            coverage=Coverage("complete", "canonical_plus_lexical_index"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0),
+        )
+        envelope = ToolEnvelope("ok", data, {}, None)
+        record = build_tool_result_record(
+            run_id="run",
+            tool_call_id="run/tool-call/1",
+            tool_result_id="result",
+            tool_name="lexical_search",
+            envelope=envelope,
+            scope=ExecutionScope(),
+        )
+        from unittest.mock import patch
+
+        from trivae.query import evidence as evidence_pkg
+
+        with patch.object(evidence_pkg, "_compact_model_message_fields", lambda _data, _entries: None):
+            uncompacted = project_tool_result_for_model(envelope, record)
+        projected = project_tool_result_for_model(envelope, record)
+        defaults = projected["data"]["message_defaults"]
+        self.assertEqual(defaults["message_type"], "text")
+        self.assertEqual(defaults["content_truncated"], False)
+        first = projected["data"]["hits"][0]["message"]
+        self.assertIs(first["content_truncated"], True)
+        self.assertNotIn("message_type", first)
+        normal = projected["data"]["hits"][1]["message"]
+        self.assertNotIn("message_type", normal)
+        self.assertNotIn("content_truncated", normal)
+        self.assertNotIn("urls", normal)
+        last = projected["data"]["hits"][-1]["message"]
+        self.assertEqual(last["message_type"], "image")
+        self.assertEqual(last["urls"], ("https://example.test/figure",))
+        self.assertEqual(record.message_items[-1].message.message_type, "image")
+        # 压缩后逐条恢复与未压缩一致、provenance handle 身份完整等价，且估算 Token 严格下降。
+        restored = [{**defaults, **hit["message"]} for hit in projected["data"]["hits"]]
+        uncompacted_msgs = [hit["message"] for hit in uncompacted["data"]["hits"]]
+        self.assertEqual(restored, uncompacted_msgs)
+        self.assertEqual(projected["provenance"], uncompacted["provenance"])
+        self.assertLess(
+            projected["model_projection"]["estimated_tokens"],
+            uncompacted["model_projection"]["estimated_tokens"],
+        )
+
+    def test_traced_fatal_finalization_failure_records_citation_error_events(self) -> None:
+        """有消息证据时声称 no_result 会触发致命 finalization_error，并在 debug trace 中落盘失败事件。"""
+        from trivae.query.contracts import ExecutionOverride
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "raw"
+            raw.mkdir()
+            write_export(
+                raw,
+                "discussion(100).json",
+                [make_message("m1", 1, 1_768_435_200_000, "Agent 后训练有教程推荐吗？")],
+                chat_name="Discussion",
+                peer_uid=None,
+                version="5.5.64",
+            )
+            application = create_application(root / "fatal-finalization.sqlite3")
+            try:
+                application.import_directory(raw)
+                application.rebuild_lexical_index()
+                model = ScriptedModel(
+                    [
+                        ModelStep(
+                            output=[
+                                function_call(
+                                    "lexical_search",
+                                    {"keyword": "Agent 后训练", "limit": 10, "context_before": 0, "context_after": 0},
+                                    call_id="anchor",
+                                )
+                            ]
+                        ),
+                        ModelStep(
+                            output=[
+                                assistant_message(
+                                    json.dumps({"kind": "no_result", "summary": "没有推荐。", "limitations": []})
+                                )
+                            ]
+                        ),
+                    ]
+                )
+                application._agent_runtime = OpenAIAgentsRuntimeAdapter(application.capability_registry, model=model)
+                result = asyncio.run(
+                    application.query(
+                        QueryRequest(
+                            "Agent后训练有教程推荐吗？",
+                            ExecutionScope(max_results=10),
+                            available_capabilities=("lexical_search",),
+                            trace_profile="debug",
+                            execution_override=ExecutionOverride(forced_route="standard_execution"),
+                        )
+                    )
+                )
+                self.assertEqual(result.runtime_result.termination, "completed")
+                self.assertFalse(result.is_successful)
+                self.assertEqual(result.finalization_status, "failed")
+                self.assertIsNotNone(result.finalization_error)
+                trace = application.read_trace(result.trace_id)
+                operations = [event.operation for event in trace.timeline]
+                self.assertIn("citation.validation.failed", operations)
+                self.assertIn("answer.finalization.failed", operations)
+                self.assertIn("query.failed", operations)
+            finally:
+                application.close()
+
+    def test_source_summaries_are_deterministic_and_deduplicated(self) -> None:
+        """同一 canonical message 即使来自不同 tool provenance 也只显示一次。"""
+        from dataclasses import replace
+
+        from trivae.query.evidence import (
+            AnswerSourceSummary,
+            MessageDisplaySnapshot,
+            answer_source_summaries,
+        )
+
+        source = MessageSource(
+            run_id="run-1",
+            tool_call_id="run-1/tool-call/1",
+            tool_result_id="run-1/tool-call/1/result",
+            result_item_id="message/qq:1:m1",
+            session_id="qq:1",
+            internal_message_id="qq:1:m1",
+            snapshot=MessageDisplaySnapshot(
+                session_display="Test chat",
+                author_display="Author",
+                timestamp_ms=1_700_000_000_000,
+                timezone="UTC",
+                excerpt="source excerpt",
+                excerpt_truncated=False,
+                source_message_id="m1",
+            ),
+        )
+        duplicate_source = replace(
+            source,
+            run_id="run-2",
+            tool_call_id="run-2/tool-call/1",
+            tool_result_id="run-2/tool-call/1/result",
+            result_item_id="message/qq:1:m1-copy",
+        )
+        artifact = AnswerArtifact(
+            content_blocks=(AnswerContentBlock("answer", "bounded answer"),),
+            citation_bindings=(CitationBinding("answer", ("e1",)),),
+            evidence_items=(
+                EvidenceItem("e1", "first finding", "first criterion", "sufficient", (EvidenceSource("supports", source),)),
+                EvidenceItem("e2", "second finding", "second criterion", "partial", (EvidenceSource("context", source),)),
+                EvidenceItem("e3", "same canonical message", "deduplication", "sufficient", (EvidenceSource("context", duplicate_source),)),
+            ),
+        )
+        summaries = answer_source_summaries(artifact)
+        self.assertEqual(len(summaries), 1)
+        self.assertIsInstance(summaries[0], AnswerSourceSummary)
+        self.assertEqual(summaries[0].index, 1)
+        self.assertEqual(summaries[0].evidence_ids, ("e1", "e2", "e3"))
+        self.assertEqual(summaries[0].relations, ("supports", "context"))
 
 
 if __name__ == "__main__":

@@ -428,8 +428,10 @@ describe('chat store stream routing', () => {
     vi.unstubAllGlobals()
   })
 
-  it('keeps drafts isolated per scope key so switching scopes cannot overwrite another draft', () => {
+  it('keeps drafts isolated per scope key and refuses to open a draft without a scope', () => {
     const chat = useChatStore()
+    expect(() => chat.newChat(null)).toThrow('cannot open a draft without a selected source scope')
+    expect(chat.currentKey).toBeNull()
 
     chat.newChat({ mode: 'all' })
     expect(chat.currentKey).toBe(draftBufferKey({ mode: 'all' }))
@@ -450,12 +452,6 @@ describe('chat store stream routing', () => {
     expect(chat.currentKey).toBe(draftBufferKey({ mode: 'all' }))
     expect(chat.buffers[draftBufferKey({ mode: 'all' })]?.items).toHaveLength(1)
     expect(chat.buffers[draftBufferKey({ mode: 'sessions', session_ids: ['s1'] })]?.items).toHaveLength(0)
-  })
-
-  it('refuses to open a draft without a selected scope', () => {
-    const chat = useChatStore()
-    expect(() => chat.newChat(null)).toThrow('cannot open a draft without a selected source scope')
-    expect(chat.currentKey).toBeNull()
   })
 
   it('renames only the sending draft when the user switches scope during create await', async () => {

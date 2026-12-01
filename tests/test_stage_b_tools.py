@@ -300,43 +300,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertIn("[CONTEXT EXPANSION]", transcript)
         self.assertIn("[MEMBER LOOKUP]", transcript)
 
-    def test_stage_b_results_enter_existing_evidence_record(self) -> None:
-        """context 使用 message provenance，member 使用可验证 structured row provenance。"""
-
-        context = self.application.invoke_tool(
-            "get_message_context",
-            GetMessageContextInput("qq:100:a2", context_before=1, context_after=1),
-            ExecutionScope(allowed_session_ids=("qq:100",), max_results=10),
-        )
-        member = self.application.invoke_tool(
-            "find_members",
-            FindMembersInput("same-nick", limit=10),
-            ExecutionScope(max_results=10),
-        )
-        context_record = build_tool_result_record(
-            run_id="stage-b-run",
-            tool_call_id="stage-b-run/tool-call/1",
-            tool_result_id="stage-b-run/tool-call/1/result",
-            tool_name="get_message_context",
-            envelope=context,
-            scope=ExecutionScope(allowed_session_ids=("qq:100",), max_results=10),
-        )
-        member_record = build_tool_result_record(
-            run_id="stage-b-run",
-            tool_call_id="stage-b-run/tool-call/2",
-            tool_result_id="stage-b-run/tool-call/2/result",
-            tool_name="find_members",
-            envelope=member,
-            scope=ExecutionScope(max_results=10),
-        )
-
-        self.assertGreaterEqual(len(context_record.message_items), 1)
-        self.assertEqual(member_record.structured_items[0].locator, "candidates[0]")
-        self.assertEqual(member_record.structured_items[0].locator_kind, "row")
-        self.assertIn("matches", member_record.structured_items[0].value_snapshot)
-        provenance = member_record.to_model_provenance()
-        self.assertEqual(provenance["structured_sources"][0]["locator"], "candidates[0]")
-
     def test_member_structured_source_passes_existing_finalizer_contract(self) -> None:
         """成员候选 row 使用 structured locator/value_snapshot，而不是伪装成 message source。"""
 
@@ -354,6 +317,10 @@ class StageBToolsTests(unittest.TestCase):
             scope=ExecutionScope(max_results=10),
         )
         item = record.structured_items[0]
+        self.assertEqual(item.locator, "candidates[0]")
+        self.assertEqual(item.locator_kind, "row")
+        self.assertIn("matches", item.value_snapshot)
+        self.assertEqual(record.to_model_provenance()["structured_sources"][0]["locator"], "candidates[0]")
         artifact = AnswerArtifact(
             content_blocks=(AnswerContentBlock("claim-1", "候选成员结果已返回。"),),
             citation_bindings=(CitationBinding("claim-1", ("e1",)),),
@@ -432,12 +399,172 @@ class StageBToolsTests(unittest.TestCase):
         result = asyncio.run(runtime.run(request))
 
         self.assertEqual(set(visible_tools), {"lexical_search", "get_message_context", "find_members"})
-        self.assertIn("multiple candidates", visible_tools["find_members"].description)
-        self.assertIn("only when the search result's local context is insufficient", visible_tools["get_message_context"].description)
+        ctx_props = visible_tools["get_message_context"].params_json_schema["properties"]
+        self.assertEqual(ctx_props["context_before"]["default"], 8)
+        self.assertEqual(ctx_props["context_after"]["default"], 8)
         self.assertEqual(result.termination, "completed")
         self.assertEqual([call.name for call in result.tool_calls], ["find_members", "lexical_search"])
         self.assertEqual([record.tool_name for record in result.tool_results], ["find_members", "lexical_search"])
         self.assertEqual({record.run_id for record in result.tool_results}, {result.run_id})
+
+    def test_explicit_context_restores_long_message_tail_through_sdk(self) -> None:
+        """搜索短预览看不到的清单尾部，显式补读必须在原预算内送达模型。"""
+        import json
+
+        from agents.tool_context import ToolContext
+
+        from trivae.query.runtime.contracts import RuntimeContext
+        from trivae.query.runtime.openai_tools import GetMessageContextSDKToolAdapter, LexicalSearchSDKToolAdapter
+
+        root = Path(self.temporary.name) / "long-tail"
+        raw = root / "raw"
+        raw.mkdir(parents=True)
+        text = "项目经历与面试经过。" * 75 + "\n具体提问：团队未来三个月希望交付什么成果？"
+        write_export(
+            raw, "long(100).json", [make_message("long", 1, 1000, text)],
+            chat_name="长消息补读", peer_uid=None, version="5.5.64",
+        )
+        app = create_application(root / "long.sqlite3")
+        try:
+            app.import_directory(raw)
+            app.rebuild_lexical_index()
+            context = RuntimeContext(
+                scope=ExecutionScope(max_results=10),
+                capability_registry=app.capability_registry,
+                available_capabilities=("lexical_search", "get_message_context"),
+                run_id="long-context",
+            )
+
+            async def check() -> None:
+                context.allocate_tool_call_id("search")
+                wrapper = ToolContext(context=context, tool_name="lexical_search", tool_call_id="search", tool_arguments="{}")
+                search = LexicalSearchSDKToolAdapter(app.capability_registry).as_sdk_tool(trusted_max_results=10)
+                found = await search.on_invoke_tool(
+                    wrapper, json.dumps({"keyword": "具体提问", "limit": 10, "context_before": 0, "context_after": 0})
+                )
+                preview = found["data"]["hits"][0]["message"]
+                self.assertTrue(preview["content_truncated"])
+                self.assertNotIn("三个月", preview["content"])
+                context.allocate_tool_call_id("read")
+                wrapper.tool_name, wrapper.tool_call_id = "get_message_context", "read"
+                read = GetMessageContextSDKToolAdapter(app.capability_registry).as_sdk_tool()
+                payload = await read.on_invoke_tool(
+                    wrapper, json.dumps({"source_id": preview["source_id"], "context_before": 0, "context_after": 0})
+                )
+                message = payload["data"]["messages"][0]
+                self.assertEqual(message["content"], text)
+                self.assertFalse(message.get("content_truncated", False))
+                self.assertEqual(context.resolve_message_source_handle(message["source_id"]), "qq:100:long")
+                self.assertLessEqual(
+                    payload["model_projection"]["estimated_tokens"], payload["model_projection"]["token_budget"]
+                )
+
+            asyncio.run(check())
+        finally:
+            app.close()
+
+    def test_projection_resolution_canonical_and_wrong_parameter_remain_distinct(self) -> None:
+        """同一真实 ToolResult：handle 成功、canonical 成功、错误字段显式 MESSAGE_NOT_FOUND。"""
+        import json
+
+        from agents.tool_context import ToolContext
+
+        from trivae.observability.collector import TraceCollector
+        from trivae.query.runtime.contracts import RuntimeContext
+        from trivae.query.runtime.openai_tools import GetMessageContextSDKToolAdapter, LexicalSearchSDKToolAdapter
+
+        self.application.rebuild_lexical_index()
+        registry = self.application.capability_registry
+        collector = TraceCollector(self.application._trace_store, trace_id="context-contract", request_id="request")
+        context = RuntimeContext(
+            scope=ExecutionScope(max_results=10),
+            capability_registry=registry,
+            available_capabilities=("lexical_search", "get_message_context"),
+            run_id="source-contract",
+            trace_context=collector.operation_context("runtime"),
+        )
+        wrapper = ToolContext(context=context, tool_name="lexical_search", tool_call_id="search", tool_arguments="{}")
+        search = LexicalSearchSDKToolAdapter(registry).as_sdk_tool(trusted_max_results=10)
+        tool = GetMessageContextSDKToolAdapter(registry).as_sdk_tool()
+
+        async def check() -> None:
+            context.allocate_tool_call_id("search")
+            projection = await search.on_invoke_tool(
+                wrapper, json.dumps({"keyword": "anchor context", "limit": 10, "context_before": 0, "context_after": 0})
+            )
+            self.assertEqual(projection["provenance"]["message_sources"][0]["source_id"], "m1-1")
+            self.assertEqual(context.resolve_message_source_handle("m1-1"), "qq:100:a2")
+            provider_arguments = [{"source_id": "m1-1"}, {"message_id": "qq:100:a2"}, {"message_id": "m1-1"}]
+            results = []
+            for index, arguments in enumerate(provider_arguments):
+                context.allocate_tool_call_id(f"context-{index}")
+                wrapper.tool_name = "get_message_context"
+                wrapper.tool_call_id = f"context-{index}"
+                wrapper.tool_arguments = json.dumps(arguments)
+                results.append(await tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
+            self.assertEqual([r["status"] for r in results], ["ok", "ok", "error"])
+            self.assertEqual(results[-1]["error"]["code"], "MESSAGE_NOT_FOUND")
+            events = self.application._trace_store.read_trace("context-contract").events
+            starts = [
+                e for e in events
+                if e.operation == "tool.call.started" and e.payload.get("tool_name") == "get_message_context"
+            ]
+            self.assertEqual(len(starts), 3)
+            self.assertEqual(starts[0].payload["request"]["message_id"], "qq:100:a2")
+            self.assertEqual(starts[2].payload["request"]["message_id"], "m1-1")
+
+        asyncio.run(check())
+
+    def test_runtime_observation_keeps_raw_handle_while_capability_trace_uses_canonical(self) -> None:
+        """实际 SDK loop 的 model_output 原始参数与 normalized Trace 保持不同 ownership。"""
+        import json
+
+        from trivae.observability.collector import TraceCollector
+
+        self.application.rebuild_lexical_index()
+        collector = TraceCollector(self.application._trace_store, trace_id="raw-context-contract", request_id="request")
+        model = ScriptedModel(
+            [
+                ModelStep(
+                    output=[
+                        function_call(
+                            "lexical_search",
+                            {"keyword": "anchor context", "limit": 10, "context_before": 0, "context_after": 0},
+                            call_id="search",
+                        )
+                    ]
+                ),
+                ModelStep(output=[function_call("get_message_context", {"source_id": "m1-1"}, call_id="context")]),
+                ModelStep(output=[assistant_message("finished")]),
+            ]
+        )
+        runtime = OpenAIAgentsRuntimeAdapter(self.application.capability_registry, model=model, max_turns=4)
+        request = AgentRunRequest(
+            "检索并扩展",
+            ExecutionScope(max_results=10),
+            available_capabilities=("lexical_search", "get_message_context"),
+            request_id="raw-context",
+            trace_context=collector.operation_context("runtime"),
+        )
+        events = []
+
+        async def collect() -> None:
+            async for event in runtime.stream(request):
+                events.append(event)
+
+        asyncio.run(collect())
+        self.assertEqual(events[-1].result.termination, "completed")
+        outputs = [e for e in events if e.type == "model_output"]
+        raw = outputs[1].observable_output[0]
+        self.assertEqual(raw["name"], "get_message_context")
+        self.assertEqual(json.loads(raw["arguments"]), {"source_id": "m1-1"})
+        stored = self.application._trace_store.read_trace("raw-context-contract")
+        normalized = next(
+            e for e in stored.events
+            if e.operation == "tool.call.started" and e.payload.get("tool_name") == "get_message_context"
+        )
+        self.assertEqual(normalized.payload["request"]["message_id"], "qq:100:a2")
+        self.assertNotIn("source_id", normalized.payload["request"])
 
 
 if __name__ == "__main__":

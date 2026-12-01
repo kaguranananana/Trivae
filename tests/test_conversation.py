@@ -207,24 +207,7 @@ def _candidate_json(run_id: str, message_id: str) -> str:
 
 
 class SQLiteConversationStoreTests(unittest.TestCase):
-    """验证真实 SQLite 连接、codec round-trip 和 message 顺序。"""
-
-    def test_answer_artifact_codec_round_trip_preserves_all_replay_fields(self) -> None:
-        artifact = _artifact()
-
-        restored = deserialize_answer_artifact(serialize_answer_artifact(artifact))
-
-        self.assertEqual(restored, artifact)
-        self.assertEqual(restored.answer_text, artifact.answer_text)
-        self.assertEqual(restored.evidence_items[0].sources[0].reference.snapshot, artifact.evidence_items[0].sources[0].reference.snapshot)
-        self.assertEqual(
-            restored.evidence_items[0].sources[0].reference.snapshot.urls,
-            ("https://github.com/example/vector",),
-        )
-        structured = restored.evidence_items[1].sources[0].reference
-        self.assertIsInstance(structured, StructuredSource)
-        self.assertEqual(structured.query_scope_snapshot, {"session_ids": ["qq:100"], "limit": 20})
-        self.assertEqual(structured.source_id, "aggregate:total_count")
+    """验证真实 SQLite 连接、codec round-trip、scope 与 message 顺序。"""
 
     def test_old_artifact_without_urls_remains_readable(self) -> None:
         """URL 字段是 additive；旧的已提交 Artifact 缺少它时按空列表恢复。"""
@@ -241,20 +224,34 @@ class SQLiteConversationStoreTests(unittest.TestCase):
     def test_sqlite_commit_close_reopen_and_ordered_replay(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "conversation.sqlite3"
+            scoped = ExecutionScope(
+                allowed_session_ids=("qq:1",),
+                start_timestamp=100,
+                end_timestamp=200,
+                max_results=7,
+            )
             store = SQLiteConversationStore(database_path)
-            conversation = store.create_conversation()
+            conversation = store.create_conversation(scoped)
+            legacy = store.create_conversation()
             committed = store.commit_turn(conversation.conversation_id, "第一轮问题", _artifact())
             store.close()
 
             reopened = SQLiteConversationStore(database_path)
             restored = reopened.get_conversation(conversation.conversation_id)
+            restored_legacy = reopened.get_conversation(legacy.conversation_id)
+            summaries = {s.conversation_id: s for s in reopened.list_summaries()}
             reopened.close()
 
+        self.assertEqual(restored.scope, scoped)
+        self.assertIsNone(restored_legacy.scope)
         self.assertEqual([message.role for message in restored.messages], ["user", "assistant"])
         self.assertEqual([message.ordinal for message in restored.messages], [0, 1])
         self.assertEqual(restored.messages[0].content, "第一轮问题")
         self.assertEqual(restored.messages[1].answer_artifact, _artifact())
         self.assertEqual(committed.messages, restored.messages)
+        self.assertEqual(summaries[conversation.conversation_id].title, "第一轮问题")
+        self.assertEqual(summaries[conversation.conversation_id].message_count, 2)
+        self.assertEqual(summaries[conversation.conversation_id].scope, scoped)
 
     def test_replayed_member_identity_uses_canonical_id_without_old_locator(self) -> None:
         """跨轮次回放 find_members 结果时保留 user_id，避免下一轮把 UIN 当主键。"""
@@ -313,14 +310,8 @@ class SQLiteConversationStoreTests(unittest.TestCase):
 class ConversationScopeSelectorTests(unittest.TestCase):
     """selector 是最小不可变 scope identity，规范化集合并拒绝空 identity。"""
 
-    def test_all_identity_is_none(self) -> None:
-        self.assertIsNone(ConversationScopeSelector(allowed_session_ids=None).allowed_session_ids)
-
-    def test_session_identity_normalizes_order_and_duplicates(self) -> None:
-        selector = ConversationScopeSelector(allowed_session_ids=("b", "a", "b"))
-        self.assertEqual(selector.allowed_session_ids, ("a", "b"))
-
     def test_rejects_empty_or_blank_session_identity(self) -> None:
+        self.assertEqual(ConversationScopeSelector(allowed_session_ids=("b", "a", "b")).allowed_session_ids, ("a", "b"))
         with self.assertRaises(ConversationError):
             ConversationScopeSelector(allowed_session_ids=())
         with self.assertRaises(ConversationError):
@@ -357,8 +348,6 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
             conversation = store.create_conversation(scope)
             identity[label] = conversation.conversation_id
         store.connection.commit()
-        # create_conversation 的 updated_at 来自 utc_now；为了得到确定性的全局排序，
-        # 测试按创建顺序直接覆写 updated_at，identity 仍由 Store 生成。
         for label, _, updated_at in plan:
             store.connection.execute(
                 "UPDATE conversations SET updated_at = ? WHERE conversation_id = ?",
@@ -368,66 +357,26 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
         return identity
 
     def test_session_selector_applies_scope_predicate_before_limit(self) -> None:
-        """A scope 的老 conversation 不能因为全局 limit 排名靠后而丢失。"""
+        """scope predicate 先于 limit，且仅精确匹配 identity（不混淆 multi/all/legacy/global）。"""
 
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
             identity = self._prepare_store(store)
-            selector = ConversationScopeSelector(allowed_session_ids=("qq:a",))
-            summaries = store.list_summaries(3, selector=selector)
-            store.close()
-
-        ids = [summary.conversation_id for summary in summaries]
-        # 过滤后 A scope 恰好有 3 个；若不过滤直接 limit，a-old 会被 b/all/multi 挤掉。
-        self.assertEqual(ids, [identity["a-new"], identity["a-mid"], identity["a-old"]])
-
-    def test_session_selector_matches_exact_identity_only(self) -> None:
-        """multi-session [A,B] 不得归入 A 或 B；legacy null 也不得伪装。"""
-
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
-            identity = self._prepare_store(store)
-            a_summaries = store.list_summaries(100, selector=ConversationScopeSelector(("qq:a",)))
-            b_summaries = store.list_summaries(100, selector=ConversationScopeSelector(("qq:b",)))
+            a_limited = store.list_summaries(3, selector=ConversationScopeSelector(("qq:a",)))
+            b_all = store.list_summaries(100, selector=ConversationScopeSelector(("qq:b",)))
+            multi = store.list_summaries(100, selector=ConversationScopeSelector(("qq:b", "qq:a")))
+            all_only = store.list_summaries(100, selector=ConversationScopeSelector(allowed_session_ids=None))
+            unfiltered = store.list_summaries(100)
             store.close()
 
         self.assertEqual(
-            [summary.conversation_id for summary in a_summaries],
+            [summary.conversation_id for summary in a_limited],
             [identity["a-new"], identity["a-mid"], identity["a-old"]],
         )
-        self.assertEqual(
-            [summary.conversation_id for summary in b_summaries],
-            [identity["b-new"]],
-        )
-
-    def test_multi_session_selector_requires_full_identity_match(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
-            identity = self._prepare_store(store)
-            multi = store.list_summaries(100, selector=ConversationScopeSelector(("qq:b", "qq:a")))
-            store.close()
-
+        self.assertEqual([summary.conversation_id for summary in b_all], [identity["b-new"]])
         self.assertEqual([summary.conversation_id for summary in multi], [identity["multi"]])
-
-    def test_all_selector_excludes_session_and_legacy_rows(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
-            identity = self._prepare_store(store)
-            summaries = store.list_summaries(100, selector=ConversationScopeSelector(allowed_session_ids=None))
-            store.close()
-
-        self.assertEqual([summary.conversation_id for summary in summaries], [identity["all-new"]])
-
-    def test_selector_without_scope_filter_keeps_existing_global_behaviour(self) -> None:
-        """selector=None 是既有 CLI/TUI 全局列表行为，不被 scope predicate 影响。"""
-
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
-            self._prepare_store(store)
-            summaries = store.list_summaries(100)
-            store.close()
-
-        self.assertEqual(len(summaries), 7)
+        self.assertEqual([summary.conversation_id for summary in all_only], [identity["all-new"]])
+        self.assertEqual(len(unfiltered), 7)
 
     def test_rejects_selector_of_unexpected_type(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -462,28 +411,6 @@ def _successful_runtime_result(scope: ExecutionScope, run_id: str, message_id: s
         run_id=run_id,
         tool_results=(record,),
     )
-
-
-class ApplicationConversationSelectorBoundaryTests(unittest.TestCase):
-    """Application facade 只透传 selector，不复制 scope 匹配逻辑。"""
-
-    def test_application_forwards_selector_to_conversation_store(self) -> None:
-        scope_a = ExecutionScope(allowed_session_ids=("qq:a",), max_results=5)
-        with tempfile.TemporaryDirectory() as directory:
-            application = create_application(Path(directory) / "application.sqlite3")
-            try:
-                application.create_conversation(scope_a)
-                application.create_conversation(ExecutionScope(max_results=5))
-                scoped = application.list_conversations(
-                    20, selector=ConversationScopeSelector(("qq:a",))
-                )
-                unscoped = application.list_conversations(20)
-            finally:
-                application.close()
-
-        self.assertEqual(len(scoped), 1)
-        self.assertEqual(scoped[0].scope, scope_a)
-        self.assertEqual(len(unscoped), 2)
 
 
 class ApplicationConversationBoundaryTests(unittest.TestCase):
@@ -602,34 +529,6 @@ class ApplicationConversationBoundaryTests(unittest.TestCase):
         self.assertEqual(aborted_conversation.messages, ())
         self.assertEqual(max_turns.termination, "max_turns_exceeded")
         self.assertEqual(max_turns_conversation.messages, ())
-
-    def test_old_evidence_cannot_be_submitted_as_new_run_source(self) -> None:
-        scope = ExecutionScope(allowed_session_ids=("qq:100",), max_results=5)
-        old_result = _successful_runtime_result(scope, "run-old", "old-message")
-        old_source_output = _candidate_json("run-old", "old-message")
-        new_runtime = RuntimeResult(
-            final_answer=old_source_output,
-            provider="test",
-            model="test-model",
-            termination="completed",
-            tool_calls=(),
-            run_id="run-new",
-            tool_results=(),
-        )
-        self.assertEqual(old_result.tool_results[0].run_id, "run-old")
-        self.assertEqual(new_runtime.run_id, "run-new")
-
-        # 这里直接走既有 QueryOrchestrator contract；旧 source 没有新 run 的 Tool Result，必须失败。
-        from trivae.query.evidence import AnswerFinalizationError, finalize_answer
-
-        with self.assertRaises(AnswerFinalizationError) as context:
-            finalize_answer(
-                new_runtime.final_answer or "",
-                run_id=new_runtime.run_id,
-                tool_results=new_runtime.tool_results,
-                scope=scope,
-            )
-        self.assertEqual(context.exception.code, "INVALID_PROVENANCE")
 
 
 class ConversationTimestampOrderTests(unittest.TestCase):

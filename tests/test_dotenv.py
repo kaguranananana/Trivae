@@ -40,6 +40,7 @@ class DotenvTests(unittest.TestCase):
                         "TRIVAE_MODEL_NAME='deepseek-v4-flash'",
                         "TRIVAE_MODEL_BASE_URL=https://example.test/v1",
                         "TRIVAE_MODEL_API_KEY=$(printf 'not-executed')",
+                        "TRIVAE_MAX_TURNS=4",
                         "TRIVAE_MAX_TURNS=9 # inline comment",
                     )
                 ),
@@ -72,17 +73,6 @@ class DotenvTests(unittest.TestCase):
 
         self.assertEqual(values["TRIVAE_MODEL_NAME"], "")
         self.assertEqual(values["TRIVAE_MODEL_PROVIDER"], "from-process")
-
-    def test_duplicate_file_assignments_use_last_value(self) -> None:
-        """同一文件中的重复键按文件顺序取最后一次赋值。"""
-
-        with tempfile.TemporaryDirectory() as directory:
-            env_file = Path(directory) / "custom.env"
-            env_file.write_text("VALUE=first\nVALUE=second\n", encoding="utf-8")
-            values: dict[str, str] = {}
-            load_environment_file(env_file, environ=values)
-
-        self.assertEqual(values, {"VALUE": "second"})
 
     def test_missing_default_file_is_optional_but_missing_explicit_file_is_error(self) -> None:
         """默认文件缺失保持旧启动语义，显式文件缺失必须可见。"""

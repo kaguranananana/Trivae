@@ -7,19 +7,18 @@ interface Block {
   error?: boolean
 }
 
-const isFoldable = (block: Block) => block.kind !== 'text'
-const isText = (block: Block) => block.kind === 'text'
+const isFoldable = (block: Block) => block.kind !== 'error'
 const hasError = (block: Block) => block.error === true
 
 describe('buildProcessSegments timeline mode', () => {
-  it('groups consecutive process blocks and splits on text', () => {
+  it('groups consecutive process blocks and splits on non-foldable blocks', () => {
     const blocks: Block[] = [
       { kind: 'route' },
       { kind: 'thinking' },
       { kind: 'tool' },
-      { kind: 'text', text: '答案' },
+      { kind: 'error', text: '失败' },
     ]
-    const segments = buildProcessSegments(blocks, { isFoldable, isText, mode: 'timeline' })
+    const segments = buildProcessSegments(blocks, { isFoldable, mode: 'timeline' })
     expect(segments).toHaveLength(2)
     expect(segments[0]?.type).toBe('process')
     const processSegment = segments[0]
@@ -29,7 +28,7 @@ describe('buildProcessSegments timeline mode', () => {
 
   it('keeps process-only stream in one active group', () => {
     const blocks: Block[] = [{ kind: 'route' }, { kind: 'thinking' }]
-    const segments = buildProcessSegments(blocks, { isFoldable, isText, mode: 'timeline' })
+    const segments = buildProcessSegments(blocks, { isFoldable, mode: 'timeline' })
     expect(segments).toHaveLength(1)
     expect(isActiveProcessSegment(segments, 0, true)).toBe(true)
     expect(segments[0]).toBeDefined()
@@ -37,36 +36,20 @@ describe('buildProcessSegments timeline mode', () => {
 })
 
 describe('buildProcessSegments completed mode', () => {
-  it('collapses all process blocks and intermediate text into one group, keeps final answer outside', () => {
+  it('collapses foldable process blocks into one group while keeping non-foldable blocks visible', () => {
     const blocks: Block[] = [
       { kind: 'route' },
       { kind: 'thinking' },
-      { kind: 'text', text: '中间说明' },
-      { kind: 'tool' },
-      { kind: 'text', text: '最终答案' },
+      { kind: 'error', text: '局部错误' },
+      { kind: 'tool', error: true },
     ]
-    const segments = buildProcessSegments(blocks, { isFoldable, isText, mode: 'completed' })
+    const segments = buildProcessSegments(blocks, { isFoldable, mode: 'completed' })
     const processSegments = segments.filter((segment) => segment.type === 'process')
     expect(processSegments).toHaveLength(1)
+    expect(processSegments[0]?.type === 'process' && processSegments[0].blocks).toHaveLength(3)
+    expect(hasProcessSegmentError(processSegments[0], hasError)).toBe(true)
     const visible = segments.filter((segment) => segment.type === 'visible')
-    expect(visible).toHaveLength(1)
-    const lastSegment = segments[segments.length - 1]
-    if (lastSegment?.type === 'visible') {
-      expect(lastSegment.block.text).toBe('最终答案')
-    } else {
-      throw new Error('final answer should stay outside the process group')
-    }
-  })
-})
-
-describe('error segments', () => {
-  it('detects error blocks for default expansion', () => {
-    const segments = buildProcessSegments(
-      [{ kind: 'tool', error: true }, { kind: 'text', text: '答案' }],
-      { isFoldable, isText, mode: 'completed' },
-    )
-    expect(segments[0]).toBeDefined()
-    expect(hasProcessSegmentError(segments[0], hasError)).toBe(true)
+    expect(visible).toEqual([{ type: 'visible', block: blocks[2] }])
   })
 })
 

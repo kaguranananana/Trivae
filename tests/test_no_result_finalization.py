@@ -81,14 +81,6 @@ class NoResultFinalizationTests(unittest.TestCase):
             scope=self.scope,
         )
 
-    def test_empty_window_record_has_no_result_facts(self) -> None:
-        record = self._record(empty_window=True, tool_call_id="tc-e")
-        self.assertFalse(tool_results_have_result_facts((record,)))
-
-    def test_non_empty_record_has_result_facts(self) -> None:
-        record = self._record(empty_window=False, tool_call_id="tc-f")
-        self.assertTrue(tool_results_have_result_facts((record,)))
-
     def test_honest_empty_window_finalize_is_valid_without_citations(self) -> None:
         record = self._record(empty_window=True, tool_call_id="tc-v")
         result = finalize_answer_gracefully(
@@ -102,12 +94,7 @@ class NoResultFinalizationTests(unittest.TestCase):
             self.assertEqual(result.artifact.citation_bindings, ())
             self.assertIn("没有找到任何消息", result.artifact.answer_text or "")
 
-    def test_strict_finalize_accepts_honest_empty_window(self) -> None:
-        record = self._record(empty_window=True, tool_call_id="tc-s")
-        artifact = finalize_answer(HONEST_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope)
-        self.assertIsInstance(artifact, AnswerArtifact)
-
-    # ---- positive-proof 收紧：error/partial/incomplete coverage 一律拒绝 no_result ----
+    # ---- positive-proof 收紧：error/partial/incomplete coverage/empty/schema 一律拒绝 no_result ----
 
     def _record_with_envelope(self, *, status: str, data: object, tool_call_id: str) -> ToolResultRecord:
         from trivae.capabilities.contracts import ToolEnvelope, ToolError
@@ -127,43 +114,56 @@ class NoResultFinalizationTests(unittest.TestCase):
             scope=self.scope,
         )
 
-    def test_error_tool_result_rejects_no_result(self) -> None:
-        record = self._record_with_envelope(status="error", data=None, tool_call_id="tc-err")
-        self.assertFalse(has_verified_zero_result_evidence((record,)))
-        result = finalize_answer_gracefully(
-            HONEST_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope
-        )
-        self.assertIsNone(result.artifact)
-        if result.error is not None:
-            self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
-
-    def test_partial_tool_result_rejects_no_result(self) -> None:
-        record = self._record_with_envelope(status="partial", data=None, tool_call_id="tc-part")
-        self.assertFalse(has_verified_zero_result_evidence((record,)))
-        with self.assertRaises(Exception):
-            finalize_answer(HONEST_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope)
-
-    def test_incomplete_coverage_tool_result_rejects_no_result(self) -> None:
-        # semantic index partial coverage：ok 状态但 coverage!=complete 不能证明“无数据”。
+    def test_unverified_or_incomplete_tool_results_reject_no_result(self) -> None:
         from types import SimpleNamespace
 
+        from trivae.query.evidence import AnswerFinalizationError
         from trivae.retrieval.structured import Coverage
 
-        incomplete = SimpleNamespace(
+        error_record = self._record_with_envelope(status="error", data=None, tool_call_id="tc-err")
+        partial_record = self._record_with_envelope(status="partial", data=None, tool_call_id="tc-part")
+        incomplete_data = SimpleNamespace(
             partial=False,
             truncated=False,
             coverage=Coverage(status="none", basis="canonical_plus_semantic_index"),
         )
-        record = self._record_with_envelope(status="ok", data=incomplete, tool_call_id="tc-cov")
-        self.assertIn("coverage:none", record.limitations)
-        self.assertFalse(has_verified_zero_result_evidence((record,)))
-        with self.assertRaises(Exception):
-            finalize_answer(HONEST_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope)
+        incomplete_record = self._record_with_envelope(status="ok", data=incomplete_data, tool_call_id="tc-cov")
+        self.assertIn("coverage:none", incomplete_record.limitations)
+        empty_record = self._record(empty_window=True, tool_call_id="tc-ok1")
+        schema_record = ToolResultRecord(
+            run_id="run-x",
+            tool_call_id="tc-schema",
+            tool_result_id="tc-schema/result",
+            tool_name="get_schema",
+            status="ok",
+            scope_snapshot=scope_snapshot(self.scope),
+            query_scope_snapshot={},
+            message_items=(),
+            structured_items=(ToolStructuredItem("row", "tables[0]", {"name": "messages"}),),
+            limitations=(),
+        )
+        self.assertFalse(tool_results_have_result_facts((schema_record,)))
 
-    def test_successful_complete_zero_result_is_accepted(self) -> None:
-        # positive proof 的正例：recent ok + coverage complete + 0 facts。
-        record = self._record(empty_window=True, tool_call_id="tc-proof")
-        self.assertTrue(has_verified_zero_result_evidence((record,)))
+        cases = (
+            ("error", (error_record,)),
+            ("partial", (partial_record,)),
+            ("incomplete_coverage", (incomplete_record,)),
+            ("mixed_empty_and_error", (empty_record, error_record)),
+            ("no_tool_results", ()),
+            ("schema_only", (schema_record,)),
+        )
+        for name, records in cases:
+            with self.subTest(name=name):
+                self.assertFalse(has_verified_zero_result_evidence(records))
+                with self.assertRaises(AnswerFinalizationError):
+                    finalize_answer(HONEST_NO_RESULT, run_id="run-x", tool_results=records, scope=self.scope)
+                result = finalize_answer_gracefully(
+                    HONEST_NO_RESULT, run_id="run-x", tool_results=records, scope=self.scope
+                )
+                self.assertIsNone(result.artifact)
+                self.assertIsNotNone(result.error)
+                assert result.error is not None
+                self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
 
     def test_complete_empty_window_with_sql_statistics_is_accepted(self) -> None:
         # 真实回归：时间窗已完整确认为空，COUNT(*) 的一行 0 与全局统计不代表当日消息。
@@ -222,25 +222,19 @@ class NoResultFinalizationTests(unittest.TestCase):
             structured_items=(ToolStructuredItem("row", "rows[0]", row),),
         )
 
-    def test_mixed_error_and_empty_retrieval_records_are_rejected(self) -> None:
-        # 任何一条 retrieval 失败路径都让"范围内没有数据"结论不完备。
-        empty_record = self._record(empty_window=True, tool_call_id="tc-ok1")
-        error_record = self._record_with_envelope(status="error", data=None, tool_call_id="tc-ok2")
-        self.assertTrue(has_verified_zero_result_evidence((empty_record,)))
-        self.assertFalse(
-            has_verified_zero_result_evidence((empty_record, error_record))
-        )
-
     def test_conflicting_real_results_stays_fatal(self) -> None:
         record = self._record(empty_window=False, tool_call_id="tc-b2")
         result = finalize_answer_gracefully(
             BYPASS_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope
         )
         self.assertIsNone(result.artifact)
-        if result.error is not None:
-            self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
 
     def test_no_result_cannot_carry_claims(self) -> None:
+        from trivae.query.evidence import AnswerFinalizationError
+
         record = self._record(empty_window=True, tool_call_id="tc-m")
         with_claims_array = '{"kind": "no_result", "claims": [], "summary": "s", "limitations": []}'
         with_positive_claim = (
@@ -251,37 +245,98 @@ class NoResultFinalizationTests(unittest.TestCase):
         )
         for payload in (with_claims_array, with_positive_claim):
             with self.subTest(payload=payload[:40]):
-                with self.assertRaises(Exception):
+                with self.assertRaises(AnswerFinalizationError) as raised:
                     finalize_answer(payload, run_id="run-x", tool_results=(record,), scope=self.scope)
+                self.assertEqual(raised.exception.code, "INVALID_MODEL_CANDIDATE")
+                self.assertEqual(raised.exception.path, "claims")
 
-    def test_no_result_without_any_tool_results_is_rejected(self) -> None:
-        with self.assertRaises(Exception):
-            finalize_answer(HONEST_NO_RESULT, run_id="run-x", tool_results=(), scope=self.scope)
 
-    def test_schema_only_records_without_retrieval_proof_are_rejected(self) -> None:
-        # schema inspection tables[] 只是 metadata：既不算事实，也不构成“检索完成且为空”的证明。
-        from trivae.query.evidence import ToolStructuredItem
+def test_next_model_input_receives_actual_finalizer_eligibility(tmp_path) -> None:
+    """辅助数值聚合可并存，日期行和单独 COUNT 不能冒充合法 no_result，且动态提示与 Finalizer 一致。"""
+    import asyncio
 
-        record = ToolResultRecord(
-            run_id="run-x",
-            tool_call_id="tc-schema",
-            tool_result_id="tc-schema/result",
-            tool_name="get_schema",
-            status="ok",
-            scope_snapshot=scope_snapshot(self.scope),
-            query_scope_snapshot={},
-            message_items=(),
-            structured_items=(ToolStructuredItem("row", "tables[0]", {"name": "messages"}),),
-            limitations=(),
-        )
-        self.assertFalse(tool_results_have_result_facts((record,)))
-        self.assertFalse(has_verified_zero_result_evidence((record,)))
-        result = finalize_answer_gracefully(
-            HONEST_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope
-        )
-        self.assertIsNone(result.artifact)
-        if result.error is not None:
-            self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
+    import pytest
+    from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+    from tests.test_tool_result_budget import _dynamic_settings
+    from trivae.capabilities import CapabilityRegistry
+    from trivae.capabilities.execute_sql import ExecuteSQLCapability
+    from trivae.capabilities.tools import ExecuteSQLTool, RecentMessagesTool
+    from trivae.query.evidence import AnswerFinalizationError
+    from trivae.query.runtime.contracts import AgentRunRequest
+    from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+    cases = (
+        (None, True, True),
+        ("SELECT COUNT(*) AS n FROM messages WHERE timestamp < 1000", True, True),
+        ("SELECT date(timestamp / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM messages GROUP BY day", True, False),
+        ("SELECT COUNT(*) AS n FROM messages WHERE timestamp < 1000", False, False),
+    )
+    database = tmp_path / "messages.sqlite3"
+    export = write_export(
+        tmp_path,
+        "messages(930).json",
+        [make_message("m1", 1, 1_786_700_000_000, "已有消息")],
+        chat_name="格式契约测试",
+        peer_uid=None,
+        version="5.5.64",
+    )
+    store = SQLiteCanonicalStore(database)
+    SharedImporter(store).import_paths([export])
+    store.close()
+    repository = SQLiteCanonicalReadRepository(database)
+    try:
+        registry = CapabilityRegistry()
+        registry.register(ExecuteSQLTool(ExecuteSQLCapability(repository)))
+        registry.register(RecentMessagesTool(RecentMessagesCapability(StructuredRetrieval(repository))))
+        final = '{"kind":"no_result","summary":"目标时间窗内没有消息。","limitations":[]}'
+        for sql, read_empty, allowed in cases:
+            steps = []
+            if sql is not None:
+                steps.append(ModelStep(output=[function_call("execute_sql", {"sql": sql}, call_id="sql")]))
+            if read_empty:
+                steps.append(
+                    ModelStep(
+                        output=[
+                            function_call(
+                                "get_recent_messages",
+                                {"start_timestamp": 1_000_000, "end_timestamp": 1_000_500, "limit": 10},
+                                call_id="recent",
+                            )
+                        ]
+                    )
+                )
+            steps.append(ModelStep(output=[assistant_message(final)]))
+            model = ScriptedModel(steps)
+            runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+            request = AgentRunRequest(
+                "检查目标时间窗是否为空",
+                ExecutionScope(),
+                available_capabilities=("execute_sql", "get_recent_messages"),
+            )
+            result = asyncio.run(runtime.run(request))
+            assert result.termination == "completed"
+            assert all(call.error_code is None for call in result.tool_calls)
+            assert has_verified_zero_result_evidence(result.tool_results) is allowed
+            expected = "allowed" if allowed else "unavailable"
+            assert f"Host-verified no_result eligibility: {expected}." in model.calls[-1].system_instructions
+            if allowed:
+                assert finalize_answer(
+                    result.final_answer,
+                    run_id=result.run_id,
+                    tool_results=result.tool_results,
+                    scope=request.scope,
+                ).answer_text
+            else:
+                with pytest.raises(AnswerFinalizationError, match="verified complete-and-empty"):
+                    finalize_answer(
+                        result.final_answer,
+                        run_id=result.run_id,
+                        tool_results=result.tool_results,
+                        scope=request.scope,
+                    )
+    finally:
+        repository.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

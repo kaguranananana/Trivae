@@ -135,6 +135,13 @@ class WebApiTests(unittest.TestCase):
                         self.assertEqual(readiness["database"]["status"], "ready")
                         sessions = (await client.get("/api/source-sessions")).json()
                         self.assertEqual(sessions, [])
+                    app_readiness = application.readiness()
+                    self.assertEqual(app_readiness.database_status, "ready")
+                    self.assertEqual(app_readiness.session_count, 0)
+                    self.assertEqual(app_readiness.message_count, 0)
+                    self.assertIsNotNone(app_readiness.semantic)
+                    assert app_readiness.semantic is not None
+                    self.assertEqual(app_readiness.semantic.status, "missing")
                 finally:
                     await application.aclose()
 
@@ -288,6 +295,7 @@ class WebApiTests(unittest.TestCase):
                     end = events[-1]
                     self.assertEqual(end["type"], "stream.end")
                     self.assertEqual(end["status"], "aborted")
+                    self.assertTrue(all(summary.message_count == 0 for summary in application.list_conversations()))
                     # Stop 之后 backend registry 释放，重复 stop 404。
                     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                         again = await client.post("/api/query/stop", json={"request_id": request_id})
@@ -422,43 +430,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
     def _list(self, client: httpx.AsyncClient, query: str) -> httpx.Response:
         return client.get(f"/api/conversations{query}")
 
-    def test_missing_scope_mode_returns_stable_selector_error(self) -> None:
-        async def scenario() -> None:
-            with tempfile.TemporaryDirectory() as directory:
-                application = self._app_with_sessions_and_conversations(Path(directory) / "web.sqlite3")
-                try:
-                    app = create_web_app(application, host="127.0.0.1")
-                    transport = httpx.ASGITransport(app=app)
-                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                        response = await self._list(client, "")
-                        self.assertEqual(response.status_code, 422)
-                        self.assertEqual(
-                            response.json()["detail"]["error_code"],
-                            "CONVERSATION_SCOPE_SELECTOR_INVALID",
-                        )
-                finally:
-                    await application.aclose()
-
-        self._run(scenario())
-
-    def test_all_mode_returns_only_all_scope_conversations(self) -> None:
-        async def scenario() -> None:
-            with tempfile.TemporaryDirectory() as directory:
-                application = self._app_with_sessions_and_conversations(Path(directory) / "web.sqlite3")
-                try:
-                    app = create_web_app(application, host="127.0.0.1")
-                    transport = httpx.ASGITransport(app=app)
-                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                        response = await self._list(client, "?scope_mode=all&limit=100")
-                        self.assertEqual(response.status_code, 200)
-                        listing = response.json()
-                        self.assertEqual(len(listing), 1)
-                        self.assertEqual(listing[0]["scope"]["mode"], "all")
-                finally:
-                    await application.aclose()
-
-        self._run(scenario())
-
     def test_single_session_mode_returns_exact_identity(self) -> None:
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as directory:
@@ -467,6 +438,20 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                     app = create_web_app(application, host="127.0.0.1")
                     transport = httpx.ASGITransport(app=app)
                     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                        all_resp = await self._list(client, "?scope_mode=all&limit=100")
+                        self.assertEqual(all_resp.status_code, 200)
+                        all_listing = all_resp.json()
+                        self.assertEqual(len(all_listing), 1)
+                        self.assertEqual(all_listing[0]["scope"]["mode"], "all")
+
+                        penetrated = (
+                            await self._list(
+                                client,
+                                "?scope_mode=all&limit=100&start_timestamp=1&end_timestamp=2&max_results=1",
+                            )
+                        ).json()
+                        self.assertEqual(all_listing, penetrated)
+
                         response = await self._list(client, "?scope_mode=sessions&session_id=qq:100&limit=100")
                         self.assertEqual(response.status_code, 200)
                         listing = response.json()
@@ -488,6 +473,7 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                     transport = httpx.ASGITransport(app=app)
                     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                         for query in (
+                            "",
                             "?scope_mode=all&session_id=qq:100",
                             "?scope_mode=sessions",
                             "?scope_mode=sessions&session_id=%20%20",
@@ -524,25 +510,56 @@ class ConversationListSelectorApiTests(unittest.TestCase):
 
         self._run(scenario())
 
-    def test_execution_scope_query_fields_cannot_penetrate(self) -> None:
-        """start/end/max_results 不是 list selector 字段：不被读取，也不改变结果。"""
+    def test_answer_blocks_use_evidence_bindings_not_source_order(self) -> None:
+        """两段各绑定不同证据，不能把全体来源塞给每一段。"""
+        from tests.test_conversation import _artifact
+        from trivae.interfaces.web.projection import project_answer_blocks
+
+        artifact = _artifact()
+        blocks = project_answer_blocks(artifact)
+        self.assertEqual(
+            blocks,
+            [
+                {"block_id": "claim-1", "text": artifact.content_blocks[0].text, "source_indices": [1]},
+                {"block_id": "claim-2", "text": artifact.content_blocks[1].text, "source_indices": [2]},
+            ],
+        )
+
+    def test_history_api_searches_old_full_text_before_scope_and_page_limit(self) -> None:
+        """目标在最近100条以外、标题与摘要之外，仍应被全文检索命中。"""
+        from tests.test_conversation import _artifact
+        from trivae.capabilities.contracts import ExecutionScope
 
         async def scenario() -> None:
             with tempfile.TemporaryDirectory() as directory:
-                application = self._app_with_sessions_and_conversations(Path(directory) / "web.sqlite3")
+                application = create_application(Path(directory) / "history.sqlite3")
                 try:
+                    scope = ExecutionScope()
+                    target = application.create_conversation(scope)
+                    application.conversation_store.commit_turn(
+                        target.conversation_id, "背景" * 120 + " needle%_", _artifact()
+                    )
+                    for _ in range(101):
+                        application.create_conversation(scope)
+                    other = application.create_conversation(ExecutionScope(allowed_session_ids=("other",)))
+                    application.conversation_store.commit_turn(other.conversation_id, "needle%_", _artifact())
                     app = create_web_app(application, host="127.0.0.1")
-                    transport = httpx.ASGITransport(app=app)
-                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                        plain = (await self._list(client, "?scope_mode=all&limit=100")).json()
-                        penetrated = (
-                            await self._list(
-                                client,
-                                "?scope_mode=all&limit=100&start_timestamp=1&end_timestamp=2&max_results=1",
-                            )
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                        first = (await client.get("/api/conversations", params={"scope_mode": "all", "limit": 100})).json()
+                        self.assertEqual(len(first), 100)
+                        self.assertNotIn(target.conversation_id, {item["conversation_id"] for item in first})
+                        search = await client.get("/api/conversations", params={"scope_mode": "all", "query": "NEEDLE%_"})
+                        self.assertEqual(search.status_code, 200)
+                        self.assertEqual([item["conversation_id"] for item in search.json()], [target.conversation_id])
+                        second = (
+                            await client.get("/api/conversations", params={"scope_mode": "all", "limit": 100, "offset": 100})
                         ).json()
-                        self.assertEqual(plain, penetrated)
-                        self.assertEqual(len(penetrated), 1)
+                        self.assertEqual(len(second), 2)
+                        self.assertFalse(
+                            {item["conversation_id"] for item in first}.intersection(
+                                item["conversation_id"] for item in second
+                            )
+                        )
                 finally:
                     await application.aclose()
 

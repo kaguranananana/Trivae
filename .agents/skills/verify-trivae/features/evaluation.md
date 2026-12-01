@@ -17,7 +17,7 @@
 
 前提是已完成 Skill 的 Launch。用 `verify.sh` 创建空 dotenv 后，实际执行 `trivae eval --env-file "$scratch/verify.env" cases validate evaluation/cases`，要求退出 0，JSON 状态为 `valid` 且返回 Case identity。
 
-- 运行 `tests/test_evaluation.py::ApplicationEvaluationTests::test_forced_standard_bypasses_router_and_trace_keeps_override`，核对单个合成 Case 进入 Application Query，Trace 保留路由覆盖，Evaluation 与 Canonical 分库。
+- 运行 `tests/test_evaluation.py::ApplicationEvaluationTests::test_forced_routes_bypass_router_and_keep_evaluation_tables_isolated`，核对单个合成 Case 进入 Application Query，Trace 保留路由覆盖，Evaluation 与 Canonical 分库。
 - 运行同文件 `EvaluationRunnerTests` 的 `test_runner_exception_is_persisted_and_re_raised`，核对异常、类型和 Trace ID 已保存，调用方仍收到错误。
 - 运行 `test_invalid_citation_is_a_hard_deterministic_failure` 与 `test_degraded_artifact_is_deliverable_but_not_grounded_pass`，核对 `citation_provenance` 分别为 `failed` 与 `degraded`。
 

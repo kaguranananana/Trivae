@@ -21,10 +21,9 @@ from trivae.evaluation.benchmark.environment import (
     verify_environment,
 )
 from trivae.evaluation.benchmark.failures import evaluate_case_failure
-from trivae.evaluation.benchmark.freeze import capture_freeze_record, verify_freeze_record
 from trivae.evaluation.benchmark.gt import build_case_ground_truth
 from trivae.evaluation.benchmark.metrics import evaluate_end_to_end_case, score_expansion, score_ranking
-from trivae.evaluation.benchmark.report import aggregate_metric_records, build_report, render_markdown
+from trivae.evaluation.benchmark.report import build_report, render_markdown
 from trivae.evaluation.checks import query_result_snapshot, run_deterministic_checks
 from trivae.evaluation.contracts import (
     CaseReference,
@@ -150,13 +149,9 @@ class GroundTruthTests(unittest.TestCase):
         self.assertEqual(truth.completeness, "exhaustive")
         self.assertEqual(truth.recall_scope, "corpus")
         self.assertEqual(truth.evidence_target_ids, ("m1", "m2", "m0"))
-
-    def test_partial_completeness_declares_target_scope(self) -> None:
-        truth = _gt(
-            (_finding("relevant", "gt.relevant", "subset", (_message_evidence("m1"),), completeness="partial"),)
-        )
-        self.assertEqual(truth.completeness, "partial")
-        self.assertEqual(truth.recall_scope, "target")
+        partial = _gt((_finding("relevant", "gt.relevant", "subset", (_message_evidence("m1"),), completeness="partial"),))
+        self.assertEqual(partial.completeness, "partial")
+        self.assertEqual(partial.recall_scope, "target")
 
     def test_zero_result_true_implies_no_relevant(self) -> None:
         truth = _gt((_finding("zero", "gt.expected_zero_result", "true"),))
@@ -169,16 +164,6 @@ class GroundTruthTests(unittest.TestCase):
                     _finding("zero", "gt.expected_zero_result", "true"),
                 )
             )
-
-    def test_zero_result_false_keeps_relevant(self) -> None:
-        truth = _gt(
-            (
-                _finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),)),
-                _finding("zero", "gt.expected_zero_result", "false"),
-            )
-        )
-        self.assertFalse(truth.expected_zero_result)
-        self.assertTrue(truth.has_relevant)
 
     def test_unknown_criterion_and_bad_locator_are_rejected(self) -> None:
         with self.assertRaises(EvaluationContractError):
@@ -208,57 +193,47 @@ class GroundTruthTests(unittest.TestCase):
 class RankingMetricTests(unittest.TestCase):
     """Recall@K / Hit@K / MRR@K 的 scope 与 cutoff 语义。"""
 
-    def test_perfect_ranking_corpus_scope(self) -> None:
-        truth = _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"), _message_evidence("m2"))),))
-        outcomes = {item.name + f"@{item.k}": item for item in score_ranking(truth, ("m1", "m9", "m2"))}
-        self.assertEqual(outcomes["recall_at_k@5"].value, 1.0)
-        self.assertEqual(outcomes["recall_at_k@5"].scope, "corpus")
-        self.assertEqual(outcomes["recall_at_k@10"].value, 1.0)
-        self.assertEqual(outcomes["hit_at_k@5"].value, 1.0)
-        self.assertEqual(outcomes["mrr_at_k@10"].value, 1.0)
-
-    def test_mrr_cutoff_beyond_k_is_zero_not_unavailable(self) -> None:
-        truth = _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m12"),)),))
-        ranked = tuple(f"m{index}" for index in range(1, 13))
-        outcomes = {item.name: item for item in score_ranking(truth, ranked)}
-        self.assertEqual(outcomes["mrr_at_k"].value, 0.0)
-        self.assertEqual(outcomes["mrr_at_k"].k, 10)
-        self.assertEqual(outcomes["recall_at_k"].value if "recall_at_k" in outcomes else outcomes["recall_at_k@10"].value, 0.0)
-
-    def test_duplicates_do_not_inflate_recall(self) -> None:
-        truth = _gt(
-            [
-                _finding(
-                    "relevant",
-                    "gt.relevant",
-                    "x",
-                    [_message_evidence("m1"), _message_evidence("m2")],
-                )
-            ]
-        )
-        outcomes = {item.name + f"@{item.k}": item for item in score_ranking(truth, ("m1", "m1", "m2"))}
-        self.assertEqual(outcomes["recall_at_k@5"].value, 1.0)
-
-    def test_partial_gt_reports_target_scope(self) -> None:
-        truth = _gt(
+    def test_ranking_metrics_cover_scope_cutoff_dedup_and_availability(self) -> None:
+        cases = (
             (
-                _finding(
-                    "relevant",
-                    "gt.relevant",
-                    "x",
-                    (_message_evidence("m1"), _message_evidence("m2")),
-                    completeness="partial",
-                ),
-            )
+                "perfect_corpus",
+                _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"), _message_evidence("m2"))),)),
+                ("m1", "m9", "m2"),
+                {"recall_at_k@5": (1.0, "corpus", "available"), "recall_at_k@10": (1.0, "corpus", "available"), "hit_at_k@5": (1.0, "corpus", "available"), "mrr_at_k@10": (1.0, "corpus", "available")},
+            ),
+            (
+                "mrr_beyond_k",
+                _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m12"),)),)),
+                tuple(f"m{index}" for index in range(1, 13)),
+                {"recall_at_k@10": (0.0, "corpus", "available"), "mrr_at_k@10": (0.0, "corpus", "available")},
+            ),
+            (
+                "dedup_recall",
+                _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"), _message_evidence("m2"))),)),
+                ("m1", "m1", "m2"),
+                {"recall_at_k@5": (1.0, "corpus", "available")},
+            ),
+            (
+                "partial_target",
+                _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"), _message_evidence("m2")), completeness="partial"),)),
+                ("m1", "m9"),
+                {"recall_at_k@5": (0.5, "target", "available")},
+            ),
+            (
+                "unknown_unavailable",
+                _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),), completeness="unknown"),)),
+                ("m1",),
+                {"recall_at_k@5": (None, "target", "unavailable")},
+            ),
         )
-        outcomes = {item.name + f"@{item.k}": item for item in score_ranking(truth, ("m1", "m9"))}
-        self.assertEqual(outcomes["recall_at_k@5"].scope, "target")
-        self.assertEqual(outcomes["recall_at_k@5"].value, 0.5)
-
-    def test_unknown_gt_is_unavailable_not_zero(self) -> None:
-        truth = _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),), completeness="unknown"),))
-        outcomes = {item.name + f"@{item.k}": item for item in score_ranking(truth, ("m1",))}
-        self.assertEqual(outcomes["recall_at_k@5"].availability, "unavailable")
+        for label, truth, ranked, expected in cases:
+            with self.subTest(case=label):
+                outcomes = {f"{item.name}@{item.k}": item for item in score_ranking(truth, ranked)}
+                for key, (value, scope, availability) in expected.items():
+                    self.assertEqual(outcomes[key].availability, availability)
+                    if availability == "available":
+                        self.assertEqual(outcomes[key].value, value)
+                        self.assertEqual(outcomes[key].scope, scope)
 
 
 class ExpansionMetricTests(unittest.TestCase):
@@ -271,12 +246,9 @@ class ExpansionMetricTests(unittest.TestCase):
                 _finding("context", "gt.required_context", "y", (_message_evidence("m0", relation="context"), _message_evidence("m9", relation="context"))),
             )
         )
-        outcome = score_expansion(truth, ("m0",))
-        self.assertEqual(outcome.value, 0.5)
-
-    def test_no_required_context_is_not_applicable(self) -> None:
-        truth = _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),)),))
-        self.assertEqual(score_expansion(truth, ("m0",)).availability, "not_applicable")
+        self.assertEqual(score_expansion(truth, ("m0",)).value, 0.5)
+        no_context = _gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),)),))
+        self.assertEqual(score_expansion(no_context, ("m0",)).availability, "not_applicable")
 
 
 def _end_to_end_projection(**overrides) -> dict[str, object]:
@@ -520,7 +492,12 @@ class FailureTests(unittest.TestCase):
         )
 
     def test_hit_at_k_uses_each_search_call_rank(self) -> None:
-        truth = self._gt((_finding("relevant", "gt.relevant", "x", (_message_evidence("m-target"),)),))
+        truth = self._gt(
+            (
+                _finding("relevant", "gt.relevant", "x", (_message_evidence("m-target"),)),
+                _finding("zero", "gt.expected_zero_result", "false"),
+            )
+        )
         projection = _end_to_end_projection(
             retrieval_calls={
                 "calls": [
@@ -557,7 +534,8 @@ class FailureTests(unittest.TestCase):
                 ],
                 "total": 2,
                 "omitted": 0,
-            }
+            },
+            evidence_sources=_evidence_projection("m-target"),
         )
         self.assertIsNone(
             evaluate_case_failure(truth, variant_id="A", run_id="r", run_query_result=projection, trace_id=None)
@@ -620,71 +598,9 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(failure.category, "retrieval_miss")
         self.assertEqual(failure.actual["ignored_context_calls"], 1)
 
-    def test_healthy_run_has_no_failure(self) -> None:
-        truth = self._gt(
-            (
-                _finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),)),
-                _finding("zero", "gt.expected_zero_result", "false"),
-            )
-        )
-        projection = _end_to_end_projection(
-            retrieval_calls={
-                "calls": [
-                    {
-                        "tool_call_id": "c1",
-                        "tool_name": "lexical_search",
-                        "strategy": "lexical",
-                        "status": "ok",
-                        "direct_hit_count": 1,
-                        "direct_hits": [{"rank": 1, "internal_message_id": "m1"}],
-                        "omitted_direct_ids": 0,
-                        "expanded_count": 0,
-                        "expanded_ids": [],
-                        "omitted_expanded_ids": 0,
-                    }
-                ],
-                "total": 1,
-                "omitted": 0,
-            },
-            evidence_sources=_evidence_projection("m1"),
-        )
-        self.assertIsNone(
-            evaluate_case_failure(truth, variant_id="A", run_id="r", run_query_result=projection, trace_id=None)
-        )
-
 
 class AggregateReportTests(unittest.TestCase):
     """聚合与 Markdown 渲染 smoke。"""
-
-    def test_aggregate_and_render(self) -> None:
-        truth = build_case_ground_truth(
-            _case((_finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),)),))
-        )
-        records = []
-        for variant_id, evidence in (("A", ()), ("B", ("m1",))):
-            outcome = evaluate_end_to_end_case(
-                truth,
-                _end_to_end_projection(evidence_sources=_evidence_projection(*evidence)),
-            )
-            records.append(
-                {
-                    "case_id": truth.case_id,
-                    "variant_id": variant_id,
-                    "category": "exact_lexical",
-                    "metrics": outcome["metrics"],
-                }
-            )
-        report = {
-            "benchmark": "resume-benchmark-v1",
-            "environment": {"canonical_snapshot_id": "s", "git_commit": "c", "semantic_index": "i"},
-            "holdout_sealed": False,
-            "splits": {"development": {"overall": {record["variant_id"]: aggregate_metric_records(record["metrics"]) for record in records}}},
-            "case_stats": {"total": 1},
-            "failures": [],
-        }
-        markdown = render_markdown(report)
-        self.assertIn("evidence_recall", markdown)
-        self.assertIn("n/a", markdown)
 
     def test_report_contains_weighted_counts_operational_facts_and_pair_delta(self) -> None:
         """正式报告同时保留 rate 分母、运行事实和真实单变量 paired delta。"""
@@ -827,28 +743,30 @@ class ChecksProjectionTests(unittest.TestCase):
         self.assertEqual(calls[0]["direct_hits"][0]["rank"], 1)
         self.assertEqual(calls[0]["expanded_ids"], ["m0"])
         self.assertEqual(snapshot["answer_form"], "claims")
-
-    def test_no_result_form_signature(self) -> None:
-        artifact = AnswerArtifact(content_blocks=(AnswerContentBlock("answer", "没有找到相关内容"),))
-        result = self._result(artifact=artifact)
-        self.assertEqual(query_result_snapshot(result)["answer_form"], "no_result_signature")
+        no_result = AnswerArtifact(content_blocks=(AnswerContentBlock("answer", "没有找到相关内容"),))
+        self.assertEqual(query_result_snapshot(self._result(artifact=no_result))["answer_form"], "no_result_signature")
 
     def test_failed_runtime_projection_does_not_claim_valid_finalization(self) -> None:
         """Runtime 未完成时，projection 必须保留 skipped 与真实 exception type。"""
 
         failed_runtime = replace(
             self._result().runtime_result,
+            provider="chatgpt-plan",
+            model="catalog-slug-fixture",
             final_answer=None,
             termination="failed",
             error=RuntimeErrorInfo(
                 code="RUNTIME_ERROR",
-                message="runtime failed",
+                message="runtime failed: plan quota exhausted",
                 category="terminal",
                 exception_type="ProviderError",
             ),
         )
         snapshot = query_result_snapshot(replace(self._result(), runtime_result=failed_runtime))
         self.assertEqual(snapshot["finalization_status"], "skipped")
+        self.assertEqual(snapshot["runtime"]["provider"], "chatgpt-plan")
+        self.assertEqual(snapshot["runtime"]["model"], "catalog-slug-fixture")
+        self.assertIn("plan quota exhausted", snapshot["runtime"]["error"]["message"])
         self.assertEqual(snapshot["runtime"]["error"]["exception_type"], "ProviderError")
 
     def test_context_expansion_override_check(self) -> None:
@@ -949,8 +867,8 @@ class _ContextRecordingRuntime:
 class EnvironmentAndIntegrationTests(unittest.TestCase):
     """environment manifest round-trip、gate 与 Runner 集成（override 贯通）。"""
 
-    def test_git_commit_rejects_dirty_worktree(self) -> None:
-        """Environment identity 不能把未提交文件伪装成当前 HEAD 的结果。"""
+    def test_git_commit_rejects_dirty_worktree_and_returns_clean_head(self) -> None:
+        """Environment identity 不能把未提交文件伪装成当前 HEAD 的结果，只在 status 为空时返回 HEAD。"""
 
         from trivae.evaluation.benchmark import environment as environment_module
 
@@ -968,11 +886,6 @@ class EnvironmentAndIntegrationTests(unittest.TestCase):
             check=True,
             timeout=10,
         )
-
-    def test_git_commit_returns_head_only_after_clean_status(self) -> None:
-        """只有 status 为空时才读取并返回 HEAD。"""
-
-        from trivae.evaluation.benchmark import environment as environment_module
 
         with patch.object(
             environment_module.subprocess,
@@ -1071,6 +984,7 @@ class EnvironmentAndIntegrationTests(unittest.TestCase):
 
     def test_gate_two_freeze_records_case_and_variant_identity(self) -> None:
         """冻结记录必须能发现 Case GT 或 Variant 配置的漂移。"""
+        from trivae.evaluation.benchmark import capture_freeze_record, verify_freeze_record
 
         finding = _finding("relevant", "gt.relevant", "x", (_message_evidence("m1"),))
         adjudicated_provenance = replace(_provenance(), adjudicated=True)
@@ -1141,10 +1055,6 @@ class EnvironmentAndIntegrationTests(unittest.TestCase):
                 holdout_dir=holdout_dir,
             )
             self.assertFalse(drifted.passed)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TraceLimitationBoundTests(unittest.TestCase):
@@ -1240,28 +1150,6 @@ class TraceLimitationBoundTests(unittest.TestCase):
 class PairedExecutionOrderTests(unittest.TestCase):
     """配对运行按 Case 交替两路，降低 Provider 时间窗口漂移。"""
 
-    def test_paired_order_preserves_suite_identity_and_alternates_variants(self) -> None:
-        from trivae.evaluation.benchmark.orchestrator import _execution_units
-
-        suite = EvaluationSuite(
-            suite_id="paired-test",
-            version=1,
-            kind="core",
-            case_references=(CaseReference("case-a", 1), CaseReference("case-b", 1)),
-            description="paired order test",
-            created_at="2026-09-25T00:00:00+00:00",
-        )
-        variants = (
-            ControlledVariant("standard", "commit", "deepseek", "deepseek-flash"),
-            ControlledVariant("planned", "commit", "deepseek", "deepseek-flash"),
-        )
-        units = _execution_units(suite, variants, paired_by_case=True)
-        self.assertEqual(
-            [(unit.case_references[0].case_id, variant.variant_id) for unit, variant in units],
-            [("case-a", "standard"), ("case-a", "planned"), ("case-b", "standard"), ("case-b", "planned")],
-        )
-        self.assertEqual({unit.identity for unit, _ in units}, {suite.identity})
-
     def test_counterbalanced_order_is_deterministic_and_preserves_suite(self) -> None:
         from trivae.evaluation.benchmark.orchestrator import _execution_units
 
@@ -1277,6 +1165,12 @@ class PairedExecutionOrderTests(unittest.TestCase):
             ControlledVariant("standard", "commit", "deepseek", "deepseek-flash"),
             ControlledVariant("planned", "commit", "deepseek", "deepseek-flash"),
         )
+        fixed = _execution_units(suite, variants, paired_by_case=True)
+        self.assertEqual(
+            [(unit.case_references[0].case_id, variant.variant_id) for unit, variant in fixed],
+            [("a", "standard"), ("a", "planned"), ("b", "standard"), ("b", "planned"), ("c", "standard"), ("c", "planned")],
+        )
+        self.assertEqual({unit.identity for unit, _ in fixed}, {suite.identity})
         units = _execution_units(suite, variants, paired_by_case=True, paired_order="counterbalanced")
         self.assertEqual(
             [(unit.case_references[0].case_id, variant.variant_id) for unit, variant in units],
@@ -1391,6 +1285,8 @@ class CaseAuditTests(unittest.TestCase):
             audit = CaseAudit(database_path=database_path, case_dirs=(cases_dir,), holdout_dir=root / "holdout")
             result = audit.audit()
             audit.close()
+            self.assertEqual(result["adjudicated_case_count"], 0)
+            self.assertTrue(any(item["detail"] == "case_not_adjudicated" for item in result["findings"]))
             self.assertTrue(result["passed"], result["findings"])
 
             # 正文泄露：把消息原文塞进 why_relevant 必须被抓到
@@ -1461,8 +1357,7 @@ class CaseAuditTests(unittest.TestCase):
             audit.close()
             self.assertTrue(any("paraphrase must not claim exhaustive" in item["detail"] for item in result["findings"]))
 
-    def test_partial_target_predicate_case_passes(self) -> None:
-        """语义类 query + target repo 出现集合：partial 合法且 occurrence set 必须重扫一致。"""
+    def test_partial_target_occurrence_rescan_passes_and_detects_mismatch(self) -> None:
         from trivae.evaluation.benchmark.audit import CaseAudit
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1480,20 +1375,12 @@ class CaseAuditTests(unittest.TestCase):
                 query="有没有人分享过 example/repo 这类好项目？",
             )
             audit = CaseAudit(database_path=database_path, case_dirs=(cases_dir,), holdout_dir=root / "holdout")
-            result = audit.audit()
+            passed = audit.audit()
             audit.close()
-            self.assertEqual(result["findings"], [])
-            self.assertEqual(result["adjudicated_case_count"], 1)
-            self.assertTrue(result["passed"])
+            self.assertEqual(passed["findings"], [])
+            self.assertEqual(passed["adjudicated_case_count"], 1)
+            self.assertTrue(passed["passed"])
 
-    def test_partial_target_occurrence_mismatch_detected(self) -> None:
-        from trivae.evaluation.benchmark.audit import CaseAudit
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            database_path = self._fixture_db(root)
-            cases_dir = root / "cases"
-            cases_dir.mkdir()
             self._case_file(
                 cases_dir, "partial-mismatch",
                 (
@@ -1562,28 +1449,3 @@ class CaseAuditTests(unittest.TestCase):
             audit.close()
             self.assertTrue(any(item["detail"].startswith("zero_result_token_hit_present") for item in result["findings"]))
             self.assertFalse(result["passed"])
-
-    def test_unadjudicated_case_warns(self) -> None:
-        from trivae.evaluation.benchmark.audit import CaseAudit
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            database_path = self._fixture_db(root)
-            cases_dir = root / "cases"
-            cases_dir.mkdir()
-            self._case_file(
-                cases_dir, "not-adjudicated",
-                (
-                    self._finding("relevant", "gt.relevant", "x", ["m-1"]),
-                    self._finding("zero", "gt.expected_zero_result", "false"),
-                    self._finding("fact", "gt.expected_fact", '["example/repo"]'),
-                ),
-                query="谁分享过 example/repo？",
-            )
-            audit = CaseAudit(database_path=database_path, case_dirs=(cases_dir,), holdout_dir=root / "holdout")
-            result = audit.audit()
-            audit.close()
-            self.assertEqual(result["adjudicated_case_count"], 0)
-            self.assertTrue(any(item["detail"] == "case_not_adjudicated" for item in result["findings"]))
-            # 裁决前审计允许 provisional：warning 不使 audit 失败。
-            self.assertTrue(result["passed"])

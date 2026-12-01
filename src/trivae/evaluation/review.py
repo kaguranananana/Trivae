@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import random
 import uuid
-from dataclasses import replace
-from typing import Mapping, Protocol
+from typing import Mapping
 
 from trivae.query.contracts import QueryResult
 from trivae.query.evidence import MessageSource, StructuredSource
@@ -13,7 +12,6 @@ from trivae.query.evidence import MessageSource, StructuredSource
 from .contracts import (
     EvaluationCaseBundle,
     EvaluationContractError,
-    EvaluationReview,
     EvaluationRun,
     FailureDiagnosis,
     PairedComparison,
@@ -92,33 +90,6 @@ def build_review_packet(
     )
 
 
-class JudgeAdapter(Protocol):
-    """离线 Judge 端口；实现不能修改在线 QueryResult。"""
-
-    async def review(self, packet: ReviewPacket) -> EvaluationReview:
-        """对最小 Review Packet 返回结构化质量轴判断。"""
-
-
-async def run_judge(
-    adapter: JudgeAdapter,
-    packet: ReviewPacket,
-    *,
-    review_id: str | None = None,
-) -> EvaluationReview:
-    """调用离线 Judge；异常继续向上暴露，不把失败包装成质量通过。"""
-
-    if not callable(getattr(adapter, "review", None)):
-        raise EvaluationContractError("JudgeAdapter must provide review(packet)")
-    review = await adapter.review(packet)
-    if not isinstance(review, EvaluationReview):
-        raise EvaluationContractError("JudgeAdapter returned an invalid EvaluationReview")
-    if review.run_id != packet.run_id:
-        raise EvaluationContractError("Judge review run_id does not match Review Packet")
-    if review_id is not None and review.review_id != review_id:
-        raise EvaluationContractError("Judge review identity does not match requested review_id")
-    return review
-
-
 def create_paired_comparison(
     *,
     case: EvaluationCaseBundle,
@@ -170,21 +141,6 @@ def create_paired_comparison(
         randomization_seed=seed,
         blind_order=("A", "B") if baseline_first else ("B", "A"),
         blind_assignment=assignment,
-    )
-
-
-def add_operational_diff(
-    comparison: PairedComparison,
-    *,
-    baseline: Mapping[str, object],
-    candidate: Mapping[str, object],
-) -> PairedComparison:
-    """在质量 Review 后追加 operational diff；不改变 blind quality identity。"""
-
-    return replace(
-        comparison,
-        status="reviewed",
-        operational_diff={"baseline": dict(baseline), "candidate": dict(candidate)},
     )
 
 

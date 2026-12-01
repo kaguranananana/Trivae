@@ -43,7 +43,7 @@
         "scope_identity": "{\"allowed_session_ids\":null,\"end_timestamp\":null,\"max_results\":100,\"start_timestamp\":null}"
       },
       "known_limitations": [
-        "未绑定真实 Snapshot；确定性回归位于 tests/test_no_result_finalization.py 与 tests/test_temporal_zero_result_integration.py"
+        "未绑定真实 Snapshot；确定性回归位于 tests/test_no_result_finalization.py 与 tests/test_temporal_overview_coverage.py"
       ],
       "critical": true
     }

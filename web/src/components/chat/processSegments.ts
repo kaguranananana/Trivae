@@ -1,14 +1,13 @@
 /**
  * Process 分段逻辑（继承 ChatLab chatMessageProcessSegments.ts）：
- * - timeline（运行中）：连续的 process 块成组，文本块（最终回答）切段；
- * - completed（完成后）：所有 process 块与中间文本合并为单个组，最终回答保持在组外。
+ * - timeline（运行中）：连续的 process 块成组，不可折叠块（如 error）切段；
+ * - completed（完成后）：所有 process 块合并为单个组，不可折叠块保持在组外。
  */
 
 export type ProcessSegment<T> = { type: 'process'; blocks: T[] } | { type: 'visible'; block: T }
 
 export interface ProcessSegmentOptions<T> {
   isFoldable: (block: T) => boolean
-  isText: (block: T) => boolean
   mode: 'timeline' | 'completed'
 }
 
@@ -35,12 +34,8 @@ function buildTimelineSegments<T>(blocks: T[], isFoldable: (block: T) => boolean
 function buildCompletedSegments<T>(
   blocks: T[],
   isFoldable: (block: T) => boolean,
-  isText: (block: T) => boolean,
 ): ProcessSegment<T>[] {
-  const isProcessBlock = blocks.map(
-    (block, index) =>
-      isFoldable(block) || (isText(block) && hasLaterFoldable(blocks, index, isFoldable)),
-  )
+  const isProcessBlock = blocks.map(isFoldable)
   const processBlocks = blocks.filter((_block, index) => isProcessBlock[index])
   const firstProcessIndex = isProcessBlock.findIndex(Boolean)
   const segments: ProcessSegment<T>[] = []
@@ -55,17 +50,9 @@ function buildCompletedSegments<T>(
   return segments
 }
 
-function hasLaterFoldable<T>(blocks: T[], startIndex: number, isFoldable: (block: T) => boolean): boolean {
-  for (let index = startIndex + 1; index < blocks.length; index += 1) {
-    const candidate = blocks[index]
-    if (candidate !== undefined && isFoldable(candidate)) return true
-  }
-  return false
-}
-
 export function buildProcessSegments<T>(blocks: T[], options: ProcessSegmentOptions<T>): ProcessSegment<T>[] {
   if (options.mode === 'timeline') return buildTimelineSegments(blocks, options.isFoldable)
-  return buildCompletedSegments(blocks, options.isFoldable, options.isText)
+  return buildCompletedSegments(blocks, options.isFoldable)
 }
 
 export function isActiveProcessSegment<T>(

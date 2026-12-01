@@ -67,12 +67,9 @@ from trivae.query.runtime.provider_models import (
     _PROVIDER_RESPONSE_OBSERVER,
     _PROVIDERS_WITHOUT_TOOL_JSON_MODE,
     _ObservedChatCompletionsModel,
-    _ObservedProviderStream,
     _OpenCodeGoChatCompletionsModel,
     _provider_http_error_observation,
     _provider_response_shape,
-    _replace_model_call_tools,
-    _response_needs_json_repair,
 )
 from trivae.query.runtime.runtime_hooks import (
     RuntimeEventType,
@@ -1117,14 +1114,11 @@ __all__ = [
     "OpenAIAgentsRuntimeAdapter",
     "RuntimeEventType",
     "_ObservedChatCompletionsModel",
-    "_ObservedProviderStream",
     "_OpenCodeGoChatCompletionsModel",
     "_PROVIDER_RESPONSE_OBSERVER",
     "_RunState",
     "_RuntimeHooks",
     "_project_usage_mapping",
     "_provider_response_shape",
-    "_replace_model_call_tools",
-    "_response_needs_json_repair",
     "reserve_budget_stop_results",
 ]

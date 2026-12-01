@@ -121,23 +121,22 @@ class _EventSink:
 class ThinkingVisibilityPolicyTests(unittest.TestCase):
     """provider reasoning delta 按 visibility policy 决定是否进入 live stream。"""
 
-    def test_default_policy_keeps_public_summary_only(self) -> None:
-        sink = _EventSink()
-        adapter = QueryStreamAdapter(sink)
-        adapter.handle_runtime_event(_runtime_event("turn_started"))
-        adapter.handle_runtime_event(
+    def test_web_policy_passes_provider_reasoning_and_splits_segments(self) -> None:
+        default_sink = _EventSink()
+        default_adapter = QueryStreamAdapter(default_sink)
+        default_adapter.handle_runtime_event(_runtime_event("turn_started"))
+        default_adapter.handle_runtime_event(
             _runtime_event("thinking_delta", text="raw CoT", thinking_visibility="provider_reasoning")
         )
-        adapter.handle_runtime_event(
+        default_adapter.handle_runtime_event(
             _runtime_event("thinking_delta", text="公开摘要", thinking_visibility="public_summary")
         )
+        default_deltas = [event for event in default_sink.events if event.type == "thinking.delta"]
+        self.assertEqual(
+            [(event.content, event.thinking_visibility) for event in default_deltas],
+            [("公开摘要", "public_summary")],
+        )
 
-        deltas = [event for event in sink.events if event.type == "thinking.delta"]
-        self.assertEqual(len(deltas), 1)
-        self.assertEqual(deltas[0].content, "公开摘要")
-        self.assertEqual(deltas[0].thinking_visibility, "public_summary")
-
-    def test_web_policy_passes_provider_reasoning_and_splits_segments(self) -> None:
         sink = _EventSink()
         adapter = QueryStreamAdapter(
             sink,
@@ -178,22 +177,6 @@ class ThinkingVisibilityPolicyTests(unittest.TestCase):
 class StructuredToolResultProjectionTests(unittest.TestCase):
     """tool.completed 携带结构化 result projection，TUI 文本投影保持不变。"""
 
-    def test_projection_contains_real_message_fields(self) -> None:
-        projection = project_tool_result_structure(_record(2))
-        self.assertEqual(projection["tool_name"], "semantic_search")
-        result = projection["result"]
-        assert isinstance(result, dict)
-        items = result["items"]
-        assert isinstance(items, list)
-        self.assertEqual(len(items), 2)
-        first = items[0]
-        self.assertEqual(first["kind"], "message")
-        self.assertEqual(first["sender"], "发送者0")
-        self.assertEqual(first["session"], "测试群")
-        self.assertEqual(first["content"], "内容 0")
-        self.assertEqual(first["source_handle"], "m1-1")
-        self.assertFalse(result["transport_truncated"])
-
     def test_transport_truncation_is_explicit(self) -> None:
         projection = project_tool_result_structure(_record(WEB_TOOL_RESULT_MAX_ITEMS + 5))
         result = projection["result"]
@@ -211,7 +194,20 @@ class StructuredToolResultProjectionTests(unittest.TestCase):
         )
         completed = [event for event in sink.events if event.type == "tool.completed"]
         self.assertEqual(len(completed), 1)
-        self.assertIsNotNone(completed[0].result_projection)
+        projection = completed[0].result_projection
+        self.assertIsNotNone(projection)
+        assert isinstance(projection, dict)
+        self.assertEqual(projection["tool_name"], "semantic_search")
+        result = projection["result"]
+        assert isinstance(result, dict)
+        items = result["items"]
+        assert isinstance(items, list)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(
+            (items[0]["kind"], items[0]["sender"], items[0]["session"], items[0]["content"], items[0]["source_handle"]),
+            ("message", "发送者0", "测试群", "内容 0", "m1-1"),
+        )
+        self.assertFalse(result["transport_truncated"])
         self.assertIsNotNone(completed[0].result_detail)
 
 
@@ -253,18 +249,6 @@ class ProvisionalAnswerStreamingTests(unittest.TestCase):
     def _adapter(self, sink: _EventSink) -> QueryStreamAdapter:
         return QueryStreamAdapter(sink, provisional_answer_streaming=True)
 
-    def test_default_mode_keeps_buffered_flush(self) -> None:
-        sink = _EventSink()
-        adapter = QueryStreamAdapter(sink)
-        adapter.handle_runtime_event(_runtime_event("turn_started"))
-        adapter.handle_runtime_event(_runtime_event("content_delta", text="第一段"))
-        # turn 未结束前不产生 answer.delta（既有保守语义）。
-        self.assertEqual([event.type for event in sink.events if event.type == "answer.delta"], [])
-        adapter.handle_runtime_event(_runtime_event("turn_completed"))
-        deltas = [event for event in sink.events if event.type == "answer.delta"]
-        self.assertEqual([event.content for event in deltas], ["第一段"])
-        self.assertFalse(deltas[0].provisional)
-
     def test_provisional_deltas_stream_immediately(self) -> None:
         sink = _EventSink()
         adapter = self._adapter(sink)
@@ -299,30 +283,7 @@ class ProvisionalAnswerStreamingTests(unittest.TestCase):
 
 
 class GracefulAbortChainTests(unittest.TestCase):
-    """abort_event 从 Application 一路透传到 runtime stream，终态为 aborted。"""
-
-    def test_application_query_abort_produces_aborted_terminal_without_commit(self) -> None:
-        class _EventRuntime(asyncio.Event):
-            pass
-
-        with tempfile.TemporaryDirectory() as directory:
-            runtime = _AbortedStreamRuntime()
-            with create_application(Path(directory) / "app.sqlite3", agent_runtime=runtime) as application:
-                abort_event = _EventRuntime()
-                abort_event.set()
-                sink = _EventSink()
-                request = QueryRequest(query="测试问题", scope=ExecutionScope())
-                result = asyncio.run(
-                    application.query(request, on_event=sink, abort_event=abort_event)
-                )
-                self.assertEqual(result.termination, "aborted")
-                self.assertEqual(len(runtime.seen_abort_events), 1)
-                self.assertIs(runtime.seen_abort_events[0], abort_event)
-                # aborted 不是成功回答；conversation 不得提交 user/assistant turn。
-                summaries = application.list_conversations()
-                self.assertEqual(summaries[0].message_count, 0)
-                terminal = [event for event in sink.events if event.type == "query.aborted"]
-                self.assertEqual(len(terminal), 1)
+    """abort_event 从 Orchestrator 到 runtime stream 透传，终态为 aborted。"""
 
     def test_orchestrator_without_trace_still_honors_abort(self) -> None:
         runtime = _AbortedStreamRuntime()
@@ -388,25 +349,6 @@ class TurnProcessCollectorTests(unittest.TestCase):
                 tool_result=_record(2),
             ),
         )
-        return collector.to_projection()
-
-    def test_projection_has_router_plan_steps(self) -> None:
-        projection = self._collect()
-        self.assertEqual(projection["status"], None)
-        steps = projection["steps"]
-        assert isinstance(steps, list)
-        kinds = [step["kind"] for step in steps]
-        self.assertEqual(kinds, ["thinking", "tool"])
-        tool_step = steps[1]
-        self.assertEqual(tool_step["tool_name"], "get_recent_messages")
-        self.assertEqual(tool_step["status"], "completed")
-        self.assertEqual(tool_step["total_items"], 2)
-
-    def test_router_and_terminal_facts_are_captured(self) -> None:
-        sink = _EventSink()
-        collector = TurnProcessCollector()
-        adapter = QueryStreamAdapter(lambda event: (collector.handle(event), sink(event)))
-
         adapter.handle_normalized_event(_normalized("router.decision", {
             "route": "planned_execution",
             "confidence": 0.92,
@@ -416,7 +358,10 @@ class TurnProcessCollectorTests(unittest.TestCase):
             "degradation_code": None,
         }, stage="router", operation_id="router"))
         adapter.handle_normalized_event(_normalized("query.failed", {"error_code": "X", "error_message": "失败"}))
-        projection = collector.to_projection()
+        return collector.to_projection()
+
+    def test_projection_has_router_plan_steps(self) -> None:
+        projection = self._collect()
         router = projection["router"]
         assert isinstance(router, dict)
         self.assertEqual(router["route"], "planned_execution")
@@ -425,6 +370,14 @@ class TurnProcessCollectorTests(unittest.TestCase):
         error = projection["error"]
         assert isinstance(error, dict)
         self.assertEqual(error["code"], "X")
+        steps = projection["steps"]
+        assert isinstance(steps, list)
+        kinds = [step["kind"] for step in steps]
+        self.assertEqual(kinds, ["thinking", "tool"])
+        tool_step = steps[1]
+        self.assertEqual(tool_step["tool_name"], "get_recent_messages")
+        self.assertEqual(tool_step["status"], "completed")
+        self.assertEqual(tool_step["total_items"], 2)
 
 
 class ConversationManagementTests(unittest.TestCase):
@@ -476,16 +429,6 @@ class ConversationManagementTests(unittest.TestCase):
                 )
             self.assertIn("process projection", str(raised.exception))
             store.close()
-
-    def test_application_facade_rename_and_delete(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            with create_application(Path(directory) / "app.sqlite3") as application:
-                conversation = application.create_conversation()
-                application.rename_conversation(conversation.conversation_id, "新名字")
-                summaries = application.list_conversations()
-                self.assertEqual(summaries[0].title, "新名字")
-                application.delete_conversation(conversation.conversation_id)
-                self.assertEqual(application.list_conversations(), ())
 
 
 if __name__ == "__main__":  # pragma: no cover

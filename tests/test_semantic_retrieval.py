@@ -12,22 +12,16 @@ from trivae.capabilities import ExecutionScope, SemanticSearchInput
 from trivae.observability.collector import TraceCollector
 from trivae.observability.projection import project_trace
 from trivae.query.evidence import build_tool_result_record
-from trivae.query.runtime.openai_tools import SemanticSearchSDKToolAdapter
-from trivae.retrieval.context import MAX_CONTEXT_EXPANSION_MESSAGES, ContextExpansionResult
 from trivae.retrieval.semantic.chunking import SemanticChunker
 from trivae.retrieval.semantic.contracts import (
     EmbeddingModelIdentity,
     SemanticEmbeddingError,
-    SemanticIndexCandidate,
     SemanticIndexIdentity,
     SemanticMessage,
-    SemanticQuery,
     SemanticQueryError,
     SemanticRetrievalResult,
 )
 from trivae.retrieval.semantic.embedding import SentenceTransformerEmbeddingProvider
-from trivae.retrieval.semantic.retrieval import SemanticRetrieval
-from trivae.retrieval.structured import MessageProjection
 
 
 class _DeterministicProvider:
@@ -108,115 +102,6 @@ def _write_semantic_fixture(root: Path) -> Path:
 
 class SemanticRetrievalTests(unittest.TestCase):
     """验证 semantic vertical slice 的 deterministic contract 和失败边界。"""
-
-    def test_semantic_context_bound_matches_tool_result_bound(self) -> None:
-        """semantic context expansion 不得生成超过 ToolResultRecord 的 item 数量。"""
-
-        class RecordingContextExpander:
-            def __init__(self) -> None:
-                self.limit: int | None = None
-                self.include_direct_replies: bool | None = None
-
-            def expand_ranges(
-                self, ranges, before, after, limit, *, scope=None, preferred_primary_message_ids=(),
-                include_direct_replies=False,
-            ):
-                # 只记录 Retrieval 传入的 transport bound，不重新实现 context merge。
-                self.limit = limit
-                self.include_direct_replies = include_direct_replies
-                return ContextExpansionResult((), False, False, 0)
-
-        class Repository:
-            def count_messages(self, query) -> int:
-                return 1
-
-            def canonical_revision(self) -> int:
-                return 0
-
-            def forward_content_gaps(self, scope) -> tuple[str, ...]:
-                return ()
-
-            def read_message_range(self, session_id, start_message_id, end_message_id, limit):
-                return (
-                    MessageProjection(
-                        internal_message_id="session-1:m1",
-                        session_id="session-1",
-                        source_message_id=None,
-                        sender_user_id="u-1",
-                        sender_platform_id=None,
-                        sender_uin=None,
-                        sender_name="Alice",
-                        timestamp=1,
-                        seq=1,
-                        message_type="text",
-                        normalized_content="semantic fixture",
-                        reply_to_source_message_id=None,
-                        recalled=False,
-                        system=False,
-                        session_display="Semantic Fixture",
-                    ),
-                )
-
-        class Store:
-            def __init__(self) -> None:
-                self._state = None
-
-            def state(self):
-                return self._state
-
-            def dense_search(self, identity, query_vector, limit, **kwargs):
-                return (
-                    SemanticIndexCandidate(
-                        chunk_id="chunk-1",
-                        parent_id="parent-1",
-                        session_id="session-1",
-                        parent_start_message_id="session-1:m1",
-                        parent_end_message_id="session-1:m1",
-                        start_message_id="session-1:m1",
-                        end_message_id="session-1:m1",
-                        start_timestamp=1,
-                        end_timestamp=1,
-                        message_count=1,
-                        effective_chars=16,
-                        distance=0.1,
-                        dense_rank=1,
-                    ),
-                )
-
-        provider = _DeterministicProvider()
-        store = Store()
-        expander = RecordingContextExpander()
-        retrieval = SemanticRetrieval(
-            Repository(),
-            store,
-            provider,
-            database_identity="fixture.sqlite3",
-            context_expander=expander,
-        )
-        store._state = SimpleNamespace(
-            identity=retrieval.identity,
-            status="completed",
-            canonical_message_count=1,
-            indexed_message_count=1,
-            chunk_count=1,
-            last_error=None,
-            updated_at=1,
-            canonical_revision=0,
-            forwarded_message_count=0,
-            indexed_forwarded_message_count=0,
-        )
-
-        retrieval.search(
-            SemanticQuery(
-                query="semantic fixture",
-                limit=10,
-                context_before=2,
-                context_after=2,
-            )
-        )
-
-        self.assertEqual(expander.limit, MAX_CONTEXT_EXPANSION_MESSAGES)
-        self.assertTrue(expander.include_direct_replies)
 
     def test_chunker_preserves_void_range_but_excludes_void_text(self) -> None:
         """semantic void 仍参与 canonical range，embedding input 只保留有效正文。"""
@@ -676,17 +561,71 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(retrieval[1].payload["strategy"], "semantic")
                 self.assertIn("index_identity", retrieval[1].payload["context_expansion"]["details"])
 
-    def test_semantic_runtime_adapter_exposes_distinct_tool_name(self) -> None:
-        """SDK adapter 的公开名称是 semantic_search，而非策略参数化旧工具。"""
+    def test_semantic_search_recovers_distant_direct_reply_without_changing_hit(self) -> None:
+        """语义命中原分享后，明确的远距离回复也应在原上下文容量内送达且不改变 ANN 命中顺序。"""
+        from trivae.capabilities import GetMessageContextInput
+        from trivae.query.evidence import build_tool_result_record, project_tool_result_for_model
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with create_application(root / "app.sqlite3", semantic_provider=_DeterministicProvider()) as application:
-                tool = SemanticSearchSDKToolAdapter(application.capability_registry).as_sdk_tool(trusted_max_results=3)
-                self.assertEqual(tool.name, "semantic_search")
-                properties = tool.params_json_schema["properties"]
-                self.assertIn("query", properties)
-                self.assertNotIn("keyword", properties)
+            raw = root / "raw"
+            raw.mkdir()
+            base = 1_700_000_000_000
+            messages = [make_message("anchor", 0, base, "budget 可视化技术项目 " + "实现说明 " * 30)]
+            messages.extend(make_message(f"noise-{i}", i, base + i * 1000, "无关讨论") for i in range(1, 144))
+            messages.append(make_message("reply", 144, base + 144_000, "实际用过，效果不错", reply_to="anchor"))
+            messages.append(make_message("future", 145, base + 145_000, "范围外回复", reply_to="anchor"))
+            write_export(
+                raw, "semantic-reply(100).json", messages, chat_name="语义回复", peer_uid=None, version="5.5.64"
+            )
+            with create_application(root / "messages.sqlite3", semantic_provider=_DeterministicProvider()) as application:
+                application.import_directory(raw)
+                application.rebuild_semantic_index()
+                scope = ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=base + 145_000)
+                envelope = application.invoke_tool(
+                    "semantic_search",
+                    SemanticSearchInput(
+                        query="这种项目实际用起来如何", limit=1, dense_top_k=1, context_before=1, context_after=1
+                    ),
+                    scope,
+                )
+                result = envelope.data
+                explicit = application.invoke_tool(
+                    "get_message_context",
+                    GetMessageContextInput(
+                        message_id="qq:100:anchor", context_before=0, context_after=0, include_replies=True
+                    ),
+                    scope,
+                )
+                self.assertIn("qq:100:reply", {m.internal_message_id for m in explicit.data.messages})
+                identities = {m.internal_message_id for m in result.expanded_messages}
+                self.assertIn("qq:100:anchor", identities)
+                self.assertIn("qq:100:reply", identities)
+                self.assertNotIn("qq:100:future", identities)
+                self.assertNotIn("qq:100:reply", result.primary_message_ids)
+                self.assertEqual(len(result.hits), 1)
+                self.assertLessEqual(len(result.expanded_messages), 32)
+                without_context = application.invoke_tool(
+                    "semantic_search",
+                    SemanticSearchInput(
+                        query="这种项目实际用起来如何", limit=1, dense_top_k=1, context_before=0, context_after=0
+                    ),
+                    scope,
+                ).data
+                self.assertEqual(result.hits, without_context.hits)
+                self.assertNotIn("qq:100:reply", {m.internal_message_id for m in without_context.expanded_messages})
+                record = build_tool_result_record(
+                    run_id="semantic-reply",
+                    tool_call_id="run/tool-call/1",
+                    tool_result_id="result",
+                    tool_name="semantic_search",
+                    envelope=envelope,
+                    scope=scope,
+                )
+                payload = project_tool_result_for_model(envelope, record)
+                visible = {m["source_id"]: m for m in payload["data"]["expanded_messages"]}
+                reply = next(m for m in visible.values() if "实际用过" in m["content"])
+                self.assertIn("budget", visible[reply["reply_to_source_id"]]["content"])
 
 
 if __name__ == "__main__":

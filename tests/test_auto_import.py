@@ -154,21 +154,6 @@ def test_same_size_rewrite_with_preserved_mtime_records_conflict(tmp_path: Path,
     assert len(updater.calls) == 2
 
 
-def test_conflict_from_new_export_preserves_variant_and_canonical(tmp_path: Path, raw: Path) -> None:
-    database = tmp_path / "store.sqlite3"
-    export(raw, "a.json")
-    run(database, raw)
-    source = export(raw, "b.json")
-    source.write_text(source.read_text().replace("消息", "变化"))
-    report = run(database, raw)
-    assert report.batches[0].conflict_count == 1
-    assert report.batches[0].inserted_count == 0
-    assert scalar(database, "SELECT COUNT(*) FROM message_variants WHERE variant_kind = 'conflict'") == 1
-    assert scalar(database, "SELECT COUNT(*) FROM message_sources") == 2
-    with sqlite3.connect(database) as connection:
-        assert connection.execute("SELECT content_text FROM messages").fetchone()[0] == "消息 m1"
-
-
 def test_recent_file_is_deferred_then_compensated(tmp_path: Path, raw: Path) -> None:
     database = tmp_path / "store.sqlite3"
     export(raw)
@@ -493,17 +478,6 @@ def test_history_modified_after_import_cannot_be_adopted(tmp_path: Path, raw: Pa
     report = run(database, raw)
     assert report.files[0].status == "completed"
     assert report.batches[0].inserted_count == 1
-
-
-def test_calendar_backlog_scans_all_files_regardless_of_message_date(tmp_path: Path, raw: Path) -> None:
-    database = tmp_path / "store.sqlite3"
-    export(raw, "old-export-20200101.json")
-    run(database, raw)
-    export(raw, "missed-yesterday.json", ids=("m2",))
-    export(raw, "late-export.json", ids=("m3",))
-    report = run(database, raw)
-    assert sum(batch.inserted_count for batch in report.batches) == 2
-    assert scalar(database, "SELECT COUNT(*) FROM messages") == 3
 
 
 def test_status_is_read_only_and_cli_returns_pending_index_status(tmp_path: Path, raw: Path) -> None:

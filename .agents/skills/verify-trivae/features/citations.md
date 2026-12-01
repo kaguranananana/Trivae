@@ -17,8 +17,8 @@
 前提是已完成 Skill 的 Launch。使用既有 ToolResult 和合成消息 fixture。
 
 - 正向绑定复用 `tests/test_reply_context.py::test_sdk_loop_source_handle_reply_citation_and_trace`，核对回答来源是 `qq:100:reply`，并从 SQLite 回读补读调用的 Trace。
-- 运行 `tests/test_evidence.py` 中 `ProvenanceValidationTests` 的 `test_fabricated_run_tool_result_item_and_old_run_fail` 和 `test_source_outside_execution_scope_fails_even_if_context_was_returned`。逐项检查伪造身份与范围错误的稳定错误码。
-- 运行同文件 `GracefulFinalizationTests` 的 `test_one_invalid_citation_is_dropped_while_valid_citation_survives` 和 `test_all_invalid_citations_keep_answer_but_do_not_look_grounded`。两种情况均应披露 `degraded`；部分失效保留一条有效绑定，全部失效没有来源绑定。
+- 运行 `tests/test_evidence.py::ProvenanceValidationTests::test_fabricated_run_tool_result_item_and_old_run_fail`（按场景检查伪造身份与跨 run 的稳定错误码）与 `tests/test_forward_evidence.py::test_forward_citation_cannot_bypass_current_group_or_forwarded_time`（检查群聊与时间越界返回 `SCOPE_VIOLATION`）。
+- 运行 `tests/test_evidence.py::GracefulFinalizationTests::test_one_invalid_citation_is_dropped_while_valid_citation_survives`。部分失效与全部失效两种情况均应披露 `degraded`；部分失效保留一条有效绑定，全部失效没有来源绑定。
 
 ## Gotchas
 

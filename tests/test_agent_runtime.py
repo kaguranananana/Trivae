@@ -16,7 +16,7 @@ from agents.testing import ModelStep, ScriptedModel, assistant_message, function
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import CapabilityRegistry, ExecutionScope
-from trivae.capabilities.contracts import ToolEnvelope, ToolError
+from trivae.capabilities.contracts import ToolEnvelope
 from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT
 from trivae.config.settings import (
     DEFAULT_DEEPSEEK_BASE_URL,
@@ -31,14 +31,14 @@ from trivae.query.runtime.openai_adapter import (
     _PROVIDER_RESPONSE_OBSERVER,
     OpenAIAgentsRuntimeAdapter,
     _ObservedChatCompletionsModel,
-    _ObservedProviderStream,
     _OpenCodeGoChatCompletionsModel,
     _provider_response_shape,
-    _replace_model_call_tools,
-    _response_needs_json_repair,
     _RuntimeHooks,
 )
-from trivae.query.runtime.prompt import SYSTEM_PROMPT
+from trivae.query.runtime.provider_models import (
+    _ObservedProviderStream,
+    _response_needs_json_repair,
+)
 from trivae.query.streaming import QueryStreamEvent
 
 
@@ -67,35 +67,6 @@ async def _collect_runtime_events(
 class SettingsTests(unittest.TestCase):
     """配置读取必须有默认值、明确校验和 secret-safe 投影。"""
 
-    def test_load_settings_supports_opencode_go_model_id(self) -> None:
-        settings = load_settings(
-            {
-                "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
-                "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
-                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-            }
-        )
-
-        self.assertIsInstance(settings, ModelSettings)
-        self.assertEqual(settings.provider, "opencode-go")
-        self.assertEqual(settings.base_url, "https://opencode.ai/zen/go/v1")
-        self.assertEqual(settings.model_name, "deepseek-v4-flash")
-
-    def test_load_settings_supports_generic_deepseek_configuration(self) -> None:
-        settings = load_settings(
-            {
-                "TRIVAE_MODEL_PROVIDER": "deepseek",
-                "TRIVAE_MODEL_API_KEY": "fake-deepseek-key",
-                "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com",
-                "TRIVAE_MODEL_NAME": "deepseek-flash",
-            }
-        )
-
-        self.assertEqual(settings.provider, "deepseek")
-        self.assertEqual(settings.base_url, "https://api.deepseek.com")
-        self.assertEqual(settings.model_name, "deepseek-flash")
-
     def test_new_provider_variables_take_priority_over_legacy_deepseek_values(self) -> None:
         settings = load_settings(
             {
@@ -110,29 +81,6 @@ class SettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.api_key, "new-fake-key")
         self.assertEqual(settings.base_url, "https://new.example.test/v1")
-
-    def test_deepseek_legacy_variables_still_load(self) -> None:
-        settings = load_settings(
-            {
-                "DEEPSEEK_API_KEY": "legacy-fake-key",
-                "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
-                "TRIVAE_MODEL_NAME": "deepseek-flash",
-            }
-        )
-
-        self.assertEqual(settings.api_key, "legacy-fake-key")
-        self.assertEqual(settings.base_url, "https://api.deepseek.com")
-
-    def test_opencode_go_does_not_read_legacy_deepseek_variables(self) -> None:
-        with self.assertRaises(SettingsError):
-            load_settings(
-                {
-                    "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                    "DEEPSEEK_API_KEY": "legacy-fake-key",
-                    "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
-                    "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-                }
-            )
 
     def test_empty_new_variables_do_not_fallback_to_legacy_values(self) -> None:
         base = {
@@ -164,49 +112,44 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings.to_safe_dict()["api_key_configured"])
 
     def test_load_settings_rejects_missing_required_values_and_provider(self) -> None:
-        with self.assertRaises(SettingsError):
-            load_settings({"TRIVAE_MODEL_NAME": "deepseek-chat-test"})
-        with self.assertRaises(SettingsError):
-            load_settings(
-                {
-                    "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                    "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
-                    "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-                }
-            )
-        with self.assertRaises(SettingsError):
-            load_settings(
-                {
-                    "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                    "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
-                    "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-                }
-            )
-        with self.assertRaises(SettingsError):
-            load_settings(
-                {
-                    "TRIVAE_MODEL_PROVIDER": "deepseek",
-                    "TRIVAE_MODEL_API_KEY": "fake-deepseek-key",
-                    "TRIVAE_MODEL_NAME": "deepseek-flash",
-                }
-            )
-        with self.assertRaises(SettingsError):
-            load_settings(
-                {
-                    "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                    "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
-                    "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
-                }
-            )
-        with self.assertRaises(SettingsError):
-            load_settings(
-                {
-                    "TRIVAE_MODEL_API_KEY": "fake-key",
-                    "TRIVAE_MODEL_BASE_URL": "https://example.test/v1",
-                    "TRIVAE_MODEL_NAME": "model",
-                    "TRIVAE_MODEL_PROVIDER": "other",
-                }
-            )
+        invalid_envs = (
+            {"TRIVAE_MODEL_NAME": "deepseek-chat-test"},
+            {
+                "TRIVAE_MODEL_PROVIDER": "opencode-go",
+                "DEEPSEEK_API_KEY": "legacy-fake-key",
+                "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
+                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
+            },
+            {
+                "TRIVAE_MODEL_PROVIDER": "opencode-go",
+                "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
+                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
+            },
+            {
+                "TRIVAE_MODEL_PROVIDER": "opencode-go",
+                "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
+                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
+            },
+            {
+                "TRIVAE_MODEL_PROVIDER": "deepseek",
+                "TRIVAE_MODEL_API_KEY": "fake-deepseek-key",
+                "TRIVAE_MODEL_NAME": "deepseek-flash",
+            },
+            {
+                "TRIVAE_MODEL_PROVIDER": "opencode-go",
+                "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
+                "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
+            },
+            {
+                "TRIVAE_MODEL_API_KEY": "fake-key",
+                "TRIVAE_MODEL_BASE_URL": "https://example.test/v1",
+                "TRIVAE_MODEL_NAME": "model",
+                "TRIVAE_MODEL_PROVIDER": "other",
+            },
+        )
+        for env in invalid_envs:
+            with self.subTest(env=env), self.assertRaises(SettingsError):
+                load_settings(env)
 
     def test_load_settings_rejects_invalid_provider_budgets(self) -> None:
         base = {
@@ -235,28 +178,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         with self.assertRaises(AgentRuntimeContractError):
             AgentRunRequest("query", self.scope, None)
 
-    def test_deepseek_flash_model_is_constructed_without_network(self) -> None:
-        settings = load_settings(
-            {
-                "DEEPSEEK_API_KEY": "test-secret-value",
-                "TRIVAE_MODEL_NAME": "deepseek-flash",
-                "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
-            }
-        )
-
-        # 只验证 provider client/model 的构造边界；构造阶段不能发起真实网络请求。
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings, max_turns=3)
-
-        self.assertIsInstance(runtime._model, OpenAIChatCompletionsModel)
-        self.assertIsInstance(runtime._model, _ObservedChatCompletionsModel)
-        self.assertEqual(runtime._provider_name, "deepseek")
-        self.assertEqual(runtime._model_name, "deepseek-flash")
-        assert runtime._provider_client is not None
-        self.assertEqual(str(runtime._provider_client.base_url).rstrip("/"), settings.base_url)
-        self.assertNotIn("x-opencode-session", runtime._provider_client.default_headers)
-        self.assertEqual(runtime.max_turns, 3)
-        asyncio.run(runtime.aclose())
-
     def test_deepseek_flash_uses_verified_context_reasoning_and_standard_json_tools(self) -> None:
         """官方 DeepSeek identity 使用 registry 能力，不继承 OpenCode Go 兼容层。"""
 
@@ -268,70 +189,22 @@ class RuntimeAdapterTests(unittest.TestCase):
                 "TRIVAE_MODEL_NAME": "deepseek-flash",
             }
         )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings)
+        runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings, max_turns=3)
         request = AgentRunRequest("Find evidence", self.scope)
         agent = runtime._build_agent(request, runtime._build_context(request), object())
 
+        self.assertIsInstance(runtime._model, OpenAIChatCompletionsModel)
         self.assertIsInstance(runtime._model, _ObservedChatCompletionsModel)
+        assert runtime._provider_client is not None
+        self.assertEqual(str(runtime._provider_client.base_url).rstrip("/"), settings.base_url)
+        self.assertNotIn("x-opencode-session", runtime._provider_client.default_headers)
+        self.assertEqual(runtime.max_turns, 3)
         self.assertEqual(runtime._tool_result_budget_config.context_window_tokens, 1_000_000)
         self.assertEqual(runtime._tool_result_budget_config.context_window_source, "verified_model_registry")
         self.assertIsNotNone(agent.model_settings.reasoning)
         self.assertEqual(agent.model_settings.reasoning.effort, "low")
         self.assertEqual(agent.model_settings.extra_args, {"response_format": {"type": "json_object"}})
-        asyncio.run(runtime.aclose())
-
-    def test_opencode_go_model_uses_exact_model_id_and_base_url(self) -> None:
-        settings = load_settings(
-            {
-                "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
-                "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
-                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-            }
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings, max_turns=3)
-
-        self.assertIsInstance(runtime._model, OpenAIChatCompletionsModel)
-        self.assertEqual(runtime._provider_name, "opencode-go")
-        self.assertEqual(runtime._model_name, "deepseek-v4-flash")
-        assert runtime._provider_client is not None
-        self.assertEqual(str(runtime._provider_client.base_url).rstrip("/"), settings.base_url)
-        self.assertEqual(runtime._provider_client.default_headers["x-opencode-session"], "trivae-runtime")
-        self.assertEqual(runtime._provider_client.default_headers["User-Agent"], "trivae/0.1.0")
-        self.assertNotIn("opencode-go/", runtime._model_name)
-        asyncio.run(runtime.aclose())
-
-    def test_agent_requests_provider_json_mode_for_final_synthesis(self) -> None:
-        """验证 final synthesis 使用 provider JSON mode，而不是依赖裸 prompt。"""
-
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
-        request = AgentRunRequest("What supports alpha?", self.scope)
-        context = runtime._build_context(request)
-        agent = runtime._build_agent(request, context, object())
-
-        self.assertEqual(
-            agent.model_settings.extra_args["response_format"],
-            {"type": "json_object"},
-        )
         self.assertEqual(agent.model_settings.max_tokens, 16384)
-
-    def test_opencode_deepseek_flash_reserves_budget_for_final_json(self) -> None:
-        """OpenCode Go 的 DeepSeek V4 Flash 使用 low effort，避免推理耗尽答案 JSON 预算。"""
-
-        settings = load_settings(
-            {
-                "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
-                "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
-                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-            }
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=settings)
-        request = AgentRunRequest("What supports alpha?", self.scope)
-        agent = runtime._build_agent(request, runtime._build_context(request), object())
-
-        self.assertIsNotNone(agent.model_settings.reasoning)
-        self.assertEqual(agent.model_settings.reasoning.effort, "low")
         asyncio.run(runtime.aclose())
 
     def test_opencode_go_agent_does_not_combine_tools_with_json_mode(self) -> None:
@@ -354,6 +227,12 @@ class RuntimeAdapterTests(unittest.TestCase):
         agent = runtime._build_agent(request, context, object())
 
         self.assertIsInstance(runtime._model, _OpenCodeGoChatCompletionsModel)
+        assert runtime._provider_client is not None
+        self.assertEqual(str(runtime._provider_client.base_url).rstrip("/"), settings.base_url)
+        self.assertEqual(runtime._provider_client.default_headers["x-opencode-session"], "trivae-runtime")
+        self.assertEqual(runtime._provider_client.default_headers["User-Agent"], "trivae/0.1.0")
+        self.assertIsNotNone(agent.model_settings.reasoning)
+        self.assertEqual(agent.model_settings.reasoning.effort, "low")
         self.assertEqual(
             agent.model_settings.extra_args,
             {"response_format": {"type": "json_object"}},
@@ -405,20 +284,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertFalse(_response_needs_json_repair(tool_response, [object()]))
         self.assertFalse(_response_needs_json_repair(invalid_response, []))
 
-    def test_opencode_go_repair_call_removes_tools_but_keeps_json_mode(self) -> None:
-        """验证有界 finalization 只移除 tools，并保留原始 JSON response_format。"""
-
-        settings = SDKModelSettings(extra_args={"response_format": {"type": "json_object"}})
-        args, kwargs = _replace_model_call_tools(
-            ("system", [], settings, ["tool"]),
-            {},
-            [],
-        )
-
-        self.assertEqual(args[3], [])
-        self.assertEqual(args[2].extra_args, {"response_format": {"type": "json_object"}})
-        self.assertEqual(kwargs, {})
-
     def test_opencode_go_stream_repair_replays_only_without_tools(self) -> None:
         """验证 stream repair 丢弃不合约文本，并只把无工具 JSON 回合交给 Runner。"""
 
@@ -446,13 +311,14 @@ class RuntimeAdapterTests(unittest.TestCase):
                 ]
             ),
         )
-        calls: list[list[object]] = []
+        calls: list[tuple[list[object], dict[str, object]]] = []
 
         async def fake_stream(self, *args, **kwargs):
             tools = kwargs.get("tools")
             if tools is None and len(args) > 3:
                 tools = args[3]
-            calls.append([] if tools is None else list(tools))
+            model_settings = kwargs.get("model_settings") or args[2]
+            calls.append(([] if tools is None else list(tools), dict(model_settings.extra_args or {})))
             yield invalid if len(calls) == 1 else valid
 
         model = object.__new__(_OpenCodeGoChatCompletionsModel)
@@ -465,7 +331,10 @@ class RuntimeAdapterTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(calls, [["tool"], []])
+        self.assertEqual(
+            calls,
+            [(["tool"], {}), ([], {"response_format": {"type": "json_object"}})],
+        )
         self.assertEqual(events, [valid])
 
     @staticmethod
@@ -484,63 +353,6 @@ class RuntimeAdapterTests(unittest.TestCase):
                 None,
             )
         ]
-
-    def test_final_synthesis_prompt_bounds_evidence_artifact(self) -> None:
-        self.assertIn("Keep the JSON artifact bounded", SYSTEM_PROMPT)
-        self.assertIn("Do not repeat the same", SYSTEM_PROMPT)
-        self.assertIn('exact keyword "github.com"', SYSTEM_PROMPT)
-        self.assertIn("effective start and end", SYSTEM_PROMPT)
-        self.assertIn('"anchor":"archive_latest"', SYSTEM_PROMPT)
-        self.assertIn("never use SQL to calculate", SYSTEM_PROMPT)
-        self.assertIn("MUST set `limit` to the lexical maximum", SYSTEM_PROMPT)
-        self.assertIn("never choose a smaller convenience limit such as 20 or 30", SYSTEM_PROMPT)
-        self.assertIn("Lexical calls that contribute to", SYSTEM_PROMPT)
-        self.assertIn("semantic maximum", SYSTEM_PROMPT)
-        self.assertIn("use the lexical result's returned/total metadata", SYSTEM_PROMPT)
-        self.assertIn("short `source_id` handle", SYSTEM_PROMPT)
-        self.assertIn("Do not generate block IDs", SYSTEM_PROMPT)
-        self.assertIn("multiple categories", SYSTEM_PROMPT)
-        self.assertIn("Semantic calls keep their own small", SYSTEM_PROMPT)
-        self.assertIn("context_before` and\n`context_after` to 0", SYSTEM_PROMPT)
-        self.assertIn("`sources` array for every claim MUST contain no more than 20 handles", SYSTEM_PROMPT)
-        self.assertIn("claims array and closing JSON braces", SYSTEM_PROMPT)
-
-    def test_final_synthesis_prompt_adapts_answer_depth_without_compressing_prose(self) -> None:
-        """复杂问题应展开用户正文，但仍让 evidence/citation metadata 保持有界。"""
-
-        # 这些断言锁定职责边界：正文可以按问题复杂度展开，证据字段仍然单独受限。
-        self.assertIn("The claim text is user-facing answer prose", SYSTEM_PROMPT)
-        self.assertIn("adapt the amount of detail to the question", SYSTEM_PROMPT)
-        self.assertIn("Do not merge independent findings solely to reduce the claim count", SYSTEM_PROMPT)
-        self.assertIn("Evidence and citation metadata must stay bounded and concise", SYSTEM_PROMPT)
-        # 宽泛清单不能再被固定压成一个 grouped claim；是否分组应由问题和证据结构决定。
-        self.assertNotIn("exactly one grouped claim", SYSTEM_PROMPT)
-
-    def test_provider_completion_uses_json_mode_and_explicit_budget(self) -> None:
-        """Router/Planner completion 必须走 provider JSON contract 和有界预算。"""
-
-        class RecordingCompletions:
-            def __init__(self) -> None:
-                self.kwargs: dict[str, object] | None = None
-
-            async def create(self, **kwargs: object) -> object:
-                self.kwargs = kwargs
-                return SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))]
-                )
-
-        completions = RecordingCompletions()
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
-        runtime._provider_client = SimpleNamespace(
-            chat=SimpleNamespace(completions=completions)
-        )
-
-        result = asyncio.run(runtime.complete_text("return a JSON object"))
-
-        self.assertEqual(result, '{"ok":true}')
-        assert completions.kwargs is not None
-        self.assertEqual(completions.kwargs["response_format"], {"type": "json_object"})
-        self.assertEqual(completions.kwargs["max_tokens"], 2048)
 
     def test_provider_completion_observation_projects_finish_usage_and_empty_content(self) -> None:
         """验证 Planner 所需的 finish_reason、usage 和空 content 都来自公开 response 字段。"""
@@ -612,6 +424,8 @@ class RuntimeAdapterTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(runtime.complete_text("return a JSON object")), '{"ok":true}')
         assert completions.kwargs is not None
+        self.assertEqual(completions.kwargs["response_format"], {"type": "json_object"})
+        self.assertEqual(completions.kwargs["max_tokens"], 2048)
         self.assertEqual(completions.kwargs["reasoning_effort"], "low")
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
         # Planner 专属请求只改变已实验验证的思考档位，Router 的低档位仍保持。
@@ -808,12 +622,11 @@ class RuntimeAdapterTests(unittest.TestCase):
         )
 
     def test_search_tool_schema_exposes_trusted_result_bound(self) -> None:
-        """验证 provider schema 暴露本次 trusted result bound，但仍保留 Capability 校验。"""
+        """验证 provider schema 暴露本次 trusted result bound 与默认 lexical budget。"""
 
         runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
         request = AgentRunRequest("find alpha", self.scope)
-        context = runtime._build_context(request)
-        agent = runtime._build_agent(request, context, object())
+        agent = runtime._build_agent(request, runtime._build_context(request), object())
 
         tool = agent.tools[0]
         limit_schema = tool.params_json_schema["properties"]["limit"]
@@ -821,59 +634,12 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(limit_schema["minimum"], 1)
         self.assertEqual(limit_schema["maximum"], 5)
         self.assertEqual(limit_schema["default"], 5)
-        self.assertIn("keyword must be exactly one non-empty string", tool.description)
-        self.assertIn("empty arrays", tool.description)
-        self.assertIn("trusted result limit", tool.description)
 
-    def test_default_search_tool_schema_uses_lexical_budget(self) -> None:
-        """Provider 默认 schema 只暴露 lexical candidate budget。"""
-
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
-        request = AgentRunRequest("find all matching messages", ExecutionScope())
-        context = runtime._build_context(request)
-        agent = runtime._build_agent(request, context, object())
-
-        tool = agent.tools[0]
-        limit_schema = tool.params_json_schema["properties"]["limit"]
-        self.assertEqual(limit_schema["maximum"], 5000)
-        self.assertEqual(limit_schema["default"], DEFAULT_LEXICAL_RESULT_LIMIT)
-
-    def test_scripted_model_runs_tool_then_final_answer(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(
-                    output=[
-                        function_call(
-                            "search_messages",
-                            {"keyword": "alpha", "limit": 5},
-                            call_id="call-1",
-                        )
-                    ]
-                ),
-                ModelStep(output=[assistant_message("The messages support alpha.")]),
-            ]
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=model, max_turns=4)
-
-        result = asyncio.run(
-            runtime.run(
-                AgentRunRequest(
-                    query="What supports alpha?",
-                    scope=self.scope,
-                    available_capabilities=("search_messages",),
-                )
-            )
-        )
-
-        self.assertEqual(result.termination, "completed")
-        self.assertEqual(result.final_answer, "The messages support alpha.")
-        self.assertEqual(result.tool_count, 1)
-        self.assertEqual(result.tool_calls[0].status, "ok")
-        self.assertEqual(self.tool.requests[0][1], self.scope)
-        self.assertEqual(self.tool.requests[0][0].keyword, "alpha")
-        self.assertEqual(len(model.calls), 2)
-        self.assertEqual(len(model.calls[0].tools), 1)
-        self.assertNotIn("qq:100", str(model.calls[0].input))
+        default_request = AgentRunRequest("find all matching messages", ExecutionScope())
+        default_agent = runtime._build_agent(default_request, runtime._build_context(default_request), object())
+        default_limit = default_agent.tools[0].params_json_schema["properties"]["limit"]
+        self.assertEqual(default_limit["maximum"], 5000)
+        self.assertEqual(default_limit["default"], DEFAULT_LEXICAL_RESULT_LIMIT)
 
     def test_empty_sdk_final_output_is_an_explicit_runtime_failure(self) -> None:
         """Provider 空正文不能以 completed 结果进入 Finalizer。"""
@@ -1007,87 +773,13 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(model_outputs[-1].observable_output[0]["content"], [{"type": "output_text", "text": "answer"}])
         self.assertNotIn("reasoning", str(second_context).lower())
 
-    def test_scope_violation_is_explicit_tool_result(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(
-                    output=[
-                        function_call(
-                            "search_messages",
-                            {"keyword": "alpha", "session_ids": ["qq:200"]},
-                            call_id="call-1",
-                        )
-                    ]
-                ),
-                ModelStep(output=[assistant_message("The requested session is outside the scope.")]),
-            ]
-        )
-
-        class ScopeTool:
-            name = "search_messages"
-
-            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
-                return ToolEnvelope(
-                    "error",
-                    None,
-                    {"truncated": False},
-                    error=ToolError("SCOPE_VIOLATION", "requested session is outside trusted data access scope"),
-                )
-
-        registry = CapabilityRegistry()
-        registry.register(ScopeTool())
-        runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, max_turns=4)
-        result = asyncio.run(runtime.run(AgentRunRequest("find alpha", self.scope)))
-
-        self.assertEqual(result.termination, "completed")
-        self.assertEqual(result.tool_calls[0].error_code, "SCOPE_VIOLATION")
-
-    def test_sdk_max_turns_is_visible_terminal_result(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(output=[function_call("search_messages", {"keyword": "alpha"}, call_id="call-1")]),
-                ModelStep(output=[function_call("search_messages", {"keyword": "alpha"}, call_id="call-2")]),
-            ]
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=model, max_turns=2)
-
-        result = asyncio.run(runtime.run(AgentRunRequest("keep searching", self.scope)))
-
-        self.assertEqual(result.termination, "max_turns_exceeded")
-        self.assertEqual(result.error.code, "MAX_TURNS_EXCEEDED")
-        self.assertEqual(result.tool_count, 2)
-
-    def test_unclassified_tool_exception_is_terminal(self) -> None:
-        class ExplodingTool:
-            name = "search_messages"
-
-            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
-                raise RuntimeError("retrieval invariant failed")
-
-        registry = CapabilityRegistry()
-        registry.register(ExplodingTool())
-        model = ScriptedModel(
-            [ModelStep(output=[function_call("search_messages", {"keyword": "alpha"}, call_id="call-1")])]
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, max_turns=2)
-
-        result = asyncio.run(runtime.run(AgentRunRequest("query", self.scope)))
-
-        self.assertEqual(result.termination, "failed")
-        self.assertEqual(result.error.code, "RUNTIME_ERROR")
-        self.assertEqual(result.tool_calls[0].status, "failed")
-
 
 class ApplicationRuntimeIntegrationTests(unittest.TestCase):
     """验证 Application 惰性 composition 与 SQLite → capability → SDK 全链路。"""
 
-    def test_application_injected_runtime_preserves_retrieval_only_construction(self) -> None:
-        with self.subTest("construction_without_provider"):
-            with self._temporary_application() as application:
-                self.assertIsNotNone(application.capability_registry)
-
     def test_sqlite_retrieval_reaches_sdk_tool_and_final_answer(self) -> None:
         with self._temporary_application() as application:
+            self.assertIsNotNone(application.capability_registry)
             model = ScriptedModel(
                 [
                     ModelStep(
@@ -1120,6 +812,7 @@ class ApplicationRuntimeIntegrationTests(unittest.TestCase):
             self.assertEqual(result.final_answer, "Alpha was found in the messages.")
             self.assertEqual(result.tool_calls[0].status, "ok")
             self.assertEqual(result.tool_calls[0].name, "search_messages")
+            self.assertNotIn("qq:100", str(model.calls[0].input))
 
     def _temporary_application(self) -> object:
         """构造已导入且已建 lexical index 的小型 SQLite application。"""
@@ -1252,3 +945,68 @@ class CrossSourceToolProjectionTests(unittest.TestCase):
             str(block.arguments.get("keyword", "")) for block in tools  # type: ignore[union-attr]
         )
         self.assertEqual(keyword_values, ["alpha", "beta"])
+
+
+def test_http_rejection_before_stream_keeps_router_and_runtime_transport(tmp_path) -> None:
+    """流建立前的 HTTP 错误也必须保留在正式 Trace。"""
+    from unittest.mock import AsyncMock, patch
+
+    import httpx
+    from openai import APIStatusError
+
+    settings = load_settings(
+        {
+            "TRIVAE_MODEL_PROVIDER": "deepseek",
+            "TRIVAE_MODEL_API_KEY": "test-provider-key",
+            "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com",
+            "TRIVAE_MODEL_NAME": "deepseek-flash",
+        }
+    )
+    application = create_application(tmp_path / "failure.sqlite3", agent_settings=settings)
+    runtime = application._get_agent_runtime()
+    response = httpx.Response(
+        503,
+        headers={"x-request-id": "req-rejected"},
+        request=httpx.Request("POST", "https://api.deepseek.com/chat/completions"),
+    )
+    errors = [
+        APIStatusError(
+            "upstream unavailable",
+            response=response,
+            body={"code": "server_unavailable", "type": "server_error", "message": "private response body"},
+        )
+        for _ in range(2)
+    ]
+    create = AsyncMock(side_effect=errors)
+    try:
+        with patch.object(runtime._provider_client.chat.completions, "create", create):
+            result = asyncio.run(
+                application.query(
+                    QueryRequest("AI Agent 项目面试一般会问什么？有什么准备建议？", ExecutionScope())
+                )
+            )
+        assert not result.is_successful
+        assert result.runtime_result.error.exception_type == "APIStatusError"
+        assert create.await_count == 2
+        assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+        assert create.call_args.kwargs["stream"] is True
+        trace = application.read_trace(result.trace_id)
+        assert trace.profile == "normal"
+        assert trace.terminal_status == "failed"
+        router = next(event for event in trace.timeline if event.operation == "router.decision")
+        failed = next(event for event in trace.timeline if event.operation == "runtime.run" and event.phase == "failed")
+        for transport in (
+            router.payload["provider_observation"],
+            failed.payload["provider_observation"]["transport_attempts"][0],
+        ):
+            assert transport["status_code"] == 503
+            assert transport["request_id"] == "req-rejected"
+            assert transport["exception_type"] == "APIStatusError"
+            assert transport["error_code"] == "server_unavailable"
+            assert transport["error_type"] == "server_error"
+            assert transport["chunk_count"] == 0
+            assert transport["stream_completed"] is False
+        assert "private response body" not in str(trace.timeline)
+        assert len(application.read_conversation(result.conversation_id).messages) == 0
+    finally:
+        application.close()

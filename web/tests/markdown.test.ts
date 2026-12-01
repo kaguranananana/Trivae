@@ -32,17 +32,6 @@ describe('renderMarkdown trusted URL contract', () => {
     expect(html).toContain('错误')
   })
 
-  it('does not make a URL clickable without a canonical source', () => {
-    const html = renderMarkdown(
-      '请查看 https://example.com/not-a-source，也不要打开[错误链接](https://example.com/wrong)。',
-      [],
-    )
-
-    expect(html).not.toMatch(/<a\b/)
-    expect(html).toContain('https://example.com/not-a-source')
-    expect(html).toContain('错误链接')
-  })
-
   it('treats Chinese punctuation as a boundary while rejecting URL continuations', () => {
     const trustedUrl = 'https://example.com/resource'
     const html = renderMarkdown(

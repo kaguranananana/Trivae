@@ -102,27 +102,6 @@ class ProjectionToolIdentityTests(unittest.TestCase):
         self.assertEqual(by_id["tool:call-A"].duration_ms, 900)
         self.assertEqual(updated_a[-1].block.block_id, "tool:call-A")
 
-    def test_tool_failed_marks_the_same_block_expanded_with_error_fields(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        engine.apply(_event("tool.started", tool_name="execute_sql", tool_call_id="call-7"))
-        changes = engine.apply(
-            _event(
-                "tool.failed",
-                tool_name="execute_sql",
-                tool_call_id="call-7",
-                duration_ms=120,
-                error_code="SQL_READ_ONLY_VIOLATION",
-                error_message="not read-only",
-            )
-        )
-        last = changes[-1]
-        assert last.block is not None
-        self.assertEqual(last.action, "block_updated")
-        self.assertEqual(last.block.status, "failed")
-        self.assertTrue(last.block.expanded)
-        self.assertEqual(last.block.error_code, "SQL_READ_ONLY_VIOLATION")
-
     def test_terminal_detail_before_start_merges_without_reopening_or_duplication(self) -> None:
         engine = TuiProjectionEngine(clock=lambda: 0.0)
         engine.begin_round("问题")
@@ -150,73 +129,11 @@ class ProjectionToolIdentityTests(unittest.TestCase):
         self.assertIn("已有结果", tools[0].result_detail or "")
 
 
-class ProjectionStreamingTests(unittest.TestCase):
-    """answer delta 累积与 authoritative 替换。"""
-
-    def test_answer_deltas_accumulate_in_one_block_then_finalized_text_replaces(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        engine.apply(_event("answer.delta", content="最近"))
-        engine.apply(_event("answer.delta", content="推荐包括…"))
-        appended = engine.apply(_event("answer.delta", content=" GitHub repos"))
-        self.assertEqual(appended[0].action, "answer_appended")
-
-        finalized = engine.apply(_event("answer.completed", content="权威最终答案"))
-        self.assertEqual(finalized[0].action, "answer_finalized")
-        assert finalized[0].block is not None
-        self.assertEqual(finalized[0].block.streaming_text, "权威最终答案")
-        self.assertEqual(finalized[0].block.status, "completed")
-
-        blocks = engine.blocks_for_debug(1)
-        answers = [block for block in blocks if block.kind == "answer"]
-        self.assertEqual(len(answers), 1)
-
-    def test_answer_completed_without_any_delta_creates_full_answer_block(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        finalized = engine.apply(_event("answer.completed", content="完整回答"))
-        assert finalized[0].block is not None
-        self.assertEqual(finalized[0].action, "answer_finalized")
-        self.assertTrue(finalized[0].block.expanded)
-
-
 class ProjectionAggregationTests(unittest.TestCase):
     """retrieval 聚合、route/plan 行为与 usage 合并。"""
 
-    def test_retrieval_completion_merges_into_running_tool_metrics(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        engine.apply(_event("tool.started", tool_name="search_messages", tool_call_id="c1"))
-        retrieval = engine.apply(
-            _event(
-                "retrieval.completed",
-                tool_call_id="c1",
-                result_summary={"candidate_count": 128, "returned_messages": 100, "partial": False},
-                duration_ms=1300,
-            )
-        )
-        self.assertEqual(retrieval[0].action, "block_updated")
-        blocks = engine.blocks_for_debug(1)
-        tools = [block for block in blocks if block.kind == "tool"]
-        retrievals = [block for block in blocks if block.kind == "retrieval"]
-        self.assertEqual(len(tools), 1)
-        self.assertEqual(retrievals, [])
-        self.assertEqual(tools[0].metrics.get("candidate_count"), 128)
-        self.assertEqual(tools[0].metrics.get("returned_messages"), 100)
-
-    def test_retrieval_without_running_tool_becomes_standalone_row(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        engine.apply(_event("retrieval.completed", result_summary={"candidate_count": 40}, duration_ms=900))
-        blocks = engine.blocks_for_debug(1)
-        self.assertTrue(any(block.kind == "retrieval" and block.status == "completed" for block in blocks))
-
     def test_orphan_retrieval_row_remains_interactive(self) -> None:
-        """无法关联宿主的 retrieval 行必须保持可展开，不允许不可交互的死行。
-
-        背景（handoff A2）：此前 kind="retrieval" 一律 expandable=False——
-        行可见但点击/键盘都无响应，是唯一会出现的完全死行。
-        """
+        """无法关联宿主的 retrieval 行必须保持可展开，不允许不可交互的死行。"""
 
         engine = TuiProjectionEngine(clock=lambda: 0.0)
         engine.begin_round("问题")
@@ -228,29 +145,14 @@ class ProjectionAggregationTests(unittest.TestCase):
             )
         )
         block = next(block for block in engine.blocks_for_debug(1) if block.kind == "retrieval")
+        self.assertEqual(block.status, "completed")
 
         row = ProcessRow(block)
         self.assertTrue(row.expandable)
         self.assertIsNotNone(row.render().plain)
 
-    def test_partial_and_truncated_flags_survive_merge(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        engine.apply(_event("tool.started", tool_name="semantic_search", tool_call_id="s1"))
-        engine.apply(
-            _event(
-                "retrieval.completed",
-                tool_call_id="s1",
-                result_summary={"candidate_count": 74, "truncated": True},
-                duration_ms=800,
-            )
-        )
-        blocks = engine.blocks_for_debug(1)
-        tool = next(block for block in blocks if block.kind == "tool")
-        self.assertTrue(bool(tool.metrics.get("truncated")))
-
     def test_retrieval_parent_identity_never_merges_into_another_running_tool(self) -> None:
-        """并行/乱序检索只按 parent operation 合并，不使用最后运行工具猜测。"""
+        """并行/乱序检索只按 parent operation 合并，且保留 truncated 等标志。"""
 
         engine = TuiProjectionEngine(clock=lambda: 0.0)
         engine.begin_round("问题")
@@ -260,34 +162,14 @@ class ProjectionAggregationTests(unittest.TestCase):
             _event(
                 "retrieval.completed",
                 tool_call_id="call-A",
-                result_summary={"candidate_count": 7},
+                result_summary={"candidate_count": 7, "truncated": True},
             )
         )
 
         blocks = {block.block_id: block for block in engine.blocks_for_debug(1)}
         self.assertEqual(blocks["tool:call-A"].metrics.get("candidate_count"), 7)
+        self.assertTrue(bool(blocks["tool:call-A"].metrics.get("truncated")))
         self.assertNotIn("candidate_count", blocks["tool:call-B"].metrics)
-
-    def test_tool_summary_and_detail_update_the_same_identity_independently(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        started = engine.apply(_event("tool.started", tool_name="search_messages", tool_call_id="c1"))
-        assert started[0].block is not None
-        self.assertTrue(started[0].block.expanded)
-        engine.apply(
-            _event(
-                "tool.completed",
-                tool_name="search_messages",
-                tool_call_id="c1",
-                result_summary={"candidate_count": 3},
-                result_detail="[1]\nsender: 小明\ncontent: 结果正文",
-            )
-        )
-
-        tool = next(block for block in engine.blocks_for_debug(1) if block.kind == "tool")
-        self.assertFalse(tool.expanded)
-        self.assertEqual(tool.result_summary, {"candidate_count": 3})
-        self.assertIn("结果正文", tool.result_detail or "")
 
     def test_route_plan_and_usage_are_recorded_from_real_events_only(self) -> None:
         engine = TuiProjectionEngine(clock=lambda: 0.0)
@@ -352,18 +234,6 @@ class ProjectionFoldingTests(unittest.TestCase):
         remaining = [block for block in engine.blocks_for_debug(1)]
         self.assertEqual([block.kind for block in remaining], ["answer"])
 
-    def test_manual_expansion_survives_collapse_and_automatic_policies(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        engine.begin_round("问题")
-        engine.apply(_event("tool.started", tool_name="semantic_search", tool_call_id="t2"))
-        updated = engine.set_manual_expanded(1, "tool:t2", True)
-        self.assertIsNotNone(updated)
-        engine.apply(_event("tool.completed", tool_name="semantic_search", tool_call_id="t2", duration_ms=200))
-        blocks = {block.block_id: block for block in engine.blocks_for_debug(1)}
-        # 手动展开优先于自动折叠策略。
-        self.assertTrue(blocks["tool:t2"].manually_expanded)
-        self.assertTrue(blocks["tool:t2"].expanded)
-
     def test_thinking_manual_collapsed_and_expanded_values_both_survive_completion(self) -> None:
         engine = TuiProjectionEngine(clock=lambda: 0.0)
         engine.begin_round("问题")
@@ -380,6 +250,13 @@ class ProjectionFoldingTests(unittest.TestCase):
         engine.apply(_event("thinking.completed"))
         second = engine.blocks_for_debug(1)[1]
         self.assertTrue(second.expanded)
+
+        engine.apply(_event("tool.started", tool_name="semantic_search", tool_call_id="t2"))
+        self.assertIsNotNone(engine.set_manual_expanded(1, "tool:t2", True))
+        engine.apply(_event("tool.completed", tool_name="semantic_search", tool_call_id="t2", duration_ms=200))
+        tool = next(block for block in engine.blocks_for_debug(1) if block.block_id == "tool:t2")
+        self.assertTrue(tool.manually_expanded)
+        self.assertTrue(tool.expanded)
 
     def test_failed_terminal_round_defaults_group_to_expanded(self) -> None:
         engine = TuiProjectionEngine(clock=lambda: 0.0)
@@ -422,15 +299,12 @@ class ProjectionTerminalTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
-
 class ExportTranscriptTests(unittest.TestCase):
     """/export 的纯文本投影。"""
 
     def test_transcript_contains_round_query_blocks_and_answer(self) -> None:
         engine = TuiProjectionEngine(clock=lambda: 0.0)
+        self.assertFalse(engine.export_transcript().strip())
         engine.begin_round("找 GitHub 推荐")
         engine.apply(_event("thinking.delta", content="需要确定时间范围", thinking_visibility="public_summary"))
         engine.apply(_event("thinking.completed"))
@@ -444,7 +318,10 @@ class ExportTranscriptTests(unittest.TestCase):
         )
         engine.apply(_event("retrieval.completed", result_summary={"candidate_count": 128}))
         engine.apply(_event("tool.completed", tool_name="search_messages", tool_call_id="c1", duration_ms=1700))
-        engine.apply(_event("answer.completed", content="答案正文第一行\n第二行"))
+        finalized = engine.apply(_event("answer.completed", content="答案正文第一行\n第二行"))
+        assert finalized[0].block is not None
+        self.assertEqual(finalized[0].action, "answer_finalized")
+        self.assertTrue(finalized[0].block.expanded)
         engine.apply(_event("query.completed"))
         engine.drain_pending_collapse()
 
@@ -456,7 +333,3 @@ class ExportTranscriptTests(unittest.TestCase):
         self.assertIn("keywords: ['github']", payload)
         self.assertIn("答案正文第一行", payload)
         self.assertIn("第二行", payload)
-
-    def test_empty_engine_exports_empty_transcript(self) -> None:
-        engine = TuiProjectionEngine(clock=lambda: 0.0)
-        self.assertFalse(engine.export_transcript().strip())

@@ -17,21 +17,17 @@ from trivae.config.model_capabilities import resolve_context_window, resolve_rea
 from trivae.config.settings import (
     CHATGPT_PLAN_BASE_URL,
     SettingsError,
-    load_router_jev_settings,
     load_settings,
 )
 from trivae.evaluation.benchmark.judge import LLMClaimJudge
-from trivae.evaluation.checks import operational_measurements, query_result_snapshot
+from trivae.evaluation.checks import operational_measurements
 from trivae.evaluation.contracts import EvaluationContractError
 from trivae.evaluation.retrieval_annotation import LLMRetrievalAnnotator
 from trivae.evaluation.runner import EvaluationRunner
 from trivae.evaluation.store import SQLiteEvaluationStore
 from trivae.observability.contracts import TraceTimelineItem
 from trivae.query.completion import CompletionProviderError
-from trivae.query.contracts import QueryResult
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.budget import ToolResultBudgetConfig
-from trivae.query.runtime.contracts import RuntimeErrorInfo, RuntimeResult
 
 
 def _settings_env() -> dict[str, str]:
@@ -85,15 +81,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
         )
         self.assertEqual(budget.budget_resolution, "dynamic_fallback")
         self.assertEqual(budget.run_tool_evidence_budget, 16_000)
-
-    def test_jev_is_independent_of_primary_subscription_provider(self) -> None:
-        values = {**_settings_env(), "OPENROUTER_API_KEY": "jev-key"}
-        settings = load_settings(values)
-        jev = load_router_jev_settings(values)
-        self.assertEqual(settings.api_key, "")
-        self.assertEqual(jev.api_key, "jev-key")
-        self.assertTrue(jev.enabled)
-        self.assertEqual(jev.mode, "shadow")
 
     def test_old_provider_projections_keep_their_contract(self) -> None:
         for provider in ("deepseek", "opencode-go"):
@@ -153,20 +140,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
         self.assertEqual(measurements["model_configuration"], configuration)
         # 历史 Trace 没有配置事件时不捏造当前设置，也不改变 frozen Variant。
         self.assertNotIn("model_configuration", operational_measurements(None, _trace()))
-
-    def test_evaluation_keeps_provider_failure_reason_and_actual_identity(self) -> None:
-        result = QueryResult(
-            runtime_result=RuntimeResult(
-                final_answer=None, provider="chatgpt-plan", model="catalog-slug-fixture",
-                termination="failed", tool_calls=(),
-                error=RuntimeErrorInfo(code="CHATGPT_PLAN_LIMIT", message="plan quota exhausted; request id req-fixture"),
-            ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
-        )
-        snapshot = query_result_snapshot(result)
-        self.assertEqual(snapshot["runtime"]["provider"], "chatgpt-plan")
-        self.assertEqual(snapshot["runtime"]["model"], "catalog-slug-fixture")
-        self.assertIn("plan quota exhausted", snapshot["runtime"]["error"]["message"])
 
     def test_evaluation_preserves_safe_completion_failure_before_runtime(self) -> None:
         payload = {

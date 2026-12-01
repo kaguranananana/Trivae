@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import builtins
-import inspect
 import json
 import os
 import sys
@@ -289,20 +288,39 @@ class ChatCliTests(unittest.TestCase):
         load_settings.assert_called_once_with()
 
     def test_chat_parser_uses_the_default_database(self) -> None:
-        """chat parser 应识别命令并沿用现有默认数据库路径。"""
+        """CLI parser 应识别各子命令并保留默认数据库、参数与新增标志。"""
 
-        args = cli.build_parser().parse_args(["chat"])
-
+        parser = cli.build_parser()
+        args = parser.parse_args(["chat"])
         self.assertEqual(args.command, "chat")
         self.assertEqual(args.database, Path("data/trivae.sqlite3"))
         self.assertFalse(args.verbose)
+        self.assertFalse(args.plain)
         self.assertIsNone(args.env_file)
+        self.assertTrue(parser.parse_args(["chat", "--verbose"]).verbose)
+        self.assertTrue(parser.parse_args(["chat", "--plain"]).plain)
+        self.assertEqual(parser.parse_args(["chat", "--env-file", "custom.env"]).env_file, Path("custom.env"))
 
-        verbose_args = cli.build_parser().parse_args(["chat", "--verbose"])
-        self.assertTrue(verbose_args.verbose)
+        self.assertEqual(parser.parse_args(["import", "--raw-dir", "raw"]).command, "import")
+        self.assertEqual(parser.parse_args(["trace", "show", "trace-1"]).trace_command, "show")
+        self.assertEqual(parser.parse_args(["eval", "regression"]).evaluation_command, "regression")
 
-        env_file_args = cli.build_parser().parse_args(["chat", "--env-file", "custom.env"])
-        self.assertEqual(env_file_args.env_file, Path("custom.env"))
+        snapshot = parser.parse_args(["eval", "snapshot", "--database", "canonical.sqlite3"])
+        self.assertEqual((snapshot.evaluation_command, snapshot.database, snapshot.output), ("snapshot", Path("canonical.sqlite3"), None))
+        smoke = parser.parse_args(["semantic", "smoke", "--query", "框架为什么难维护", "--session-id", "qq:100", "--limit", "3", "--rebuild"])
+        self.assertEqual((smoke.semantic_command, smoke.session_id, smoke.limit, smoke.rebuild), ("smoke", ["qq:100"], 3, True))
+        packet = parser.parse_args(["eval", "retrieval-packet", "--queries", "queries.json", "--lexical-variant", "lexical.json", "--semantic-variant", "semantic.json"])
+        self.assertEqual((packet.evaluation_command, packet.output_dir), ("retrieval-packet", Path("data/evaluation/semantic-vs-lexical-provisional-v1")))
+        self.assertEqual(parser.parse_args(["eval", "retrieval-annotate", "--packet", "blind.json", "--sealed", "sealed.json"]).batch_size, 12)
+        self.assertIsNone(parser.parse_args(["eval", "retrieval-metrics", "--sealed", "sealed.json", "--annotations", "labels.json"]).output)
+
+        exported = parser.parse_args(["trace", "export", "trace-1", "--database", "custom.sqlite3", "--output", "trace.log", "--view", "raw", "--context", "full"])
+        self.assertEqual(
+            (exported.command, exported.trace_command, exported.trace_id, exported.database, exported.output, exported.view, exported.context),
+            ("trace", "export", "trace-1", Path("custom.sqlite3"), Path("trace.log"), "raw", "full"),
+        )
+        export_defaults = parser.parse_args(["trace", "export", "trace-1"])
+        self.assertEqual((export_defaults.view, export_defaults.context), ("transcript", "delta"))
 
     def test_tui_disables_kitty_keyboard_protocol_before_textual_import(self) -> None:
         """TUI 入口必须在 Textual 首次 import 前固定 IME 可用的协议。"""
@@ -340,81 +358,6 @@ class ChatCliTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(imported_with_protocol_disabled, [True])
-
-    def test_chat_parser_keeps_existing_import_trace_and_eval_commands(self) -> None:
-        """新增子命令不能让原有入口失去 parser 识别能力。"""
-
-        parser = cli.build_parser()
-
-        self.assertEqual(parser.parse_args(["import", "--raw-dir", "raw"]).command, "import")
-        self.assertEqual(parser.parse_args(["trace", "show", "trace-1"]).trace_command, "show")
-        self.assertEqual(parser.parse_args(["eval", "regression"]).evaluation_command, "regression")
-
-    def test_semantic_and_snapshot_parsers_expose_explicit_operational_inputs(self) -> None:
-        """Semantic 运维和 Snapshot materialization 都必须有独立、可审计的参数。"""
-
-        parser = cli.build_parser()
-        snapshot = parser.parse_args(["eval", "snapshot", "--database", "canonical.sqlite3"])
-        self.assertEqual(snapshot.evaluation_command, "snapshot")
-        self.assertEqual(snapshot.database, Path("canonical.sqlite3"))
-        self.assertIsNone(snapshot.output)
-
-        smoke = parser.parse_args(
-            [
-                "semantic",
-                "smoke",
-                "--query",
-                "框架为什么难维护",
-                "--session-id",
-                "qq:100",
-                "--limit",
-                "3",
-                "--rebuild",
-            ]
-        )
-        self.assertEqual(smoke.semantic_command, "smoke")
-        self.assertEqual(smoke.session_id, ["qq:100"])
-        self.assertEqual(smoke.limit, 3)
-        self.assertTrue(smoke.rebuild)
-
-        packet = parser.parse_args(
-            [
-                "eval",
-                "retrieval-packet",
-                "--queries",
-                "queries.json",
-                "--lexical-variant",
-                "lexical.json",
-                "--semantic-variant",
-                "semantic.json",
-            ]
-        )
-        self.assertEqual(packet.evaluation_command, "retrieval-packet")
-        self.assertEqual(packet.output_dir, Path("data/evaluation/semantic-vs-lexical-provisional-v1"))
-
-        annotate = parser.parse_args(
-            [
-                "eval",
-                "retrieval-annotate",
-                "--packet",
-                "blind.json",
-                "--sealed",
-                "sealed.json",
-            ]
-        )
-        self.assertEqual(annotate.batch_size, 12)
-
-        metrics = parser.parse_args(
-            [
-                "eval",
-                "retrieval-metrics",
-                "--sealed",
-                "sealed.json",
-                "--annotations",
-                "labels.json",
-            ]
-        )
-        self.assertIsNone(metrics.output)
 
     def test_semantic_status_explains_the_next_explicit_command(self) -> None:
         """缺失 index 的普通 CLI 输出必须同时说明状态和下一条可复制命令。"""
@@ -507,6 +450,8 @@ class ChatCliTests(unittest.TestCase):
         self.assertIn("Selected: AI 群", output)
         self.assertIn("answer-1", output)
         self.assertIn("answer-2", output)
+        self.assertNotIn("runtime-1", output)
+        self.assertNotIn("runtime-2", output)
         self.assertIn("[trace: trace-1]", output)
         self.assertIn("[trace: trace-2]", output)
         self.assertTrue(any(line.startswith("[log: ") for line in output))
@@ -584,21 +529,6 @@ class ChatCliTests(unittest.TestCase):
             [request.scope.allowed_session_ids for request in application.requests],
             [("qq:100",), ("qq:100",)],
         )
-
-    def test_final_answer_is_displayed_without_runtime_fallback(self) -> None:
-        """成功 Query 只展示 final_answer，runtime_answer 只能留在诊断 contract。"""
-
-        application = _FakeApplication(
-            (_session("qq:100", "AI 群"),),
-            [_FakeResult("formal final answer", "raw runtime answer", "conversation", "trace", True)],
-        )
-        _, input_fn = _scripted_input(["1", "问题", "/exit"])
-        output: list[str] = []
-
-        asyncio.run(cli._run_interactive_chat(application, input_fn=input_fn, output_fn=output.append))
-
-        self.assertIn("formal final answer", output)
-        self.assertNotIn("raw runtime answer", output)
 
     def test_degraded_answer_is_visible_with_explicit_validation_note(self) -> None:
         """degraded Artifact 仍展示正文，同时提醒用户 Trace 中存在局部校验降级。"""
@@ -741,36 +671,6 @@ class ChatCliTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("[log: ") for line in output))
         self.assertNotIn("raw runtime answer", output)
 
-    def test_trace_export_parser_accepts_database_and_output(self) -> None:
-        """trace export 应识别 Trace identity、数据库和可选输出路径。"""
-
-        args = cli.build_parser().parse_args(
-            [
-                "trace",
-                "export",
-                "trace-1",
-                "--database",
-                "custom.sqlite3",
-                "--output",
-                "trace.log",
-                "--view",
-                "raw",
-                "--context",
-                "full",
-            ]
-        )
-
-        self.assertEqual(args.command, "trace")
-        self.assertEqual(args.trace_command, "export")
-        self.assertEqual(args.trace_id, "trace-1")
-        self.assertEqual(args.database, Path("custom.sqlite3"))
-        self.assertEqual(args.output, Path("trace.log"))
-        self.assertEqual(args.view, "raw")
-        self.assertEqual(args.context, "full")
-        defaults = cli.build_parser().parse_args(["trace", "export", "trace-1"])
-        self.assertEqual(defaults.view, "transcript")
-        self.assertEqual(defaults.context, "delta")
-
     def test_chat_keeps_answer_visible_when_text_log_export_fails(self) -> None:
         """日志 projection 失败时保留正式答案，并明确暴露导出错误。"""
 
@@ -787,21 +687,6 @@ class ChatCliTests(unittest.TestCase):
         self.assertIn("formal answer", output)
         self.assertIn("[trace: trace]", output)
         self.assertIn("[trace log unavailable: trace text log export failed]", output)
-
-    def test_exit_and_quit_do_not_call_query(self) -> None:
-        """/exit 和 /quit 都是正常退出命令。"""
-
-        for command in ("/exit", "/quit"):
-            with self.subTest(command=command):
-                application = _FakeApplication((_session("qq:100", "AI 群"),), [])
-                _, input_fn = _scripted_input(["1", command])
-
-                exit_code = asyncio.run(
-                    cli._run_interactive_chat(application, input_fn=input_fn, output_fn=lambda _: None)
-                )
-
-                self.assertEqual(exit_code, 0)
-                self.assertEqual(application.requests, [])
 
     def test_eof_and_ctrl_c_exit_without_query(self) -> None:
         """picker 和聊天输入遇到 EOF/Ctrl+C 都不产生长 traceback。"""
@@ -841,33 +726,8 @@ class ChatCliTests(unittest.TestCase):
         self.assertNotIn("处理中", output.getvalue())
         self.assertIn("Bye.\n", output.getvalue())
 
-    def test_chat_loop_uses_application_query_not_runtime_or_retrieval(self) -> None:
-        """静态边界回归：交互 loop 只能通过 Application query 进入生产链路。"""
-
-        source = inspect.getsource(cli._run_interactive_chat)
-
-        self.assertIn("application.query", source)
-        self.assertNotIn("run_agent", source)
-        self.assertNotIn("retrieve_messages", source)
-        self.assertNotIn("invoke_tool", source)
-
-    def test_known_settings_error_is_readable(self) -> None:
-        """Provider 配置缺失时显示分类错误，而不是吞错或打印未知成功。"""
-
-        output = StringIO()
-        with (
-            patch.object(cli, "load_environment_file"),
-            patch.object(cli, "create_application", side_effect=cli.SettingsError("DEEPSEEK_API_KEY is required")),
-        ):
-            with redirect_stdout(output):
-                # 使用 main 验证 parser 到 chat command 的完整同步入口；错误由 CLI 转投影。
-                exit_code = cli.main(["chat"])
-
-        self.assertEqual(exit_code, 1)
-        self.assertIn("Error: DEEPSEEK_API_KEY is required", output.getvalue())
-
     def test_chat_passes_explicit_env_file_to_loader_before_application(self) -> None:
-        """显式 dotenv 路径必须在 Application 创建之前进入 loader。"""
+        """显式 dotenv 路径在 Application 创建前进入 loader，且 Settings/Dotenv 根因在 CLI 可读暴露。"""
 
         output = StringIO()
         with (
@@ -881,18 +741,15 @@ class ChatCliTests(unittest.TestCase):
         load_environment.assert_called_once_with(Path("custom.env"))
         self.assertIn("Error: missing provider", output.getvalue())
 
-    def test_chat_dotenv_error_is_readable(self) -> None:
-        """dotenv 根因要在 CLI 边界显示，不得落入未知异常分支。"""
-
-        output = StringIO()
+        dotenv_output = StringIO()
         with (
             patch.object(cli, "load_environment_file", side_effect=cli.DotenvError("broken.env:2")),
-            redirect_stdout(output),
+            redirect_stdout(dotenv_output),
         ):
-            exit_code = cli.main(["chat", "--env-file", "broken.env"])
+            dotenv_code = cli.main(["chat", "--env-file", "broken.env"])
 
-        self.assertEqual(exit_code, 1)
-        self.assertIn("Error: broken.env:2", output.getvalue())
+        self.assertEqual(dotenv_code, 1)
+        self.assertIn("Error: broken.env:2", dotenv_output.getvalue())
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ TRIVAE_VERIFY_ALLOW_SPEND=YES TRIVAE_VERIFY_API_KEY=... TRIVAE_VERIFY_BASE_URL=h
 .agents/skills/verify-trivae/verify.sh
 ```
 
-原脚本复用已存在的 35 个 pytest、13 个 Seed Case 格式检查、CLI 探测与清理，结果在 `data/evaluation/verify-trivae/run.*/`。它不会生成新测试，不运行完整 Benchmark 或真实 LLM。改动检索、上下文、引用、Evaluation 合同时可作为额外快速检查；不能据此声称 UI / Agent 效果正常。各功能覆盖详见 [功能地图](features/README.md)。
+原脚本复用核心确定性 pytest 用例、Seed Case 格式检查、CLI 探测与清理，结果在 `data/evaluation/verify-trivae/run.*/`。它不会生成新测试，不运行完整 Benchmark 或真实 LLM。改动检索、上下文、引用、Evaluation 合同时可作为额外快速检查；不能据此声称 UI / Agent 效果正常。各功能覆盖详见 [功能地图](features/README.md)。
 
 ## 验收与证据原则
 

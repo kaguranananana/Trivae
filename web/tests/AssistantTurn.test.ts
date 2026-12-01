@@ -71,24 +71,14 @@ describe('AssistantTurn trusted URL wiring', () => {
     expect(answer.html()).not.toContain(`href="${trustedUrl}ABC"`)
   })
 
-  it('does not turn a URL in an answer without Sources into a link', () => {
-    const wrapper = mount(AssistantTurn, {
-      props: {
-        item: assistantItem([]),
-        conversationId: null,
-      },
-    })
-
-    expect(wrapper.find('.md-body a').exists()).toBe(false)
-    expect(wrapper.find('.md-body').text()).toContain(trustedUrl)
-    expect(wrapper.findComponent({ name: 'SourcesBlock' }).exists()).toBe(false)
-  })
-
-  it('copies the original answer and shows clipboard errors', async () => {
+  it('copies the original answer, leaves unsourced URLs unlinked, and shows clipboard errors', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.spyOn(navigator.clipboard, 'writeText').mockImplementation(writeText)
     const item = assistantItem([])
     const wrapper = mount(AssistantTurn, { props: { item, conversationId: null } })
+    expect(wrapper.find('.md-body a').exists()).toBe(false)
+    expect(wrapper.find('.md-body').text()).toContain(trustedUrl)
+    expect(wrapper.findComponent({ name: 'SourcesBlock' }).exists()).toBe(false)
     await wrapper.get('[aria-label="复制回答"]').trigger('click')
     expect(writeText).toHaveBeenCalledWith(item.answer)
     expect(wrapper.get('[aria-label="已复制回答"]').text()).toContain('已复制')

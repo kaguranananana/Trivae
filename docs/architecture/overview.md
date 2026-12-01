@@ -74,7 +74,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 注册表还保留历史名称 `search_messages`。它不是额外的检索策略，公开能力以表中七个工具为主。
 
-这里的多路检索是 Agent 在调查中选择、组合工具；当前不应理解成每次查询都会执行固定的词法与向量融合、统一重排。SQL 的访问范围在模型生成语句之外执行约束，结果行数也由宿主限制，模型无需通过自行添加 `LIMIT` 才获得边界。相关实现见 [capabilities](../../src/trivae/capabilities) 与 [SQLite 读取测试](../../tests/test_sqlite_read.py)。
+这里的多路检索是 Agent 在调查中选择、组合工具；当前不应理解成每次查询都会执行固定的词法与向量融合、统一重排。SQL 的访问范围在模型生成语句之外执行约束，结果行数也由宿主限制，模型无需通过自行添加 `LIMIT` 才获得边界。相关实现见 [capabilities](../../src/trivae/capabilities) 与 [结构化读取测试](../../tests/test_structured_retrieval.py)。
 
 ## Router、Planner 与统一 Runtime
 

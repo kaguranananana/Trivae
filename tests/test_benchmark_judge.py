@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -45,18 +44,6 @@ def _run(app, settings, output: Path):
         )
 
 
-def test_evidence_error_prevents_judge_and_preserves_reason(tmp_path, settings):
-    """真实 Tool error 应产生 judge_failed，而不是把空证据交给模型评分。"""
-    output = tmp_path / "judgments.json"
-    with patch.object(LLMClaimJudge, "judge", new_callable=AsyncMock) as judge:
-        result = _run(_application(), settings, output)
-    judge.assert_not_awaited()
-    assert result["status"] == "partial"
-    assert result["failed"] == 1
-    assert result["judged"] == 0
-    assert "SOURCE_MISSING: source m1 was removed" in json.loads(output.read_text())[0]["error"]
-
-
 def test_provider_error_is_recorded_in_failed_item(tmp_path, settings):
     """单条 provider 错误落盘，完整原因不被异常类名覆盖。"""
     app = _application()
@@ -82,8 +69,20 @@ def test_corrupt_results_are_not_overwritten(tmp_path, settings):
 
 
 def test_judge_provider_wrapper_keeps_root_message(settings):
-    """A sanitized common completion error remains the explicit failure cause."""
-    from trivae.query.runtime.model_completion import ModelCompletionError
+    """A sanitized common completion error remains the explicit failure cause; success passes stable run identity."""
+    from trivae.query.runtime.model_completion import ModelCompletion, ModelCompletionError
+
+    with patch(
+        "trivae.evaluation.benchmark.judge.complete_json",
+        new_callable=AsyncMock,
+        return_value=ModelCompletion(
+            content="{}", provider="deepseek", model="deepseek-flash",
+            request={}, finish_reason="stop", usage=None, latency_ms=1.0,
+        ),
+    ) as complete:
+        assert asyncio.run(LLMClaimJudge(settings)._complete({}, session_id="run:stable")) == "{}"
+    assert complete.call_args.kwargs["session_id"] == "run:stable"
+    assert complete.call_args.kwargs["system_prompt"]
 
     with patch(
         "trivae.evaluation.benchmark.judge.complete_json",
@@ -99,18 +98,21 @@ def test_judge_provider_wrapper_keeps_root_message(settings):
 
 
 def test_failed_item_does_not_enter_quality_denominator(tmp_path, settings):
-    """恢复已有成功判定时，新增输入故障不作为零分混入质量分母。"""
+    """恢复已有成功判定时，新增证据读取故障不调用模型、保留原错误且不混入质量分母。"""
     output = tmp_path / "judgments.json"
     output.write_text(json.dumps([{
         "run_id": "previous", "grounded_claim_rate": 0.75, "citation_correctness": 0.5,
         "verification_status": "llm_assisted_provisional",
     }]))
-    result = _run(_application(), settings, output)
+    with patch.object(LLMClaimJudge, "judge", new_callable=AsyncMock) as judge:
+        result = _run(_application(), settings, output)
+    judge.assert_not_awaited()
     assert result["status"] == "partial"
     assert result["judged"] == 1
     assert result["failed"] == 1
     assert result["grounded_claim_rate_macro"] == 0.75
     assert result["citation_correctness_macro"] == 0.5
+    assert "SOURCE_MISSING: source m1 was removed" in json.loads(output.read_text())[1]["error"]
 
 
 def test_judge_cli_returns_nonzero_for_partial_batch(tmp_path, settings):
@@ -131,36 +133,49 @@ def test_judge_cli_returns_nonzero_for_partial_batch(tmp_path, settings):
         assert cli._run_benchmark_command(args) == 1
 
 
-@pytest.mark.parametrize("provider", ["opencode-go", "deepseek"])
-def test_judge_passes_stable_run_identity_to_provider_completion(settings, provider):
-    """同一被测 Run 的 provider completion 使用稳定会话标识。"""
-    from trivae.query.runtime.model_completion import ModelCompletion
-
-    with patch(
-        "trivae.evaluation.benchmark.judge.complete_json",
-        new_callable=AsyncMock,
-        return_value=ModelCompletion(
-            content="{}", provider=provider, model="deepseek-v4-flash" if provider == "opencode-go" else "deepseek-flash",
-            request={}, finish_reason="stop", usage=None, latency_ms=1.0,
-        ),
-    ) as complete:
-        model_name = "deepseek-v4-flash" if provider == "opencode-go" else "deepseek-flash"
-        judge = LLMClaimJudge(replace(settings, provider=provider, model_name=model_name))
-        assert asyncio.run(judge._complete({}, session_id="run:stable")) == "{}"
-    assert complete.call_args.kwargs["session_id"] == "run:stable"
-    assert complete.call_args.kwargs["system_prompt"]
-
-
 def test_existing_judge_entrypoint_preserves_canonical_time_in_evidence(tmp_path, settings):
-    """真实 judge_records 投影包含来源日期，不能只测试孤立的格式函数。"""
+    """真实 judge_records 投影为多条来源分别保留各自 UTC 日期、400 字截断边界与 citation verdict。"""
     app = _application()
-    app.invoke_tool.return_value = SimpleNamespace(error=None,
-        data=SimpleNamespace(messages=[SimpleNamespace(timestamp=1784798723000, normalized_content="已经7k了")]))
-    response = json.dumps({"claims": [{"block_id": "b1", "text": "错误同日关系", "is_factual": True, "supported": False}],
-        "citations": []})
+    app.read_evaluation_run.return_value.query_result["evidence_sources"] = {
+        "sources": [{"evidence_id": "e1", "message_ids": ["m1", "m2"], "structured_locator_kinds": []}],
+        "total": 1,
+        "omitted": 0,
+    }
+    app.read_evaluation_run.return_value.query_result["citation_bindings"] = [
+        {"content_block_id": "b1", "evidence_ids": ["e1"]}
+    ]
+    app.invoke_tool.side_effect = [
+        SimpleNamespace(
+            error=None,
+            data=SimpleNamespace(
+                messages=[SimpleNamespace(timestamp=1784798723000, normalized_content="已经7k了" + "长正文" * 300)]
+            ),
+        ),
+        SimpleNamespace(
+            error=None,
+            data=SimpleNamespace(
+                messages=[SimpleNamespace(timestamp=1785499200000, normalized_content="两天后仍在发版")]
+            ),
+        ),
+    ]
+    response = json.dumps(
+        {
+            "claims": [{"block_id": "b1", "text": "错误同日关系", "is_factual": True, "supported": False}],
+            "citations": [{"content_block_id": "b1", "evidence_ids": ["e1"], "verdict": "partially_supported"}],
+        }
+    )
     with patch.object(LLMClaimJudge, "_complete", new_callable=AsyncMock, return_value=response) as complete:
         result = _run(app, settings, tmp_path / "judgments.json")
     assert result["failed"] == 0
-    excerpt = complete.call_args.args[0]["evidence_excerpts"]["m1"]
-    assert "2026-07-23T09:25:23Z" in excerpt
-    assert "message_content: 已经7k了" in excerpt
+    excerpts = complete.call_args.args[0]["evidence_excerpts"]
+    assert "2026-07-23T09:25:23Z" in excerpts["m1"]
+    assert "message_content: 已经7k了" in excerpts["m1"]
+    assert len(excerpts["m1"]) <= 400
+    assert "2026-07-31T12:00:00Z" in excerpts["m2"]
+    assert "message_content: 两天后仍在发版" in excerpts["m2"]
+    assert "2026-07-23T09:25:23Z" not in excerpts["m2"]
+    saved = json.loads((tmp_path / "judgments.json").read_text())
+    item = saved[0]
+    assert item["claims"][0]["supported"] is False
+    assert item["citations"][0]["verdict"] == "partially_supported"
+    assert item["verification_status"] == "llm_assisted_provisional"

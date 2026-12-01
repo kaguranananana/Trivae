@@ -1,7 +1,6 @@
 """Trivae Evaluation / Regression public contracts and services."""
 
 from .checks import (
-    agent_tool_behavior_projection,
     build_evaluation_result,
     operational_measurements,
     query_result_snapshot,
@@ -28,7 +27,7 @@ from .contracts import (
     ReviewPolicy,
     scope_identity,
 )
-from .quality import FAILURE_LABELS, QUALITY_AXES
+from .quality import QUALITY_AXES
 from .retrieval_annotation import LLMRetrievalAnnotator
 from .retrieval_evaluation import (
     RETRIEVAL_PACKET_SCHEMA_VERSION,
@@ -50,12 +49,9 @@ from .retrieval_evaluation import (
 )
 from .review import (
     M6_FAILURE_REGRESSION_MAP,
-    JudgeAdapter,
-    add_operational_diff,
     build_review_packet,
     create_failure_diagnosis,
     create_paired_comparison,
-    run_judge,
 )
 from .runner import EvaluationRunner
 from .store import EvaluationStore, EvaluationStoreError, SQLiteEvaluationStore
@@ -66,7 +62,6 @@ __all__ = [
     "RETRIEVAL_RUBRIC_VERSION",
     "BlindAnnotationPacket",
     "BlindCandidate",
-    "agent_tool_behavior_projection",
     "CaseProvenance",
     "CaseReference",
     "ControlledVariant",
@@ -83,8 +78,6 @@ __all__ = [
     "EvaluationStoreError",
     "EvaluationSuite",
     "FailureDiagnosis",
-    "FAILURE_LABELS",
-    "JudgeAdapter",
     "LLMRetrievalAnnotator",
     "M6_FAILURE_REGRESSION_MAP",
     "QUALITY_AXES",
@@ -105,7 +98,6 @@ __all__ = [
     "SQLiteEvaluationStore",
     "SealedCandidate",
     "SealedRetrievalPacket",
-    "add_operational_diff",
     "build_evaluation_result",
     "build_review_packet",
     "build_retrieval_audit_queue",
@@ -115,7 +107,6 @@ __all__ = [
     "operational_measurements",
     "query_result_snapshot",
     "run_deterministic_checks",
-    "run_judge",
     "scope_identity",
     "variant_diff",
 ]

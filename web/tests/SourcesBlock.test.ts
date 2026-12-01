@@ -51,18 +51,25 @@ describe('SourcesBlock', () => {
     wrapper.unmount()
   })
 
-  it('allows an explicit reread after a source request fails', async () => {
+  it('allows an explicit reread after conversation or source request fails', async () => {
     // 已观察到的失败状态不能永久缓存；只由用户点击重读，不自动重试。
-    vi.spyOn(api, 'conversation').mockResolvedValue({
-      conversation_id: 'c1', created_at: '', updated_at: '', scope: null,
-      messages: [{ message_id: 'm1', ordinal: 7, role: 'assistant', content: '', created_at: '', trace_id: 't1', process_projection: null }],
-    })
+    vi.spyOn(api, 'conversation')
+      .mockRejectedValueOnce(new Error('本地来源读取失败'))
+      .mockResolvedValue({
+        conversation_id: 'c1', created_at: '', updated_at: '', scope: null,
+        messages: [{ message_id: 'm1', ordinal: 7, role: 'assistant', content: '', created_at: '', trace_id: 't1', process_projection: null }],
+      })
     const context = vi.spyOn(api, 'sourceContext').mockRejectedValueOnce(new Error('读取中断')).mockResolvedValue({
       messages: [{ internal_message_id: 'm', session_id: 's', session_display: '群', sender: '作者', timestamp: 1, content: '重读成功的原文', is_target: true }],
     })
     const wrapper = mount(SourcesBlock, { props: { sources: [messageSource], conversationId: 'c1', traceId: 't1' } })
     await wrapper.get('button').trigger('click')
     await wrapper.findAll('button').find((button) => button.text() === '查看完整原消息')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('本地来源读取失败')
+    expect(wrapper.find('[data-source-content]').exists()).toBe(false)
+
+    await wrapper.findAll('button').find((button) => button.text() === '重新读取')!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('读取中断')
     const retry = wrapper.findAll('button').find((button) => button.text() === '重新读取')
@@ -102,18 +109,6 @@ describe('SourcesBlock', () => {
     expect(context).toHaveBeenCalledTimes(1)
   })
 
-  it('shows an explicit error when the original source cannot be read', async () => {
-    vi.spyOn(api, 'conversation').mockRejectedValue(new Error('本地来源读取失败'))
-    const wrapper = mount(SourcesBlock, {
-      props: { sources: [messageSource], conversationId: 'conversation-1', traceId: 'trace-1' },
-    })
-    await wrapper.get('button').trigger('click')
-    await wrapper.findAll('button').find((button) => button.text() === '查看完整原消息')!.trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('本地来源读取失败')
-    expect(wrapper.find('[data-source-content]').exists()).toBe(false)
-  })
-
   it('starts collapsed, expands complete details, and collapses again', async () => {
     const wrapper = mount(SourcesBlock, { props: { sources: [messageSource, structuredSource] } })
     const button = wrapper.get('button')
@@ -135,6 +130,18 @@ describe('SourcesBlock', () => {
     await button.trigger('click')
     expect(button.attributes('aria-expanded')).toBe('false')
     expect(wrapper.find('ol').exists()).toBe(false)
+
+    // 跨回答隔离与重挂载归零：打开第一条不影响第二条，卸载后重新挂载回到折叠态。
+    const secondTurn = mount(SourcesBlock, { props: { sources: [structuredSource] } })
+    await button.trigger('click')
+    expect(wrapper.find('ol').exists()).toBe(true)
+    expect(secondTurn.find('ol').exists()).toBe(false)
+    wrapper.unmount()
+    secondTurn.unmount()
+    const replayTurn = mount(SourcesBlock, { props: { sources: [messageSource] } })
+    expect(replayTurn.get('button').attributes('aria-expanded')).toBe('false')
+    expect(replayTurn.find('ol').exists()).toBe(false)
+    replayTurn.unmount()
   })
 
   it('does not render an empty Sources block', () => {
@@ -195,19 +202,5 @@ describe('SourcesBlock', () => {
     expect(wrapper.get('ol').text()).toContain('导出 messages=[]；预览不能代表缺失正文')
     expect(wrapper.get('ol').text()).toContain('content.elements[0].data.messages[2].content.elements[0]')
     expect(wrapper.get('ol').text()).not.toContain('转发到本群：')
-  })
-
-  it('keeps expansion state independent across turns and resets on replay mount', async () => {
-    const firstTurn = mount(SourcesBlock, { props: { sources: [messageSource] } })
-    const secondTurn = mount(SourcesBlock, { props: { sources: [structuredSource] } })
-
-    await firstTurn.get('button').trigger('click')
-    expect(firstTurn.find('ol').exists()).toBe(true)
-    expect(secondTurn.find('ol').exists()).toBe(false)
-
-    firstTurn.unmount()
-    const replayTurn = mount(SourcesBlock, { props: { sources: [messageSource] } })
-    expect(replayTurn.get('button').attributes('aria-expanded')).toBe('false')
-    expect(replayTurn.find('ol').exists()).toBe(false)
   })
 })

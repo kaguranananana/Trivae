@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import unittest
 from pathlib import Path
 
 from tests.test_ingestion import make_message, write_export
-from tests.test_structured_retrieval import StructuredRetrievalTests
+from tests.test_structured_retrieval import _StructuredRetrievalFixture
 from trivae.data.ingestion.importer import SharedImporter
 from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
 from trivae.retrieval.lexical import LexicalRetrieval
 from trivae.retrieval.structured import InvalidRetrievalQuery, LexicalIndexError, LexicalQuery
 
 
-class LexicalRetrievalTests(StructuredRetrievalTests):
-    """在 Structured fixture 上验证 FTS derived index 与自动 context。"""
+class _LexicalRetrievalFixture(_StructuredRetrievalFixture):
+    """在 Structured fixture 上构建 FTS derived index 与自动 context。"""
 
     def setUp(self) -> None:
         super().setUp()
@@ -22,6 +23,10 @@ class LexicalRetrievalTests(StructuredRetrievalTests):
     def tearDown(self) -> None:
         self.index.close()
         super().tearDown()
+
+
+class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
+    """在 Structured fixture 上验证 FTS derived index 与自动 context。"""
 
     def test_fts5_rebuild_and_session_scoped_bounded_hits(self) -> None:
         self.assertTrue(self.stats.fts5_available)
@@ -125,3 +130,24 @@ class LexicalRetrievalTests(StructuredRetrievalTests):
                 repo.read_lexical_hits(query)
         finally:
             repo.close()
+
+    def test_lexical_whitespace_terms_match_nonadjacent_and_reversed_terms(self) -> None:
+        """空格分隔词在 SQLite FTS5 中按非相邻、乱序 AND 匹配，而非整句短语。"""
+        from trivae.bootstrap.application import create_application
+
+        texts = ["alpha", "beta", "alpha middle beta", "beta alpha"]
+        raw = Path(self.temporary.name) / "terms_raw"
+        raw.mkdir()
+        messages = [
+            make_message(f"m{index}", index, 1_768_435_200_000 + index, text)
+            for index, text in enumerate(texts, 1)
+        ]
+        write_export(raw, "terms(100).json", messages, chat_name="Terms", peer_uid=None, version="5.5.64")
+        with create_application(Path(self.temporary.name) / "terms.sqlite3") as application:
+            application.import_directory(raw)
+            application.rebuild_lexical_index()
+            result = application.lexical_retrieval.search(
+                LexicalQuery(keyword="alpha beta", limit=10, context_before=0, context_after=0)
+            )
+        self.assertEqual(result.total_hits, 2)
+        self.assertEqual({message.normalized_content for message in result.expanded_messages}, set(texts[2:]))

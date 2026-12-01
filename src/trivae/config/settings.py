@@ -166,9 +166,6 @@ class RouterJevSettings:
         }
 
 
-DeepSeekSettings = ModelSettings
-
-
 def load_router_jev_settings(environ: Mapping[str, str] | None = None) -> RouterJevSettings:
     """只读取 Router Jev 专用环境变量，不修改或继承主模型 Provider 配置。"""
 

@@ -125,7 +125,7 @@ describe('App source scope navigation', () => {
     wrapper.unmount()
   })
 
-  it('loads only the all-scope list when the user selects 全部范围', async () => {
+  it('loads the matching scoped list when selecting all or a single session', async () => {
     const pinia = createPinia()
     const wrapper = mount(App, {
       global: {
@@ -144,10 +144,23 @@ describe('App source scope navigation', () => {
     expect(chat.currentKey).toBe(draftBufferKey({ mode: 'all' }))
     expect(chat.currentBuffer?.scope).toEqual({ mode: 'all' })
     expect(wrapper.get('[data-testid="current-scope"]').text()).toContain('全部群聊')
+
+    await wrapper.get('[data-testid="scope-session-s1"]').trigger('click')
+    await flushPromises()
+
+    expect(scopeStore.selectedSourceScope).toEqual({ kind: 'session', sessionId: 's1' })
+    expect(chat.currentKey).toBe(draftBufferKey({ mode: 'sessions', session_ids: ['s1'] }))
+    expect(wrapper.get('[data-testid="current-scope"]').text()).toContain('产品群')
     wrapper.unmount()
   })
 
-  it('loads only the session list when the user selects a single session', async () => {
+  it('surfaces catalog load failures explicitly without guessing a scope', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/source-sessions') {
+        return new Response('{"detail":"boom"}', { status: 500 })
+      }
+      return new Response('{}', { status: 404 })
+    }))
     const pinia = createPinia()
     const wrapper = mount(App, {
       global: {
@@ -157,14 +170,11 @@ describe('App source scope navigation', () => {
     })
     await flushPromises()
 
-    await wrapper.get('[data-testid="scope-session-s1"]').trigger('click')
-    await flushPromises()
-
-    const chat = useChatStore(pinia)
     const scopeStore = useScopeStore(pinia)
-    expect(scopeStore.selectedSourceScope).toEqual({ kind: 'session', sessionId: 's1' })
-    expect(chat.currentKey).toBe(draftBufferKey({ mode: 'sessions', session_ids: ['s1'] }))
-    expect(wrapper.get('[data-testid="current-scope"]').text()).toContain('产品群')
+    expect(scopeStore.catalogLoaded).toBe(false)
+    expect(scopeStore.catalogError).toBe('boom')
+    expect(scopeStore.selectedSourceScope).toBeNull()
+    expect(scopeStore.scope).toBeNull()
     wrapper.unmount()
   })
 

@@ -251,7 +251,9 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
     assert all(payload["store"] is False and payload["stream"] is True for payload in requests)
 
 
-def test_runtime_quota_failure_keeps_provider_diagnostics_in_terminal_trace(tmp_path):
+def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp_path):
+    """HTTP 429 额度错误经 Agent Runtime 落盘到 Application 终态 Trace，保留状态码/请求 ID 并脱敏凭据。"""
+
     def handler(_):
         return httpx.Response(
             429,
@@ -276,8 +278,7 @@ def test_runtime_quota_failure_keeps_provider_diagnostics_in_terminal_trace(tmp_
             assert result.runtime_result.error.code == "quota_exceeded"
             assert "plan exhausted" in result.runtime_result.error.message
             assert TOKEN not in result.runtime_result.error.message
-            trace = application.read_trace(result.trace_id)
-            serialized = str(trace)
+            serialized = str(application.read_trace(result.trace_id))
             assert "quota-request" in serialized
             assert "429" in serialized
             assert "quota_exceeded" in serialized
@@ -291,7 +292,7 @@ def test_runtime_quota_failure_keeps_provider_diagnostics_in_terminal_trace(tmp_
 
 @pytest.mark.parametrize("stage", ["runtime", "planner", "router"])
 def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path, stage):
-    """真实 Application 路径回放 SSE 额度错误，三阶段都只能发送最初的一次 HTTP。"""
+    """真实 Application 路径回放 SSE 额度错误，三阶段都只能发送最初的一次 HTTP，且绝不泄露凭据。"""
     from trivae.evaluation.prompt_screening import ProviderCallBudget, read_artifact
     from trivae.query.router import RuleRouter
 
@@ -299,8 +300,10 @@ def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path, st
 
     def handler(request):
         sent.append(request)
+        quota_event = nested_quota_event()
+        quota_event["error"]["message"] += f" {TOKEN}"
         return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "nested-quota"},
-            text=sse(metadata_event(sequence_number=1), nested_quota_event()))
+            text=sse(metadata_event(sequence_number=1), quota_event))
 
     async def run():
         application = application_with_message(tmp_path)
@@ -319,6 +322,7 @@ def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path, st
                 assert not result.is_successful
                 assert result.final_answer is None and result.answer_artifact is None
                 assert result.runtime_result.error.code == "subscription_sharing_usage_limit_exceeded"
+                assert TOKEN not in result.runtime_result.error.message
                 assert result.runtime_result.tool_calls == ()
                 trace_id = result.trace_id
             else:

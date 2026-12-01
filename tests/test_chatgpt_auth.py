@@ -235,8 +235,8 @@ def test_oidc_rejects_invalid_claims(tmp_path: Path, claims: dict[str, object]) 
     assert store.status()["accounts"] == []
 
 
-@pytest.mark.parametrize("mismatch", ["client", "subject"])
-def test_relogin_mismatch_preserves_selected_registration(tmp_path: Path, mismatch: str) -> None:
+@pytest.mark.parametrize(("mismatch", "expected_code"), [("client", "AUTH_CLIENT"), ("subject", "AUTH_IDENTITY")])
+def test_relogin_mismatch_preserves_selected_registration(tmp_path: Path, mismatch: str, expected_code: str) -> None:
     store, server, manager = setup(tmp_path)
 
     async def scenario() -> None:
@@ -246,28 +246,12 @@ def test_relogin_mismatch_preserves_selected_registration(tmp_path: Path, mismat
             server.callback_changes["client_id"] = "oaiapp_other"
         else:
             server.subject = "another-user"
-        with pytest.raises(ChatGPTAuthError, match="AUTH_CLIENT|AUTH_IDENTITY"):
+        with pytest.raises(ChatGPTAuthError, match=expected_code):
             await manager.login(browser_opener=server.browser)
         assert store.path.read_bytes() == before
         await asyncio.gather(*server.browser_tasks)
 
     run(scenario())
-
-
-def test_same_email_and_subject_registrations_are_separate(tmp_path: Path) -> None:
-    store, server, manager = setup(tmp_path)
-
-    async def scenario() -> None:
-        await manager.login(browser_opener=server.browser)
-        server.client_id = "oaiapp_second_workspace"
-        await manager.login(new_account=True, browser_opener=server.browser)
-        await asyncio.gather(*server.browser_tasks)
-
-    run(scenario())
-    assert len(store.status()["accounts"]) == 2
-    assert store.status()["selected_account"] == "oaiapp_second_workspace"
-    store.select_account("oaiapp_test")
-    assert store.status()["selected_account"] == "oaiapp_test"
 
 
 def test_running_manager_pins_account_across_external_selection(tmp_path: Path) -> None:
@@ -281,6 +265,7 @@ def test_running_manager_pins_account_across_external_selection(tmp_path: Path) 
         server.client_id = "oaiapp_second_workspace"
         await other.login(new_account=True, browser_opener=server.browser)
         assert other.account_id == "oaiapp_second_workspace"
+        assert len(store.status()["accounts"]) == 2
         assert store.status()["selected_account"] == "oaiapp_second_workspace"
         # 给 B 单独设置 token，以证实已运行的 A manager 没有读取 B 的凭证。
         with store.locked():
@@ -293,6 +278,7 @@ def test_running_manager_pins_account_across_external_selection(tmp_path: Path) 
         assert await fresh.access_token() == "account-b-token"
         assert fresh.account_id == "oaiapp_second_workspace"
         store.select_account("oaiapp_test")
+        assert store.status()["selected_account"] == "oaiapp_test"
         assert await fresh.access_token() == "account-b-token"
         await asyncio.gather(*server.browser_tasks)
 

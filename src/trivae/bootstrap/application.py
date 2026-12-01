@@ -117,12 +117,9 @@ from trivae.retrieval.semantic.embedding import SentenceTransformerEmbeddingProv
 from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 from trivae.retrieval.structured import (
-    AggregateQuery,
     MessageProjection,
     MessageQuery,
     RetrievalError,
-    StructuredAggregateResult,
-    StructuredMessageResult,
     StructuredRetrieval,
 )
 
@@ -247,16 +244,6 @@ class TrivaeApplication:
             semantic_message=semantic_message,
             provider=provider,
         )
-
-    def retrieve_messages(self, query: MessageQuery) -> StructuredMessageResult:
-        """Application facade 的 Structured message 入口。"""
-
-        return self.structured_retrieval.retrieve_messages(query)
-
-    def aggregate_messages(self, query: AggregateQuery) -> StructuredAggregateResult:
-        """Application facade 的 Structured aggregate 入口。"""
-
-        return self.structured_retrieval.aggregate_messages(query)
 
     def rebuild_lexical_index(self) -> LexicalIndexStats:
         """显式重建 derived FTS index；导入不会静默伪装为已同步。"""

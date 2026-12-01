@@ -13,27 +13,22 @@ from trivae.bootstrap.application import create_application
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.evaluation import (
     CaseProvenance,
-    CaseReference,
     ControlledVariant,
     DatasetSnapshot,
     EvaluationCaseBundle,
     EvaluationContractError,
     EvaluationReview,
     EvaluationRunner,
-    EvaluationSuite,
     ReferenceEvidence,
     ReferenceFinding,
     ReferenceProvenance,
-    ReviewPacket,
     SQLiteEvaluationStore,
     create_failure_diagnosis,
     create_paired_comparison,
     run_deterministic_checks,
-    run_judge,
     scope_identity,
 )
 from trivae.evaluation.checks import (
-    agent_tool_behavior_projection,
     operational_measurements,
     query_result_snapshot,
 )
@@ -218,22 +213,26 @@ class EvaluationContractTests(unittest.TestCase):
         self.assertEqual(restored.reference_findings[0].annotation_completeness, "partial")
 
     def test_invalid_case_version_completeness_and_reference_are_rejected(self) -> None:
-        payload = _case().to_dict()
-        payload["schema_version"] = 2
-        with self.assertRaises(EvaluationContractError):
-            EvaluationCaseBundle.from_dict(payload)
+        bad_version = _case().to_dict()
+        bad_version["schema_version"] = 2
+        with self.assertRaisesRegex(EvaluationContractError, "schema_version"):
+            EvaluationCaseBundle.from_dict(bad_version)
 
-        finding = payload["reference_findings"][0]
+        bad_completeness = _case().to_dict()
+        finding = bad_completeness["reference_findings"][0]
         assert isinstance(finding, dict)
         finding["annotation_completeness"] = "guessed"
-        with self.assertRaises(EvaluationContractError):
-            EvaluationCaseBundle.from_dict(payload)
+        with self.assertRaisesRegex(EvaluationContractError, "annotation_completeness"):
+            EvaluationCaseBundle.from_dict(bad_completeness)
 
-        evidence = finding["reference_evidence"][0]
+        bad_locator = _case().to_dict()
+        locator_finding = bad_locator["reference_findings"][0]
+        assert isinstance(locator_finding, dict)
+        evidence = locator_finding["reference_evidence"][0]
         assert isinstance(evidence, dict)
         evidence["locator"] = {}
-        with self.assertRaises(EvaluationContractError):
-            EvaluationCaseBundle.from_dict(payload)
+        with self.assertRaisesRegex(EvaluationContractError, "locator"):
+            EvaluationCaseBundle.from_dict(bad_locator)
 
         mismatched = _case().to_dict()
         mismatched_finding = mismatched["reference_findings"][0]
@@ -241,7 +240,7 @@ class EvaluationContractTests(unittest.TestCase):
         mismatched_provenance = mismatched_finding["provenance"]
         assert isinstance(mismatched_provenance, dict)
         mismatched_provenance["snapshot_id"] = "snapshot:other"
-        with self.assertRaises(EvaluationContractError):
+        with self.assertRaisesRegex(EvaluationContractError, "(?i)snapshot"):
             EvaluationCaseBundle.from_dict(mismatched)
 
     def test_snapshot_identity_is_stable_and_changes_with_dataset(self) -> None:
@@ -263,6 +262,8 @@ class EvaluationContractTests(unittest.TestCase):
             first = DatasetSnapshot.from_database(first_path)
             again = DatasetSnapshot.from_database(first_path)
             self.assertEqual(first.snapshot_id, again.snapshot_id)
+            self.assertNotIn("content", first.manifest)
+            self.assertNotIn("normalized_content", first.manifest)
             connection = sqlite3.connect(second_path)
             connection.execute(
                 "INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -289,21 +290,6 @@ class EvaluationContractTests(unittest.TestCase):
                 extra_configuration={"api_key": "secret"},
             )
 
-    def test_suite_references_case_version_without_copying_truth(self) -> None:
-        suite = EvaluationSuite(
-            suite_id="suite-test",
-            version=1,
-            kind="core",
-            case_references=(
-                # Suite 只保存 identity，不复制 Finding 或 Answer truth。
-                CaseReference("case-test", 1),
-            ),
-            description="test suite",
-            created_at="2026-08-23T00:00:00+00:00",
-        )
-        self.assertEqual(suite.identity, "suite-test@v1")
-        self.assertEqual(suite.to_dict()["cases"], [{"case_id": "case-test", "version": 1}])
-
     def test_agent_tool_behavior_is_recorded_as_observation_not_quality_judgement(self) -> None:
         """Evaluation 保存 visible/selected sequence，preferred tool 仍留给诊断与 Review。"""
 
@@ -314,10 +300,12 @@ class EvaluationContractTests(unittest.TestCase):
                 model="test-model",
                 termination="failed",
                 tool_calls=(
-                    RuntimeToolCall("lexical_search", "ok", round=1),
-                    RuntimeToolCall("semantic_search", "error", error_code="CAPABILITY_UNAVAILABLE", round=2),
+                    RuntimeToolCall("find_members", "ok", round=1),
+                    RuntimeToolCall("lexical_search", "ok", round=2),
+                    RuntimeToolCall("semantic_search", "error", error_code="CAPABILITY_UNAVAILABLE", round=3),
+                    RuntimeToolCall("get_message_context", "ok", round=4),
                 ),
-                tool_rounds=2,
+                tool_rounds=4,
             ),
             route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
         )
@@ -328,15 +316,15 @@ class EvaluationContractTests(unittest.TestCase):
         self.assertEqual(
             snapshot["runtime"]["tool_behavior"],
             {
-                "first_selected_tool": "lexical_search",
-                "tool_sequence": ["lexical_search", "semantic_search"],
+                "first_selected_tool": "find_members",
+                "tool_sequence": ["find_members", "lexical_search", "semantic_search", "get_message_context"],
                 "retrieval_tool_sequence": ["lexical_search", "semantic_search"],
-                "context_tool_sequence": [],
-                "member_tool_sequence": [],
+                "context_tool_sequence": ["get_message_context"],
+                "member_tool_sequence": ["find_members"],
                 "schema_tool_sequence": [],
                 "sql_tool_sequence": [],
-                "tool_call_count": 2,
-                "tool_rounds": 2,
+                "tool_call_count": 4,
+                "tool_rounds": 4,
                 "tool_errors": [
                     {
                         "name": "semantic_search",
@@ -346,35 +334,8 @@ class EvaluationContractTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(measurements["agent_tool_behavior"]["tool_rounds"], 2)
+        self.assertEqual(measurements["agent_tool_behavior"]["tool_rounds"], 4)
         self.assertNotIn("human_verified", measurements["agent_tool_behavior"])
-
-    def test_agent_tool_behavior_keeps_stage_b_sequences_separate(self) -> None:
-        """Context/member action 进入同一 behavior projection，不被混成 retrieval quality。"""
-
-        result = QueryResult(
-            runtime_result=RuntimeResult(
-                final_answer=None,
-                provider="test-provider",
-                model="test-model",
-                termination="completed",
-                tool_calls=(
-                    RuntimeToolCall("find_members", "ok", round=1),
-                    RuntimeToolCall("lexical_search", "ok", round=2),
-                    RuntimeToolCall("get_message_context", "ok", round=3),
-                ),
-                tool_rounds=3,
-            ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
-        )
-
-        behavior = agent_tool_behavior_projection(result)
-
-        self.assertEqual(behavior["first_selected_tool"], "find_members")
-        self.assertEqual(behavior["tool_sequence"], ["find_members", "lexical_search", "get_message_context"])
-        self.assertEqual(behavior["retrieval_tool_sequence"], ["lexical_search"])
-        self.assertEqual(behavior["member_tool_sequence"], ["find_members"])
-        self.assertEqual(behavior["context_tool_sequence"], ["get_message_context"])
 
     def test_structured_sql_measurements_record_schema_rows_truncation_and_scope(self) -> None:
         """Evaluation 从公开 Trace 摘要保存 Stage C SQL 行为，而不保存 SQL 正文。"""
@@ -450,16 +411,9 @@ class EvaluationRunnerTests(unittest.TestCase):
             self.assertIn("2026-10-28T12:00:00+08:00", items[0]["content"])
             self.assertEqual(items[-1]["content"], case.query)
             self.assertEqual(run.query_request["prior_context"][0]["content"], items[0]["content"])
-            store.close()
-
-    def test_case_as_of_requires_an_explicit_timezone(self) -> None:
-        case = replace(_case(), time_context={"as_of": "2026-10-28"})
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteEvaluationStore(Path(directory) / "evaluation.sqlite3")
-            runner = EvaluationRunner(query_executor=_FailedExecutor(), trace_reader=lambda tid: _trace(tid),
-                                      store=store, snapshot_resolver=lambda: _snapshot())
+            naive_case = replace(_case(), time_context={"as_of": "2026-10-28"})
             with self.assertRaisesRegex(EvaluationContractError, "timezone"):
-                asyncio.run(runner.run_case(case, _variant()))
+                asyncio.run(runner.run_case(naive_case, _variant()))
             store.close()
 
     def test_runner_repetitions_and_store_reopen(self) -> None:
@@ -686,32 +640,7 @@ class EvaluationRunnerTests(unittest.TestCase):
 class ApplicationEvaluationTests(unittest.TestCase):
     """验证 Evaluation facade 进入生产 QueryOrchestrator，而非第二套 Runtime。"""
 
-    def test_forced_standard_bypasses_router_and_trace_keeps_override(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            database_path = Path(directory) / "canonical.sqlite3"
-            runtime = _RecordingRuntime()
-            router = _RejectingRouter()
-            with create_application(
-                database_path,
-                agent_runtime=runtime,
-                router=router,
-                evaluation_database_path=Path(directory) / "evaluation.sqlite3",
-            ) as application:
-                snapshot = DatasetSnapshot.from_database(database_path)
-                case = _case(snapshot)
-                runs = asyncio.run(application.evaluate_case(case, _variant("standard_execution")))
-                trace = application.read_trace(runs[0].trace_id or "")
-            self.assertEqual(router.calls, 0)
-            self.assertEqual(len(runtime.requests), 1)
-            self.assertEqual(runtime.requests[0].query, case.query)
-            self.assertEqual(runs[0].execution_override["forced_route"], "standard_execution")
-            self.assertTrue(any(item.operation == "router.bypassed" for item in trace.timeline))
-            connection = sqlite3.connect(database_path)
-            table_names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            connection.close()
-            self.assertNotIn("evaluation_runs", table_names)
-
-    def test_forced_planned_invokes_existing_planner(self) -> None:
+    def test_forced_routes_bypass_router_and_keep_evaluation_tables_isolated(self) -> None:
         class RecordingPlanner:
             def __init__(self) -> None:
                 self.calls = 0
@@ -735,46 +664,28 @@ class ApplicationEvaluationTests(unittest.TestCase):
                 evaluation_database_path=Path(directory) / "evaluation.sqlite3",
             ) as application:
                 snapshot = DatasetSnapshot.from_database(database_path)
-                runs = asyncio.run(application.evaluate_case(_case(snapshot), _variant("planned_execution")))
+                case = _case(snapshot)
+                standard_runs = asyncio.run(application.evaluate_case(case, _variant("standard_execution")))
+                self.assertEqual(planner.calls, 0)
+                standard_trace = application.read_trace(standard_runs[0].trace_id or "")
+                planned_runs = asyncio.run(application.evaluate_case(case, _variant("planned_execution")))
+                self.assertEqual(planner.calls, 1)
             self.assertEqual(router.calls, 0)
-            self.assertEqual(planner.calls, 1)
-            self.assertEqual(runs[0].execution_override["forced_route"], "planned_execution")
+            self.assertEqual(len(runtime.requests), 2)
+            self.assertEqual(runtime.requests[0].query, case.query)
+            self.assertIsNone(runtime.requests[0].plan_guidance)
+            self.assertIsNotNone(runtime.requests[1].plan_guidance)
+            self.assertEqual(standard_runs[0].execution_override["forced_route"], "standard_execution")
+            self.assertTrue(any(item.operation == "router.bypassed" for item in standard_trace.timeline))
+            self.assertEqual(planned_runs[0].execution_override["forced_route"], "planned_execution")
+            connection = sqlite3.connect(database_path)
+            table_names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            connection.close()
+            self.assertNotIn("evaluation_runs", table_names)
 
 
 class ComparisonTests(unittest.TestCase):
     """比较只接受同 Case/Snapshot/Scope，并保留单次 Run identity。"""
-
-    def test_different_snapshot_is_rejected(self) -> None:
-        case = _case(_snapshot("snapshot:a"))
-        baseline = _FailedExecutor()
-        candidate = _FailedExecutor()
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteEvaluationStore(Path(directory) / "evaluation.sqlite3")
-            runner = EvaluationRunner(
-                query_executor=baseline,
-                trace_reader=lambda trace_id: _trace(trace_id),
-                store=store,
-                snapshot_resolver=lambda: _snapshot("snapshot:a"),
-            )
-            baseline_runs = asyncio.run(runner.run_case(case, _variant(variant_id="baseline")))
-            candidate_case = _case(_snapshot("snapshot:b"))
-            candidate_runner = EvaluationRunner(
-                query_executor=candidate,
-                trace_reader=lambda trace_id: _trace(trace_id),
-                store=store,
-                snapshot_resolver=lambda: _snapshot("snapshot:b"),
-            )
-            candidate_runs = asyncio.run(candidate_runner.run_case(candidate_case, _variant(variant_id="candidate")))
-            with self.assertRaises(EvaluationContractError):
-                create_paired_comparison(
-                    case=case,
-                    baseline_variant=_variant(variant_id="baseline"),
-                    candidate_variant=_variant(variant_id="candidate"),
-                    baseline_runs=baseline_runs,
-                    candidate_runs=candidate_runs,
-                    randomization_seed="seed:test",
-                )
-            store.close()
 
     def test_same_case_snapshot_scope_comparison_persists_blind_assignment(self) -> None:
         executor = _FailedExecutor()
@@ -795,6 +706,15 @@ class ComparisonTests(unittest.TestCase):
             )
             baseline_runs = asyncio.run(runner.run_case(case, baseline_variant))
             candidate_runs = asyncio.run(runner.run_case(case, candidate_variant))
+            with self.assertRaises(EvaluationContractError):
+                create_paired_comparison(
+                    case=case,
+                    baseline_variant=baseline_variant,
+                    candidate_variant=candidate_variant,
+                    baseline_runs=baseline_runs,
+                    candidate_runs=[replace(candidate_runs[0], snapshot_id="snapshot:other")],
+                    randomization_seed="seed:test",
+                )
             comparison = create_paired_comparison(
                 case=case,
                 baseline_variant=baseline_variant,
@@ -814,37 +734,102 @@ class ComparisonTests(unittest.TestCase):
 
 
 class ReviewTests(unittest.TestCase):
-    """验证 Human packet 与可注入 Judge 的边界，不把 Judge 放进在线 Query。"""
+    """验证 Evaluation Trace 投影与在线 Query 的边界。"""
 
-    def test_fake_judge_is_injectable_and_packet_has_no_trace_field(self) -> None:
-        packet = ReviewPacket(
-            packet_id="packet:test",
-            run_id="run:test",
-            query="q",
-            answer_text="answer",
-            selected_sources=(),
-            rubric_version="m7-v1",
+    def test_evaluation_projection_keeps_tool_categories_and_finalization_facts(self) -> None:
+        """Evaluation 从同一 Trace 投影结果计数、coverage、scope 和 Finalizer 状态。"""
+
+        def item(sequence: int, *, stage: str, operation: str, operation_id: str, payload: dict[str, object],
+                 parent_operation_id: str | None = None, outcome: str = "ok") -> TraceTimelineItem:
+            return TraceTimelineItem(
+                sequence=sequence,
+                stage=stage,
+                operation=operation,
+                phase="started" if operation.endswith(".started") else "completed",
+                outcome=outcome,
+                operation_id=operation_id,
+                parent_operation_id=parent_operation_id,
+                duration_ms=1.0,
+                payload=payload,
+                limitations=(),
+            )
+
+        timeline = (
+            item(1, stage="tool", operation="tool.call.started", operation_id="tool:lexical",
+                 payload={"tool_name": "lexical_search"}),
+            item(2, stage="retrieval", operation="retrieval.search.completed",
+                 operation_id="tool:lexical:retrieval.search", parent_operation_id="tool:lexical", outcome="partial",
+                 payload={"returned_messages": 2, "candidate_count": 2, "partial": True, "truncated": False,
+                          "coverage": {"status": "partial", "basis": "test"}}),
+            item(3, stage="tool", operation="tool.call.completed", operation_id="tool:lexical",
+                 payload={"tool_name": "lexical_search", "status": "partial"}),
+            item(4, stage="tool", operation="tool.call.started", operation_id="tool:member",
+                 payload={"tool_name": "find_members"}),
+            item(5, stage="tool", operation="member.lookup.completed", operation_id="tool:member:member.lookup",
+                 parent_operation_id="tool:member",
+                 payload={"tool_name": "find_members", "returned_candidates": 2, "partial": False, "truncated": False}),
+            item(6, stage="tool", operation="tool.call.completed", operation_id="tool:member",
+                 payload={"tool_name": "find_members", "status": "ok"}),
+            item(7, stage="tool", operation="tool.call.started", operation_id="tool:schema",
+                 payload={"tool_name": "get_schema"}),
+            item(8, stage="retrieval", operation="schema.inspect.completed", operation_id="tool:schema:schema.inspect",
+                 parent_operation_id="tool:schema",
+                 payload={"tool_name": "get_schema", "returned_tables": 4, "partial": False, "truncated": False}),
+            item(9, stage="tool", operation="tool.call.completed", operation_id="tool:schema",
+                 payload={"tool_name": "get_schema", "status": "ok"}),
+            item(10, stage="tool", operation="tool.call.started", operation_id="tool:sql",
+                 payload={"tool_name": "execute_sql"}),
+            item(11, stage="retrieval", operation="sql.execute.completed", operation_id="tool:sql:sql.execute",
+                 parent_operation_id="tool:sql",
+                 payload={"tool_name": "execute_sql", "returned_rows": 1, "partial": False, "truncated": False,
+                          "coverage": {"status": "complete", "basis": "test"}, "scope_enforcement": "test_scope",
+                          "result_bound": 5, "sql_rewritten": False}),
+            item(12, stage="tool", operation="tool.call.completed", operation_id="tool:sql",
+                 payload={"tool_name": "execute_sql", "status": "ok"}),
+            item(13, stage="evidence", operation="evidence.prepare.completed", operation_id="evidence.prepare",
+                 payload={"evidence_count": 1}),
+            item(14, stage="citation", operation="citation.validation.completed", operation_id="citation.validation",
+                 payload={"binding_count": 1, "unresolved_count": 0}),
+            item(15, stage="answer", operation="answer.finalization.completed", operation_id="answer.finalization",
+                 payload={"answer_length": 8}),
         )
-
-        class FakeJudge:
-            async def review(self, received):
-                self.received = received
-                return EvaluationReview(
-                    review_id="review:judge",
-                    run_id="run:test",
-                    reviewer_type="model_assisted",
-                    rubric_version="m7-v1",
-                    quality_axes={"answer_relevance": {"label": "not_reviewed"}},
-                    confidence=None,
-                    notes=None,
-                    disagreement=None,
-                    needs_adjudication=False,
-                    created_at="2026-08-23T00:00:00+00:00",
-                )
-
-        review = asyncio.run(run_judge(FakeJudge(), packet))
-        self.assertEqual(review.reviewer_type, "model_assisted")
-        self.assertNotIn("trace", packet.to_dict())
+        trace = TraceProjection(
+            trace_id="trace:comprehensive",
+            request_id="request:comprehensive",
+            profile="normal",
+            started_at="2026-08-23T00:00:00+00:00",
+            terminal_at="2026-08-23T00:00:01+00:00",
+            terminal_status="completed",
+            completeness="complete",
+            timeline=timeline,
+            failures=(),
+            metrics=TraceMetrics(1000.0, {}, ("test-provider",), ("test-model",), {"total_tokens": 12}, 4, 1),
+        )
+        result = QueryResult(
+            runtime_result=RuntimeResult(
+                final_answer=None,
+                provider="test-provider",
+                model="test-model",
+                termination="completed",
+                tool_calls=(),
+                usage={"total_tokens": 12},
+            ),
+            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
+        )
+        measurements = operational_measurements(result, trace)
+        facts = measurements["tool_result_facts"]
+        assert isinstance(facts, tuple)
+        self.assertEqual([fact["tool_name"] for fact in facts], ["lexical_search", "find_members", "get_schema", "execute_sql"])
+        self.assertEqual(facts[0]["returned_messages"], 2)
+        self.assertEqual(facts[-1]["returned_rows"], 1)
+        self.assertEqual(measurements["coverage_statuses"], ("complete", "partial"))
+        self.assertEqual(measurements["scope_enforcement"], ("test_scope",))
+        self.assertEqual(measurements["evidence_count"], 1)
+        self.assertEqual(measurements["citation_count"], 1)
+        self.assertEqual(measurements["citation_state"], "passed")
+        self.assertEqual(measurements["finalization_state"], "completed")
+        self.assertEqual(measurements["latency_ms"], 1000.0)
+        self.assertEqual(measurements["usage"], {"total_tokens": 12})
 
 
 if __name__ == "__main__":

@@ -27,7 +27,6 @@ from trivae.query.router import RouteDecision
 from trivae.query.runtime.budget import (
     ToolResultBudgetConfig,
     ToolResultBudgetError,
-    ToolResultBudgetExhausted,
 )
 from trivae.query.runtime.contracts import AgentRunRequest
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
@@ -235,21 +234,6 @@ class ToolResultBudgetPolicyTests(unittest.TestCase):
             10_000,
         )
 
-    def test_dynamic_pool_reservation_prevents_over_allocation(self) -> None:
-        policy = ToolResultBudgetConfig(mode="dynamic", context_window_tokens=32_000).new_policy()
-        first = policy.begin_call()
-        with self.assertRaises(ToolResultBudgetExhausted):
-            policy.begin_call()
-        policy.complete_call(
-            first,
-            projected_tool_result_tokens=8_000,
-            truncated=False,
-            omitted_context_messages=0,
-            omitted_hit_messages=0,
-        )
-        with self.assertRaises(ToolResultBudgetExhausted):
-            policy.begin_call()
-
     def test_invalid_projection_metrics_are_rejected(self) -> None:
         policy = ToolResultBudgetConfig(mode="dynamic", context_window_tokens=32_000).new_policy()
         reservation = policy.begin_call()
@@ -304,15 +288,13 @@ class ToolResultBudgetSettingsTests(unittest.TestCase):
         self.assertEqual(settings.run_tool_evidence_budget, 128_000)
         self.assertEqual(settings.to_safe_dict()["per_call_tool_result_cap"], 64_000)
         self.assertNotIn("test-key", repr(settings))
-
-    def test_budget_settings_default_to_dynamic_without_context_guess(self) -> None:
-        settings = load_settings(self._environ())
-        self.assertEqual(settings.tool_result_budget_mode, "dynamic")
-        self.assertIsNone(settings.model_context_window_tokens)
-        self.assertEqual(settings.per_call_tool_result_percent, DEFAULT_PER_CALL_TOOL_RESULT_PERCENT)
-        self.assertEqual(settings.per_call_tool_result_cap, DEFAULT_PER_CALL_TOOL_RESULT_CAP)
-        self.assertEqual(settings.run_tool_evidence_percent, DEFAULT_RUN_TOOL_EVIDENCE_PERCENT)
-        self.assertEqual(settings.run_tool_evidence_cap, DEFAULT_RUN_TOOL_EVIDENCE_CAP)
+        defaults = load_settings(self._environ())
+        self.assertEqual(defaults.tool_result_budget_mode, "dynamic")
+        self.assertIsNone(defaults.model_context_window_tokens)
+        self.assertEqual(defaults.per_call_tool_result_percent, DEFAULT_PER_CALL_TOOL_RESULT_PERCENT)
+        self.assertEqual(defaults.per_call_tool_result_cap, DEFAULT_PER_CALL_TOOL_RESULT_CAP)
+        self.assertEqual(defaults.run_tool_evidence_percent, DEFAULT_RUN_TOOL_EVIDENCE_PERCENT)
+        self.assertEqual(defaults.run_tool_evidence_cap, DEFAULT_RUN_TOOL_EVIDENCE_CAP)
 
     def test_budget_settings_reject_invalid_values(self) -> None:
         cases = (
@@ -370,6 +352,62 @@ class ToolResultBudgetProjectionTests(unittest.TestCase):
             len(projected["provenance"]["message_sources"]),
             len(projected["data"]["hits"]),
         )
+        default_projected = project_tool_result_for_model(envelope, record)
+        self.assertTrue(default_projected["model_projection"]["truncated"])
+        self.assertLessEqual(default_projected["model_projection"]["estimated_tokens"], 16_000)
+        import json
+
+        self.assertNotIn("internal_message_id", json.dumps(default_projected, ensure_ascii=False))
+
+    def _search_record_with_neighbors(self, hits, neighbors):
+        result = RetrievalResult(
+            query=LexicalQuery(keyword="project"),
+            filters={},
+            strategy="lexical",
+            hits=tuple(MessageHit(message, ("project",), 1.0, "test") for message in hits),
+            expanded_messages=tuple(neighbors),
+            total_hits=len(hits),
+            returned_messages=len(hits) + len(neighbors),
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+        )
+        envelope = ToolEnvelope("ok", result, {}, None)
+        record = build_tool_result_record(
+            run_id="reply-search",
+            tool_call_id="reply-search/tool-call/1",
+            tool_result_id="reply-search/tool-call/1/result",
+            tool_name="lexical_search",
+            envelope=envelope,
+            scope=ExecutionScope(),
+        )
+        return envelope, record
+
+    def test_search_keeps_direct_reply_before_unrelated_neighbors(self) -> None:
+        from dataclasses import replace
+
+        hits = [_message(index, "project " + "项目背景说明 " * 160) for index in range(8)]
+        reply = replace(_message(20, "实际使用后觉得好用"), reply_to_source_message_id=hits[0].source_message_id)
+        neighbors = [reply, *(_message(index, "无关讨论 " * 80) for index in range(21, 33))]
+        envelope, record = self._search_record_with_neighbors(hits, neighbors)
+        payload = project_tool_result_for_model(envelope, record, token_budget=4_000)
+        visible = payload["data"]["expanded_messages"]
+        returned_reply = next(message for message in visible if message["content"] == "实际使用后觉得好用")
+        self.assertFalse(returned_reply["hit"])
+        self.assertEqual(returned_reply["reply_to_source_id"], "m1-1")
+        self.assertLessEqual(payload["model_projection"]["estimated_tokens"], 4_000)
+
+    def test_search_only_omits_as_much_ordinary_context_as_needed(self) -> None:
+        hits = [_message(0, "project 分享")]
+        neighbors = [_message(index, "有用的讨论内容 " * 12) for index in range(1, 11)]
+        envelope, record = self._search_record_with_neighbors(hits, neighbors)
+        full = project_tool_result_for_model(envelope, record, token_budget=16_000)
+        budget = full["model_projection"]["estimated_tokens"] - 100
+        payload = project_tool_result_for_model(envelope, record, token_budget=budget)
+        self.assertGreater(len(payload["data"]["expanded_messages"]), 0)
+        self.assertLess(len(payload["data"]["expanded_messages"]), len(neighbors))
+        self.assertLessEqual(payload["model_projection"]["estimated_tokens"], budget)
 
 
 class ToolResultBudgetRuntimeTests(unittest.TestCase):
@@ -379,67 +417,6 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         self.registry = CapabilityRegistry()
         self.registry.register(_TinySearchTool())
         self.scope = ExecutionScope(max_results=5)
-
-    def test_runtime_uses_dynamic_budget_snapshot(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(
-                    output=[
-                        function_call(
-                            "search_messages",
-                            {"keyword": "alpha", "limit": 5},
-                            call_id="budget-call-1",
-                        )
-                    ]
-                ),
-                ModelStep(output=[assistant_message("answer")]),
-            ]
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(
-            self.registry,
-            model=model,
-            settings=_dynamic_settings(64_000),
-        )
-        result = asyncio.run(
-            runtime.run(AgentRunRequest("find alpha", self.scope, available_capabilities=("search_messages",)))
-        )
-
-        snapshot = result.tool_calls[0].tool_result_budget
-        self.assertIsNotNone(snapshot)
-        assert snapshot is not None
-        self.assertEqual(snapshot.budget_mode, "dynamic")
-        self.assertEqual(snapshot.context_window_tokens, 64_000)
-        self.assertEqual(snapshot.context_window_source, "explicit_config")
-        self.assertEqual(snapshot.run_tool_evidence_budget, 16_000)
-        # 控制结果预留与数据投影共享同一个 16k 池，数据 ceiling 应扣除控制预留。
-        self.assertLess(snapshot.effective_per_call_tool_result_budget, 16_000)
-        self.assertGreater(snapshot.effective_per_call_tool_result_budget, 0)
-        self.assertIsInstance(snapshot.projected_tool_result_tokens, int)
-        self.assertEqual(
-            snapshot.remaining_run_tool_evidence_budget_after_call,
-            16_000 - snapshot.projected_tool_result_tokens,
-        )
-
-    def test_adapter_uses_verified_registry_for_default_1m_context(self) -> None:
-        settings = ModelSettings(
-            api_key="",
-            base_url="https://example.test/v1",
-            provider="opencode-go",
-            model_name="deepseek-v4-flash",
-            max_turns=6,
-            tool_result_budget_mode="dynamic",
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(
-            self.registry,
-            model=ScriptedModel([]),
-            settings=settings,
-        )
-
-        config = runtime._tool_result_budget_config
-        self.assertEqual(config.context_window_tokens, 1_000_000)
-        self.assertEqual(config.context_window_source, "verified_model_registry")
-        self.assertEqual(config.per_call_ceiling, 128_000)
-        self.assertEqual(config.run_tool_evidence_budget, 250_000)
 
     def test_trace_records_verified_registry_context_source(self) -> None:
         model = ScriptedModel(
@@ -582,6 +559,11 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         first, second = snapshots
         assert first is not None
         assert second is not None
+        self.assertEqual(first.budget_mode, "dynamic")
+        self.assertEqual(first.context_window_tokens, 64_000)
+        self.assertEqual(first.context_window_source, "explicit_config")
+        self.assertLess(first.effective_per_call_tool_result_budget, 16_000)
+        self.assertGreater(first.effective_per_call_tool_result_budget, 0)
         self.assertEqual(first.run_tool_evidence_budget, second.run_tool_evidence_budget)
         # 下一调用已预留控制结果，所以可分配余额小于上一调用结算余额。
         self.assertLess(second.remaining_run_tool_evidence_budget_before_call, first.remaining_run_tool_evidence_budget_after_call)

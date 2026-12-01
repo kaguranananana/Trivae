@@ -43,16 +43,15 @@ run_logged pytest.log "${uv_run[@]}" pytest -v -p no:cacheprovider \
     tests/test_chinese_lexical_regression.py::ChineseLexicalRetrievalTests::test_chinese_substring_query_hits_all_containing_messages \
     tests/test_semantic_retrieval.py::SemanticRetrievalTests::test_application_builds_independent_semantic_index_and_recovers_canonical_messages \
     tests/test_import_index_updates.py::test_real_updater_makes_new_native_and_forwarded_messages_available_to_agent \
-    tests/test_context_source_contract.py \
+    tests/test_stage_b_tools.py::StageBToolsTests::test_explicit_context_restores_long_message_tail_through_sdk \
     tests/test_reply_context.py \
     tests/test_evidence.py::GracefulFinalizationTests::test_one_invalid_citation_is_dropped_while_valid_citation_survives \
-    tests/test_evidence.py::GracefulFinalizationTests::test_all_invalid_citations_keep_answer_but_do_not_look_grounded \
     tests/test_evidence.py::ProvenanceValidationTests::test_fabricated_run_tool_result_item_and_old_run_fail \
-    tests/test_evidence.py::ProvenanceValidationTests::test_source_outside_execution_scope_fails_even_if_context_was_returned \
+    tests/test_forward_evidence.py::test_forward_citation_cannot_bypass_current_group_or_forwarded_time \
     tests/test_evaluation.py::EvaluationRunnerTests::test_invalid_citation_is_a_hard_deterministic_failure \
     tests/test_evaluation.py::EvaluationRunnerTests::test_degraded_artifact_is_deliverable_but_not_grounded_pass \
     tests/test_evaluation.py::EvaluationRunnerTests::test_runner_exception_is_persisted_and_re_raised \
-    tests/test_evaluation.py::ApplicationEvaluationTests::test_forced_standard_bypasses_router_and_trace_keeps_override \
+    tests/test_evaluation.py::ApplicationEvaluationTests::test_forced_routes_bypass_router_and_keep_evaluation_tables_isolated \
     tests/test_web_server.py::WebApiTests::test_readiness_and_source_sessions \
     tests/test_web_server.py::WebApiTests::test_stream_query_completes_with_sources_and_end \
     tests/test_web_server.py::WebApiTests::test_stream_follow_up_reuses_conversation_and_rejects_scope_change

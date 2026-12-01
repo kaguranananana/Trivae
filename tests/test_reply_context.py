@@ -68,15 +68,9 @@ def test_explicit_reply_context_delivers_distant_reply_to_model(reply_applicatio
     contents = [message["content"] for message in payload["data"]["messages"]]
     assert contents == ["分享一个技术项目", "实际用过，值得推荐"]
     assert payload["data"]["messages"][1]["reply_to_source_id"] == payload["data"]["messages"][0]["source_id"]
+    assert payload["data"]["messages"][1]["reply_to_source_message_id"] == "anchor"
     assert payload["data"]["metadata"]["details"]["returned_replies"] == 1
     assert payload["data"]["metadata"]["details"]["has_more_replies"] is False
-
-
-def test_model_projection_preserves_reply_relationship(reply_application):
-    """已取回的回复必须在模型输入中明确标识回复对象。"""
-    payload = invoke_context(reply_application, message_id="qq:100:reply", context_before=0, context_after=0)
-    message = payload["data"]["messages"][0]
-    assert message["reply_to_source_message_id"] == "anchor"
 
 
 def test_default_context_remains_local(reply_application):
@@ -203,18 +197,6 @@ def test_sdk_loop_source_handle_reply_citation_and_trace(reply_application):
     starts = [event for event in trace.events if event.operation == "tool.call.started"
         and event.payload.get("tool_name") == "get_message_context"]
     assert starts[0].payload["request"]["include_replies"] is True
-
-
-def test_source_cap_discloses_unexpanded_hits():
-    """没有发生最终列表裁剪时，锚点上限仍必须披露未扩展的来源。"""
-    from tests.test_retrieval_budget import _ContextRepository, _message
-    from trivae.retrieval.context import ContextExpander
-    from trivae.retrieval.structured import MessageHit
-
-    hits = tuple(MessageHit(_message(index), ("inventory",), 1.0, "test") for index in range(30))
-    result = ContextExpander(_ContextRepository()).expand(hits, before=1, after=1, limit=100)
-    assert result.context_source_hits == 20
-    assert result.truncated is True
 
 
 def test_reply_handle_does_not_point_to_omitted_neighbor():

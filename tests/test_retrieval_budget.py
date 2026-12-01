@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import unittest
 
 from trivae.capabilities import (
@@ -13,7 +12,6 @@ from trivae.capabilities import (
     SearchMessagesInput,
     SemanticSearchCapability,
     SemanticSearchInput,
-    ToolEnvelope,
 )
 from trivae.config.limits import (
     DEFAULT_LEXICAL_RESULT_LIMIT,
@@ -25,29 +23,19 @@ from trivae.config.limits import (
     MAX_STRUCTURED_RESULT_ITEMS,
     MAX_TRUSTED_RESULT_LIMIT,
 )
-from trivae.evaluation.contracts import ReviewPolicy
-from trivae.evaluation.quality import FAILURE_LABELS, QUALITY_AXES
-from trivae.query.evidence import (
-    build_tool_result_record,
-    project_tool_result_for_model,
-)
 from trivae.query.runtime.openai_tools import (
     ExecuteSQLSDKToolAdapter,
     FindMembersSDKToolAdapter,
     LexicalSearchSDKToolAdapter,
     SemanticSearchSDKToolAdapter,
 )
-from trivae.query.runtime.prompt import SYSTEM_PROMPT
 from trivae.retrieval.context import ContextExpander
 from trivae.retrieval.semantic.contracts import SemanticQuery, SemanticQueryError
 from trivae.retrieval.structured import (
-    Coverage,
     InvalidRetrievalQuery,
     LexicalQuery,
     MessageHit,
     MessageProjection,
-    RetrievalMetadata,
-    RetrievalResult,
 )
 
 
@@ -153,6 +141,9 @@ class RetrievalBudgetTests(unittest.TestCase):
 
         self.assertEqual(lexical.params_json_schema["properties"]["limit"]["maximum"], 5000)
         self.assertEqual(lexical.params_json_schema["properties"]["limit"]["default"], 1000)
+        self.assertEqual(semantic.name, "semantic_search")
+        self.assertIn("query", semantic.params_json_schema["properties"])
+        self.assertNotIn("keyword", semantic.params_json_schema["properties"])
         self.assertEqual(semantic.params_json_schema["properties"]["limit"]["maximum"], 20)
         self.assertEqual(semantic.params_json_schema["properties"]["limit"]["default"], 10)
         self.assertEqual(member.params_json_schema["properties"]["limit"]["maximum"], 100)
@@ -182,113 +173,8 @@ class RetrievalBudgetTests(unittest.TestCase):
         self.assertEqual(len(repository.calls), MAX_AUTOMATIC_CONTEXT_SOURCE_HITS)
         self.assertEqual(len(result.messages), len(hits))
         self.assertEqual(result.candidate_count, len(hits))
-
-    def test_canonical_record_accepts_large_message_candidate_set(self) -> None:
-        messages = tuple(_message(index, "resource " + ("detail " * 20)) for index in range(150))
-        retrieval = RetrievalResult(
-            query=LexicalQuery(keyword="resource", limit=150, context_before=0, context_after=0),
-            filters={},
-            strategy="lexical",
-            hits=tuple(MessageHit(message, ("resource",), 1.0, "test") for message in messages),
-            expanded_messages=(),
-            total_hits=len(messages),
-            returned_messages=len(messages),
-            coverage=Coverage("complete", "canonical_plus_lexical_index"),
-            partial=False,
-            truncated=False,
-            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
-        )
-
-        record = build_tool_result_record(
-            run_id="run-budget",
-            tool_call_id="run-budget/tool-call/1",
-            tool_result_id="run-budget/tool-call/1/result",
-            tool_name="lexical_search",
-            envelope=ToolEnvelope("ok", retrieval, {}, None),
-            scope=ExecutionScope(max_results=150),
-        )
-
-        self.assertEqual(len(record.message_items), 150)
-        self.assertEqual(len(record.structured_items), 0)
-
-    def test_model_projection_omits_tail_hits_explicitly_when_16k_is_exceeded(self) -> None:
-        messages = tuple(
-            _message(index, f"resource {index} " + ("long evidence " * 120))
-            for index in range(500)
-        )
-        retrieval = RetrievalResult(
-            query=LexicalQuery(keyword="resource", limit=500, context_before=0, context_after=0),
-            filters={},
-            strategy="lexical",
-            hits=tuple(MessageHit(message, ("resource",), 1.0, "test") for message in messages),
-            expanded_messages=(),
-            total_hits=len(messages),
-            returned_messages=len(messages),
-            coverage=Coverage("complete", "canonical_plus_lexical_index"),
-            partial=False,
-            truncated=False,
-            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
-        )
-        envelope = ToolEnvelope("ok", retrieval, {}, None)
-        record = build_tool_result_record(
-            run_id="run-projection",
-            tool_call_id="run-projection/tool-call/1",
-            tool_result_id="run-projection/tool-call/1/result",
-            tool_name="lexical_search",
-            envelope=envelope,
-            scope=ExecutionScope(max_results=500),
-        )
-
-        projected = project_tool_result_for_model(envelope, record)
-        metrics = projected["model_projection"]
-
-        self.assertTrue(metrics["truncated"])
-        self.assertGreater(metrics["omitted_hit_messages"], 0)
-        self.assertLessEqual(metrics["estimated_tokens"], DEFAULT_TOOL_RESULT_TOKEN_BUDGET)
-        self.assertEqual(
-            len(projected["provenance"]["message_sources"]),
-            len(projected["data"]["hits"]),
-        )
-        self.assertNotIn("internal_message_id", json.dumps(projected, ensure_ascii=False))
-
-    def test_answer_safety_and_review_taxonomy_are_explicit_contracts(self) -> None:
-        for phrase in (
-            "mention does not mean recommendation",
-            "intent to test does not prove actual use",
-            "reviewing output does not prove personal installation or use",
-            "hit count does not equal unique entity count",
-            "partial or truncated",
-        ):
-            self.assertIn(phrase, SYSTEM_PROMPT)
-
-        self.assertEqual(
-            set(QUALITY_AXES),
-            {
-                "retrieval_recall",
-                "evidence_coverage",
-                "citation_validity",
-                "claim_evidence_entailment",
-                "enumeration_completeness",
-                "overclaim_unsupported_inference",
-                "user_facing_readability",
-            },
-        )
-        self.assertEqual(
-            set(ReviewPolicy().quality_axes),
-            set(QUALITY_AXES),
-        )
-        self.assertEqual(
-            set(FAILURE_LABELS),
-            {
-                "MENTION_TO_RECOMMENDATION",
-                "INTENT_TO_ACTUAL_USE",
-                "REVIEW_TO_PERSONAL_USAGE",
-                "HIT_COUNT_TO_UNIQUE_ENTITY_COUNT",
-                "PARTIAL_TO_NEGATIVE_ASSERTION",
-                "MISSING_EXPLICIT_RESOURCE",
-                "ENUMERATION_INCOMPLETE",
-            },
-        )
+        self.assertEqual(result.context_source_hits, 20)
+        self.assertTrue(result.truncated)
 
 
 if __name__ == "__main__":

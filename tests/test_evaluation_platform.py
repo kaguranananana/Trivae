@@ -100,6 +100,8 @@ def test_snapshot_round_trip_preserves_large_source_inventory(tmp_path):
     restored = DatasetSnapshot.from_dict(snapshot.to_dict())
     assert len(restored.manifest["sources"]) == 206
     assert restored.deterministic_fingerprint == snapshot.deterministic_fingerprint
+    with pytest.raises(EvaluationContractError, match="snapshot_id exceeds"):
+        replace(snapshot, snapshot_id="x" * 4001)
 
 
 def test_sync_independent_scores_trace_and_idempotence(tmp_path):
@@ -269,6 +271,12 @@ def test_historical_single_case_requires_benchmark_record_and_preserves_judge_fa
     assert provisional["judge.core_requirements"]["comment"] == "assistant_provisional"
     assert captured[2]["results"][0]["actual_outputs"]["judge_record"]["quality_axes"]["core_requirements"] == "pass"
     assert captured[2]["experiment_metadata"]["historical_note"] == "source: saved local review"
+    assert captured[2]["experiment_metadata"]["time_semantics"] == "import_time"
+    assert captured[2]["results"][0]["actual_outputs"]["original_started_at"] == run.started_at
+    assert captured[2]["results"][0]["actual_outputs"]["original_completed_at"] == run.completed_at
+    assert datetime.fromisoformat(captured[2]["experiment_start_time"]) < datetime.fromisoformat(
+        captured[2]["experiment_end_time"]
+    )
 
     failures.write_text(json.dumps([{"run_id": run.run_id, "case_id": "different-case"}]))
     with pytest.raises(EvaluationContractError, match="historical case_id differs"):
@@ -324,55 +332,15 @@ def test_historical_report_supplies_actual_environment_and_variant(tmp_path):
     assert sent[0]["results"][0]["actual_outputs"]["local_result_status"] == "failed"
 
 
-def test_explicit_import_time_preserves_original_execution_times(tmp_path):
-    case = _case()
-    run = _local_run(tmp_path, case)
-    captured = []
-    def handler(request):
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, json={"dataset": {"id": "dataset"}, "experiment": {"id": "project"}})
-    export_experiment(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), run_ids=[run.run_id],
-                      experiment="import-time", ledger_path=tmp_path / "ledger.sqlite3", api_key="ls_test_key",
-                      import_time=True, transport=httpx.MockTransport(handler))
-    body = captured[0]
-    assert body["experiment_metadata"]["time_semantics"] == "import_time"
-    assert body["results"][0]["actual_outputs"]["original_started_at"] == run.started_at
-    assert body["results"][0]["actual_outputs"]["original_completed_at"] == run.completed_at
-    assert datetime.fromisoformat(body["experiment_start_time"]) < datetime.fromisoformat(body["experiment_end_time"])
-
-
-def test_formal_manifest_records_and_rejects_incomparable_data(tmp_path, monkeypatch):
-    canonical, semantic = _make_data(tmp_path)
-    freeze_data(canonical, semantic, tmp_path / "master")
-    clone_frozen(tmp_path / "master/freeze.json", tmp_path / "work")
-    snapshot = DatasetSnapshot.from_database(tmp_path / "work" / canonical.name)
-    case = _case(snapshot)
-    variant = replace(_variant(), code_version="commit1")
-    from trivae.config.settings import ModelSettings
-    from trivae.evaluation import experiment_manifest as module
-    monkeypatch.setattr(module, "_git_commit", lambda: "commit1")
-    monkeypatch.setattr(module, "load_settings", lambda: ModelSettings("key", "https://example.com", "test-provider", "test-model", 8))
-    monkeypatch.setattr(module, "load_router_jev_settings", lambda: type("R", (), {"to_safe_dict": lambda self: {}})())
-    args = dict(suite=_suite(case), cases={case.identity: case}, variant=variant,
-                database=tmp_path / "work" / canonical.name, freeze_path=tmp_path / "work/freeze.json",
-                repetitions=1, judge_version="none")
-    a = prepare_experiment(**args, output_dir=tmp_path / "exp-a")
-    b = prepare_experiment(**args, output_dir=tmp_path / "exp-b")
-    run = _local_run(tmp_path, case, variant)
-    candidate_run = _local_run(tmp_path, case, replace(variant, variant_id="candidate"))
-    finish_experiment(tmp_path / "exp-a", a, (run,))
-    finish_experiment(tmp_path / "exp-b", b, (candidate_run,))
-    assert compare_experiments(tmp_path / "exp-a/experiment.json", tmp_path / "exp-b/experiment.json")["comparable"]
-    b["freeze_id"] = "different"
-    finish_experiment(tmp_path / "exp-b", b, (candidate_run,))
-    result = compare_experiments(tmp_path / "exp-a/experiment.json", tmp_path / "exp-b/experiment.json")
-    assert not result["comparable"] and "freeze_id differs" in result["reasons"]
-
-
 def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monkeypatch):
-    from trivae.config.settings import ModelSettings
+    from trivae.config.settings import CHATGPT_PLAN_BASE_URL, ModelSettings
     from trivae.evaluation import experiment_manifest as module
-    from trivae.evaluation.capability_conditions import FORMAL_RUNTIME, FORMAL_TOOLS
+    from trivae.evaluation.capability_conditions import (
+        FORMAL_RUNTIME,
+        FORMAL_TOOLS,
+        effective_model_treatment,
+        validate_formal_conditions,
+    )
 
     canonical, semantic = _make_data(tmp_path)
     freeze_data(canonical, semantic, tmp_path / "master")
@@ -402,6 +370,32 @@ def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monke
     manifest = prepare_experiment(**args, output_dir=tmp_path / "eval-record")
     assert manifest["suite"]["suite_id"] == "eval"
     assert manifest["effective_model_treatment"]["tool_transport"] == "direct"
+    assert manifest["effective_model_treatment"]["agent_reasoning_effort"] == "low"
+    assert manifest["effective_model_treatment"]["planner_reasoning_effort"] == "none"
+
+    prompt_candidate = replace(variant, prompt_identity="evidence-strength-claims-v1")
+    with pytest.raises(EvaluationContractError, match="variant conditions differ"):
+        validate_formal_conditions(prompt_candidate, FORMAL_RUNTIME, {"enabled": False})
+    validate_formal_conditions(prompt_candidate, FORMAL_RUNTIME, {"enabled": False}, allow_prompt_variant=True)
+    with pytest.raises(EvaluationContractError, match="model_context_window_tokens"):
+        validate_formal_conditions(
+            prompt_candidate, {**FORMAL_RUNTIME, "model_context_window_tokens": None},
+            {"enabled": False}, allow_prompt_variant=True,
+        )
+    with pytest.raises(EvaluationContractError, match="tool surface"):
+        validate_formal_conditions(replace(variant, available_tools=("lexical_search",)), FORMAL_RUNTIME, {"enabled": False})
+    with pytest.raises(EvaluationContractError, match="router"):
+        validate_formal_conditions(variant, FORMAL_RUNTIME, {"enabled": True})
+
+    subscription = replace(
+        settings, api_key="", base_url=CHATGPT_PLAN_BASE_URL, provider="chatgpt-plan",
+        model_name="gpt-6.1-sol", chatgpt_reasoning_effort="medium",
+    )
+    sub_treatment = effective_model_treatment(subscription)
+    assert sub_treatment["agent_reasoning_effort"] == "medium"
+    assert sub_treatment["tool_transport"] == "namespace"
+    assert sub_treatment["agent_max_tokens_sent"] is False
+
     changed = replace(case, suite_tags=())
     with pytest.raises(EvaluationContractError, match="case time or scoring identity differs"):
         prepare_experiment(**{**args, "cases": {changed.identity: changed}}, output_dir=tmp_path / "invalid-record")
@@ -606,9 +600,11 @@ def test_formal_selected_run_records_selection_and_compares_same_subset(tmp_path
     assert sent[0]["experiment_metadata"]["selected_cases"] == [second.identity]
     assert sent[0]["results"][0]["inputs"]["case"] == second.identity
     b["selected_cases"] = [first.identity]
+    b["freeze_id"] = "different"
     finish_experiment(tmp_path / "exp-b", b, (other,))
-    assert "selected_cases differs" in compare_experiments(
-        tmp_path / "exp-a/experiment.json", tmp_path / "exp-b/experiment.json")["reasons"]
+    reasons = compare_experiments(tmp_path / "exp-a/experiment.json", tmp_path / "exp-b/experiment.json")["reasons"]
+    assert "selected_cases differs" in reasons
+    assert "freeze_id differs" in reasons
 
 
 def test_suite_candidates_drop_old_ground_truth(tmp_path):
@@ -624,3 +620,49 @@ def test_suite_candidates_drop_old_ground_truth(tmp_path):
     assert data["reference_findings"] == []
     assert data["provenance"]["source"] == original.identity
     assert "review:pending" in data["suite_tags"]
+
+
+def test_model_comparison_detects_budget_prompt_router_and_protocol_changes(tmp_path):
+    from copy import deepcopy
+
+    from trivae.evaluation.experiment_manifest import compare_model_experiments
+
+    base = {
+        "status": "completed", "suite": {"suite_id": "s", "version": 1},
+        "cases": [{"case_id": "c", "version": 1}], "freeze_id": "f", "snapshot": {},
+        "index_state": {}, "judge_version": "j", "repetitions": 1, "git_commit": "abc",
+        "python": "3", "openai_agents_version": "1", "router_settings": {"enabled": False},
+        "variant": {"variant_id": "a", "provider": "p", "model": "m1", "variant_fingerprint": "x",
+                    "prompt_identity": "prompt-1", "available_tools": ["lexical_search"],
+                    "budget": {"max_turns": 6}},
+        "runtime_settings": {"provider": "p", "model_name": "m1", "base_url": "a",
+                             "api_key_configured": True, "max_tool_rounds": 6},
+        "runs": [{"run_id": "a", "case": "c@v1"}],
+    }
+    other = deepcopy(base)
+    other["variant"].update(variant_id="b", provider="other", model="m2", variant_fingerprint="y")
+    other["runtime_settings"].update(provider="other", model_name="m2", base_url="b")
+    other["runs"][0]["run_id"] = "b"
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps(base))
+    b.write_text(json.dumps(other))
+    assert compare_model_experiments(a, b)["comparable"]
+
+    other["variant"]["prompt_identity"] = "changed"
+    other["variant"]["budget"]["max_turns"] = 3
+    other["runtime_settings"]["protocol"] = "different"
+    other["router_settings"]["enabled"] = True
+    b.write_text(json.dumps(other))
+    result = compare_model_experiments(a, b)
+    assert not result["comparable"]
+    assert set(result["reasons"]) >= {
+        "variant.prompt_identity differs",
+        "variant.budget differs",
+        "runtime_settings.protocol differs",
+        "router_settings differs",
+    }
+
+    base["suite"]["suite_id"] = other["suite"]["suite_id"] = "eval"
+    a.write_text(json.dumps(base))
+    b.write_text(json.dumps(other))
+    assert "effective_model_treatment missing" in compare_model_experiments(a, b)["reasons"]

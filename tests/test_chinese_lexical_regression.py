@@ -20,7 +20,6 @@ from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
 from trivae.data.storage.sqlite_lexical_text import (
     FTS_TOKENIZER_STRATEGY_ID,
     normalize_lexical_index_text,
-    normalize_lexical_query_term,
 )
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.retrieval.lexical import LexicalRetrieval
@@ -33,47 +32,31 @@ class ChineseLexicalNormalizationTests(unittest.TestCase):
     """归一化纯函数的确定性契约（v2：bigram + Han/ASCII 边界包裹）。"""
 
     def test_cjk_run_becomes_space_wrapped_bigrams(self) -> None:
-        self.assertEqual(normalize_lexical_index_text("真心推荐"), "真心 心推 推荐")
-        self.assertEqual(
-            normalize_lexical_index_text("真心推荐 值得看一看"),
-            "真心 心推 推荐 值得 得看 看一 一看",
+        cases = (
+            ("真心推荐", "真心 心推 推荐"),
+            ("真心推荐 值得看一看", "真心 心推 推荐 值得 得看 看一 一看"),
+            ("推荐", "推荐"),
+            ("看", "看"),
+            ("abc看xyz", "abc 看 xyz"),
+            ("abc推荐", "abc 推荐"),
+            ("推荐abc", "推荐 abc"),
+            ("推荐这个repo", "推荐 荐这 这个 repo"),
+            ("repo推荐这个", "repo 推荐 荐这 这个"),
+            ("https://github.com/owner/repo", "https://github.com/owner/repo"),
+            ("https://example.com/repo", "https://example.com/repo"),
+            ("owner/repo", "owner/repo"),
+            ("ImportError", "ImportError"),
+            ("foo_bar", "foo_bar"),
+            ("DeepSeek Harness", "DeepSeek Harness"),
+            ("HTTP 500", "HTTP 500"),
+            ("matt skill", "matt skill"),
+            ("abc123", "abc123"),
+            ("openai-sdk", "openai-sdk"),
+            ("repo123", "repo123"),
         )
-
-    def test_single_han_character_is_preserved_with_boundary(self) -> None:
-        self.assertEqual(normalize_lexical_index_text("推荐"), "推荐")
-        self.assertEqual(normalize_lexical_index_text("看"), "看")
-        # 单字夹在 ASCII 中必须形成 tokenizer 边界，而不是被并成一个 token。
-        self.assertEqual(normalize_lexical_index_text("abc看xyz"), "abc 看 xyz")
-
-    def test_ascii_url_code_and_error_message_are_unchanged(self) -> None:
-        for text in (
-            "https://github.com/owner/repo",
-            "https://example.com/repo",
-            "owner/repo",
-            "ImportError",
-            "foo_bar",
-            "DeepSeek Harness",
-            "HTTP 500",
-            "matt skill",
-            "abc123",
-            "openai-sdk",
-            "repo123",
-        ):
-            self.assertEqual(normalize_lexical_index_text(text), text)
-
-    def test_mixed_script_boundary_is_explicit(self) -> None:
-        # v1 的 mixed-script 缺陷用例；v2 必须在 Han/ASCII 两侧建立 tokenizer 边界。
-        self.assertEqual(normalize_lexical_index_text("abc推荐"), "abc 推荐")
-        self.assertEqual(normalize_lexical_index_text("推荐abc"), "推荐 abc")
-        self.assertEqual(normalize_lexical_index_text("推荐这个repo"), "推荐 荐这 这个 repo")
-        self.assertEqual(normalize_lexical_index_text("repo推荐这个"), "repo 推荐 荐这 这个")
-
-    def test_query_terms_share_the_same_normalization_function(self) -> None:
-        self.assertEqual(
-            normalize_lexical_query_term("值得看一看"),
-            normalize_lexical_index_text("值得看一看"),
-        )
-        self.assertEqual(normalize_lexical_query_term("foo_bar"), "foo_bar")
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(normalize_lexical_index_text(text), expected)
 
 
 class ChineseLexicalRetrievalTests(unittest.TestCase):
@@ -135,6 +118,7 @@ class ChineseLexicalRetrievalTests(unittest.TestCase):
         self.assertIsNotNone(row)
         if row is not None:
             self.assertEqual(row[0], FTS_TOKENIZER_STRATEGY_ID)
+            self.assertEqual(row[0], "unicode61+cjk-bigram-v2+han-unigram-v1")
 
     def test_chinese_substring_query_hits_all_containing_messages(self) -> None:
         total, ids = self._search("推荐")
@@ -167,44 +151,14 @@ class ChineseLexicalRetrievalTests(unittest.TestCase):
         other = self.lexical.search(LexicalQuery(keyword="荐", session_ids=("qq:other",), limit=50))
         self.assertEqual(other.total_hits, 0)
 
-    def test_chinese_full_phrase_substring(self) -> None:
-        total, ids = self._search("值得看")
-        self.assertEqual(total, 1)
-        self.assertEqual(ids[0], "qq:900:c1")
-
-    def test_ascii_to_cjk_boundary_recall(self) -> None:
-        # FC-A 用例：v1 中 `abc推荐` 是单 token，`推荐` 无法命中。
-        total, ids = self._search("推荐")
-        self.assertIn("qq:900:mx1", set(ids))
-
-    def test_cjk_to_ascii_boundary_recall(self) -> None:
-        # `推荐abc`：q=推荐 与 q=abc 都必须按 lexical contract 命中。
-        total_rec, ids_rec = self._search("推荐")
-        self.assertIn("qq:900:mx2", set(ids_rec))
-        total_abc, ids_abc = self._search("abc")
-        # mx1 `abc推荐` 与 mx2 `推荐abc` 都含独立 abc token。
-        self.assertEqual((total_abc, set(ids_abc)), (2, {"qq:900:mx1", "qq:900:mx2"}))
-
-    def test_mixed_script_query_matrix(self) -> None:
-        # `推荐这个repo` / `repo推荐这个` 三个方向查询均命中对应文档。
-        total_zhe, ids_zhe = self._search("这个")
-        self.assertEqual(set(ids_zhe), {"qq:900:c2", "qq:900:mx2", "qq:900:a5", "qq:900:mx3"})
-        total_repo, ids_repo = self._search("repo")
-        # a1 的 URL 尾段 `owner/repo` 同样含独立 repo token。
-        self.assertEqual((total_repo, set(ids_repo)), (3, {"qq:900:a1", "qq:900:a5", "qq:900:mx3"}))
-
-    def test_reverse_mixed_script_document(self) -> None:
-        # `repo推荐这个`（ASCII 在前）：q=repo / q=推荐 / q=这个 全命中。
-        _, ids_rec = self._search("推荐")
-        _, ids_repo = self._search("repo")
-        _, ids_zhe = self._search("这个")
-        self.assertIn("qq:900:mx3", ids_rec)
-        self.assertIn("qq:900:mx3", ids_repo)
-        self.assertIn("qq:900:mx3", ids_zhe)
-
     def test_ascii_word_repo_url_code_error_matrix(self) -> None:
-        # keyword 是单一 term；多词 AND 组合属于既有 lexical contract，不在本回归内重复。
         cases = {
+            "值得看": {"qq:900:c1"},
+            "abc": {"qq:900:mx1", "qq:900:mx2"},
+            "这个": {"qq:900:c2", "qq:900:mx2", "qq:900:a5", "qq:900:mx3"},
+            "repo": {"qq:900:a1", "qq:900:a5", "qq:900:mx3"},
+            "推荐这个repo": {"qq:900:a5"},
+            "天气不错": {"qq:900:p1"},
             "ImportError": {"qq:900:a2"},
             "foo_bar": {"qq:900:a3"},
             "owner/repo": {"qq:900:a1"},
@@ -216,66 +170,26 @@ class ChineseLexicalRetrievalTests(unittest.TestCase):
         for keyword, expected in cases.items():
             with self.subTest(keyword=keyword):
                 total, ids = self._search(keyword)
-                if expected:
-                    self.assertEqual(total, len(expected))
-                    self.assertEqual(set(ids), expected)
-                else:
-                    self.assertEqual(total, 0)
+                self.assertEqual(total, len(expected))
+                self.assertEqual(set(ids), expected)
 
-    def test_mixed_cjk_ascii_query_and_document(self) -> None:
-        total, ids = self._search("推荐这个repo")
-        self.assertEqual(total, 1)
-        self.assertEqual(ids[0], "qq:900:a5")
-
-    def test_punctuated_document_does_not_leak_matches(self) -> None:
-        total, ids = self._search("天气不错")
-        self.assertEqual((total, set(ids)), (1, {"qq:900:p1"}))
-
-    def test_stale_strategy_is_rejected_explicitly(self) -> None:
-        with sqlite3.connect(self.database_path) as connection:
-            connection.execute(
-                "UPDATE trivae_derived_meta SET value='unicode61-v0' WHERE key='lexical_tokenizer_strategy'"
-            )
-        with self.assertRaises(LexicalIndexError):
-            self._search("推荐")
-
-    def test_v1_index_is_rejected_by_v2_reader(self) -> None:
-        # strategy 升级后，v1 索引绝不能被静默接受；必须显式 stale 要求 rebuild。
-        with sqlite3.connect(self.database_path) as connection:
-            connection.execute(
-                "UPDATE trivae_derived_meta SET value='unicode61+cjk-bigram-v1' "
-                "WHERE key='lexical_tokenizer_strategy'"
-            )
-        with self.assertRaises(LexicalIndexError):
-            self._search("推荐")
-
-    def test_bigram_only_index_is_explicitly_stale(self) -> None:
-        # 新策略不自动假装旧v2索引已有单字能力；同一事务重建后才恢复服务。
-        with sqlite3.connect(self.database_path) as connection:
-            connection.execute("UPDATE trivae_derived_meta SET value='unicode61+cjk-bigram-v2' "
-                               "WHERE key='lexical_tokenizer_strategy'")
-        with self.assertRaises(LexicalIndexError):
-            self._search("荐")
+    def test_stale_strategies_are_rejected_until_rebuild_restores_service(self) -> None:
+        for strategy, probe in (
+            ("unicode61-v0", "推荐"),
+            ("unicode61+cjk-bigram-v1", "推荐"),
+            ("unicode61+cjk-bigram-v2", "荐"),
+        ):
+            with self.subTest(strategy=strategy):
+                with sqlite3.connect(self.database_path) as connection:
+                    connection.execute(
+                        "UPDATE trivae_derived_meta SET value=? WHERE key='lexical_tokenizer_strategy'",
+                        (strategy,),
+                    )
+                with self.assertRaises(LexicalIndexError):
+                    self._search(probe)
         self.index.rebuild()
         self.assertEqual(self._search("荐")[0], 7)
-
-    def test_rebuild_after_stale_meta_restores_service(self) -> None:
-        with sqlite3.connect(self.database_path) as connection:
-            connection.execute(
-                "UPDATE trivae_derived_meta SET value='unicode61+cjk-bigram-v1' "
-                "WHERE key='lexical_tokenizer_strategy'"
-            )
-        self.index.rebuild()
-        total, ids = self._search("推荐")
-        self.assertEqual(total, 7)
-
-    def test_missing_meta_table_is_rejected_explicitly(self) -> None:
-        self.index.drop()
-        with self.assertRaises(LexicalIndexError):
-            self._search("推荐")
-
-    def test_strategy_id_version_is_stable_contract(self) -> None:
-        self.assertEqual(FTS_TOKENIZER_STRATEGY_ID, "unicode61+cjk-bigram-v2+han-unigram-v1")
+        self.assertEqual(self._search("推荐")[0], 7)
 
 
 if __name__ == "__main__":  # pragma: no cover

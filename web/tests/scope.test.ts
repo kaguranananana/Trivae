@@ -41,9 +41,6 @@ describe('scope helpers', () => {
       .toEqual({ label: '产品群 + 研发群', title: '产品群 + 研发群' })
     expect(describeScope({ mode: 'sessions', session_ids: ['s3', 's1', 's2'] }, sessions))
       .toEqual({ label: '3 个群聊', title: '产品群 + 研发群 + 运营群' })
-  })
-
-  it('uses the original ID for an unknown historical session', () => {
     expect(describeScope({ mode: 'sessions', session_ids: ['missing-session'] }, sessions))
       .toEqual({ label: 'missing-session', title: 'missing-session' })
   })
@@ -57,13 +54,10 @@ describe('navigation selection compilation', () => {
       .toEqual({ mode: 'sessions', session_ids: ['s1'] })
   })
 
-  it('restores legal navigation scopes from immutable conversation scopes', () => {
+  it('restores legal navigation scopes and rejects multi, unknown, or legacy scopes', () => {
     expect(restoreNavigationScope({ mode: 'all' }, sessions)).toEqual({ kind: 'all' })
     expect(restoreNavigationScope({ mode: 'sessions', session_ids: ['s2'] }, sessions))
       .toEqual({ kind: 'session', sessionId: 's2' })
-  })
-
-  it('keeps multi-session, unknown-session, and legacy scopes out of primary navigation', () => {
     expect(restoreNavigationScope({ mode: 'sessions', session_ids: ['s1', 's2'] }, sessions)).toBeNull()
     expect(restoreNavigationScope({ mode: 'sessions', session_ids: ['missing'] }, sessions)).toBeNull()
     expect(restoreNavigationScope(null, sessions)).toBeNull()

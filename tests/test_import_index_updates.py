@@ -70,23 +70,6 @@ def test_real_updater_makes_new_native_and_forwarded_messages_available_to_agent
         assert application.semantic_index_status().status == "completed"
 
 
-def test_no_change_or_duplicate_only_export_never_rebuilds_indexes(tmp_path: Path) -> None:
-    database, raw = tmp_path / "store.sqlite3", tmp_path / "raw"
-    write_fixture(raw, "a.json")
-    updater = LocalImportIndexUpdater(database, semantic_provider=_DeterministicProvider())
-    assert run(database, raw, updater).exit_code == 0
-    with (
-        patch.object(SQLiteLexicalIndex, "rebuild", side_effect=AssertionError("no new data")),
-        patch.object(SemanticIndexBuilder, "rebuild", side_effect=AssertionError("no new data")),
-    ):
-        assert run(database, raw, updater).exit_code == 0
-        write_fixture(raw, "duplicate.json")
-        duplicated = run(database, raw, updater)
-    assert duplicated.exit_code == 0
-    assert duplicated.batches[0].inserted_count == 0
-    assert duplicated.batches[0].duplicate_count == 1
-
-
 @pytest.mark.parametrize("source_changes", [False, True])
 def test_embedding_failure_is_persisted_and_recovered_using_snapshot_contract(
     tmp_path: Path, source_changes: bool

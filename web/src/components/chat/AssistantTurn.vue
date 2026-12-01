@@ -32,10 +32,8 @@ const isStreaming = computed(() => props.item.status === 'running')
 
 const segments = computed(() => {
   const isFoldable = (block: ProcessBlock): boolean => block.kind !== 'error'
-  const isText = (_block: ProcessBlock): boolean => false
   return buildProcessSegments(props.item.blocks, {
     isFoldable,
-    isText,
     mode: isStreaming.value ? 'timeline' : 'completed',
   })
 })

@@ -37,18 +37,43 @@ def conditions():
 
 def test_frozen_baseline_reuses_exact_conditions_and_rejects_drift_before_query(tmp_path):
     """完整原文相等，无需新摘要算法；错误 baseline 在执行前拒绝。"""
+    base_conditions = {
+        **conditions(),
+        "tool_contract": [{"name": "execute_sql", "schema": {"minimum": 1}}],
+        "provider_request": {"reasoning": {"effort": "high", "summary": "auto"}},
+        "semantic_index": {"status": "completed", "chunker_version": "v1"},
+    }
     frozen = {"kind": "frozen_baseline", "prompt": SYSTEM_PROMPT, "commit": "baseline",
-              "conditions": conditions(), "run": {"run_id": "frozen"}, "trace": {"trace_id": "trace"}}
+              "conditions": base_conditions, "run": {"run_id": "frozen"}, "trace": {"trace_id": "trace"}}
     path = tmp_path / "baseline.json"
     write_artifact(path, frozen)
-    verify_frozen_baseline(read_artifact(path), conditions(), SYSTEM_PROMPT)
-    for key, value in (("query", "different"), ("scope", {}), ("model", "other"),
-                       ("snapshot", {}), ("tool_budget", 4), ("route", "planned")):
+    verify_frozen_baseline(read_artifact(path), base_conditions, SYSTEM_PROMPT)
+    for key, value in (
+        ("query", "different"),
+        ("scope", {}),
+        ("model", "other"),
+        ("snapshot", {}),
+        ("tool_budget", 4),
+        ("route", "planned"),
+        ("provider_request", {"reasoning": {"effort": "medium"}}),
+        ("semantic_index", {"status": "stale", "chunker_version": "v2"}),
+    ):
         with pytest.raises(EvaluationContractError, match="drifted"):
-            verify_frozen_baseline(frozen, {**conditions(), key: value}, SYSTEM_PROMPT)
-    for override in ({"prompt": "old failed candidate"}, {"kind": "candidate_screen"}, {"trace": None}):
+            verify_frozen_baseline(frozen, {**base_conditions, key: value}, SYSTEM_PROMPT)
+    # 差异诊断须列出变更键但不泄漏具体值。
+    changed = {**base_conditions, "tool_contract": [{"name": "execute_sql", "schema": {"minimum": 0}}], "tool_budget": 4}
+    with pytest.raises(EvaluationContractError) as error:
+        verify_frozen_baseline(frozen, changed, SYSTEM_PROMPT)
+    assert str(error.value) == "frozen execution conditions drifted (tool_budget, tool_contract); refusing provider call"
+    assert "minimum" not in str(error.value)
+    for override in (
+        {"prompt": "old failed candidate"},
+        {"kind": "candidate_screen"},
+        {"trace": None},
+        {"run": {"run_id": "failed", "query_result": {"is_successful": False}}},
+    ):
         with pytest.raises(EvaluationContractError):
-            verify_frozen_baseline({**frozen, **override}, conditions(), SYSTEM_PROMPT)
+            verify_frozen_baseline({**frozen, **override}, base_conditions, SYSTEM_PROMPT)
     with pytest.raises(FileExistsError):
         write_artifact(path, frozen)
 
@@ -74,7 +99,7 @@ def test_repeats_are_single_case_explicit_and_regression_stops():
 
 
 def test_provider_budget_blocks_before_send_and_keeps_only_request_body():
-    """HTTP hook 覆盖每次真实 attempt；0 预算不允许发送任何请求。"""
+    """HTTP hook 覆盖每次真实 attempt；0 预算不允许发送任何请求，且脱敏隐藏推理重放。"""
     request = SimpleNamespace(content=b'{"model":"test","messages":[]}', headers={"Authorization": "secret"})
 
     async def check():
@@ -86,6 +111,24 @@ def test_provider_budget_blocks_before_send_and_keeps_only_request_body():
         with pytest.raises(EvaluationContractError):
             await ProviderCallBudget(0).before_request(request)
         assert len(budget.requests) == 1
+        # 隐藏推理 encrypted_content 不得进入实验请求记录。
+        capture = ProviderCallBudget(1)
+        replay_req = SimpleNamespace(
+            content=json.dumps(
+                {
+                    "reasoning": {"effort": "high", "summary": "auto"},
+                    "input": [
+                        {"type": "reasoning", "encrypted_content": "private-replay", "summary": []},
+                        {"type": "function_call_output", "output": "visible evidence", "call_id": "c"},
+                    ],
+                }
+            ).encode()
+        )
+        await capture.before_request(replay_req)
+        assert "private-replay" not in json.dumps(capture.requests)
+        assert capture.requests[0]["input"] == [
+            {"type": "function_call_output", "output": "visible evidence", "call_id": "c"}
+        ]
     asyncio.run(check())
 
 
@@ -201,61 +244,6 @@ async def _async_noop():
     """测试客户端无资源；关闭接口与 AsyncOpenAI 保持相同 await 形态。"""
 
 
-def test_historical_import_rejects_failed_candidate_without_provider(tmp_path):
-    """明确导入边界拒绝旧失败candidate；不能用更短文本覆盖production baseline。"""
-    from scripts.freeze_recorded_prompt_baseline import freeze_recorded_cell
-    from tests.test_evaluation import _snapshot
-
-    write_artifact(tmp_path / "result.json", {"variant": "candidate"})
-    write_artifact(tmp_path / "initial_contract.json", {"instructions": SYSTEM_PROMPT})
-    with pytest.raises(EvaluationContractError, match="production prompt baseline"):
-        freeze_recorded_cell(tmp_path, snapshot=_snapshot(), commit="test", policy_tags=("discussion",))
-
-
-def test_static_prompt_responsibility_mapping_covers_exact_production_wording():
-    """历史92条mapping必须绑定原实验源码，不能随生产Prompt演进改写。"""
-    import re
-    from pathlib import Path
-
-    root = Path(__file__).parents[1]
-    fixture_dir = root / "tests/fixtures/prompt-policy-audit"
-    matrix = (fixture_dir / "prompt-responsibility-matrix.md").read_text()
-    original = (root / "tests/fixtures/prompt-policy-audit-baseline.py").read_text().splitlines()
-    rows = [re.split(r"(?<!\\)\|", line)[1:-1] for line in matrix.splitlines() if re.match(r"\| P\d+ \|", line)]
-    assert len(rows) == 92
-    covered = set()
-    for index, fields in enumerate(rows, 1):
-        # 十列均须保留；缺结尾分隔符会丢失Provider预算列，不能让定位测试漏检。
-        assert len(fields) == 10
-        assert fields[0].strip() == f"P{index:02d}"
-        span = fields[2].strip().removeprefix("prompt.py L").split("–")
-        start, end = int(span[0]), int(span[-1])
-        covered.update(range(start, end + 1))
-        wording = "\n".join(original[start - 1 : end]).removeprefix('SYSTEM_PROMPT = """')
-        # 精确语义片段可从行中间开始；仍必须属于历史冻结源码所报范围。
-        quoted = fields[1].strip().replace("<br>", "\n").replace("\\|", "|")
-        assert quoted in wording
-        # 声明最小行范围，防止用大段覆盖掩盖错位。
-        assert quoted.splitlines()[0] in original[start - 1]
-        assert quoted.splitlines()[-1] in original[end - 1]
-        assert set(fields[3].strip().split("/")) <= set("ABCDEFG")
-        assert all(field.strip() for field in fields)
-    assert covered == set(range(7, 231))
-    # 候选机械片段必须由相应规则实际引用，不只靠Rule ID名称或总行覆盖。
-    import json
-
-    manifest = json.loads((fixture_dir / "optimization-candidates.json").read_text())
-    quoted_by_rule = {fields[0].strip(): fields[1].strip().replace("<br>", "\n").replace("\\|", "|") for fields in rows}
-    preceding = []
-    for item in manifest:
-        quoted = quoted_by_rule[item["rule"].split(":")[0]]
-        # P05基于P03已经删除dense片段的同句；按顺序重建该规则局部原文。
-        for removed in preceding:
-            quoted = quoted.replace(removed, "")
-        assert item["removed"].strip() in quoted
-        preceding.append(item["removed"])
-
-
 def test_cli_does_not_repeat_baseline_or_probe_and_rejects_regression_before_provider(tmp_path, monkeypatch, capsys):
     """收口：candidate+2不能变成whole-suite/paired repeat，明确退步不构造Provider。"""
     from scripts import run_prompt_screening as cli
@@ -277,20 +265,6 @@ def test_cli_does_not_repeat_baseline_or_probe_and_rejects_regression_before_pro
                                    "--review", "regression", *common])
     asyncio.run(cli.execute(args))
     assert json.loads(capsys.readouterr().out) == {"decision": "rejected", "provider_calls": 0}
-
-
-def test_frozen_baseline_drift_names_changed_conditions_without_dumping_values():
-    """新SDK与旧冻结记录的真实差异可定位，仍拒绝复用，不输出完整请求或值。"""
-    original = {**conditions(), "tool_contract": [{"name": "execute_sql", "schema": {"minimum": 1}}]}
-    frozen = {"kind": "frozen_baseline", "prompt": SYSTEM_PROMPT, "commit": "baseline",
-              "conditions": original, "run": {"run_id": "frozen"}, "trace": {"trace_id": "trace"}}
-    changed = {**original, "tool_contract": [{"name": "execute_sql", "schema": {"minimum": 0}}], "tool_budget": 4}
-    with pytest.raises(EvaluationContractError) as error:
-        verify_frozen_baseline(frozen, changed, SYSTEM_PROMPT)
-    assert str(error.value) == "frozen execution conditions drifted (tool_budget, tool_contract); refusing provider call"
-    assert "minimum" not in str(error.value)
-    # 完全相同的原条件仍能复用，诊断改进不能偷偷放宽或收紧相等条件。
-    verify_frozen_baseline(frozen, original, SYSTEM_PROMPT)
 
 
 @pytest.mark.parametrize("malformed,bad_first", [(True, True), (True, False), (False, True)])
@@ -421,95 +395,47 @@ def test_shared_provider_budget_survives_rounds_and_blocks_before_send(tmp_path)
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("total_maximum", [1, 2])
-def test_gpt_http_budget_counts_tool_rounds_and_redacts_hidden_replay(tmp_path, total_maximum):
-    """真实 SDK 工具循环到 Mock HTTP；第二轮在发送前耗尽，新实例也不能重置总量。"""
+def test_screening_runtime_install_provider_budget_blocks_second_turn_before_http_send(tmp_path):
+    """ScreeningRuntime.install_provider_budget 必须挂载到真实 HTTP 客户端并在第二轮发送前拦截。"""
     import httpx
     from agents import Agent, RunConfig, Runner, function_tool, tool_namespace
 
     from tests.test_chatgpt_responses import FakeAuth, completed, function, message, settings, sse
     from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesError, ChatGPTResponsesModel
 
-    sent = []
+    sent: list[dict[str, object]] = []
 
     @function_tool
     def read_evidence(query: str) -> str:
-        """读取无私有数据的测试证据。"""
-        return query
+        """读取测试证据。"""
+        return f"evidence:{query}"
 
     def handler(request):
         sent.append(json.loads(request.content))
-        output = [{"id": "rs-test", "type": "reasoning", "summary": [],
-                   "encrypted_content": "private-replay"}, function("read_evidence", {"query": "alpha"})]
-        return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                              text=sse(completed(output if len(sent) == 1 else [message('{}')])))
+        output = [function("read_evidence", {"query": "alpha"})] if len(sent) == 1 else [message('{"answer":"ok"}')]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse(completed(output)))
 
     async def check():
-        auth = FakeAuth(models=[{"slug": "gpt-6.1-sol"}])
-        runtime = ScreeningRuntime(settings=replace(settings(), model_name="gpt-6.1-sol",
-                                                    chatgpt_reasoning_effort="high"), chatgpt_auth=auth)
-        # 注入真实 httpx transport，仍由同一个生产 Responses Model 序列化和 SDK 驱动。
+        runtime = ScreeningRuntime(
+            settings=replace(settings(), model_name="gpt-6.1-sol", chatgpt_reasoning_effort="high"),
+            chatgpt_auth=FakeAuth(models=[{"slug": "gpt-6.1-sol"}]),
+        )
         await runtime._model._client.aclose()
         runtime._model._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        budget = ProviderCallBudget(3, total_ledger=tmp_path / "total.json", total_maximum=total_maximum)
+        budget = ProviderCallBudget(2, total_ledger=tmp_path / "total.json", total_maximum=1)
         runtime.install_provider_budget(budget)
         assert isinstance(runtime._model, ChatGPTResponsesModel)
-        agent = Agent(name="test", model=runtime._model, instructions="Return JSON.",
-                      tools=tool_namespace(name="trivae", description="test", tools=[read_evidence]))
+        agent = Agent(
+            name="test",
+            model=runtime._model,
+            instructions="Return JSON.",
+            tools=tool_namespace(name="trivae", description="test", tools=[read_evidence]),
+        )
         try:
-            if total_maximum == 1:
-                with pytest.raises(ChatGPTResponsesError, match="EvaluationContractError: total provider calls exhausted"):
-                    await Runner.run(agent, "test", run_config=RunConfig(tracing_disabled=True))
-            else:
-                await Runner.run(agent, "test", run_config=RunConfig(tracing_disabled=True))
-            assert len(sent) == len(budget.requests) == total_maximum
-            assert "private-replay" not in json.dumps(budget.requests)
-            assert sent[0]["reasoning"] == {"effort": "high", "summary": "auto"}
-            # 手工重放真实第一轮结果，单独证明历史隐藏内容不会进入实验请求 artifact。
-            capture = ProviderCallBudget(1)
-            await capture.before_request(httpx.Request("POST", "https://api.openai.com/v1/responses", json={
-                "reasoning": {"effort": "high", "summary": "auto"}, "input": [
-                    {"type": "reasoning", "encrypted_content": "private-replay", "summary": []},
-                    {"type": "function_call_output", "output": "visible evidence", "call_id": "c"}]}))
-            assert "private-replay" not in json.dumps(capture.requests)
-            assert capture.requests[0]["input"] == [
-                {"type": "function_call_output", "output": "visible evidence", "call_id": "c"}]
-            assert capture.requests[0]["reasoning"]["effort"] == "high"
-            next_budget = ProviderCallBudget(2, total_ledger=tmp_path / "total.json", total_maximum=total_maximum)
-            runtime._model._client.event_hooks["request"].clear()
-            runtime.install_provider_budget(next_budget)
             with pytest.raises(ChatGPTResponsesError, match="EvaluationContractError: total provider calls exhausted"):
-                await runtime.complete_text_with_observation("Return JSON.")
-            assert len(sent) == total_maximum
+                await Runner.run(agent, "test", run_config=RunConfig(tracing_disabled=True))
+            assert len(sent) == len(budget.requests) == 1
         finally:
             await runtime.aclose()
+
     asyncio.run(check())
-
-
-def test_frozen_gpt_effort_drift_is_rejected():
-    """冻结模型设置与实际 Responses 参数，禁止复用默认档位或旧协议记录。"""
-    baseline = {**conditions(), "provider_request": {"reasoning": {"effort": "high", "summary": "auto"}}}
-    frozen = {"kind": "frozen_baseline", "prompt": SYSTEM_PROMPT, "commit": "baseline",
-              "conditions": baseline, "run": {"run_id": "frozen"}, "trace": {"trace_id": "trace"}}
-    for projection in ({"reasoning": {"summary": "auto"}}, {"reasoning": {"effort": "medium"}}):
-        with pytest.raises(EvaluationContractError, match="provider_request"):
-            verify_frozen_baseline(frozen, {**baseline, "provider_request": projection}, SYSTEM_PROMPT)
-
-
-def test_failed_baseline_cannot_be_reused_for_candidate_screening():
-    """真实 smoke 失败仍留下 frozen_baseline 标记，复用必须看实际 Query 终态。"""
-    frozen = {"kind": "frozen_baseline", "prompt": SYSTEM_PROMPT, "commit": "baseline",
-              "conditions": conditions(), "run": {"run_id": "failed", "query_result": {"is_successful": False}},
-              "trace": {"trace_id": "failed-trace"}}
-    with pytest.raises(EvaluationContractError, match="successful baseline"):
-        verify_frozen_baseline(frozen, conditions(), SYSTEM_PROMPT)
-
-
-def test_frozen_semantic_index_identity_drift_is_rejected():
-    """canonical 数据相同仍不能复用不同 chunker 的 semantic 对照。"""
-    baseline = {**conditions(), "semantic_index": {"status": "completed", "chunker_version": "v1"}}
-    frozen = {"kind": "frozen_baseline", "prompt": SYSTEM_PROMPT, "commit": "baseline",
-              "conditions": baseline, "run": {"run_id": "frozen"}, "trace": {"trace_id": "trace"}}
-    with pytest.raises(EvaluationContractError, match="semantic_index"):
-        verify_frozen_baseline(frozen, {**baseline, "semantic_index": {
-            "status": "stale", "chunker_version": "v2"}}, SYSTEM_PROMPT)

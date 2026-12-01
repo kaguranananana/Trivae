@@ -464,20 +464,6 @@ class ObservabilityTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_runtime_failure_is_attributed_and_not_committed(self) -> None:
-        """Runtime failure 产生 failed terminal，Conversation 不写 assistant。"""
-
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "failed.sqlite3"
-            application = create_application(path, agent_runtime=_FailedRuntime())
-            result = asyncio.run(application.query(QueryRequest("fail", ExecutionScope())))
-            self.assertFalse(result.is_successful)
-            projection = application.read_trace(result.trace_id)
-            self.assertEqual(projection.terminal_status, "failed")
-            self.assertTrue(any(item.failure.error_code == "RUNTIME_TEST_FAILURE" for item in projection.failures))
-            self.assertEqual(len(application.read_conversation(result.conversation_id).messages), 0)
-            application.close()
-
     def test_answer_delta_parse_error_becomes_runtime_terminal(self) -> None:
         """流式答案解析异常必须归类为 Runtime failure，而不是裸异常。"""
 

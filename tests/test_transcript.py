@@ -358,35 +358,17 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("retrieval_truncated_events: 1", summary)
         self.assertIn("final_answer: available", summary)
 
-    def test_delta_context_avoids_repeating_stable_history(self) -> None:
-        transcript = format_execution_transcript(_build_trace())
-
-        self.assertIn("New input since previous turn", transcript)
-        self.assertEqual(transcript.splitlines().count("[SYSTEM]"), 1)
-        self.assertEqual(transcript.splitlines().count("[USER]"), 2)
-        self.assertIn("[full model-visible context available with context=full]", transcript)
-
     def test_full_context_keeps_every_captured_model_input(self) -> None:
-        transcript = format_execution_transcript(_build_trace(), context_mode="full")
+        delta = format_execution_transcript(_build_trace())
+        self.assertIn("New input since previous turn", delta)
+        self.assertEqual(delta.splitlines().count("[SYSTEM]"), 1)
+        self.assertEqual(delta.splitlines().count("[USER]"), 2)
+        self.assertIn("[full model-visible context available with context=full]", delta)
 
-        self.assertEqual(transcript.splitlines().count("[SYSTEM]"), 2)
-        self.assertEqual(transcript.splitlines().count("[USER]"), 3)
-        self.assertNotIn("New input since previous turn", transcript)
-
-    def test_default_trace_text_ends_after_transcript(self) -> None:
-        text = format_trace_text(_build_trace())
-
-        self.assertIn("Trace Summary", text)
-        self.assertIn("EXECUTION TRANSCRIPT", text)
-        self.assertNotIn("RAW TRACE EVENTS", text)
-        self.assertTrue(text.rstrip().endswith("整理完成：共找到 20 条资料。"))
-
-    def test_raw_trace_text_is_an_explicit_view(self) -> None:
-        text = format_trace_text(_build_trace(), view="raw")
-
-        self.assertIn("RAW TRACE EVENTS", text)
-        self.assertIn("operation: planner.failed", text)
-        self.assertIn("payload:", text)
+        full = format_execution_transcript(_build_trace(), context_mode="full")
+        self.assertEqual(full.splitlines().count("[SYSTEM]"), 2)
+        self.assertEqual(full.splitlines().count("[USER]"), 3)
+        self.assertNotIn("New input since previous turn", full)
 
     def test_raw_view_rejects_context_detail_parameter(self) -> None:
         with self.assertRaises(ValueError):

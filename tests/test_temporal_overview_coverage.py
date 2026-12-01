@@ -140,22 +140,13 @@ class TemporalOverviewContractTests(unittest.TestCase):
         )
         return self.capability.execute(request, self.scope)
 
-    def test_get_recent_messages_default_limit(self) -> None:
+    def test_get_recent_messages_hard_cap(self) -> None:
         self.assertEqual(DEFAULT_RECENT_MESSAGES_LIMIT, 1_000)
         self.assertEqual(GetRecentMessagesInput().limit, DEFAULT_RECENT_MESSAGES_LIMIT)
-
-    def test_get_recent_messages_hard_cap(self) -> None:
         self.assertEqual(MAX_RECENT_MESSAGES_LIMIT, 5_000)
         GetRecentMessagesInput(limit=MAX_RECENT_MESSAGES_LIMIT)
         with self.assertRaises(CapabilityContractError):
             GetRecentMessagesInput(limit=MAX_RECENT_MESSAGES_LIMIT + 1)
-
-    def test_recent_messages_respects_trusted_max_results(self) -> None:
-        with self.assertRaises(CapabilityContractError):
-            self.capability.execute(
-                self._first_request(limit=3),
-                ExecutionScope(allowed_session_ids=(SESSION,), max_results=2),
-            )
 
     def test_recent_messages_does_not_reuse_structured_limit(self) -> None:
         self.assertEqual(DEFAULT_STRUCTURED_RESULT_LIMIT, 100)
@@ -166,7 +157,17 @@ class TemporalOverviewContractTests(unittest.TestCase):
             MessageQuery(limit=DEFAULT_STRUCTURED_RESULT_LIMIT + 1)
 
     def test_recent_messages_schema_exposes_its_own_capacity(self) -> None:
-        tool = GetRecentMessagesSDKToolAdapter(CapabilityRegistry()).as_sdk_tool(
+        import asyncio
+
+        from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+        from trivae.capabilities.tools import RecentMessagesTool
+        from trivae.query.runtime.contracts import AgentRunRequest
+        from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+        registry = CapabilityRegistry()
+        registry.register(RecentMessagesTool(self.capability))
+        tool = GetRecentMessagesSDKToolAdapter(registry).as_sdk_tool(
             trusted_max_results=MAX_RECENT_MESSAGES_LIMIT
         )
         limit_schema = tool.params_json_schema["properties"]["limit"]
@@ -174,27 +175,44 @@ class TemporalOverviewContractTests(unittest.TestCase):
         self.assertEqual(limit_schema["maximum"], MAX_RECENT_MESSAGES_LIMIT)
         self.assertIn("sender_user_ids", tool.params_json_schema["properties"])
         self.assertIn("sender_user_ids", RecentMessagesCapability.metadata.input_fields)
+        runtime = OpenAIAgentsRuntimeAdapter(
+            registry,
+            model=ScriptedModel(
+                [
+                    ModelStep(output=[function_call("get_recent_messages", {}, call_id="f1")]),
+                    ModelStep(output=[assistant_message("done")]),
+                ]
+            ),
+            max_turns=3,
+            max_tool_rounds=2,
+        )
+        result = asyncio.run(
+            runtime.run(
+                AgentRunRequest(
+                    "最近聊了什么？",
+                    ExecutionScope(allowed_session_ids=(SESSION,)),
+                    available_capabilities=("get_recent_messages",),
+                )
+            )
+        )
+        self.assertEqual(len(result.tool_calls), 1)
+        self.assertEqual(result.tool_calls[0].status, "ok")
+        self.assertIsNone(result.tool_calls[0].error_code)
 
     def test_recent_messages_large_window(self) -> None:
         result = self._page(None, limit=3)
         self.assertEqual(result.total_hits, 12)
         self.assertEqual(result.returned_count, 3)
-        self.assertEqual(result.coverage.status, "partial")
-        self.assertEqual(result.coverage.covered_units, 3)
-        self.assertEqual(result.coverage.eligible_units, 12)
-        self.assertIsNotNone(result.metadata.details["next_cursor"])
-
-    def test_recent_messages_total_hits_and_returned(self) -> None:
-        result = self._page(None, limit=3)
         self.assertNotEqual(result.total_hits, result.returned_count)
         self.assertEqual(result.metadata.details["retrieved_count"], result.returned_count)
         self.assertTrue(result.metadata.details["has_more"])
-
-    def test_recent_messages_partial_coverage(self) -> None:
-        result = self._page(None, limit=3)
         self.assertTrue(result.partial)
         self.assertTrue(result.truncated)
+        self.assertEqual(result.coverage.status, "partial")
         self.assertEqual(result.coverage.to_dict()["status"], "partial")
+        self.assertEqual(result.coverage.covered_units, 3)
+        self.assertEqual(result.coverage.eligible_units, 12)
+        self.assertIsNotNone(result.metadata.details["next_cursor"])
 
     def test_recent_messages_complete_coverage(self) -> None:
         result = self._page(None, limit=1_000)
@@ -204,34 +222,34 @@ class TemporalOverviewContractTests(unittest.TestCase):
         self.assertEqual(result.coverage.status, "complete")
         self.assertEqual(result.coverage.covered_units, result.coverage.eligible_units)
         self.assertIsNone(result.metadata.details["next_cursor"])
+        details = result.metadata.details["resolved_time_range"]
+        assert isinstance(details, dict)
+        for name in ("resolved_start_timestamp", "resolved_end_timestamp"):
+            self.assertIsInstance(details[name], int)
+            self.assertGreater(details[name], 1_000_000_000_000)
+        self.assertEqual(details["anchor"], "request")
+        self.assertTrue(details["resolved_start_utc"].endswith("Z"))
+        self.assertTrue(details["resolved_end_utc"].endswith("Z"))
 
     def test_recent_messages_cursor_no_overlap(self) -> None:
         expected = self._page(None, limit=1_000)
         cursor = None
         seen: list[str] = []
+        covered = 0
         while True:
             page = self._page(cursor, limit=3)
             page_ids = [message.internal_message_id for message in page.messages]
             self.assertTrue(set(seen).isdisjoint(page_ids))
             seen.extend(page_ids)
-            cursor = page.metadata.details["next_cursor"]
-            if cursor is None:
-                self.assertEqual(page.coverage.status, "complete")
-                break
-        self.assertEqual(len(seen), expected.total_hits)
-        self.assertEqual(set(seen), {message.internal_message_id for message in expected.messages})
-
-    def test_recent_messages_cursor_no_gap(self) -> None:
-        cursor = None
-        covered = 0
-        while True:
-            page = self._page(cursor, limit=3)
             covered += page.returned_count
             self.assertEqual(page.coverage.covered_units, covered)
             cursor = page.metadata.details["next_cursor"]
             if cursor is None:
+                self.assertEqual(page.coverage.status, "complete")
                 self.assertEqual(page.coverage.eligible_units, covered)
                 break
+        self.assertEqual(len(seen), expected.total_hits)
+        self.assertEqual(set(seen), {message.internal_message_id for message in expected.messages})
 
     def test_recent_messages_cursor_preserves_single_sided_absolute_scope(self) -> None:
         first = self.capability.execute(
@@ -331,6 +349,16 @@ class TemporalOverviewContractTests(unittest.TestCase):
                 GetRecentMessagesInput(cursor=cursor, limit=3),
                 ExecutionScope(allowed_session_ids=("qq:other",)),
             )
+        with self.assertRaises(CapabilityContractError):
+            self.capability.execute(
+                self._first_request(limit=3),
+                ExecutionScope(allowed_session_ids=(SESSION,), max_results=2),
+            )
+        with self.assertRaises(CapabilityScopeError):
+            self.capability.execute(
+                GetRecentMessagesInput(session_ids=("qq:other",), limit=3),
+                ExecutionScope(allowed_session_ids=(SESSION,)),
+            )
 
     def test_recent_messages_time_range_archive_latest(self) -> None:
         request = GetRecentMessagesInput(
@@ -348,21 +376,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
         self.assertEqual(result.query.end_timestamp, details["resolved_end_timestamp"])
         self.assertEqual(details["anchor_utc"], format_timestamp_utc(latest))
         self.assertEqual(details["resolved_end_utc"], format_timestamp_utc(latest + 1))
-
-    def test_recent_messages_timestamp_unit(self) -> None:
-        result = self.capability.execute(self._first_request(limit=100), self.scope)
-        details = result.metadata.details["resolved_time_range"]
-        assert isinstance(details, dict)
-        for name in (
-            "resolved_start_timestamp",
-            "resolved_end_timestamp",
-        ):
-            value = details[name]
-            self.assertIsInstance(value, int)
-            self.assertGreater(value, 1_000_000_000_000)
-        self.assertEqual(details["anchor"], "request")
-        self.assertTrue(details["resolved_start_utc"].endswith("Z"))
-        self.assertTrue(details["resolved_end_utc"].endswith("Z"))
 
     def test_recent_messages_time_range_matches_evidence(self) -> None:
         envelope = self.tool.invoke(self._first_request(limit=3), self.scope)

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import unittest
 from pathlib import Path
 
 from tests.test_ingestion import make_message, write_export
-from tests.test_lexical_retrieval import LexicalRetrievalTests
+from tests.test_lexical_retrieval import _LexicalRetrievalFixture
 from trivae.capabilities import (
     CapabilityContractError,
     CapabilityRegistry,
@@ -17,7 +18,7 @@ from trivae.data.ingestion.importer import SharedImporter
 from trivae.retrieval.structured import LexicalQuery
 
 
-class CapabilityContractTests(LexicalRetrievalTests):
+class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
     """验证 Tool wrapper 不复制 Retrieval 逻辑，并继承 trusted scope。"""
 
     def setUp(self) -> None:

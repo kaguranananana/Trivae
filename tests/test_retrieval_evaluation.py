@@ -217,18 +217,20 @@ class RetrievalMetricTests(unittest.TestCase):
         self.assertEqual(_metric(report, "lexical", "mrr")["value"], 1.0)
         self.assertEqual(_metric(report, "semantic", "mrr")["value"], 1.0)
 
-    def test_complete_miss_and_paired_comparison(self) -> None:
-        sealed = _sealed(lexical_ids=("m1", "m2"), semantic_ids=("m3", "m2"))
-        report = build_retrieval_metrics(
-            sealed,
+        miss_report = build_retrieval_metrics(
+            _sealed(lexical_ids=("m1", "m2"), semantic_ids=("m3", "m2")),
             _annotations(("not_relevant", "not_relevant", "relevant")),
             ks=(1, 2),
         )
+        self.assertEqual(_metric(miss_report, "lexical", "recall_at_k", 2)["value"], 0.0)
+        self.assertEqual(_metric(miss_report, "lexical", "mrr")["value"], 0.0)
+        self.assertEqual(_metric(miss_report, "semantic", "recall_at_k", 1)["value"], 1.0)
 
-        self.assertEqual(_metric(report, "lexical", "recall_at_k", 2)["value"], 0.0)
-        self.assertEqual(_metric(report, "lexical", "mrr")["value"], 0.0)
-        self.assertEqual(_metric(report, "semantic", "recall_at_k", 1)["value"], 1.0)
-        self.assertEqual(_metric(report, "semantic", "mrr")["value"], 1.0)
+        with self.assertRaises(EvaluationContractError):
+            build_retrieval_metrics(
+                _sealed(),
+                _annotations(("relevant", "not_relevant", "not_relevant"), snapshot_id="other"),
+            )
 
     def test_partial_relevance_is_not_counted_as_full_relevant(self) -> None:
         sealed = _sealed()
@@ -300,13 +302,6 @@ class RetrievalMetricTests(unittest.TestCase):
         self.assertEqual(_metric(report, "lexical", "top_k_hit_success", 3)["value"], 1.0)
         self.assertEqual(_metric(report, "lexical", "mrr")["value"], 1.0)
         self.assertEqual(_metric(report, "lexical", "recall_at_k", 1)["availability"], "unavailable")
-
-    def test_invalid_snapshot_is_rejected(self) -> None:
-        with self.assertRaises(EvaluationContractError):
-            build_retrieval_metrics(
-                _sealed(),
-                _annotations(("relevant", "not_relevant", "not_relevant"), snapshot_id="other"),
-            )
 
     def test_partial_human_review_uses_explicit_mixed_provenance(self) -> None:
         """逐条人工升级不能冒充整包 human verified，也不能继续声明纯 LLM。"""
