@@ -36,4 +36,4 @@ pnpm -C web test && pnpm -C web build
 
 - **编码纪律**：新增通用逻辑前先检索并复用仓库已有实现，不重复造轮子；不为单一场景硬套接口、工厂或无意义多层包装，不给必填配置/环境变量加隐式默认值或局部吞错，保持主流程直白顺读并及时清理死代码。
 - **评测工作库**：禁止让 `create_application` 直接打开 master freeze 或在实验间共享工作库；统一使用 `trivae eval run` 或 `EvaluationWorkspace`，clone 不可用时显式失败，不得清理 master/线上库/历史结果（详见 `docs/evaluation/overview.md`）。
-- **Git 提交纪律**：只暂存本任务相关文件，禁止 `git add .`、`--amend`、`--force`，失败时显式报错。
+- **Git 提交纪律**：只暂存本任务相关文件，禁止 `git add .`、`--amend`、`--force`，失败时显式报错；重实验或跨多步大改动优先开 `exp/` / `feat/` 分支隔离，收尾确认后再合回主分支。
