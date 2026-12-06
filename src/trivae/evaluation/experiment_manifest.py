@@ -196,39 +196,3 @@ def compare_experiments(baseline_path: Path, candidate_path: Path) -> dict[str, 
                                 "openai_agents_version") if a.get(key) != b.get(key)]
     return {"comparable": not reasons, "reasons": reasons, "changed_conditions": changed,
             "baseline_runs": a.get("runs", []), "candidate_runs": b.get("runs", [])}
-
-
-def compare_model_experiments(baseline_path: Path, candidate_path: Path) -> dict[str, Any]:
-    """Compare end-to-end runs, allowing only model/provider identity and endpoint changes.
-
-    Provider-specific execution settings remain comparable only when they match. This is
-    intentionally stricter than the generic variant comparison, which merely lists changes.
-    """
-    report = compare_experiments(baseline_path, candidate_path)
-    a = json.loads(baseline_path.read_text(encoding="utf-8"))
-    b = json.loads(candidate_path.read_text(encoding="utf-8"))
-    reasons = list(report["reasons"])
-    for key in ("git_commit", "router_settings", "python", "openai_agents_version"):
-        if a.get(key) != b.get(key):
-            reasons.append(key + " differs")
-    suite = a.get("suite")
-    if isinstance(suite, Mapping) and suite.get("suite_id") == "eval" and suite.get("version") == 1:
-        if (not isinstance(a.get("effective_model_treatment"), Mapping)
-                or not isinstance(b.get("effective_model_treatment"), Mapping)):
-            reasons.append("effective_model_treatment missing")
-        elif a["effective_model_treatment"] != b["effective_model_treatment"]:
-            reasons.append("effective_model_treatment differs")
-    for key, ignored in (
-        ("variant", {"variant_id", "provider", "model", "variant_fingerprint"}),
-        ("runtime_settings", {"provider", "model_name", "base_url", "api_key_configured"}),
-    ):
-        left, right = a.get(key), b.get(key)
-        if not isinstance(left, Mapping) or not isinstance(right, Mapping):
-            reasons.append(key + " missing")
-            continue
-        for field in sorted((set(left) | set(right)) - ignored):
-            if left.get(field) != right.get(field) or (field in left) != (field in right):
-                reasons.append(f"{key}.{field} differs")
-    report["reasons"] = reasons
-    report["comparable"] = not reasons
-    return report

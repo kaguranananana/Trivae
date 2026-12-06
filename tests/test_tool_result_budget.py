@@ -151,26 +151,14 @@ class ToolResultBudgetPolicyTests(unittest.TestCase):
             resolve_reasoning_effort(provider="deepseek", model_name="deepseek-flash"),
             "low",
         )
-
-        verified = resolve_context_window(
-            explicit_context_window_tokens=None,
-            provider="opencode-go",
-            model_name="deepseek-v4-flash",
-        )
-        self.assertEqual(verified.context_window_tokens, 1_000_000)
-        self.assertEqual(verified.source, "verified_model_registry")
-        self.assertEqual(
-            resolve_reasoning_effort(provider="opencode-go", model_name="deepseek-v4-flash"),
-            "low",
-        )
         self.assertIsNone(
             resolve_reasoning_effort(provider="deepseek", model_name="deepseek-flash-preview")
         )
 
         explicit = resolve_context_window(
             explicit_context_window_tokens=128_000,
-            provider="opencode-go",
-            model_name="deepseek-v4-flash",
+            provider="deepseek",
+            model_name="deepseek-flash",
         )
         self.assertEqual(explicit.context_window_tokens, 128_000)
         self.assertEqual(explicit.source, "explicit_config")
@@ -436,8 +424,8 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         settings = ModelSettings(
             api_key="",
             base_url="https://example.test/v1",
-            provider="opencode-go",
-            model_name="deepseek-v4-flash",
+            provider="deepseek",
+            model_name="deepseek-flash",
             max_turns=6,
             tool_result_budget_mode="dynamic",
         )

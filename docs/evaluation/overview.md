@@ -59,7 +59,7 @@ Planner Utility 使用 forced standard / forced planned 路径：绕过 Router �
 
 ## 当前可以公开说明的结论
 
-当前已实现并经过确定性测试的能力包括：版本化 Case / Suite、Snapshot 校验、Controlled Variant、生产链路 Runner、独立 Evaluation Store、工程检查、ReviewPacket、盲配对和失败归因。真实运行覆盖过索引构建、检索对照、Planner 调查和 Prompt 候选验证，但不同实验的样本、模型与标注强度并不相同。
+当前已实现并经过确定性测试的能力包括：版本化 Case / Suite、Snapshot 校验、Controlled Variant、生产链路 Runner、独立 Evaluation Store、工程检查、盲配对（`eval-pairwise-v1`）和三轴能力评审（`eval-rubric-v3`）。真实运行覆盖过索引构建、检索对照、Planner 调查和 Prompt 候选验证，但不同实验的样本、模型与标注强度并不相同。
 
 当前可确认的质量边界是：缺少广泛人工裁决的代表性 Benchmark 与穷尽 Reference；检索和工具结果受范围及预算限制，不能保证全库覆盖；模型辅助 Review 仍是 provisional。预算耗尽会以明确的预算停止结果记录，可能使模型看不到更多证据；当前 Runtime 不把它当作“已完整检索”。网络、协议、额度错误与答案质量问题应分别归因，不能混入同一个“准确率”分母。本文不发布跨模型排名、总体回答准确率或稳定提速数字。
 

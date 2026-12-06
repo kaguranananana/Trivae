@@ -12,7 +12,7 @@
 - 转发 occurrence 由 Canonical root 的 `content_json` 按现有 DFS 解析，不依赖 FTS 派生正文；内部消息 ID 是 root 加数组路径，时间过滤使用外层进入当前群的时间。
 - 导入冲突仍为 first-wins：variant 不会覆盖 Canonical。只记录 conflict 且 Canonical 未变时，无语义索引工作；未来有效 Canonical 修订仍受数据库触发器追踪。
 
-ChatLab 本机固定版本的参考审计见任务内 `research/chatlab-reference.md`。继承其 Parent/Child 纯函数、追加回退 Parent、metadata/vector 配对事务原则；其按游标和数量识别变化及历史补录全量 Embedding 不满足本次约束，未照搬。
+继承 Parent/Child 纯函数、追加回退 Parent、metadata/vector 配对事务原则；按游标和数量识别变化及历史补录全量 Embedding 不满足本次约束，未采用。
 
 ## 变化记录与安全重切范围
 

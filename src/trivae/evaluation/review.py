@@ -1,4 +1,4 @@
-"""Review、blind paired comparison 和显式 Failure Diagnosis。"""
+"""Blind paired comparison 与 M6 failure regression 映射。"""
 
 from __future__ import annotations
 
@@ -6,88 +6,13 @@ import random
 import uuid
 from typing import Mapping
 
-from trivae.query.contracts import QueryResult
-from trivae.query.evidence import MessageSource, StructuredSource
-
 from .contracts import (
     EvaluationCaseBundle,
     EvaluationContractError,
     EvaluationRun,
-    FailureDiagnosis,
     PairedComparison,
-    ReferenceRelation,
-    ReviewPacket,
 )
 from .variant import ControlledVariant, variant_diff
-
-
-def _source_projection(reference: object, relation: ReferenceRelation) -> dict[str, object]:
-    """只投影选中的 Source locator 和 bounded trusted snapshot 到 review packet。"""
-
-    if isinstance(reference, MessageSource):
-        snapshot = reference.snapshot
-        return {
-            "type": "message",
-            "relation": relation,
-            "tool_result_id": reference.tool_result_id,
-            "result_item_id": reference.result_item_id,
-            "session_id": reference.session_id,
-            "internal_message_id": reference.internal_message_id,
-            "snapshot": None
-            if snapshot is None
-            else {
-                "session_display": snapshot.session_display,
-                "author_display": snapshot.author_display,
-                "timestamp_ms": snapshot.timestamp_ms,
-                "excerpt": snapshot.excerpt,
-                "excerpt_truncated": snapshot.excerpt_truncated,
-            },
-        }
-    if isinstance(reference, StructuredSource):
-        return {
-            "type": "structured",
-            "relation": relation,
-            "tool_result_id": reference.tool_result_id,
-            "locator_kind": reference.locator_kind,
-            "locator": reference.locator,
-            "value_snapshot": reference.value_snapshot,
-            "query_scope_snapshot": reference.query_scope_snapshot,
-            "execution_limitations": list(reference.execution_limitations),
-        }
-    raise EvaluationContractError("review source is not a supported Evidence source")
-
-
-def build_review_packet(
-    *,
-    run: EvaluationRun,
-    query: str,
-    result: QueryResult | None,
-    rubric_version: str,
-) -> ReviewPacket:
-    """从已完成 Query 生成最小必要人工复核输入，不读取完整 Trace。"""
-
-    selected_sources: list[Mapping[str, object]] = []
-    limitations: list[str] = []
-    answer_text: str | None = None
-    if result is not None and result.answer_artifact is not None:
-        artifact = result.answer_artifact
-        answer_text = artifact.answer_text
-        limitations.extend(artifact.limitations)
-        for evidence in artifact.evidence_items:
-            for source in evidence.sources:
-                selected_sources.append(_source_projection(source.reference, source.relation))
-    if result is not None:
-        for record in result.runtime_result.tool_results:
-            limitations.extend(record.limitations)
-    return ReviewPacket(
-        packet_id=f"review-packet:{run.run_id}",
-        run_id=run.run_id,
-        query=query,
-        answer_text=answer_text,
-        selected_sources=tuple(selected_sources),
-        rubric_version=rubric_version,
-        visible_limitations=tuple(dict.fromkeys(limitations)),
-    )
 
 
 def create_paired_comparison(
@@ -141,34 +66,6 @@ def create_paired_comparison(
         randomization_seed=seed,
         blind_order=("A", "B") if baseline_first else ("B", "A"),
         blind_assignment=assignment,
-    )
-
-
-def create_failure_diagnosis(
-    *,
-    run_id: str,
-    primary_cause: str,
-    contributing_factors: tuple[str, ...],
-    evidence_references: tuple[str, ...],
-    trace_event_references: tuple[str, ...],
-    confidence: float | None,
-    status: str,
-    notes: str | None = None,
-) -> FailureDiagnosis:
-    """只接受显式证据的后验 Diagnosis，不自动猜测 root cause。"""
-
-    if status == "confirmed" and (not evidence_references or not trace_event_references):
-        raise EvaluationContractError("confirmed diagnosis requires evidence and Trace references")
-    return FailureDiagnosis(
-        diagnosis_id=f"diagnosis:{run_id}:{uuid.uuid4().hex}",
-        run_id=run_id,
-        primary_cause=primary_cause,  # type: ignore[arg-type]
-        contributing_factors=contributing_factors,
-        evidence_references=evidence_references,
-        trace_event_references=trace_event_references,
-        confidence=confidence,
-        status=status,  # type: ignore[arg-type]
-        notes=notes,
     )
 
 

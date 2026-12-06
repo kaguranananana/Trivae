@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Mapping
+from typing import Mapping, TypeGuard
 
 from trivae.observability.contracts import TraceProjection
 from trivae.query.contracts import QueryRequest, QueryResult
@@ -23,18 +23,6 @@ from .quality import QUALITY_AXES
 from .variant import ControlledVariant
 
 _INDEX_SUBSCRIPT = re.compile(r"\[\d+\]")
-
-
-def _normalize_limitation_name(name: str) -> str:
-    """把 projection-path limitation 的数组下标归一化为固定标记。
-
-    Trace 的 projection-path limitation（如 ``payload...hits[37]``）按条目生成；
-    归一化后同一路径只贡献一条 limitation，避免大结果集时无界膨胀。
-    """
-
-    return _INDEX_SUBSCRIPT.sub("[]", name)[:MAX_EVALUATION_TEXT_CHARS]
-
-# retrieval tool → benchmark 消费的 strategy 标签；非 retrieval tool 不进入 retrieval_calls。
 _RETRIEVAL_STRATEGY_BY_TOOL = {
     "lexical_search": "lexical",
     "search_messages": "lexical",
@@ -42,53 +30,44 @@ _RETRIEVAL_STRATEGY_BY_TOOL = {
     "get_recent_messages": "recent",
     "get_message_context": "context",
 }
-
-# 全 Run 累计落盘边界：per-call 与 per-run 双重 cap，超界以 count/omitted 表达。
+_TOOL_RESULT_OPERATION_CATEGORIES = (
+    ("retrieval.search.", "retrieval"),
+    ("context.expansion.", "context"),
+    ("member.lookup.", "member"),
+    ("schema.inspect.", "schema"),
+    ("sql.execute.", "sql"),
+)
+_TOOL_FACT_FIELDS = (
+    "returned_messages", "returned_rows", "returned_candidates", "returned_tables",
+    "candidate_count", "partial", "truncated", "coverage", "scope_enforcement",
+    "result_bound", "sql_rewritten", "error_code",
+)
 _MAX_RECORDED_DIRECT_HITS = 50
 _MAX_RECORDED_EXPANDED_IDS = 50
 _MAX_RECORDED_RETRIEVAL_CALLS = 8
 _MAX_RECORDED_EVIDENCE_SOURCES = 50
 _MAX_RECORDED_EVIDENCE_MESSAGE_IDS = 20
-
-
-# no_result final 的确定性 artifact 形态（compile_model_no_result_answer contract）：
-# 单一 "answer" block、无 evidence、无 citation；claims 路径的 block id 固定为 "claim-N"。
 _NO_RESULT_BLOCK_ID = "answer"
-
-# Tier 2 judge 消费的 block/citation 投影边界；数组仍受 MAX_EVALUATION_ITEMS 约束。
 _MAX_RECORDED_BLOCKS = 20
 _MAX_BLOCK_TEXT_CHARS = 2000
 
 
-def _content_blocks_projection(artifact: AnswerArtifact | None) -> list[dict[str, object]]:
-    """按 block 落盘 bounded 正文，供 atomic claim 切分与 citation 正确性判定。"""
-
-    if artifact is None:
-        return []
-    return [
-        {"block_id": block.block_id, "text": block.text[:_MAX_BLOCK_TEXT_CHARS]}
-        for block in artifact.content_blocks[:_MAX_RECORDED_BLOCKS]
-    ]
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _citation_bindings_projection(artifact: AnswerArtifact | None) -> list[dict[str, object]]:
-    """落盘 block→evidence 绑定；citation 存在 ≠ citation 正确，后者由 Tier 2 判定。"""
+def _normalize_limitation_name(name: str) -> str:
+    return _INDEX_SUBSCRIPT.sub("[]", name)[:MAX_EVALUATION_TEXT_CHARS]
 
-    if artifact is None:
-        return []
-    return [
-        {"content_block_id": binding.content_block_id, "evidence_ids": list(binding.evidence_ids)}
-        for binding in artifact.citation_bindings[:_MAX_RECORDED_BLOCKS]
-    ]
+
+def _artifact_of(result: QueryResult | None) -> AnswerArtifact | None:
+    return result.answer_artifact if result is not None and isinstance(result.answer_artifact, AnswerArtifact) else None
 
 
 def _answer_form(artifact: AnswerArtifact | None) -> str | None:
-    """返回 bounded answer 形态标签；no_result 形态是 zero-result 指标的判定输入。"""
-
     if artifact is None:
         return None
     if len(artifact.content_blocks) == 1 and artifact.content_blocks[0].block_id == "insufficient-evidence":
-        # 不完整空检索不计为 verified-zero，也不误标为普通有据结论。
         return "insufficient_evidence"
     if (
         len(artifact.content_blocks) == 1
@@ -100,26 +79,11 @@ def _answer_form(artifact: AnswerArtifact | None) -> str | None:
     return "claims"
 
 
-def _answer_text_projection(result: QueryResult | None) -> str | None:
-    """保留 bounded answer 正文，供 Expected Fact Answer Coverage 确定性匹配。"""
-
-    if result is None or result.answer_artifact is None:
-        return None
-    return result.answer_artifact.answer_text[: MAX_EVALUATION_TEXT_CHARS]
-
-
 def _retrieval_calls_projection(result: QueryResult | None) -> dict[str, object]:
-    """分层落盘每次 retrieval call 的 direct hits 与 context expansion IDs。
+    """分层落盘每次 retrieval call 的 direct hits 与 context expansion IDs。"""
 
-    direct_hits（is_hit=true，保持工具返回 rank 顺序）与 expanded_ids（is_hit=false）
-    分开记录，保证 Retrieval Recall 只看 direct 层、Evidence/Context Recovery 看
-    evidence 层时互不混合。coverage/partial/truncated 直接携带 ToolResultRecord
-    limitations 里的 Host 派生事实，不在此处重新计算 production coverage。
-    """
-
-    empty: dict[str, object] = {"calls": [], "total": 0, "omitted": 0}
     if result is None:
-        return empty
+        return {"calls": [], "total": 0, "omitted": 0}
     calls: list[dict[str, object]] = []
     omitted_calls = 0
     for record in result.runtime_result.tool_results:
@@ -131,54 +95,37 @@ def _retrieval_calls_projection(result: QueryResult | None) -> dict[str, object]
             continue
         direct_hits: list[dict[str, object]] = []
         expanded_ids: list[str] = []
-        direct_count = 0
-        expanded_count = 0
+        direct_count = expanded_count = 0
         for item in record.message_items:
             if item.is_hit:
                 direct_count += 1
                 if direct_count <= _MAX_RECORDED_DIRECT_HITS:
-                    direct_hits.append(
-                        {"rank": direct_count, "internal_message_id": item.message.internal_message_id}
-                    )
+                    direct_hits.append({"rank": direct_count, "internal_message_id": item.message.internal_message_id})
             else:
                 expanded_count += 1
                 if len(expanded_ids) < _MAX_RECORDED_EXPANDED_IDS:
                     expanded_ids.append(item.message.internal_message_id)
-        coverage_status = next(
-            (
-                limitation.removeprefix("coverage:")
-                for limitation in record.limitations
-                if limitation.startswith("coverage:")
-            ),
-            None,
-        )
-        calls.append(
-            {
-                "tool_call_id": record.tool_call_id,
-                "tool_name": record.tool_name,
-                "strategy": strategy,
-                "status": record.status,
-                "coverage_status": coverage_status,
-                "partial": any(limitation in ("retrieval_partial", "tool_result_partial") for limitation in record.limitations),
-                "truncated": "retrieval_truncated" in record.limitations,
-                "direct_hit_count": direct_count,
-                "direct_hits": direct_hits,
-                "omitted_direct_ids": max(0, direct_count - _MAX_RECORDED_DIRECT_HITS),
-                "expanded_count": expanded_count,
-                "expanded_ids": expanded_ids,
-                "omitted_expanded_ids": max(0, expanded_count - _MAX_RECORDED_EXPANDED_IDS),
-            }
-        )
+        calls.append({
+            "tool_call_id": record.tool_call_id,
+            "tool_name": record.tool_name,
+            "strategy": strategy,
+            "status": record.status,
+            "coverage_status": next((lim.removeprefix("coverage:") for lim in record.limitations if lim.startswith("coverage:")), None),
+            "partial": any(lim in ("retrieval_partial", "tool_result_partial") for lim in record.limitations),
+            "truncated": "retrieval_truncated" in record.limitations,
+            "direct_hit_count": direct_count,
+            "direct_hits": direct_hits,
+            "omitted_direct_ids": max(0, direct_count - _MAX_RECORDED_DIRECT_HITS),
+            "expanded_count": expanded_count,
+            "expanded_ids": expanded_ids,
+            "omitted_expanded_ids": max(0, expanded_count - _MAX_RECORDED_EXPANDED_IDS),
+        })
     return {"calls": calls, "total": len(calls) + omitted_calls, "omitted": omitted_calls}
 
 
-def _evidence_sources_projection(result: QueryResult | None) -> dict[str, object]:
-    """按 evidence 分组落盘可追溯的 source message IDs / structured locator kinds。"""
-
-    empty: dict[str, object] = {"sources": [], "total": 0, "omitted": 0}
-    if result is None or not isinstance(result.answer_artifact, AnswerArtifact):
-        return empty
-    artifact = result.answer_artifact
+def _evidence_sources_projection(artifact: AnswerArtifact | None) -> dict[str, object]:
+    if artifact is None:
+        return {"sources": [], "total": 0, "omitted": 0}
     sources: list[dict[str, object]] = []
     omitted_sources = 0
     for evidence in artifact.evidence_items:
@@ -188,20 +135,17 @@ def _evidence_sources_projection(result: QueryResult | None) -> dict[str, object
         message_ids: list[str] = []
         locator_kinds: list[str] = []
         for evidence_source in evidence.sources:
-            reference = evidence_source.reference
-            if isinstance(reference, MessageSource):
-                if len(message_ids) < _MAX_RECORDED_EVIDENCE_MESSAGE_IDS:
-                    message_ids.append(reference.internal_message_id)
-            elif isinstance(reference, StructuredSource) and len(locator_kinds) < _MAX_RECORDED_EVIDENCE_MESSAGE_IDS:
-                locator_kinds.append(reference.locator_kind)
-        sources.append(
-            {
-                "evidence_id": evidence.evidence_id,
-                "sufficiency": evidence.sufficiency,
-                "message_ids": message_ids,
-                "structured_locator_kinds": locator_kinds,
-            }
-        )
+            ref = evidence_source.reference
+            if isinstance(ref, MessageSource) and len(message_ids) < _MAX_RECORDED_EVIDENCE_MESSAGE_IDS:
+                message_ids.append(ref.internal_message_id)
+            elif isinstance(ref, StructuredSource) and len(locator_kinds) < _MAX_RECORDED_EVIDENCE_MESSAGE_IDS:
+                locator_kinds.append(ref.locator_kind)
+        sources.append({
+            "evidence_id": evidence.evidence_id,
+            "sufficiency": evidence.sufficiency,
+            "message_ids": message_ids,
+            "structured_locator_kinds": locator_kinds,
+        })
     return {"sources": sources, "total": len(sources) + omitted_sources, "omitted": omitted_sources}
 
 
@@ -210,155 +154,96 @@ def query_result_snapshot(result: QueryResult | None) -> dict[str, object] | Non
 
     if result is None:
         return None
-    plan = result.plan
-    runtime_error = result.runtime_result.error
-    tool_behavior = agent_tool_behavior_projection(result)
+    plan, rt, err, artifact = result.plan, result.runtime_result, result.runtime_result.error, _artifact_of(result)
+    rd = result.route_decision
     return {
         "termination": result.termination,
         "execution_status": result.execution_status,
         "is_successful": result.is_successful,
-        # Runtime 尚未完成时没有进入 Finalizer；QueryResult 的 dataclass 默认值不能
-        # 被当作真实 finalization 状态写入 Evaluation projection。
-        "finalization_status": (
-            result.finalization_status
-            if result.runtime_result.termination == "completed"
-            else "skipped"
-        ),
-        "route": result.route_decision.route,
-        "route_source": result.route_decision.source,
-        "route_confidence": result.route_decision.confidence,
-        "route_provider": result.route_decision.provider,
-        "route_model": result.route_decision.model,
-        "route_provider_error_type": result.route_decision.provider_error_type,
-        "router_primary_latency_ms": result.route_decision.primary_latency_ms,
-        "route_degraded": result.route_decision.degraded,
-        "route_degradation_code": result.route_decision.degradation_code,
-        "plan": None
-        if plan is None
-        else {
-            "version": plan.version,
-            "title": plan.title,
-            "intent": plan.intent,
-            "step_count": len(plan.steps),
-            "criterion_count": len(plan.success_criteria),
+        "finalization_status": result.finalization_status if rt.termination == "completed" else "skipped",
+        "route": rd.route,
+        "route_source": rd.source,
+        "route_confidence": rd.confidence,
+        "route_provider": rd.provider,
+        "route_model": rd.model,
+        "route_provider_error_type": rd.provider_error_type,
+        "router_primary_latency_ms": rd.primary_latency_ms,
+        "route_degraded": rd.degraded,
+        "route_degradation_code": rd.degradation_code,
+        "plan": None if plan is None else {
+            "version": plan.version, "title": plan.title, "intent": plan.intent,
+            "step_count": len(plan.steps), "criterion_count": len(plan.success_criteria),
         },
         "runtime": {
-            "provider": result.runtime_result.provider,
-            "model": result.runtime_result.model,
-            "termination": result.runtime_result.termination,
-            "tool_count": result.runtime_result.tool_count,
-            "tool_rounds": result.runtime_result.tool_rounds,
-            "tool_behavior": tool_behavior,
-            "usage": None if result.runtime_result.usage is None else dict(result.runtime_result.usage),
-            "run_id": result.runtime_result.run_id,
-            "error": None
-            if runtime_error is None
-            else {
-                "code": runtime_error.code,
-                "stage": runtime_error.stage,
-                "category": runtime_error.category,
-                "diagnostic_type": runtime_error.diagnostic_type,
-                "exception_type": runtime_error.exception_type,
-                # Runtime boundary 已完成脱敏；保存可定位原因，不仅保留异常类型。
-                "message": runtime_error.message,
+            "provider": rt.provider,
+            "model": rt.model,
+            "termination": rt.termination,
+            "tool_count": rt.tool_count,
+            "tool_rounds": rt.tool_rounds,
+            "tool_behavior": agent_tool_behavior_projection(result),
+            "usage": None if rt.usage is None else dict(rt.usage),
+            "run_id": rt.run_id,
+            "error": None if err is None else {
+                "code": err.code, "stage": err.stage, "category": err.category,
+                "diagnostic_type": err.diagnostic_type, "exception_type": err.exception_type, "message": err.message,
             },
         },
-        "finalization_error": None
-        if result.finalization_error is None
-        else {
-            "code": result.finalization_error.code,
-            "path": result.finalization_error.path,
+        "finalization_error": None if result.finalization_error is None else {
+            "code": result.finalization_error.code, "path": result.finalization_error.path,
         },
-        "answer_form": _answer_form(
-            result.answer_artifact if isinstance(result.answer_artifact, AnswerArtifact) else None
-        ),
-        "answer_text": _answer_text_projection(result),
-        "retrieval_coverage": None
-        if not isinstance(result.answer_artifact, AnswerArtifact)
-        else result.answer_artifact.retrieval_coverage,
-        "finalization_diagnostics": (
-            None
-            if result.finalization_diagnostics is None
-            else result.finalization_diagnostics.to_dict()
-        ),
-        "answer_artifact_present": isinstance(result.answer_artifact, AnswerArtifact),
+        "answer_form": _answer_form(artifact),
+        "answer_text": None if result.answer_artifact is None else result.answer_artifact.answer_text[:MAX_EVALUATION_TEXT_CHARS],
+        "retrieval_coverage": None if artifact is None else artifact.retrieval_coverage,
+        "finalization_diagnostics": None if result.finalization_diagnostics is None else result.finalization_diagnostics.to_dict(),
+        "answer_artifact_present": artifact is not None,
         "conversation_id": result.conversation_id,
         "trace_id": result.trace_id,
         "diagnostic_codes": [diagnostic.code for diagnostic in result.diagnostics],
         "retrieval_calls": _retrieval_calls_projection(result),
-        "evidence_sources": _evidence_sources_projection(result),
-        "content_blocks": _content_blocks_projection(
-            result.answer_artifact if isinstance(result.answer_artifact, AnswerArtifact) else None
-        ),
-        "citation_bindings": _citation_bindings_projection(
-            result.answer_artifact if isinstance(result.answer_artifact, AnswerArtifact) else None
-        ),
+        "evidence_sources": _evidence_sources_projection(artifact),
+        "content_blocks": [] if artifact is None else [
+            {"block_id": b.block_id, "text": b.text[:_MAX_BLOCK_TEXT_CHARS]} for b in artifact.content_blocks[:_MAX_RECORDED_BLOCKS]
+        ],
+        "citation_bindings": [] if artifact is None else [
+            {"content_block_id": b.content_block_id, "evidence_ids": list(b.evidence_ids)} for b in artifact.citation_bindings[:_MAX_RECORDED_BLOCKS]
+        ],
     }
 
 
 def agent_tool_behavior_projection(result: QueryResult | None) -> dict[str, object]:
     """保存 Agent Tool Selection 的公开行为事实，不替模型行为下质量结论。"""
 
-    if result is None:
-        return {
-            "first_selected_tool": None,
-            "tool_sequence": [],
-            "retrieval_tool_sequence": [],
-            "context_tool_sequence": [],
-            "member_tool_sequence": [],
-            "schema_tool_sequence": [],
-            "sql_tool_sequence": [],
-            "tool_call_count": 0,
-            "tool_rounds": 0,
-            "tool_errors": [],
-        }
-    calls = result.runtime_result.tool_calls
-    retrieval_names = {"lexical_search", "semantic_search", "search_messages"}
-    context_names = {"get_message_context"}
-    member_names = {"find_members"}
-    schema_names = {"get_schema"}
-    sql_names = {"execute_sql"}
+    calls = () if result is None else result.runtime_result.tool_calls
+    names = [call.name for call in calls]
     return {
-        "first_selected_tool": None if not calls else calls[0].name,
-        "tool_sequence": [call.name for call in calls],
-        "retrieval_tool_sequence": [call.name for call in calls if call.name in retrieval_names],
-        # Stage B 保留 context/member 的公开 action sequence，是否合理仍交给 Case Review。
-        "context_tool_sequence": [call.name for call in calls if call.name in context_names],
-        "member_tool_sequence": [call.name for call in calls if call.name in member_names],
-        # Stage C 将 schema inspection 与 SQL execution 分轴记录，便于判断 schema→SQL 链路。
-        "schema_tool_sequence": [call.name for call in calls if call.name in schema_names],
-        "sql_tool_sequence": [call.name for call in calls if call.name in sql_names],
+        "first_selected_tool": None if not names else names[0],
+        "tool_sequence": names,
+        "retrieval_tool_sequence": [n for n in names if n in {"lexical_search", "semantic_search", "search_messages"}],
+        "context_tool_sequence": [n for n in names if n == "get_message_context"],
+        "member_tool_sequence": [n for n in names if n == "find_members"],
+        "schema_tool_sequence": [n for n in names if n == "get_schema"],
+        "sql_tool_sequence": [n for n in names if n == "execute_sql"],
         "tool_call_count": len(calls),
-        "tool_rounds": result.runtime_result.tool_rounds,
+        "tool_rounds": 0 if result is None else result.runtime_result.tool_rounds,
         "tool_errors": [
-            {
-                "name": call.name,
-                "status": call.status,
-                "error_code": call.error_code,
-            }
+            {"name": call.name, "status": call.status, "error_code": call.error_code}
             for call in calls
             if call.status in {"error", "failed"} or call.error_code is not None
         ],
     }
 
 
-def operational_measurements(
-    result: QueryResult | None,
-    trace: TraceProjection | None,
-) -> dict[str, object]:
+def operational_measurements(result: QueryResult | None, trace: TraceProjection | None) -> dict[str, object]:
     """从 Runtime/Trace 派生运行事实，保持与回答质量分轴。"""
 
     tool_result_facts = () if trace is None else _tool_result_facts(trace)
-    tool_result_budget = _tool_result_budget_measurements(result, trace)
     measurements: dict[str, object] = {
         "termination": None if result is None else result.termination,
         "tool_calls": None if result is None else result.runtime_result.tool_count,
         "tool_rounds": None if result is None else result.runtime_result.tool_rounds,
         "provider": None if result is None else result.runtime_result.provider,
         "model": None if result is None else result.runtime_result.model,
-        "usage": None
-        if result is None or result.runtime_result.usage is None
-        else dict(result.runtime_result.usage),
+        "usage": None if result is None or result.runtime_result.usage is None else dict(result.runtime_result.usage),
         "trace_completeness": None if trace is None else trace.completeness,
         "retrieval_count": None if trace is None else trace.metrics.retrieval_count,
         "latency_ms": None if trace is None else trace.metrics.total_duration_ms,
@@ -366,10 +251,8 @@ def operational_measurements(
         "coverage_statuses": (),
         "scope_enforcement": (),
         "structured_sql": None if trace is None else _structured_sql_measurements(trace),
-        # 综合诊断需要按公开 Tool 保留 bounded 结果事实，而不是把原始 Trace 复制进 Evaluation。
         "tool_result_facts": tool_result_facts,
-        "tool_result_budget": tool_result_budget,
-        # 这是公开 action sequence 的 observation；preferred tool 仍由诊断 Case 和人工/模型 Review 分开判断。
+        "tool_result_budget": _tool_result_budget_measurements(result, trace),
         "agent_tool_behavior": agent_tool_behavior_projection(result),
         "planner": _planner_measurements(trace),
     }
@@ -377,68 +260,39 @@ def operational_measurements(
         limitations: list[str] = []
         coverage_statuses: list[str] = []
         for item in trace.timeline:
-            # 配置来自本轮 Runtime 的安全 Trace projection，不能用 frozen Variant 冒充实际设置。
             if item.operation == "runtime.configuration" and item.phase == "completed":
                 measurements["model_configuration"] = dict(item.payload)
-            # Router/Planner terminal Provider 错误会在 Runtime 前停止，身份只能来自本轮安全 Trace。
             if result is None and item.operation == "query.failed" and item.phase == "failed":
-                payload = item.payload
-                # 未返回 QueryResult 时不把 frozen Variant 声明代替实际 Provider 观测。
                 for name in ("provider", "model", "error_code", "error_message"):
-                    if isinstance(payload.get(name), str):
-                        measurements[name] = payload[name]
-                # 请求参数与传输错误已由边界脱敏；没有观测时保持缺失，不构造成功 usage。
+                    if isinstance(item.payload.get(name), str):
+                        measurements[name] = item.payload[name]
                 for name in ("completion_request", "provider_observation"):
-                    observation = payload.get(name)
-                    if isinstance(observation, Mapping):
-                        measurements[name] = dict(observation)
+                    if isinstance(obs := item.payload.get(name), Mapping):
+                        measurements[name] = dict(obs)
             limitations.extend(item.limitations)
             coverage = item.payload.get("coverage")
-            if isinstance(coverage, Mapping):
-                status = coverage.get("status")
-                if isinstance(status, str):
-                    coverage_statuses.append(status)
-            if item.payload.get("truncated") is True:
-                limitations.append("truncated")
-            if item.payload.get("partial") is True:
-                limitations.append("partial")
-        # Trace 的 projection-path limitations（如 payload...data.hits[37]）按条目生成，
-        # 大命中数时会无界膨胀；归一化下标后去重，并显式记录被截断的数量。
-        normalized = {_normalize_limitation_name(name) for name in limitations}
-        ordered = tuple(sorted(normalized))
+            if isinstance(coverage, Mapping) and isinstance(coverage.get("status"), str):
+                coverage_statuses.append(str(coverage["status"]))
+            for flag in ("truncated", "partial"):
+                if item.payload.get(flag) is True:
+                    limitations.append(flag)
+        ordered = tuple(sorted({_normalize_limitation_name(name) for name in limitations}))
         measurements["trace_limitations"] = ordered[:MAX_EVALUATION_ITEMS]
         measurements["trace_limitations_omitted"] = max(0, len(ordered) - MAX_EVALUATION_ITEMS)
         measurements["coverage_statuses"] = tuple(sorted(set(coverage_statuses)))
-        # scope_enforcement 只汇总 Tool 已公开的 enforcement 摘要，不从 SQL 或数据库重新推断权限。
         measurements["scope_enforcement"] = tuple(
-            sorted(
-                {
-                    value
-                    for fact in tool_result_facts
-                    if isinstance(fact, Mapping)
-                    for value in (fact.get("scope_enforcement"),)
-                    if isinstance(value, str)
-                }
-            )
+            sorted({val for fact in tool_result_facts for val in (fact.get("scope_enforcement"),) if isinstance(val, str)})
         )
     measurements.update(_finalization_measurements(result, trace))
     return measurements
 
 
 def _planner_measurements(trace: TraceProjection | None) -> dict[str, object]:
-    """从 Planner Trace 提取有界执行事实，不推断 plan 是否改善了答案。"""
-
     if trace is None:
         return {"called": None, "status": "trace_unavailable"}
-    # started 是实际调用边界；没有该事件的 standard 路不应算作 Planner failure。
-    started = next((item for item in trace.timeline if item.operation == "planner.started"), None)
-    if started is None:
+    if not any(item.operation == "planner.started" for item in trace.timeline):
         return {"called": False, "status": "not_called"}
-    # terminal event 按真实阶段记录成功或失败；异常同样由 failed event 显式暴露。
-    terminal = next(
-        (item for item in trace.timeline if item.operation in {"planner.completed", "planner.failed"}),
-        None,
-    )
+    terminal = next((item for item in trace.timeline if item.operation in {"planner.completed", "planner.failed"}), None)
     if terminal is None:
         return {"called": True, "status": "missing_terminal"}
     payload = terminal.payload
@@ -450,210 +304,122 @@ def _planner_measurements(trace: TraceProjection | None) -> dict[str, object]:
                 for tool in step["suggested_tools"]:
                     if isinstance(tool, str) and tool not in suggested_tools:
                         suggested_tools.append(tool)
-    # usage 只复制 Provider 已返回的数字；没有 cost 时不从定价反推。
     usage = payload.get("usage")
+    completed = terminal.operation == "planner.completed"
     return {
         "called": True,
-        "status": "completed" if terminal.operation == "planner.completed" else "failed",
+        "status": "completed" if completed else "failed",
         "latency_ms": terminal.duration_ms,
         "provider": payload.get("provider"),
         "model": payload.get("model"),
         "usage": dict(usage) if isinstance(usage, Mapping) else None,
-        "step_count": payload.get("step_count") if terminal.operation == "planner.completed" else None,
+        "step_count": payload.get("step_count") if completed else None,
         "suggested_tools": suggested_tools[:MAX_EVALUATION_ITEMS],
         "failure_category": payload.get("failure_category"),
         "failure_detail_code": payload.get("failure_detail_code"),
     }
 
 
-_TOOL_RESULT_OPERATION_CATEGORIES = (
-    ("retrieval.search.", "retrieval"),
-    ("context.expansion.", "context"),
-    ("member.lookup.", "member"),
-    ("schema.inspect.", "schema"),
-    ("sql.execute.", "sql"),
-)
-
-
 def _tool_result_facts(trace: TraceProjection) -> tuple[dict[str, object], ...]:
-    """从公开 Tool/Capability terminal event 派生 bounded 结果摘要。"""
-
-    # 先建立 operation_id 到 Tool 名称的映射，避免把内部 capability operation 当成一次新 Tool。
-    tool_names: dict[str, str] = {}
-    for item in trace.timeline:
-        if item.operation not in {"tool.call.started", "tool.call.completed", "tool.call.failed"}:
-            continue
-        tool_name = item.payload.get("tool_name")
-        if isinstance(tool_name, str) and tool_name:
-            tool_names[item.operation_id] = tool_name
-
+    tool_names = {
+        item.operation_id: name
+        for item in trace.timeline
+        if item.operation in {"tool.call.started", "tool.call.completed", "tool.call.failed"}
+        for name in (item.payload.get("tool_name"),)
+        if isinstance(name, str) and name
+    }
     facts: list[dict[str, object]] = []
     for item in trace.timeline:
-        # started 事件只代表开始，不足以说明结果，Evaluation 只记录 terminal observation。
         if item.phase not in {"completed", "failed", "skipped"}:
             continue
-        category = next(
-            (
-                category_name
-                for prefix, category_name in _TOOL_RESULT_OPERATION_CATEGORIES
-                if item.operation.startswith(prefix)
-            ),
-            None,
-        )
+        category = next((cat for prefix, cat in _TOOL_RESULT_OPERATION_CATEGORIES if item.operation.startswith(prefix)), None)
         if category is None:
             continue
-        # Retrieval 的内部 payload 没有重复写 Tool 名称，沿 parent operation 回到公开 Tool event。
-        tool_name_value = item.payload.get("tool_name")
-        tool_name = (
-            tool_name_value
-            if isinstance(tool_name_value, str) and tool_name_value
-            else tool_names.get(item.parent_operation_id or "")
-        )
+        raw_name = item.payload.get("tool_name")
+        tool_name = raw_name if isinstance(raw_name, str) and raw_name else tool_names.get(item.parent_operation_id or "")
         if tool_name is None:
-            # 没有公开 Tool parent 的内部 event 不属于 Agent-facing behavior projection。
             continue
-        status = item.outcome if item.outcome is not None else ("error" if item.phase != "completed" else "ok")
         fact: dict[str, object] = {
             "tool_name": tool_name,
             "category": category,
             "operation": item.operation,
-            "status": status,
+            "status": item.outcome if item.outcome is not None else ("error" if item.phase != "completed" else "ok"),
         }
-        # 只复制稳定的计数、完整性、coverage 和 scope 摘要，不保存消息正文、SQL 或候选正文。
-        for field_name in (
-            "returned_messages",
-            "returned_rows",
-            "returned_candidates",
-            "returned_tables",
-            "candidate_count",
-            "partial",
-            "truncated",
-            "coverage",
-            "scope_enforcement",
-            "result_bound",
-            "sql_rewritten",
-            "error_code",
-        ):
-            value = item.payload.get(field_name)
-            if value is not None:
-                fact[field_name] = value
+        for name in _TOOL_FACT_FIELDS:
+            if (val := item.payload.get(name)) is not None:
+                fact[name] = val
         facts.append(fact)
     return tuple(facts)
 
 
 def _tool_result_budget_measurements(
-    result: QueryResult | None,
-    trace: TraceProjection | None,
+    result: QueryResult | None, trace: TraceProjection | None
 ) -> tuple[dict[str, object], ...]:
-    """保留每次 Tool projection 的预算事实，不把它转换成质量判断。"""
-
-    measurements: list[dict[str, object]] = []
     if result is not None:
-        for call in result.runtime_result.tool_calls:
-            if call.tool_result_budget is not None:
-                measurements.append(call.tool_result_budget.to_dict())
-    if measurements:
-        return tuple(measurements)
+        from_result = tuple(call.tool_result_budget.to_dict() for call in result.runtime_result.tool_calls if call.tool_result_budget is not None)
+        if from_result:
+            return from_result
     if trace is None:
         return ()
-    # Trace 是缺少 QueryResult 时的事实来源；只读取 runtime tool completed 的小型快照。
-    for item in trace.timeline:
-        if item.operation != "runtime.tool.completed":
-            continue
-        snapshot = item.payload.get("tool_result_budget")
-        if isinstance(snapshot, Mapping):
-            measurements.append(dict(snapshot))
-    return tuple(measurements)
+    return tuple(
+        dict(snap)
+        for item in trace.timeline
+        if item.operation == "runtime.tool.completed"
+        for snap in (item.payload.get("tool_result_budget"),)
+        if isinstance(snap, Mapping)
+    )
 
 
-def _finalization_measurements(
-    result: QueryResult | None,
-    trace: TraceProjection | None,
-) -> dict[str, object]:
-    """汇总当前 Run 的 Evidence/Citation/Finalizer 状态，不把成功等同于答案质量。"""
-
+def _finalization_measurements(result: QueryResult | None, trace: TraceProjection | None) -> dict[str, object]:
     evidence_count: int | None = None
     citation_count: int | None = None
-    citation_state = "not_available"
-    finalization_state = "not_available"
-    finalization_status = "not_available"
+    citation_state = finalization_state = finalization_status = "not_available"
     user_answer_preserved: bool | None = None
-    counts = {
-        "dropped_field_count": 0,
-        "dropped_citation_count": 0,
-        "normalization_count": 0,
-        "validated_citation_count": 0,
-    }
+    counts = {"dropped_field_count": 0, "dropped_citation_count": 0, "normalization_count": 0, "validated_citation_count": 0}
     if trace is not None:
         for item in trace.timeline:
-            if item.operation == "evidence.prepare.completed":
-                value = item.payload.get("evidence_count")
-                if isinstance(value, int) and not isinstance(value, bool):
-                    evidence_count = value
-                status = item.payload.get("finalization_status")
-                if isinstance(status, str):
-                    finalization_status = status
-            elif item.operation == "citation.validation.completed":
-                value = item.payload.get("binding_count")
-                if isinstance(value, int) and not isinstance(value, bool):
-                    citation_count = value
-                unresolved = item.payload.get("unresolved_count")
-                status = item.payload.get("finalization_status")
-                if isinstance(status, str):
-                    finalization_status = status
-                validated = item.payload.get("validated_citation_count")
-                if isinstance(validated, int) and not isinstance(validated, bool):
-                    counts["validated_citation_count"] = validated
-                citation_state = (
-                    "degraded"
-                    if status == "degraded" or unresolved not in (0, None)
-                    else "passed"
-                )
-            elif item.operation == "citation.validation.failed":
+            op, payload = item.operation, item.payload
+            if op == "evidence.prepare.completed":
+                if _is_int(v := payload.get("evidence_count")):
+                    evidence_count = v
+                if isinstance(s := payload.get("finalization_status"), str):
+                    finalization_status = s
+            elif op == "citation.validation.completed":
+                if _is_int(v := payload.get("binding_count")):
+                    citation_count = v
+                if isinstance(s := payload.get("finalization_status"), str):
+                    finalization_status = s
+                if _is_int(v := payload.get("validated_citation_count")):
+                    counts["validated_citation_count"] = v
+                citation_state = "degraded" if payload.get("finalization_status") == "degraded" or payload.get("unresolved_count") not in (0, None) else "passed"
+            elif op == "citation.validation.failed":
                 citation_state = "failed"
-            elif item.operation == "answer.finalization.completed":
-                raw_finalization_status = item.payload.get("finalization_status", "valid")
-                finalization_status = (
-                    raw_finalization_status if isinstance(raw_finalization_status, str) else "valid"
-                )
-                # finalization_state 保留 completed/failed/skipped 的 operational lifecycle；
-                # valid/degraded 的产品语义单独由 finalization_status 承载。
+            elif op == "answer.finalization.completed":
+                raw_status = payload.get("finalization_status", "valid")
+                finalization_status = raw_status if isinstance(raw_status, str) else "valid"
                 finalization_state = "completed"
-                preserved = item.payload.get("user_answer_preserved")
-                if isinstance(preserved, bool):
-                    user_answer_preserved = preserved
+                if isinstance(p := payload.get("user_answer_preserved"), bool):
+                    user_answer_preserved = p
                 for name in counts:
-                    value = item.payload.get(name)
-                    if isinstance(value, int) and not isinstance(value, bool):
-                        counts[name] = value
-            elif item.operation == "answer.finalization.failed":
-                finalization_state = "failed"
-                finalization_status = "failed"
-            elif item.operation == "answer.finalization.skipped":
-                finalization_state = "skipped"
-                finalization_status = "skipped"
+                    if _is_int(v := payload.get(name)):
+                        counts[name] = v
+            elif op in ("answer.finalization.failed", "answer.finalization.skipped"):
+                finalization_state = finalization_status = op.rsplit(".", 1)[1]
 
-    # Trace 缺失时只用当前 QueryResult 的已验证 artifact 补充计数，不补造 Trace 状态。
-    if result is not None and isinstance(result.answer_artifact, AnswerArtifact):
-        if evidence_count is None:
-            evidence_count = len(result.answer_artifact.evidence_items)
-        if citation_count is None:
-            citation_count = len(result.answer_artifact.citation_bindings)
+    if (artifact := _artifact_of(result)) is not None:
+        evidence_count = len(artifact.evidence_items) if evidence_count is None else evidence_count
+        citation_count = len(artifact.citation_bindings) if citation_count is None else citation_count
     if result is not None:
         if result.finalization_error is not None:
-            citation_state = "failed"
-            finalization_state = "failed"
-            finalization_status = "failed"
+            citation_state = finalization_state = finalization_status = "failed"
         elif result.is_successful:
             finalization_status = result.finalization_status
             finalization_state = "completed"
             citation_state = "degraded" if result.is_degraded else "passed"
-            if result.finalization_diagnostics is not None:
-                diagnostics = result.finalization_diagnostics
-                user_answer_preserved = diagnostics.user_answer_preserved
+            if (diag := result.finalization_diagnostics) is not None:
+                user_answer_preserved = diag.user_answer_preserved
                 for name in counts:
-                    counts[name] = getattr(diagnostics, name)
-
+                    counts[name] = getattr(diag, name)
     return {
         "evidence_count": evidence_count,
         "citation_count": citation_count,
@@ -666,63 +432,21 @@ def _finalization_measurements(
 
 
 def _structured_sql_measurements(trace: TraceProjection) -> dict[str, object]:
-    """从 Trace 的公开 structured operation 摘要记录 SQL/schema 行为事实。"""
-
-    schema_events = tuple(
-        item
-        for item in trace.timeline
-        if item.operation == "schema.inspect.completed" and item.phase == "completed"
-    )
-    sql_events = tuple(
-        item
-        for item in trace.timeline
-        if item.operation == "sql.execute.completed" and item.phase == "completed"
-    )
-    sql_failures = tuple(
-        item
-        for item in trace.timeline
-        if item.operation == "sql.execute.failed" and item.phase == "failed"
-    )
+    schema_events = tuple(i for i in trace.timeline if i.operation == "schema.inspect.completed" and i.phase == "completed")
+    sql_events = tuple(i for i in trace.timeline if i.operation == "sql.execute.completed" and i.phase == "completed")
+    sql_failures = tuple(i for i in trace.timeline if i.operation == "sql.execute.failed" and i.phase == "failed")
     return {
         "schema_calls": len(schema_events),
-        "schema_returned_tables": tuple(
-            value
-            for item in schema_events
-            for value in (item.payload.get("returned_tables"),)
-            if isinstance(value, int) and not isinstance(value, bool)
-        ),
+        "schema_returned_tables": tuple(v for i in schema_events if _is_int(v := i.payload.get("returned_tables"))),
         "sql_calls": len(sql_events),
-        "sql_returned_rows": tuple(
-            value
-            for item in sql_events
-            for value in (item.payload.get("returned_rows"),)
-            if isinstance(value, int) and not isinstance(value, bool)
-        ),
-        "sql_truncated": tuple(item.payload.get("truncated") is True for item in sql_events),
-        "sql_scope_enforcement": tuple(
-            value
-            for item in sql_events
-            for value in (item.payload.get("scope_enforcement"),)
-            if isinstance(value, str)
-        ),
-        "sql_errors": tuple(
-            value
-            for item in sql_failures
-            for value in (item.payload.get("error_code"),)
-            if isinstance(value, str)
-        ),
+        "sql_returned_rows": tuple(v for i in sql_events if _is_int(v := i.payload.get("returned_rows"))),
+        "sql_truncated": tuple(i.payload.get("truncated") is True for i in sql_events),
+        "sql_scope_enforcement": tuple(v for i in sql_events if isinstance(v := i.payload.get("scope_enforcement"), str)),
+        "sql_errors": tuple(v for i in sql_failures if isinstance(v := i.payload.get("error_code"), str)),
     }
 
 
-def _check(
-    name: str,
-    status: str,
-    severity: str,
-    message: str,
-    *references: str,
-) -> DeterministicCheck:
-    """集中构造检查，实际 status 仍由 caller 的事实决定。"""
-
+def _check(name: str, status: str, severity: str, message: str, *references: str) -> DeterministicCheck:
     return DeterministicCheck(
         name=name,
         status=status,  # type: ignore[arg-type]
@@ -744,222 +468,124 @@ def run_deterministic_checks(
     """对单次 Run 做 contract checks；不做自然语言质量判断。"""
 
     checks: list[DeterministicCheck] = []
-    checks.append(_check("case_identity", "passed", "hard", f"resolved Case {case.identity}"))
+
+    def add(name: str, status: str, severity: str, message: str, *refs: str) -> None:
+        checks.append(_check(name, status, severity, message, *refs))
+
+    add("case_identity", "passed", "hard", f"resolved Case {case.identity}")
     if snapshot is None:
-        checks.append(_check("snapshot_identity", "failed", "hard", "Dataset Snapshot could not be resolved"))
+        add("snapshot_identity", "failed", "hard", "Dataset Snapshot could not be resolved")
     elif snapshot.status != "available":
-        checks.append(_check("snapshot_identity", "failed", "hard", f"Snapshot status is {snapshot.status}"))
+        add("snapshot_identity", "failed", "hard", f"Snapshot status is {snapshot.status}")
     elif snapshot.snapshot_id != case.dataset_snapshot.snapshot_id:
-        checks.append(
-            _check(
-                "snapshot_identity",
-                "failed",
-                "hard",
-                "resolved Snapshot does not match Case Snapshot",
-                case.dataset_snapshot.snapshot_id,
-                snapshot.snapshot_id,
-            )
-        )
+        add("snapshot_identity", "failed", "hard", "resolved Snapshot does not match Case Snapshot", case.dataset_snapshot.snapshot_id, snapshot.snapshot_id)
     else:
-        checks.append(_check("snapshot_identity", "passed", "hard", "Case and resolved Snapshot identities match"))
+        add("snapshot_identity", "passed", "hard", "Case and resolved Snapshot identities match")
 
     try:
-        variant_identity = variant.identity
+        add("variant_identity", "passed", "hard", f"resolved Variant {variant.identity}")
     except EvaluationContractError as exc:
-        checks.append(_check("variant_identity", "failed", "hard", str(exc)))
-    else:
-        checks.append(_check("variant_identity", "passed", "hard", f"resolved Variant {variant_identity}"))
+        add("variant_identity", "failed", "hard", str(exc))
 
-    expected_scope = scope_identity(case.data_access_scope)
-    request_scope = scope_identity(request.scope)
-    if expected_scope != request_scope:
-        checks.append(_check("data_access_scope", "failed", "hard", "QueryRequest scope differs from Case scope"))
-    else:
-        checks.append(_check("data_access_scope", "passed", "hard", "QueryRequest preserves Case Data Access Scope"))
+    scope_ok = scope_identity(case.data_access_scope) == scope_identity(request.scope)
+    add("data_access_scope", "passed" if scope_ok else "failed", "hard", "QueryRequest preserves Case Data Access Scope" if scope_ok else "QueryRequest scope differs from Case scope")
 
     if result is None:
-        checks.append(_check("query_terminal_state", "failed", "hard", "Query raised before a QueryResult was returned"))
+        add("query_terminal_state", "failed", "hard", "Query raised before a QueryResult was returned")
     else:
-        checks.append(_check("query_terminal_state", "passed", "hard", f"Query returned terminal state {result.termination}"))
+        add("query_terminal_state", "passed", "hard", f"Query returned terminal state {result.termination}")
 
     if result is not None and result.finalization_error is not None:
         code = result.finalization_error.code
-        checks.extend((
-            _check("answer_artifact_contract", "failed", "hard", "Answer Artifact was rejected by production Finalizer"),
-            _check("finalization_state", "failed", "hard", f"Production Finalizer failed with {code}"),
-            _check("citation_provenance", "failed", "hard", f"Citation/provenance validation failed with {code}"),
-        ))
+        add("answer_artifact_contract", "failed", "hard", "Answer Artifact was rejected by production Finalizer")
+        add("finalization_state", "failed", "hard", f"Production Finalizer failed with {code}")
+        add("citation_provenance", "failed", "hard", f"Citation/provenance validation failed with {code}")
     elif result is None or not result.is_successful:
-        checks.extend((
-            _check("answer_artifact_contract", "not_applicable", "hard", "Query did not produce a successful Answer Artifact"),
-            _check("finalization_state", "not_applicable", "hard", "Finalization was not successful"),
-            _check("citation_provenance", "not_applicable", "hard", "No successful citation finalization to validate"),
-        ))
+        add("answer_artifact_contract", "not_applicable", "hard", "Query did not produce a successful Answer Artifact")
+        add("finalization_state", "not_applicable", "hard", "Finalization was not successful")
+        add("citation_provenance", "not_applicable", "hard", "No successful citation finalization to validate")
     else:
-        checks.append(
-            _check("answer_artifact_contract", "passed", "hard", "Answer Artifact passed the production contract")
-            if isinstance(result.answer_artifact, AnswerArtifact)
-            else _check("answer_artifact_contract", "failed", "hard", "Successful QueryResult has no Answer Artifact")
-        )
+        has_artifact = isinstance(result.answer_artifact, AnswerArtifact)
+        add("answer_artifact_contract", "passed" if has_artifact else "failed", "hard", "Answer Artifact passed the production contract" if has_artifact else "Successful QueryResult has no Answer Artifact")
         if result.finalization_status == "degraded":
-            checks.extend((
-                _check("finalization_state", "degraded", "diagnostic", "Production Finalizer delivered a degraded Artifact"),
-                _check("citation_provenance", "degraded", "diagnostic", "Citation provenance was partially dropped or normalized"),
-            ))
+            add("finalization_state", "degraded", "diagnostic", "Production Finalizer delivered a degraded Artifact")
+            add("citation_provenance", "degraded", "diagnostic", "Citation provenance was partially dropped or normalized")
         else:
-            checks.extend((
-                _check("finalization_state", "passed", "hard", "Production Finalizer completed"),
-                _check("citation_provenance", "passed", "hard", "Production citation/provenance validation completed"),
-            ))
+            add("finalization_state", "passed", "hard", "Production Finalizer completed")
+            add("citation_provenance", "passed", "hard", "Production citation/provenance validation completed")
 
     if trace is None:
-        checks.append(_check("trace_exists", "failed", "hard", "Trace reference could not be read"))
+        add("trace_exists", "failed", "hard", "Trace reference could not be read")
     else:
-        checks.append(_check("trace_exists", "passed", "hard", f"Trace {trace.trace_id} is readable"))
-        if trace.completeness == "complete":
-            checks.append(_check("trace_completeness", "passed", "diagnostic", "Trace projection is complete"))
-        else:
-            checks.append(
-                _check(
-                    "trace_completeness",
-                    "failed",
-                    "diagnostic",
-                    f"Trace completeness is {trace.completeness}; quality is not inferred from this fact",
-                )
-            )
+        add("trace_exists", "passed", "hard", f"Trace {trace.trace_id} is readable")
+        complete = trace.completeness == "complete"
+        add("trace_completeness", "passed" if complete else "failed", "diagnostic", "Trace projection is complete" if complete else f"Trace completeness is {trace.completeness}; quality is not inferred from this fact")
 
     if trace is None or result is None:
-        checks.append(_check("trace_terminal_consistency", "unknown", "hard", "Trace/result terminal consistency cannot be checked"))
+        add("trace_terminal_consistency", "unknown", "hard", "Trace/result terminal consistency cannot be checked")
     else:
-        expected_terminal = "completed" if result.is_successful else "aborted" if result.termination == "aborted" else "failed"
-        if trace.terminal_status == expected_terminal:
-            checks.append(_check("trace_terminal_consistency", "passed", "hard", f"Trace terminal matches {expected_terminal}"))
-        else:
-            checks.append(
-                _check(
-                    "trace_terminal_consistency",
-                    "failed",
-                    "hard",
-                    f"Trace terminal {trace.terminal_status} does not match QueryResult {expected_terminal}",
-                )
-            )
+        expected = "completed" if result.is_successful else "aborted" if result.termination == "aborted" else "failed"
+        matched = trace.terminal_status == expected
+        add("trace_terminal_consistency", "passed" if matched else "failed", "hard", f"Trace terminal matches {expected}" if matched else f"Trace terminal {trace.terminal_status} does not match QueryResult {expected}")
 
-    if trace is not None:
-        forced_route = request.execution_override.forced_route
-        operations = {item.operation: item for item in trace.timeline}
-        router_decisions = [item for item in trace.timeline if item.operation == "router.decision"]
-        if forced_route is None:
-            if "router.started" in operations and "router.bypassed" not in operations:
-                checks.append(_check("execution_override", "passed", "hard", "Normal execution retained Router decision"))
-            else:
-                checks.append(_check("execution_override", "failed", "hard", "Normal execution did not retain Router evidence"))
-        else:
-            override_decision = False
-            for item in router_decisions:
-                override_payload = item.payload.get("execution_override")
-                if (
-                    item.payload.get("source") == "evaluation_override"
-                    and isinstance(override_payload, Mapping)
-                    and override_payload.get("forced_route") == forced_route
-                ):
-                    override_decision = True
-                    break
-            bypassed = any(
-                item.payload.get("route") == forced_route
-                for item in trace.timeline
-                if item.operation == "router.bypassed"
-            )
-            if override_decision and bypassed:
-                checks.append(_check("execution_override", "passed", "hard", f"Forced route {forced_route} is explicit in Trace"))
-            else:
-                checks.append(_check("execution_override", "failed", "hard", f"Forced route {forced_route} is not explicit in Trace"))
+    forced_route = request.execution_override.forced_route
+    if trace is None:
+        add("execution_override", "unknown", "hard", "Trace is unavailable for override validation")
+    elif forced_route is None:
+        ops = {item.operation for item in trace.timeline}
+        ok = "router.started" in ops and "router.bypassed" not in ops
+        add("execution_override", "passed" if ok else "failed", "hard", "Normal execution retained Router decision" if ok else "Normal execution did not retain Router evidence")
     else:
-        checks.append(_check("execution_override", "unknown", "hard", "Trace is unavailable for override validation"))
+        override_decision = any(
+            item.operation == "router.decision"
+            and item.payload.get("source") == "evaluation_override"
+            and isinstance(ov := item.payload.get("execution_override"), Mapping)
+            and ov.get("forced_route") == forced_route
+            for item in trace.timeline
+        )
+        bypassed = any(item.operation == "router.bypassed" and item.payload.get("route") == forced_route for item in trace.timeline)
+        ok = override_decision and bypassed
+        add("execution_override", "passed" if ok else "failed", "hard", f"Forced route {forced_route} is explicit in Trace" if ok else f"Forced route {forced_route} is not explicit in Trace")
 
-    _context_limit = request.execution_override.context_window_limit
-    if _context_limit is None:
-        checks.append(_check("context_expansion_override", "not_applicable", "hard", "No context window override requested"))
+    ctx_limit = request.execution_override.context_window_limit
+    if ctx_limit is None:
+        add("context_expansion_override", "not_applicable", "hard", "No context window override requested")
     elif trace is None:
-        checks.append(_check("context_expansion_override", "unknown", "hard", "Trace is unavailable for context window override validation"))
+        add("context_expansion_override", "unknown", "hard", "Trace is unavailable for context window override validation")
     else:
-        checked_calls = 0
-        violations: list[str] = []
+        checked_calls, violations = 0, []
         for item in trace.timeline:
-            if item.operation != "retrieval.search.completed":
-                continue
-            query_payload = item.payload.get("query")
-            if not isinstance(query_payload, Mapping):
+            if item.operation != "retrieval.search.completed" or not isinstance(qp := item.payload.get("query"), Mapping):
                 continue
             checked_calls += 1
-            before = query_payload.get("context_before")
-            after = query_payload.get("context_after")
-            if (
-                isinstance(before, bool)
-                or isinstance(after, bool)
-                or not isinstance(before, int)
-                or not isinstance(after, int)
-                or before > _context_limit
-                or after > _context_limit
-            ):
+            before, after = qp.get("context_before"), qp.get("context_after")
+            if not _is_int(before) or not _is_int(after) or before > ctx_limit or after > ctx_limit:
                 violations.append(f"{item.operation_id}:context={before!r}/{after!r}")
         if violations:
-            checks.append(
-                _check(
-                    "context_expansion_override",
-                    "failed",
-                    "hard",
-                    f"Executed retrieval context window exceeds override limit {_context_limit}: {violations[:3]!r}",
-                )
-            )
+            add("context_expansion_override", "failed", "hard", f"Executed retrieval context window exceeds override limit {ctx_limit}: {violations[:3]!r}")
         else:
-            checks.append(
-                _check(
-                    "context_expansion_override",
-                    "passed",
-                    "hard",
-                    f"All {checked_calls} executed retrieval calls respect context window limit {_context_limit}",
-                )
-            )
+            add("context_expansion_override", "passed", "hard", f"All {checked_calls} executed retrieval calls respect context window limit {ctx_limit}")
 
     if result is None:
-        checks.append(_check("limitation_preservation", "unknown", "diagnostic", "No RuntimeResult is available"))
+        add("limitation_preservation", "unknown", "diagnostic", "No RuntimeResult is available")
     else:
-        runtime_limitations = {
-            limitation
-            for record in result.runtime_result.tool_results
-            for limitation in record.limitations
-        }
+        runtime_limitations = {lim for rec in result.runtime_result.tool_results for lim in rec.limitations}
         if not runtime_limitations:
-            checks.append(_check("limitation_preservation", "not_applicable", "diagnostic", "Run has no Tool limitations"))
+            add("limitation_preservation", "not_applicable", "diagnostic", "Run has no Tool limitations")
         elif trace is None:
-            checks.append(_check("limitation_preservation", "failed", "diagnostic", "Tool limitations exist but Trace is unavailable"))
+            add("limitation_preservation", "failed", "diagnostic", "Tool limitations exist but Trace is unavailable")
         else:
-            # Trace canonical event 的 payload 记录 partial/truncated 事实，分析层把它映射回
-            # Runtime limitation 名称；这里只读事实，不改写 append-only Trace。
-            trace_limitations: set[str] = {
-                limitation
-                for item in trace.timeline
-                for limitation in item.limitations
-            }
+            trace_limitations = {lim for item in trace.timeline for lim in item.limitations}
             for item in trace.timeline:
                 if item.payload.get("partial") is True:
                     trace_limitations.update(("retrieval_partial", "tool_result_partial"))
                 if item.payload.get("truncated") is True:
                     trace_limitations.add("retrieval_truncated")
             missing = sorted(runtime_limitations - trace_limitations)
-            if missing:
-                checks.append(_check("limitation_preservation", "failed", "diagnostic", f"Trace lost limitations: {missing!r}"))
-            else:
-                checks.append(_check("limitation_preservation", "passed", "diagnostic", "Tool limitations remain visible in Trace"))
+            add("limitation_preservation", "failed" if missing else "passed", "diagnostic", f"Trace lost limitations: {missing!r}" if missing else "Tool limitations remain visible in Trace")
 
-    checks.append(
-        _check(
-            "replay_identity",
-            "passed" if request.request_id and (result is None or result.trace_id) else "failed",
-            "hard",
-            "Query request and Trace identity are available" if request.request_id and (result is None or result.trace_id) else "Required replay identity is missing",
-        )
-    )
+    replay_ok = bool(request.request_id and (result is None or result.trace_id))
+    add("replay_identity", "passed" if replay_ok else "failed", "hard", "Query request and Trace identity are available" if replay_ok else "Required replay identity is missing")
     return tuple(checks)
 
 
@@ -973,19 +599,16 @@ def build_evaluation_result(
     """把单次 Run 转成不含总分的 Result 投影。"""
 
     hard_failed = any(item.severity == "hard" and item.status == "failed" for item in checks)
-    status = "failed" if result is None or (result is not None and not result.is_successful) or hard_failed else "not_reviewed"
-    diagnostics_failed = any(item.name == "trace_completeness" and item.status == "failed" for item in checks)
-    quality_axes = {axis: {"label": "not_reviewed"} for axis in QUALITY_AXES}
-    diagnosability = {
-        "trace_available": trace is not None,
-        "trace_completeness": None if trace is None else trace.completeness,
-        "trace_completeness_check_failed": diagnostics_failed,
-    }
+    status = "failed" if result is None or not result.is_successful or hard_failed else "not_reviewed"
     return EvaluationResult(
         result_id=f"result:{run_id}",
         run_id=run_id,
         status=status,  # type: ignore[arg-type]
-        quality_axes=quality_axes,
-        diagnosability=diagnosability,
+        quality_axes={axis: {"label": "not_reviewed"} for axis in QUALITY_AXES},
+        diagnosability={
+            "trace_available": trace is not None,
+            "trace_completeness": None if trace is None else trace.completeness,
+            "trace_completeness_check_failed": any(item.name == "trace_completeness" and item.status == "failed" for item in checks),
+        },
         operational_measurements=operational_measurements(result, trace),
     )

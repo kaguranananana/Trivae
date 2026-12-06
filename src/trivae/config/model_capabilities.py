@@ -126,13 +126,6 @@ DEFAULT_MODEL_CAPABILITY_REGISTRY = ModelCapabilityRegistry(
             context_window_tokens=1_000_000,
             reasoning_effort="low",
         ),
-        # 这是历史 OpenCode Go / DeepSeek V4 Flash 运行身份，不能与官方 identity 合并。
-        VerifiedModelMetadata(
-            provider="opencode-go",
-            model_name="deepseek-v4-flash",
-            context_window_tokens=1_000_000,
-            reasoning_effort="low",
-        ),
     )
 )
 

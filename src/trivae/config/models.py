@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import yaml  # type: ignore[import-untyped]
 
 DEFAULT_MODELS_PATH = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
-MODEL_PROVIDERS = frozenset({"deepseek", "opencode-go", "chatgpt-plan"})
+MODEL_PROVIDERS = frozenset({"deepseek", "chatgpt-plan"})
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _MODEL_KEYS = {"provider", "model", "base_url", "auth", "parameters"}
 _PARAMETER_KEYS = {"reasoning_effort", "max_output_tokens", "completion_max_tokens", "model_context_window_tokens"}

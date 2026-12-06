@@ -23,7 +23,6 @@ from trivae.evaluation import (
     ReferenceFinding,
     ReferenceProvenance,
     SQLiteEvaluationStore,
-    create_failure_diagnosis,
     create_paired_comparison,
     run_deterministic_checks,
     scope_identity,
@@ -488,25 +487,13 @@ class EvaluationRunnerTests(unittest.TestCase):
                 created_at="2026-08-23T00:00:00+00:00",
             )
             store.save_review(review)
-            diagnosis = create_failure_diagnosis(
-                run_id=run.run_id,
-                primary_cause="runtime",
-                contributing_factors=("scripted failure",),
-                evidence_references=("check:query_terminal_state",),
-                trace_event_references=("trace:test",),
-                confidence=0.9,
-                status="confirmed",
-            )
-            store.save_diagnosis(diagnosis)
             result = store.get_result(f"result:{run.run_id}")
             store.close()
             reopened = SQLiteEvaluationStore(database_path)
             restored_review = reopened.get_review(review.review_id)
-            restored_diagnosis = reopened.get_diagnosis(diagnosis.diagnosis_id)
             reopened.close()
         self.assertEqual(result.run_id, run.run_id)
         self.assertEqual(restored_review.reviewer_type, "human")
-        self.assertEqual(restored_diagnosis.status, "confirmed")
 
     def test_limitation_check_maps_trace_payload_facts_without_mutating_trace(self) -> None:
         case = _case()

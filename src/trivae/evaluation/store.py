@@ -15,7 +15,6 @@ from .contracts import (
     EvaluationResult,
     EvaluationReview,
     EvaluationRun,
-    FailureDiagnosis,
     PairedComparison,
 )
 
@@ -40,9 +39,6 @@ class EvaluationStore(Protocol):
 
     def save_comparison(self, comparison: PairedComparison) -> None:
         """保存 Paired Comparison。"""
-
-    def save_diagnosis(self, diagnosis: FailureDiagnosis) -> None:
-        """保存 Failure Diagnosis。"""
 
 
 SCHEMA_SQL = """
@@ -282,23 +278,6 @@ class SQLiteEvaluationStore:
             comparison.comparison_id,
         )
 
-    def save_diagnosis(self, diagnosis: FailureDiagnosis) -> None:
-        payload = _json_dumps(diagnosis.to_dict())
-        self._upsert(
-            """
-            INSERT INTO evaluation_diagnoses(diagnosis_id, run_id, primary_cause, status, payload_json)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(diagnosis_id) DO UPDATE SET
-                run_id=excluded.run_id,
-                primary_cause=excluded.primary_cause,
-                status=excluded.status,
-                payload_json=excluded.payload_json
-            """,
-            (diagnosis.diagnosis_id, diagnosis.run_id, diagnosis.primary_cause, diagnosis.status, payload),
-            "diagnosis",
-            diagnosis.diagnosis_id,
-        )
-
     def get_run(self, run_id: str) -> EvaluationRun:
         return self._get("evaluation_runs", "run_id", run_id, EvaluationRun.from_dict, "run")
 
@@ -310,9 +289,6 @@ class SQLiteEvaluationStore:
 
     def get_comparison(self, comparison_id: str) -> PairedComparison:
         return self._get("evaluation_comparisons", "comparison_id", comparison_id, PairedComparison.from_dict, "comparison")
-
-    def get_diagnosis(self, diagnosis_id: str) -> FailureDiagnosis:
-        return self._get("evaluation_diagnoses", "diagnosis_id", diagnosis_id, FailureDiagnosis.from_dict, "diagnosis")
 
     def list_runs(self, *, case_id: str | None = None) -> tuple[EvaluationRun, ...]:
         """按 started_at 返回单次 Run，便于 CLI 回溯而不是只看 aggregate。"""

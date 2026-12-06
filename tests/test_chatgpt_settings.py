@@ -80,15 +80,13 @@ class ChatGPTSettingsTests(unittest.TestCase):
         self.assertEqual(budget.run_tool_evidence_budget, 16_000)
 
     def test_old_provider_projections_keep_their_contract(self) -> None:
-        for provider in ("deepseek", "opencode-go"):
-            with self.subTest(provider=provider):
-                settings = load_settings({
-                    "TRIVAE_MODEL_PROVIDER": provider, "TRIVAE_MODEL_NAME": "test-model",
-                    "TRIVAE_MODEL_API_KEY": "key", "TRIVAE_MODEL_BASE_URL": "https://api.example/v1",
-                })
-                self.assertEqual(settings.api_key, "key")
-                self.assertNotIn("auth_mode", settings.to_safe_dict())
-                self.assertEqual(ProviderReadiness.from_settings(settings).status, "ready")
+        settings = load_settings({
+            "TRIVAE_MODEL_PROVIDER": "deepseek", "TRIVAE_MODEL_NAME": "test-model",
+            "TRIVAE_MODEL_API_KEY": "key", "TRIVAE_MODEL_BASE_URL": "https://api.example/v1",
+        })
+        self.assertEqual(settings.api_key, "key")
+        self.assertNotIn("auth_mode", settings.to_safe_dict())
+        self.assertEqual(ProviderReadiness.from_settings(settings).status, "ready")
 
     def test_readiness_requires_login_and_plan_scopes(self) -> None:
         settings = load_settings(_settings_env())

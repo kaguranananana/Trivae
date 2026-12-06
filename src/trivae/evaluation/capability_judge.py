@@ -240,6 +240,28 @@ def _load_display_caches(con: sqlite3.Connection) -> tuple[dict[str, str], dict[
     return user_cache, session_cache
 
 
+def _fill_display_fields(
+    entry: Mapping[str, Any],
+    *,
+    tz: tzinfo,
+    user_display_cache: Mapping[str, str],
+    session_name_cache: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    copy = dict(entry)
+    if "timestamp_iso" not in copy and copy.get("timestamp") is not None:
+        if (ts_iso := _format_timestamp_iso(copy.get("timestamp"), tz)) is not None:
+            copy["timestamp_iso"] = ts_iso
+    if "sender_display" not in copy and isinstance(uid := copy.get("sender_user_id"), str):
+        if uid in user_display_cache:
+            copy["sender_display"] = user_display_cache[uid]
+        elif uid.strip():
+            copy["sender_display"] = uid.strip()
+    if session_name_cache is not None and "session_name" not in copy:
+        if isinstance(sid := copy.get("session_id"), str) and sid in session_name_cache:
+            copy["session_name"] = session_name_cache[sid]
+    return copy
+
+
 def _enrich_reference_evidence(
     evidence_items: Sequence[Mapping[str, Any]],
     *,
@@ -249,38 +271,13 @@ def _enrich_reference_evidence(
 ) -> list[dict[str, Any]]:
     enriched: list[dict[str, Any]] = []
     for item in evidence_items:
-        copy = dict(item)
-        if "timestamp_iso" not in copy and copy.get("timestamp") is not None:
-            ts_iso = _format_timestamp_iso(copy.get("timestamp"), tz)
-            if ts_iso is not None:
-                copy["timestamp_iso"] = ts_iso
-        if "sender_display" not in copy:
-            uid = copy.get("sender_user_id")
-            if isinstance(uid, str) and uid in user_display_cache:
-                copy["sender_display"] = user_display_cache[uid]
-            elif isinstance(uid, str) and uid.strip():
-                copy["sender_display"] = uid.strip()
-        if "session_name" not in copy:
-            sid = copy.get("session_id")
-            if isinstance(sid, str) and sid in session_name_cache:
-                copy["session_name"] = session_name_cache[sid]
+        copy = _fill_display_fields(item, tz=tz, user_display_cache=user_display_cache, session_name_cache=session_name_cache)
         if isinstance(copy.get("context"), list):
-            ctx_enriched: list[dict[str, Any]] = []
-            for ctx_msg in copy["context"]:
-                if isinstance(ctx_msg, Mapping):
-                    c_copy = dict(ctx_msg)
-                    if "timestamp_iso" not in c_copy and c_copy.get("timestamp") is not None:
-                        c_iso = _format_timestamp_iso(c_copy.get("timestamp"), tz)
-                        if c_iso is not None:
-                            c_copy["timestamp_iso"] = c_iso
-                    if "sender_display" not in c_copy:
-                        cuid = c_copy.get("sender_user_id")
-                        if isinstance(cuid, str) and cuid in user_display_cache:
-                            c_copy["sender_display"] = user_display_cache[cuid]
-                        elif isinstance(cuid, str) and cuid.strip():
-                            c_copy["sender_display"] = cuid.strip()
-                    ctx_enriched.append(c_copy)
-            copy["context"] = ctx_enriched
+            copy["context"] = [
+                _fill_display_fields(ctx_msg, tz=tz, user_display_cache=user_display_cache)
+                for ctx_msg in copy["context"]
+                if isinstance(ctx_msg, Mapping)
+            ]
         enriched.append(copy)
     return enriched
 

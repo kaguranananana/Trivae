@@ -63,11 +63,8 @@ from trivae.query.runtime.provider_models import (
     _DEFAULT_COMPLETION_MAX_TOKENS,
     _DEFAULT_MAX_OUTPUT_TOKENS,
     _FINAL_SYNTHESIS_RESPONSE_FORMAT,
-    _JSON_REPAIR_OBSERVER,
     _PROVIDER_RESPONSE_OBSERVER,
-    _PROVIDERS_WITHOUT_TOOL_JSON_MODE,
     _ObservedChatCompletionsModel,
-    _OpenCodeGoChatCompletionsModel,
     _provider_http_error_observation,
     _provider_response_shape,
 )
@@ -230,25 +227,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 reasoning_effort=settings.chatgpt_reasoning_effort,
             )
             return chatgpt_model, None
-        # OpenCode Go 要求每个客户端声明稳定 session 和自有 User-Agent，否则请求不会进入 Go 通道。
-        default_headers = (
-            {"x-opencode-session": "trivae-runtime", "User-Agent": "trivae/0.1.0"}
-            if settings.provider == "opencode-go"
-            else None
-        )
         client = AsyncOpenAI(
             api_key=settings.api_key,
             base_url=settings.base_url,
-            default_headers=default_headers,
             max_retries=0,
         )
-        # OpenCode Go 只在有工具的请求上需要动态移除 JSON mode，其他 Provider 保持原模型。
-        model_type = (
-            _OpenCodeGoChatCompletionsModel
-            if settings.provider in _PROVIDERS_WITHOUT_TOOL_JSON_MODE
-            else _ObservedChatCompletionsModel
-        )
-        model = model_type(
+        model = _ObservedChatCompletionsModel(
             model=settings.model_name,
             openai_client=client,
         )
@@ -316,7 +300,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         context: RuntimeContext | None = None
         streamed_result: Any | None = None
         abort_task: asyncio.Task[None] | None = None
-        repair_observer_token: Token[Callable[[Any], None] | None] | None = None
         provider_observer_token: Token[Callable[[Mapping[str, object]], None] | None] | None = None
 
         yield self._event(state, "run_started")
@@ -332,18 +315,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             # RunConfig 与全局 tracing 设置同时显式关闭，保证本地运行不依赖 tracing key。
             set_tracing_disabled(True)
 
-            def observe_json_repair(response: Any) -> None:
-                """保存 compatibility repair 前的 response shape，稍后和 after 配对。"""
-
-                state.json_repair_before_shape = _provider_response_shape(response)
-
             def observe_provider_response(observation: Mapping[str, object]) -> None:
                 """保存当前 provider attempt 的 bounded transport facts，不保存响应正文。"""
 
                 state.provider_transport_observations.append(dict(observation))
 
             # ContextVar 避免 Application 复用同一个 Runtime 时，不同 Query 之间串联 observer。
-            repair_observer_token = _JSON_REPAIR_OBSERVER.set(observe_json_repair)
             provider_observer_token = _PROVIDER_RESPONSE_OBSERVER.set(observe_provider_response)
             streamed_result = Runner.run_streamed(
                 agent,
@@ -564,8 +541,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             )
             yield self._event(state, "failed", result=result)
         finally:
-            if repair_observer_token is not None:
-                _JSON_REPAIR_OBSERVER.reset(repair_observer_token)
             if provider_observer_token is not None:
                 _PROVIDER_RESPONSE_OBSERVER.reset(provider_observer_token)
             if abort_task is not None:
@@ -1082,7 +1057,6 @@ __all__ = [
     "OpenAIAgentsRuntimeAdapter",
     "RuntimeEventType",
     "_ObservedChatCompletionsModel",
-    "_OpenCodeGoChatCompletionsModel",
     "_PROVIDER_RESPONSE_OBSERVER",
     "_RunState",
     "_RuntimeHooks",

@@ -34,7 +34,7 @@ def provider_settings() -> ModelSettings:
     endpoint = urlsplit(os.environ["TRIVAE_VERIFY_BASE_URL"])
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username or endpoint.password:
         raise ValueError("Provider endpoint must use HTTPS with no URL credentials")
-    if os.environ["TRIVAE_VERIFY_PROVIDER"] not in {"deepseek", "opencode-go"}:
+    if os.environ["TRIVAE_VERIFY_PROVIDER"] != "deepseek":
         raise ValueError("Only explicit API-key compatible providers are supported by this smoke")
     return ModelSettings(
         api_key=os.environ["TRIVAE_VERIFY_API_KEY"],

@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agents.model_settings import ModelSettings as SDKModelSettings
 from agents.models.chatcmpl_converter import Converter
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
@@ -30,13 +29,11 @@ from trivae.query.runtime.openai_adapter import (
     _PROVIDER_RESPONSE_OBSERVER,
     OpenAIAgentsRuntimeAdapter,
     _ObservedChatCompletionsModel,
-    _OpenCodeGoChatCompletionsModel,
     _provider_response_shape,
     _RuntimeHooks,
 )
 from trivae.query.runtime.provider_models import (
     _ObservedProviderStream,
-    _response_needs_json_repair,
 )
 from trivae.query.streaming import QueryStreamEvent
 
@@ -205,153 +202,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(agent.model_settings.extra_args, {"response_format": {"type": "json_object"}})
         self.assertEqual(agent.model_settings.max_tokens, 16384)
         asyncio.run(runtime.aclose())
-
-    def test_opencode_go_agent_does_not_combine_tools_with_json_mode(self) -> None:
-        """OpenCode Go 的已验证兼容边界只在 Runtime adapter 内处理。"""
-
-        settings = load_settings(
-            {
-                "TRIVAE_MODEL_PROVIDER": "opencode-go",
-                "TRIVAE_MODEL_API_KEY": "fake-opencode-go-key",
-                "TRIVAE_MODEL_BASE_URL": "https://opencode.ai/zen/go/v1",
-                "TRIVAE_MODEL_NAME": "deepseek-v4-flash",
-            }
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(
-            self.registry,
-            settings=settings,
-        )
-        request = AgentRunRequest("Find evidence", self.scope)
-        context = runtime._build_context(request)
-        agent = runtime._build_agent(request, context, object())
-
-        self.assertIsInstance(runtime._model, _OpenCodeGoChatCompletionsModel)
-        assert runtime._provider_client is not None
-        self.assertEqual(str(runtime._provider_client.base_url).rstrip("/"), settings.base_url)
-        self.assertEqual(runtime._provider_client.default_headers["x-opencode-session"], "trivae-runtime")
-        self.assertEqual(runtime._provider_client.default_headers["User-Agent"], "trivae/0.1.0")
-        self.assertIsNotNone(agent.model_settings.reasoning)
-        self.assertEqual(agent.model_settings.reasoning.effort, "low")
-        self.assertEqual(
-            agent.model_settings.extra_args,
-            {"response_format": {"type": "json_object"}},
-        )
-        _, adjusted_kwargs = _OpenCodeGoChatCompletionsModel._adjust_model_call(
-            (),
-            {"model_settings": agent.model_settings, "tools": agent.tools},
-        )
-        adjusted_settings = adjusted_kwargs["model_settings"]
-        self.assertEqual(adjusted_settings.extra_args, {})
-        _, no_tool_kwargs = _OpenCodeGoChatCompletionsModel._adjust_model_call(
-            (),
-            {"model_settings": agent.model_settings, "tools": []},
-        )
-        self.assertEqual(
-            no_tool_kwargs["model_settings"].extra_args,
-            {"response_format": {"type": "json_object"}},
-        )
-        self.assertEqual(agent.model_settings.max_tokens, 16384)
-        asyncio.run(runtime.aclose())
-
-    def test_opencode_go_finalization_repair_only_targets_non_json_tool_turn(self) -> None:
-        """验证 Provider 修复只处理已观测的非 JSON 最终文本，不改变正常工具结果。"""
-
-        invalid_response = SimpleNamespace(
-            output=[
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "说明文字\\n```json\\n{}\\n```"}],
-                }
-            ]
-        )
-        valid_response = SimpleNamespace(
-            output=[
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": '{"content_blocks": []}'}],
-                }
-            ]
-        )
-        tool_response = SimpleNamespace(
-            output=[{"type": "function_call", "name": "lexical_search", "arguments": "{}"}]
-        )
-
-        self.assertTrue(_response_needs_json_repair(invalid_response, [object()]))
-        self.assertFalse(_response_needs_json_repair(valid_response, [object()]))
-        self.assertFalse(_response_needs_json_repair(tool_response, [object()]))
-        self.assertFalse(_response_needs_json_repair(invalid_response, []))
-
-    def test_opencode_go_stream_repair_replays_only_without_tools(self) -> None:
-        """验证 stream repair 丢弃不合约文本，并只把无工具 JSON 回合交给 Runner。"""
-
-        invalid = SimpleNamespace(
-            type="response.completed",
-            response=SimpleNamespace(
-                output=[
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content":[{"type": "output_text", "text": "prose"}],
-                    }
-                ]
-            ),
-        )
-        valid = SimpleNamespace(
-            type="response.completed",
-            response=SimpleNamespace(
-                output=[
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content":[{"type": "output_text", "text": '{"content_blocks": []}'}],
-                    }
-                ]
-            ),
-        )
-        calls: list[tuple[list[object], dict[str, object]]] = []
-
-        async def fake_stream(self, *args, **kwargs):
-            tools = kwargs.get("tools")
-            if tools is None and len(args) > 3:
-                tools = args[3]
-            model_settings = kwargs.get("model_settings") or args[2]
-            calls.append(([] if tools is None else list(tools), dict(model_settings.extra_args or {})))
-            yield invalid if len(calls) == 1 else valid
-
-        model = object.__new__(_OpenCodeGoChatCompletionsModel)
-        settings = SDKModelSettings(extra_args={"response_format": {"type": "json_object"}})
-        with patch.object(OpenAIChatCompletionsModel, "stream_response", fake_stream):
-            events = asyncio.run(
-                self._collect_model_stream(
-                    model,
-                    settings,
-                )
-            )
-
-        self.assertEqual(
-            calls,
-            [(["tool"], {}), ([], {"response_format": {"type": "json_object"}})],
-        )
-        self.assertEqual(events, [valid])
-
-    @staticmethod
-    async def _collect_model_stream(model, settings):
-        """消费测试模型的公开 stream event。"""
-
-        return [
-            event
-            async for event in model.stream_response(
-                "system",
-                [],
-                settings,
-                ["tool"],
-                None,
-                [],
-                None,
-            )
-        ]
 
     def test_provider_completion_observation_projects_finish_usage_and_empty_content(self) -> None:
         """验证 Planner 所需的 finish_reason、usage 和空 content 都来自公开 response 字段。"""

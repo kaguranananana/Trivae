@@ -20,7 +20,7 @@ from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 CHATGPT_PLAN_BASE_URL = "https://api.openai.com/v1"
 _DEFAULT_PROVIDER = "deepseek"
-_SUPPORTED_PROVIDERS = frozenset({"deepseek", "opencode-go", "chatgpt-plan"})
+_SUPPORTED_PROVIDERS = frozenset({"deepseek", "chatgpt-plan"})
 _DEFAULT_MAX_TURNS = 8
 _DEFAULT_MAX_OUTPUT_TOKENS = 16384
 _DEFAULT_COMPLETION_MAX_TOKENS = 2048

@@ -84,8 +84,6 @@ class _RunState:
     thinking_active: bool = False
     # 每次 provider attempt 都只保存 shape/status/id 等 bounded facts，等 on_llm_end 统一归档。
     provider_transport_observations: list[dict[str, object]] = field(default_factory=list)
-    # JSON compatibility repair 前的公开 output shape，和最终 response shape 配成一组对照。
-    json_repair_before_shape: dict[str, object] | None = None
 
 
 class _RuntimeHooks(RunHooks[RuntimeContext]):
@@ -168,17 +166,6 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
                 dict(item) for item in self._state.provider_transport_observations
             ]
             self._state.provider_transport_observations.clear()
-        repair_before_shape = self._state.json_repair_before_shape
-        if repair_before_shape is not None:
-            # before/after 只保存形状和数量，明确区分 provider 首次输出与修复后输出。
-            provider_observation["compatibility_repair"] = {
-                "action": "json_finalization_repaired",
-                "reason": "non_json_final_output_after_tool_turn",
-                "tools_removed_for_finalization": True,
-                "before": repair_before_shape,
-                "after": provider_observation["output_shape"],
-            }
-            self._state.json_repair_before_shape = None
         if observable_output is not None or provider_observation is not None:
             self._state.pending.append(
                 _PendingEvent(

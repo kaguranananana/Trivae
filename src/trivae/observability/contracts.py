@@ -1,13 +1,12 @@
 """Trivae-owned Trace 契约与只读投影。
 
 本模块只保存普通 Python 值，不依赖 OpenAI Agents SDK，也不拥有 SQLite 连接。
-这样 Runtime、Trace Store 和未来的其他采集后端都可以围绕同一份契约协作。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Mapping, Protocol
+from typing import Literal, Mapping, Protocol, TypeGuard
 
 
 class TraceContractError(ValueError):
@@ -16,53 +15,30 @@ class TraceContractError(ValueError):
 
 TraceProfile = Literal["normal", "debug"]
 TraceStage = Literal[
-    "context",
-    "query",
-    "router",
-    "planner",
-    "runtime",
-    "model",
-    "tool",
-    "retrieval",
-    "evidence",
-    "citation",
-    "answer",
-    "conversation",
-    "trace",
+    "context", "query", "router", "planner", "runtime", "model",
+    "tool", "retrieval", "evidence", "citation", "answer", "conversation", "trace",
 ]
-TracePhase = Literal[
-    "started",
-    "completed",
-    "failed",
-    "degraded",
-    "skipped",
-    "aborted",
-    "observed",
-]
+TracePhase = Literal["started", "completed", "failed", "degraded", "skipped", "aborted", "observed"]
 TraceOutcome = Literal["ok", "partial", "error", "aborted"]
 
-_TRACE_STAGES = {
-    "context",
-    "query",
-    "router",
-    "planner",
-    "runtime",
-    "model",
-    "tool",
-    "retrieval",
-    "evidence",
-    "citation",
-    "answer",
-    "conversation",
-    "trace",
-}
-_TRACE_PHASES = {"started", "completed", "failed", "degraded", "skipped", "aborted", "observed"}
-_TRACE_OUTCOMES = {"ok", "partial", "error", "aborted"}
+_TRACE_STAGES = frozenset({
+    "context", "query", "router", "planner", "runtime", "model",
+    "tool", "retrieval", "evidence", "citation", "answer", "conversation", "trace",
+})
+_TRACE_PHASES = frozenset({"started", "completed", "failed", "degraded", "skipped", "aborted", "observed"})
+_TRACE_OUTCOMES = frozenset({"ok", "partial", "error", "aborted"})
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise TraceContractError(message)
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _require_text(value: object, field_name: str) -> str:
-    """统一校验 identity 和枚举文本，避免每个数据类重复隐式转换。"""
-
     if not isinstance(value, str) or not value.strip():
         raise TraceContractError(f"{field_name} must be a non-empty string")
     return value.strip()
@@ -83,26 +59,17 @@ class FailureInfo:
     diagnostic_reference: str | None = None
 
     def __post_init__(self) -> None:
-        """拒绝空错误码和负重试次数，确保失败投影能被稳定消费。"""
-
-        object.__setattr__(self, "error_code", _require_text(self.error_code, "error_code"))
-        object.__setattr__(self, "category", _require_text(self.category, "category"))
-        object.__setattr__(self, "handling", _require_text(self.handling, "handling"))
-        if self.origin_stage not in _TRACE_STAGES or self.observed_stage not in _TRACE_STAGES:
-            raise TraceContractError("FailureInfo stage is not supported")
+        for name in ("error_code", "category", "handling"):
+            object.__setattr__(self, name, _require_text(getattr(self, name), name))
+        _require(self.origin_stage in _TRACE_STAGES and self.observed_stage in _TRACE_STAGES, "FailureInfo stage is not supported")
         if self.retry_count is not None:
-            if isinstance(self.retry_count, bool) or not isinstance(self.retry_count, int):
-                raise TraceContractError("retry_count must be an integer when provided")
-            if self.retry_count < 0:
-                raise TraceContractError("retry_count must not be negative")
-        for field_name in ("cause_event_id", "cause_operation_id", "diagnostic_reference"):
-            value = getattr(self, field_name)
-            if value is not None:
-                object.__setattr__(self, field_name, _require_text(value, field_name))
+            _require(_is_int(self.retry_count), "retry_count must be an integer when provided")
+            _require(self.retry_count >= 0, "retry_count must not be negative")
+        for name in ("cause_event_id", "cause_operation_id", "diagnostic_reference"):
+            if (val := getattr(self, name)) is not None:
+                object.__setattr__(self, name, _require_text(val, name))
 
     def to_dict(self) -> dict[str, object]:
-        """生成 SQLite JSON 所需的普通字典。"""
-
         return {
             "error_code": self.error_code,
             "origin_stage": self.origin_stage,
@@ -139,53 +106,25 @@ class NormalizedQueryEvent:
     failure: FailureInfo | None = None
 
     def __post_init__(self) -> None:
-        """在 normalized boundary 校验 identity、sequence 和 payload 类型。"""
-
-        if isinstance(self.schema_version, bool) or not isinstance(self.schema_version, int):
-            raise TraceContractError("schema_version must be an integer")
-        if self.schema_version <= 0:
-            raise TraceContractError("schema_version must be positive")
-        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int):
-            raise TraceContractError("sequence must be an integer")
-        if self.sequence <= 0:
-            raise TraceContractError("sequence must be positive")
-        for field_name in (
-            "event_id",
-            "trace_id",
-            "request_id",
-            "occurred_at",
-            "observed_at",
-            "operation",
-            "operation_id",
-        ):
-            object.__setattr__(self, field_name, _require_text(getattr(self, field_name), field_name))
+        for name in ("schema_version", "sequence"):
+            val = getattr(self, name)
+            _require(_is_int(val), f"{name} must be an integer")
+            _require(val > 0, f"{name} must be positive")
+        for name in ("event_id", "trace_id", "request_id", "occurred_at", "observed_at", "operation", "operation_id"):
+            object.__setattr__(self, name, _require_text(getattr(self, name), name))
         if self.parent_operation_id is not None:
-            object.__setattr__(
-                self,
-                "parent_operation_id",
-                _require_text(self.parent_operation_id, "parent_operation_id"),
-            )
-        if self.stage not in _TRACE_STAGES:
-            raise TraceContractError(f"stage is not supported: {self.stage!r}")
-        if self.phase not in _TRACE_PHASES:
-            raise TraceContractError(f"phase is not supported: {self.phase!r}")
-        if self.outcome is not None and self.outcome not in _TRACE_OUTCOMES:
-            raise TraceContractError(f"outcome is not supported: {self.outcome!r}")
-        if not isinstance(self.payload, Mapping):
-            raise TraceContractError("payload must be a mapping")
-        if not isinstance(self.limitations, tuple):
-            raise TraceContractError("limitations must be a tuple")
-        if any(not isinstance(value, str) or not value.strip() for value in self.limitations):
-            raise TraceContractError("limitations must contain non-empty strings")
+            object.__setattr__(self, "parent_operation_id", _require_text(self.parent_operation_id, "parent_operation_id"))
+        _require(self.stage in _TRACE_STAGES, f"stage is not supported: {self.stage!r}")
+        _require(self.phase in _TRACE_PHASES, f"phase is not supported: {self.phase!r}")
+        _require(self.outcome is None or self.outcome in _TRACE_OUTCOMES, f"outcome is not supported: {self.outcome!r}")
+        _require(isinstance(self.payload, Mapping), "payload must be a mapping")
+        _require(isinstance(self.limitations, tuple), "limitations must be a tuple")
+        _require(all(isinstance(v, str) and bool(v.strip()) for v in self.limitations), "limitations must contain non-empty strings")
         if self.duration_ms is not None:
-            if isinstance(self.duration_ms, bool) or not isinstance(self.duration_ms, (int, float)):
-                raise TraceContractError("duration_ms must be numeric when provided")
-            if self.duration_ms < 0:
-                raise TraceContractError("duration_ms must not be negative")
+            _require(not isinstance(self.duration_ms, bool) and isinstance(self.duration_ms, (int, float)), "duration_ms must be numeric when provided")
+            _require(self.duration_ms >= 0, "duration_ms must not be negative")
 
     def to_row(self) -> dict[str, object]:
-        """返回 Store 可使用的字段，不让 Store 重新解释业务语义。"""
-
         return {
             "schema_version": self.schema_version,
             "event_id": self.event_id,
@@ -257,7 +196,6 @@ class TraceMetrics:
     usage: Mapping[str, int | float]
     tool_count: int
     retrieval_count: int
-    # Tool Result token 仅在 Host projection 可估算时提供；provider 原始 usage 仍单独记录。
     tool_result_estimated_tokens: int | Literal["unavailable"] = "unavailable"
     tool_result_projection_truncated_count: int = 0
     tool_result_projection_omitted_context_messages: int = 0
@@ -325,20 +263,7 @@ class ImportDiagnosticsProjection:
 class TraceStore(Protocol):
     """Collector 依赖的最小 Store 端口。"""
 
-    def create_trace(
-        self,
-        trace_id: str,
-        request_id: str,
-        profile: TraceProfile,
-        started_at: str,
-    ) -> None:
-        """创建 Trace metadata。"""
-
-    def append_event(self, event: NormalizedQueryEvent) -> None:
-        """追加一条不可变 Trace event。"""
-
-    def mark_terminal(self, trace_id: str, terminal_outcome: str, terminal_at: str) -> None:
-        """更新 convenience terminal projection。"""
-
-    def read_trace(self, trace_id: str) -> StoredTrace:
-        """读取 Trace metadata 和有序事件。"""
+    def create_trace(self, trace_id: str, request_id: str, profile: TraceProfile, started_at: str) -> None: ...
+    def append_event(self, event: NormalizedQueryEvent) -> None: ...
+    def mark_terminal(self, trace_id: str, terminal_outcome: str, terminal_at: str) -> None: ...
+    def read_trace(self, trace_id: str) -> StoredTrace: ...

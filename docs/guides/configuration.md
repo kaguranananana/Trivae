@@ -21,7 +21,7 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 3. 为兼容旧入口，普通查询若设置 `TRIVAE_MODEL_PROVIDER` 或 `TRIVAE_MODEL_NAME`，会走旧的直接配置路径并优先于自动 profile 选择。它们与 profile 的接口契约不同，不要只设置其中一个。
 4. API key profile 通过其 `auth.env` 读取密钥；当前 DeepSeek profile 使用 `DEEPSEEK_API_KEY`。profile 不保存密钥。旧 DeepSeek 直接配置仍接受 `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`；显式的新变量优先，显式空值会报错。
 
-当前支持 `deepseek`、`opencode-go` 和 `chatgpt-plan`。API key profile 在注册表中明确 Provider、模型、base URL 和密钥环境变量；使用 `opencode-go` 时须提供该账号可用的端点和模型，不会借用 DeepSeek 配置。ChatGPT Plan 固定使用官方 Responses 端点和本地 OAuth Auth Store，不读取 API key。
+当前支持 `deepseek` 和 `chatgpt-plan`。API key profile 在注册表中明确 Provider、模型、base URL 和密钥环境变量。ChatGPT Plan 固定使用官方 Responses 端点和本地 OAuth Auth Store，不读取 API key。
 
 常规查询默认使用已登记的 DeepSeek profile，只需在 `.env` 填写密钥（也可显式设置 `TRIVAE_MODEL_ID` 覆盖默认）：
 
@@ -57,7 +57,7 @@ DEEPSEEK_API_KEY=<你的DeepSeek_API_key>
 
 Token 扩容也不会扩大检索数量：语义默认10、最多20个选中Chunk，ANN候选池最多1000，当前消息展开最多100且还受Top-K×32约束；普通消息模型摘录默认600字符，长消息需显式分页读取（每页最多8000字符）。显式上下文仍最多100条，其他工具各有独立数量限制。Host 的UTF8字节/3是估算，不等于Provider账单Usage。
 
-2026-10-31 独立预算扩容实验未产生调整默认值的充分证据，相关边界记录见[预算扩容研究报告](../../research/budget-capacity-20261031/REPORT.md)。
+2026-10-31 独立预算扩容实验未产生调整默认值的充分证据，沿用当前动态预算上限配置。
 
 ## Sign in with ChatGPT
 

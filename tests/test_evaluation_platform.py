@@ -378,52 +378,6 @@ def test_formal_selected_run_records_selection_and_compares_same_subset(tmp_path
     assert "freeze_id differs" in reasons
 
 
-def test_model_comparison_detects_budget_prompt_router_and_protocol_changes(tmp_path):
-    from copy import deepcopy
-
-    from trivae.evaluation.experiment_manifest import compare_model_experiments
-
-    base = {
-        "status": "completed", "suite": {"suite_id": "s", "version": 1},
-        "cases": [{"case_id": "c", "version": 1}], "freeze_id": "f", "snapshot": {},
-        "index_state": {}, "judge_version": "j", "repetitions": 1, "git_commit": "abc",
-        "python": "3", "openai_agents_version": "1", "router_settings": {"enabled": False},
-        "variant": {"variant_id": "a", "provider": "p", "model": "m1", "variant_fingerprint": "x",
-                    "prompt_identity": "prompt-1", "available_tools": ["lexical_search"],
-                    "budget": {"max_turns": 6}},
-        "runtime_settings": {"provider": "p", "model_name": "m1", "base_url": "a",
-                             "api_key_configured": True, "max_tool_rounds": 6},
-        "runs": [{"run_id": "a", "case": "c@v1"}],
-    }
-    other = deepcopy(base)
-    other["variant"].update(variant_id="b", provider="other", model="m2", variant_fingerprint="y")
-    other["runtime_settings"].update(provider="other", model_name="m2", base_url="b")
-    other["runs"][0]["run_id"] = "b"
-    a, b = tmp_path / "a.json", tmp_path / "b.json"
-    a.write_text(json.dumps(base))
-    b.write_text(json.dumps(other))
-    assert compare_model_experiments(a, b)["comparable"]
-
-    other["variant"]["prompt_identity"] = "changed"
-    other["variant"]["budget"]["max_turns"] = 3
-    other["runtime_settings"]["protocol"] = "different"
-    other["router_settings"]["enabled"] = True
-    b.write_text(json.dumps(other))
-    result = compare_model_experiments(a, b)
-    assert not result["comparable"]
-    assert set(result["reasons"]) >= {
-        "variant.prompt_identity differs",
-        "variant.budget differs",
-        "runtime_settings.protocol differs",
-        "router_settings differs",
-    }
-
-    base["suite"]["suite_id"] = other["suite"]["suite_id"] = "eval"
-    a.write_text(json.dumps(base))
-    b.write_text(json.dumps(other))
-    assert "effective_model_treatment missing" in compare_model_experiments(a, b)["reasons"]
-
-
 def test_git_commit_rejects_dirty_worktree_and_returns_clean_head(monkeypatch):
     """Formal experiment identity must reject dirty worktrees and return HEAD only when clean."""
     from types import SimpleNamespace

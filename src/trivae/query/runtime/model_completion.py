@@ -120,11 +120,6 @@ async def _complete_api_key(
     session_id: str,
 ) -> ModelCompletion:
     reasoning_effort = resolve_reasoning_effort(provider=settings.provider, model_name=settings.model_name)
-    headers = (
-        {"x-opencode-session": session_id, "User-Agent": "trivae/0.1.0"}
-        if settings.provider == "opencode-go"
-        else None
-    )
     request: dict[str, object] = {
         "provider": settings.provider,
         "model": settings.model_name,
@@ -138,7 +133,6 @@ async def _complete_api_key(
     async with AsyncOpenAI(
         api_key=settings.api_key,
         base_url=settings.base_url,
-        default_headers=headers,
         max_retries=0,
     ) as client:
         try:
