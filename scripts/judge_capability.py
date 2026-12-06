@@ -11,7 +11,7 @@ from trivae.config.dotenv import load_environment_file
 from trivae.config.settings import load_settings
 from trivae.evaluation.capability_audit import verify_capability_bundle as verify
 from trivae.evaluation.capability_judge import (
-    RUBRIC_VERSION,
+    RUBRIC_VERSION_V3,
     RUBRIC_VERSIONS,
     judge_prompt_for,
     parse_review,
@@ -113,7 +113,7 @@ def main() -> None:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--record-dir", type=Path, required=True)
     parser.add_argument("--judge-model", help="Named model profile; defaults to evaluation.judge")
-    parser.add_argument("--rubric-version", choices=RUBRIC_VERSIONS, default=RUBRIC_VERSION)
+    parser.add_argument("--rubric-version", choices=RUBRIC_VERSIONS, default=RUBRIC_VERSION_V3)
     parser.add_argument("--models-config", type=Path, help="Model registry YAML; defaults to config/models.yaml")
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--skip-bundle-verification", action="store_true",

@@ -6,7 +6,7 @@
 
 - **数据与查询**：支持 QQChatExporter JSON（V5 / 0.1.0），SQLite 保存规范化消息，FTS5 和 sqlite-vec 提供检索。Web、CLI 与评测共用查询链路，支持多轮会话、工具调用、来源回读、可观测 JSON 引号容错（[json_repair.py](../src/trivae/query/json_repair.py)）与 Trace。仓库默认查询及 Evaluation Agent profile 均为 `deepseek-flash`（见 [models.yaml](../config/models.yaml)）。调用链见[系统架构](architecture/overview.md)，模型与预算见[配置指南](guides/configuration.md)。
 - **本机自动化**：支持[定时导入](guides/qce-auto-import.md)与[邮件晚报](guides/daily-digest.md)。最近有记录的恢复验证为 [2026-11-05 补采与重发](DEVLOG.md#2026-11-05--补全-11-04-群聊数据与晚报)：核对了 QCE 可查消息的入库覆盖，两个索引更新完成，SMTP 接受重发。该记录不代表当前调度在线或收件箱已收到。
-- **正式评测**：Runner 复用应用查询；Suite 在独立 APFS 工作库中运行，结果与 Trace 持久化后自动清理工作库。当前 864k 冻结快照上保留 `eval@v1`（16 题）与 `eval@v2`（24 题）两套正式题集，配套离线三正交维度 Judge [`eval-rubric-v3`](evaluation/rubric-v3.md)、换位盲比 `eval-pairwise-v1` 及离线 HTML 审阅视图生成器。命令与生命周期见[评测指南](evaluation/overview.md#本地验证入口)。
+- **正式评测**：Runner 复用应用查询；Suite 在独立 APFS 工作库中运行，结果与 Trace 持久化后自动清理工作库。当前 864k 冻结快照上保留现行 `eval@v2`（24 题）正式题集，配套离线三正交维度 Judge [`eval-rubric-v3`](evaluation/rubric-v3.md)、换位盲比 `eval-pairwise-v1` 及离线 HTML 审阅视图生成器。命令与生命周期见[评测指南](evaluation/overview.md#本地验证入口)。
 
 ## 最近验证与限制
 

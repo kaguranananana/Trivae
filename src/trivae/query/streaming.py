@@ -12,11 +12,6 @@ from trivae.query.evidence import ToolResultRecord
 from trivae.query.json_repair import repair_unescaped_json_quotes
 from trivae.query.runtime.contracts import ModelBehaviorError, RuntimeEvent
 
-_TOOL_DETAIL_MAX_ITEMS = 20
-_TOOL_DETAIL_MAX_FIELD_CHARS = 800
-_TOOL_DETAIL_MAX_TOTAL_CHARS = 16_000
-_TOOL_DETAIL_FOOTER_RESERVE = 240
-
 QueryStreamEventType = Literal[
     "query.started",
     "route.completed",
@@ -67,8 +62,6 @@ class QueryStreamEvent:
     tool_call_id: str | None = None
     arguments: Mapping[str, object] | None = None
     result_summary: Mapping[str, object] | None = None
-    result_detail: str | None = None
-    # 结构化 Tool Result 投影（interface-owned，additive）；TUI/CLI 只消费 result_detail。
     result_projection: Mapping[str, object] | None = None
     # provisional=True 表示该 answer delta 尚未越过 Tool 边界确认，可能被 answer.superseded 降级；
     # 仅在 adapter 开启 provisional_answer_streaming 时出现，默认事件保持 False 兼容旧消费者。
@@ -90,104 +83,11 @@ class QueryStreamEvent:
 QueryStreamEventHandler = Callable[[QueryStreamEvent], None]
 
 
-def project_tool_result_detail(record: ToolResultRecord) -> str:
-    """把 canonical ToolResultRecord 投影为有界、provider-neutral 的 TUI 明细。"""
-
-    item_texts: list[tuple[str, bool]] = []
-    primary_structured = tuple(item for item in record.structured_items if item.locator_kind != "field")
-    available_count = len(record.message_items) + len(primary_structured)
-    for index, item in enumerate(record.message_items, start=1):
-        # TUI 只需要前 20 个预览项；不要为了计算展示正文遍历/序列化整个 recent page。
-        if len(item_texts) >= _TOOL_DETAIL_MAX_ITEMS:
-            break
-        message = item.message
-        sender = message.sender_name or message.sender_user_id or message.sender_platform_id or "未知发送者"
-        session = message.session_display or message.session_id
-        fields = (
-            ("source", record.message_source_handle(item)),
-            ("sender", sender),
-            ("time", message.timestamp),
-            ("session", session),
-            ("content", message.normalized_content),
-            ("hit", item.is_hit),
-            ("urls", item.urls),
-        )
-        item_texts.append(_detail_item_text(index, fields))
-
-    # field locator 是 row/aggregate 的可引用子项；TUI 结果列表展示完整父项即可，避免同一结果重复占位。
-    for index, structured_item in enumerate(primary_structured, start=len(record.message_items) + 1):
-        if len(item_texts) >= _TOOL_DETAIL_MAX_ITEMS:
-            break
-        structured_fields = (
-            ("source", record.structured_source_handle(structured_item)),
-            ("locator", structured_item.locator),
-            ("kind", structured_item.locator_kind),
-            ("value", structured_item.value_snapshot),
-        )
-        item_texts.append(_detail_item_text(index, structured_fields))
-
-    selected: list[str] = []
-    used_chars = 0
-    field_truncated = False
-    body_budget = _TOOL_DETAIL_MAX_TOTAL_CHARS - _TOOL_DETAIL_FOOTER_RESERVE
-    for text, truncated in item_texts[:_TOOL_DETAIL_MAX_ITEMS]:
-        separator_chars = 2 if selected else 0
-        if used_chars + separator_chars + len(text) > body_budget:
-            break
-        selected.append(text)
-        used_chars += separator_chars + len(text)
-        field_truncated = field_truncated or truncated
-
-    displayed_count = len(selected)
-    omitted_count = available_count - displayed_count
-    sections: list[str] = []
-    if record.tool_name == "get_recent_messages":
-        # overview 页面先展示完整窗口事实，再展示有界的消息预览，避免误把 20 条当成全量结果。
-        query_snapshot = record.query_scope_snapshot
-        coverage = query_snapshot.get("coverage")
-        range_snapshot = query_snapshot.get("resolved_time_range")
-        overview_fields: list[tuple[str, object]] = [
-            ("returned", query_snapshot.get("retrieved_count", len(record.message_items))),
-            ("total_hits", query_snapshot.get("total_hits", "unknown")),
-            ("coverage", coverage if coverage is not None else "unknown"),
-            ("has_more", query_snapshot.get("has_more", "retrieval_partial" in record.limitations)),
-        ]
-        if isinstance(range_snapshot, Mapping):
-            interval = range_snapshot.get("resolved_interval_utc")
-            if interval is not None:
-                overview_fields.append(("resolved_time_range", interval))
-        overview_lines = ["窗口概览:"]
-        for name, value in overview_fields:
-            bounded, overview_truncated = _bounded_detail_value(value)
-            overview_lines.append(f"{name}: {bounded}")
-            field_truncated = field_truncated or overview_truncated
-        sections.append("\n".join(overview_lines))
-    sections.extend(selected)
-    if record.limitations:
-        limitations = ", ".join(record.limitations)
-        bounded, limitations_truncated = _bounded_detail_value(limitations)
-        sections.append(f"限制: {bounded}")
-        field_truncated = field_truncated or limitations_truncated
-    if omitted_count:
-        sections.append(f"仅显示 {displayed_count} / {available_count} 条；{omitted_count} 条未在预览中展示")
-    if field_truncated:
-        sections.append(f"部分字段已按 {_TOOL_DETAIL_MAX_FIELD_CHARS} 字符上限截断")
-    if not sections:
-        # 双空 record（如聚合型工具）也必须给出可读正文；expanded 视图不允许空白。
-        sections.append(f"状态: {record.status}；结果无可展示正文（返回条目 0 条）")
-
-    detail = "\n\n".join(sections)
-    if len(detail) > _TOOL_DETAIL_MAX_TOTAL_CHARS:
-        raise ValueError("tool result detail exceeded the declared TUI character budget")
-    return detail
-
-
 def project_tool_result_structure(record: ToolResultRecord) -> dict[str, object]:
     """把 canonical ToolResultRecord 投影为结构化、有 transport 预算的富 UI 明细。
 
-    与 ``project_tool_result_detail`` 的 TUI bounded 文本不同，本投影保留结构化字段，
-    供 Web 等 interface 渲染真实 message items / structured rows。canonical evidence
-    语义不在此改写：只读取 record 已有 provenance 与 limitation 事实。
+    保留结构化字段，供 Web 等 interface 渲染真实 message items / structured rows。
+    canonical evidence 语义不在此改写：只读取 record 已有 provenance 与 limitation 事实。
     """
 
     total_message_items = len(record.message_items)
@@ -264,30 +164,6 @@ def project_tool_result_structure(record: ToolResultRecord) -> dict[str, object]
         "status": record.status,
         "result": result,
     }
-
-
-def _detail_item_text(index: int, fields: tuple[tuple[str, object], ...]) -> tuple[str, bool]:
-    """逐字段限幅后生成一个稳定条目，并显式返回是否发生预览截断。"""
-
-    lines = [f"[{index}]"]
-    truncated = False
-    for name, value in fields:
-        bounded, was_truncated = _bounded_detail_value(value)
-        lines.append(f"{name}: {bounded}")
-        truncated = truncated or was_truncated
-    return "\n".join(lines), truncated
-
-
-def _bounded_detail_value(value: object) -> tuple[str, bool]:
-    """只序列化普通 canonical 值；截断是 UI 预览事实，不改写业务完整性字段。"""
-
-    if isinstance(value, (Mapping, list, tuple)):
-        rendered = json.dumps(value, ensure_ascii=False, sort_keys=True)
-    else:
-        rendered = str(value)
-    if len(rendered) <= _TOOL_DETAIL_MAX_FIELD_CHARS:
-        return rendered, False
-    return f"{rendered[: _TOOL_DETAIL_MAX_FIELD_CHARS - 1]}…", True
 
 
 class AnswerDeltaParseError(ModelBehaviorError):
@@ -666,8 +542,6 @@ class AnswerArtifactDeltaParser:
     def _complete_primitive(self) -> None:
         """用标准 JSON decoder 校验 primitive token，再完成父级 value。"""
 
-        import json
-
         token = self._primitive
         self._primitive = ""
         try:
@@ -781,7 +655,6 @@ class QueryStreamAdapter:
                     "tool.completed",
                     tool_name=event.tool_name,
                     tool_call_id=event.tool_call_id,
-                    result_detail=project_tool_result_detail(event.tool_result),
                     result_projection=project_tool_result_structure(event.tool_result),
                     source_sequence=event.sequence,
                 )

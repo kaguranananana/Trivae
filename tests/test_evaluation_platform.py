@@ -5,10 +5,8 @@ import asyncio
 import json
 import sqlite3
 from dataclasses import replace
-from datetime import datetime, timedelta
 from pathlib import Path
 
-import httpx
 import pytest
 
 from tests.test_evaluation import _case, _FailedExecutor, _snapshot, _trace, _variant
@@ -21,7 +19,6 @@ from trivae.evaluation.contracts import (
 )
 from trivae.evaluation.experiment_manifest import compare_experiments, finish_experiment, prepare_experiment
 from trivae.evaluation.frozen_data import clone_frozen, freeze_data
-from trivae.evaluation.langsmith_sync import export_experiment, sync_review
 from trivae.evaluation.reporting import run_report
 from trivae.evaluation.runner import EvaluationRunner
 from trivae.evaluation.store import SQLiteEvaluationStore
@@ -104,232 +101,19 @@ def test_snapshot_round_trip_preserves_large_source_inventory(tmp_path):
         replace(snapshot, snapshot_id="x" * 4001)
 
 
-def test_sync_independent_scores_trace_and_idempotence(tmp_path):
+def test_run_report_separates_human_quality_and_judge_failures(tmp_path):
     case = _case()
     run = _local_run(tmp_path, case)
     store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")
-    store.save_review(EvaluationReview("review-1", run.run_id, "human", "rubric-v1",
-                                      {"citation_validity": {"score": 0.5}}, None, None, None, False,
+    store.save_review(EvaluationReview("review-1", run.run_id, "human", "eval-rubric-v3",
+                                      {"evidence_grounding": {"label": "fail"}}, None, None, None, False,
                                       "2026-10-28T00:00:02+00:00"))
-    store.save_review(EvaluationReview("review-2", run.run_id, "model_assisted", "judge-v1",
-                                      {"citation_validity": {"score": 0.8}}, None, None, None, True,
-                                      "2026-10-28T00:00:03+00:00"))
     store.close()
-    trace_db = tmp_path / "trace.sqlite3"
-    with sqlite3.connect(trace_db) as con:
-        con.executescript("CREATE TABLE traces(trace_id TEXT, request_id TEXT, terminal_at TEXT, terminal_outcome TEXT); "
-                          "CREATE TABLE trace_events(trace_id TEXT, sequence INTEGER, stage TEXT, operation TEXT, "
-                          "phase TEXT, outcome TEXT, duration_ms REAL, payload_json TEXT, failure_json TEXT);")
-        con.execute("INSERT INTO traces VALUES (?,?,?,?)", (run.trace_id, run.query_request_id, run.completed_at, "error"))
-        con.execute("INSERT INTO trace_events VALUES (?,?,?,?,?,?,?,?,?)", (run.trace_id, 1, "model", "model.request",
-                    "failed", "error", 2.0, '{"secret":"private"}', '{"error_code":"MODEL_ERROR"}'))
-    captures = []
-    def handler(request):
-        captures.append(json.loads(request.content))
-        return httpx.Response(200, json={"dataset": {"id": captures[-1]["dataset_id"]},
-                                         "experiment": {"id": "project-" + str(len(captures))}})
-    kwargs = dict(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), cases={case.identity: case},
-                  include_content=True, run_ids=[run.run_id], experiment="sample-exp", ledger_path=tmp_path / "ledger.sqlite3",
-                  trace_db=trace_db, require_complete=True, api_key="ls_test_key", transport=httpx.MockTransport(handler))
-    result = export_experiment(**kwargs)
-    assert result["status"] == "synced"
-    row = captures[0]["results"][0]
-    assert row["inputs"]["question"] == case.query
-    assert row["actual_outputs"]["local_run_id"] == run.run_id
-    assert row["actual_outputs"]["trace"]["events"][0]["operation"] == "model.request"
-    assert row["actual_outputs"]["trace"]["events"][0]["failure"]["error_code"] == "MODEL_ERROR"
-    assert row["error"] == "Trivae termination: failed"
-    assert "private" not in json.dumps(captures)
-    feedback = {x["key"]: x for x in row["evaluation_scores"]}
-    assert feedback["human.citation_validity"]["score"] == 0.5
-    assert feedback["llm_assisted.citation_validity"]["comment"] == "needs_adjudication"
-    assert not any("accuracy" in key for key in feedback)
-    assert export_experiment(**kwargs)["status"] == "already_synced"
-    assert len(captures) == 1
-    candidate = _local_run(tmp_path, case, _variant(variant_id="candidate"))
-    store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")
-    candidate = replace(candidate, started_at=run.started_at, completed_at=run.completed_at,
-                        trace_id="trace:candidate")
-    store.save_run(candidate)
-    with sqlite3.connect(trace_db) as con:
-        con.execute("INSERT INTO traces VALUES (?,?,?,?)",
-                    (candidate.trace_id, candidate.query_request_id, candidate.completed_at, "error"))
-        con.execute("INSERT INTO trace_events VALUES (?,?,?,?,?,?,?,?,?)",
-                    (candidate.trace_id, 1, "model", "model.request", "failed", "error", 2.0, "{}", None))
-    with pytest.raises(EvaluationContractError, match="same experiment start time"):
-        export_experiment(**{**kwargs, "experiment": "same-time", "run_ids": [candidate.run_id]})
-    candidate = replace(candidate, started_at=(datetime.fromisoformat(run.started_at) + timedelta(seconds=1)).isoformat(),
-                        completed_at=(datetime.fromisoformat(run.completed_at) + timedelta(seconds=1)).isoformat())
-    store.save_run(candidate)
-    store.close()
-    result2 = export_experiment(**{**kwargs, "experiment": "candidate-exp", "run_ids": [candidate.run_id]})
-    assert result2["dataset_id"] == result["dataset_id"]
-    assert captures[0]["results"][0]["row_id"] == captures[1]["results"][0]["row_id"]
-
-    with sqlite3.connect(tmp_path / "ledger.sqlite3") as con:
-        con.execute("UPDATE external_runs SET remote_run_id='remote-run' WHERE local_run_id=?", (run.run_id,))
-    store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")
-    store.save_review(EvaluationReview("review-3", run.run_id, "human", "rubric-v1",
-                                      {"evidence_coverage": {"label": "fail"}}, None, None, None, False,
-                                      "2026-10-28T00:00:04+00:00"))
-    store.close()
-    feedback_calls = []
-    def feedback_handler(request):
-        feedback_calls.append(json.loads(request.content))
-        return httpx.Response(200, json={})
-    review_kwargs = dict(evaluation_db=tmp_path / "runs.sqlite3", ledger_path=tmp_path / "ledger.sqlite3",
-                         experiment="sample-exp", review_id="review-3", api_key="ls_test_key",
-                         transport=httpx.MockTransport(feedback_handler))
-    assert sync_review(**review_kwargs)["axes_uploaded"] == 1
-    assert sync_review(**review_kwargs)["status"] == "already_synced"
-    assert len(feedback_calls) == 1
-    assert run_report(tmp_path / "runs.sqlite3")["counts"]["human_quality_failed"] == 1
-
-
-def test_export_failure_does_not_affect_local_runner_or_repeat_ambiguous_upload(tmp_path):
-    case = _case()
-    run = _local_run(tmp_path, case)
-    def offline(request):
-        raise httpx.ConnectError("offline", request=request)
-    kwargs = dict(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), run_ids=[run.run_id],
-                  experiment="offline", ledger_path=tmp_path / "ledger.sqlite3", api_key="ls_test_key",
-                  transport=httpx.MockTransport(offline))
-    with pytest.raises(EvaluationContractError, match="outcome unknown"):
-        export_experiment(**kwargs)
-    with pytest.raises(EvaluationContractError, match="already attempted"):
-        export_experiment(**kwargs)
-    second = _local_run(tmp_path, case)
-    assert second.run_id != run.run_id
-    store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")
-    assert len(store.list_runs()) == 2
-    store.close()
-
-
-def test_export_refuses_configured_key_in_content(tmp_path, monkeypatch):
-    case = _case()
-    run = _local_run(tmp_path, case)
-    monkeypatch.setenv("TRIVAE_MODEL_API_KEY", "sensitive-fixture-secret")
-    path = tmp_path / "content.json"
-    path.write_text(json.dumps({"cases": {case.identity: {"question": "sensitive-fixture-secret"}}}))
-    with pytest.raises(EvaluationContractError, match="configured secret"):
-        export_experiment(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), run_ids=[run.run_id],
-                          experiment="safety", ledger_path=tmp_path / "ledger.sqlite3", api_key="ls_test_key",
-                          content_path=path)
-
-
-def test_historical_single_case_requires_benchmark_record_and_preserves_judge_failure(tmp_path):
-    case = _case()
-    run = _local_run(tmp_path, case)
-    run = replace(run, suite_id="single_case")
-    store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")
-    store.save_run(run)
-    store.close()
-    records = tmp_path / "records.json"
-    records.write_text(json.dumps([{"run_id": run.run_id, "case_id": run.case_id, "variant_id": run.variant_id,
-                                    "metrics": [{"name": "evidence_recall", "value": 2 / 3, "hits": 2,
-                                                 "denominator": 3, "scope": "evidence"}]}]))
     judgments = tmp_path / "judgments.json"
-    judgments.write_text(json.dumps([{"run_id": run.run_id, "status": "judge_failed",
-                                      "claims": [{"text": "fixture answer"}]}]))
-    failures = tmp_path / "failures.json"
-    failures.write_text(json.dumps([{"run_id": run.run_id, "case_id": run.case_id, "variant_id": run.variant_id,
-                                    "trace_id": run.trace_id, "category": "context_missing", "detail": "missing"}]))
-    captured = []
-    def handler(request):
-        captured.append(json.loads(request.content))
-        return httpx.Response(200, json={"dataset": {"id": "dataset"}, "experiment": {"id": "project"}})
-    kwargs = dict(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), run_ids=[run.run_id],
-                  experiment="historical", ledger_path=tmp_path / "ledger.sqlite3", api_key="ls_test_key",
-                  transport=httpx.MockTransport(handler))
-    with pytest.raises(EvaluationContractError, match="does not belong"):
-        export_experiment(**kwargs)
-    export_experiment(**kwargs, records_path=records, judgments_path=judgments, failures_path=failures)
-    row = captured[0]["results"][0]
-    assert row["actual_outputs"]["recorded_local_suite"] == "single_case@v1"
-    scores = {item["key"]: item for item in row["evaluation_scores"]}
-    assert scores["benchmark.evidence_recall"]["score"] == 0.6667
-    assert row["actual_outputs"]["benchmark_metrics"][0]["value"] == 2 / 3
-    assert row["actual_outputs"]["benchmark_metrics"][0]["denominator"] == 3
-    assert row["actual_outputs"]["benchmark_failure"]["category"] == "context_missing"
-    assert row["actual_outputs"]["judge_record"]["status"] == "judge_failed"
-    assert "detail" not in row["actual_outputs"]["benchmark_failure"]
-    assert "claims" not in row["actual_outputs"]["judge_record"]
-    assert scores["judge.execution_status"]["value"] == "judge_failed"
-    assert run_report(tmp_path / "runs.sqlite3", judgments=judgments)["counts"]["judge_failed"] == 1
-    content_kwargs = dict(kwargs, experiment="historical-content", include_content=True, cases={case.identity: case})
-    export_experiment(**content_kwargs, records_path=records, judgments_path=judgments, failures_path=failures)
-    content = captured[1]["results"][0]["actual_outputs"]
-    assert content["benchmark_failure"]["detail"] == "missing"
-    assert content["judge_record"]["claims"][0]["text"] == "fixture answer"
-
-    judgments.write_text(json.dumps([{"run_id": run.run_id, "verification_status": "assistant_provisional",
-                                      "quality_axes": {"citation_support": "fail", "core_requirements": "pass"}}]))
-    export_experiment(**dict(kwargs, experiment="provisional", history_note="source: saved local review", import_time=True),
-                      records_path=records, judgments_path=judgments)
-    provisional = {item["key"]: item for item in captured[2]["results"][0]["evaluation_scores"]}
-    assert provisional["judge.citation_support"]["value"] == "fail"
-    assert provisional["judge.core_requirements"]["comment"] == "assistant_provisional"
-    assert captured[2]["results"][0]["actual_outputs"]["judge_record"]["quality_axes"]["core_requirements"] == "pass"
-    assert captured[2]["experiment_metadata"]["historical_note"] == "source: saved local review"
-    assert captured[2]["experiment_metadata"]["time_semantics"] == "import_time"
-    assert captured[2]["results"][0]["actual_outputs"]["original_started_at"] == run.started_at
-    assert captured[2]["results"][0]["actual_outputs"]["original_completed_at"] == run.completed_at
-    assert datetime.fromisoformat(captured[2]["experiment_start_time"]) < datetime.fromisoformat(
-        captured[2]["experiment_end_time"]
-    )
-
-    failures.write_text(json.dumps([{"run_id": run.run_id, "case_id": "different-case"}]))
-    with pytest.raises(EvaluationContractError, match="historical case_id differs"):
-        export_experiment(**dict(kwargs, experiment="mismatch"), records_path=records, failures_path=failures)
-    assert len(captured) == 3
-
-
-def test_complete_export_rejects_mismatched_trace_before_network(tmp_path):
-    case = _case()
-    run = _local_run(tmp_path, case)
-    trace_db = tmp_path / "trace.sqlite3"
-    with sqlite3.connect(trace_db) as con:
-        con.executescript("CREATE TABLE traces(trace_id TEXT, request_id TEXT, terminal_at TEXT, terminal_outcome TEXT); "
-                          "CREATE TABLE trace_events(trace_id TEXT, sequence INTEGER, stage TEXT, operation TEXT, "
-                          "phase TEXT, outcome TEXT, duration_ms REAL, failure_json TEXT);")
-        con.execute("INSERT INTO traces VALUES (?,?,?,?)", (run.trace_id, "wrong-request", run.completed_at, "error"))
-        con.execute("INSERT INTO trace_events VALUES (?,?,?,?,?,?,?,?)",
-                    (run.trace_id, 1, "model", "model.request", "failed", "error", 2.0, None))
-    sent = []
-    def handler(request):
-        sent.append(request)
-        return httpx.Response(200, json={})
-    with pytest.raises(EvaluationContractError, match="Trace is incomplete or mismatched"):
-        export_experiment(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), run_ids=[run.run_id],
-                          cases={case.identity: case}, require_complete=True, trace_db=trace_db,
-                          experiment="mismatch", ledger_path=tmp_path / "ledger.sqlite3", api_key="ls_test_key",
-                          transport=httpx.MockTransport(handler))
-    assert not sent
-    assert not (tmp_path / "ledger.sqlite3").exists()
-
-
-def test_historical_report_supplies_actual_environment_and_variant(tmp_path):
-    case = _case()
-    run = _local_run(tmp_path, case)
-    report = tmp_path / "history.json"
-    report.write_text(json.dumps({"benchmark": "fixture", "environment": {
-        "canonical_snapshot_id": run.snapshot_id, "git_commit": "commit-recorded",
-        "lexical_index": {"present": True}, "semantic_index": "fixture", "created_at": run.started_at},
-        "variants": [_variant().to_dict()]}))
-    sent = []
-    def handler(request):
-        sent.append(json.loads(request.content))
-        return httpx.Response(200, json={"dataset": {"id": "dataset"}, "experiment": {"id": "project"}})
-    export_experiment(evaluation_db=tmp_path / "runs.sqlite3", suite=_suite(case), run_ids=[run.run_id],
-                      experiment="history-metadata", ledger_path=tmp_path / "ledger.sqlite3", api_key="ls_test_key",
-                      history_report_path=report, history_note="original historical run",
-                      transport=httpx.MockTransport(handler))
-    context = sent[0]["experiment_metadata"]["historical_context"]
-    assert context["git_commit"] == "commit-recorded"
-    assert context["source_suite_cases"] == [ref.to_dict() for ref in _suite(case).case_references]
-    assert context["recorded_variant"]["variant_id"] == run.variant_id
-    assert context["note"] == "original historical run"
-    assert sent[0]["results"][0]["actual_outputs"]["local_result_status"] == "failed"
+    judgments.write_text(json.dumps([{"run_id": run.run_id, "status": "judge_failed"}]))
+    counts = run_report(tmp_path / "runs.sqlite3", judgments=judgments)["counts"]
+    assert counts["human_quality_failed"] == 1
+    assert counts["judge_failed"] == 1
 
 
 def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monkeypatch):
@@ -586,37 +370,12 @@ def test_formal_selected_run_records_selection_and_compares_same_subset(tmp_path
     finish_experiment(tmp_path / "exp-b", b, (other,))
     assert a["suite"] == suite.to_dict() and a["selected_cases"] == [second.identity]
     assert compare_experiments(tmp_path / "exp-a/experiment.json", tmp_path / "exp-b/experiment.json")["comparable"]
-    sent = []
-    def handler(request):
-        sent.append(json.loads(request.content))
-        return httpx.Response(200, json={"dataset": {"id": "dataset"}, "experiment": {"id": "project"}})
-    export_experiment(evaluation_db=tmp_path / "runs.sqlite3", suite=suite, cases=args["cases"],
-                      run_ids=[run.run_id], experiment="selected", ledger_path=tmp_path / "ledger.sqlite3",
-                      api_key="ls_test_key", manifest_path=tmp_path / "exp-a/experiment.json",
-                      transport=httpx.MockTransport(handler))
-    assert sent[0]["experiment_metadata"]["selected_cases"] == [second.identity]
-    assert sent[0]["results"][0]["inputs"]["case"] == second.identity
     b["selected_cases"] = [first.identity]
     b["freeze_id"] = "different"
     finish_experiment(tmp_path / "exp-b", b, (other,))
     reasons = compare_experiments(tmp_path / "exp-a/experiment.json", tmp_path / "exp-b/experiment.json")["reasons"]
     assert "selected_cases differs" in reasons
     assert "freeze_id differs" in reasons
-
-
-def test_suite_candidates_drop_old_ground_truth(tmp_path):
-    from trivae.evaluation.suite_maintenance import rebase_suite
-
-    canonical, semantic = _make_data(tmp_path)
-    freeze_data(canonical, semantic, tmp_path / "master")
-    original = _case()
-    result = rebase_suite(suite=_suite(original), cases={original.identity: original},
-                          freeze_path=tmp_path / "master/freeze.json", output_dir=tmp_path / "candidates")
-    assert result["review_status"] == "pending"
-    data = json.loads((tmp_path / "candidates/cases/candidate-case-test.json").read_text())
-    assert data["reference_findings"] == []
-    assert data["provenance"]["source"] == original.identity
-    assert "review:pending" in data["suite_tags"]
 
 
 def test_model_comparison_detects_budget_prompt_router_and_protocol_changes(tmp_path):

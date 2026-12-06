@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-06 · `refactor/slim-and-clean` Wave 7：清理流投影与 Jev 残余、移除 `feedback` / `prompt_screening` / 旧版 Evaluation 及历史数据
+
+- 继续在 `refactor/slim-and-clean` 推进精简（Wave 7 净减 **52,523** 行；分支相对 `main` 累计 `316 files changed, +3,063 / -86,176`，Python 源码 `src/trivae/` `56,475 → 40,108` 行净减 **29.0%**，全仓 Python `100,545 → 67,378` 行净减 **33.0%**），完整保留 Web UI、导入检索、邮件晚报、`RuleRouter` + `SoftPlanner`、`eval@v2`（24 题）+ `eval-rubric-v3` + `eval-pairwise-v1` + APFS 隔离工作库及 `data/evaluation/`：
+  - **TUI/CLI 与 Jev 死分支清理**：移除 [streaming.py](../src/trivae/query/streaming.py) / [web/streaming.py](../src/trivae/interfaces/web/streaming.py) / [contracts.ts](../web/src/types/contracts.ts) 中的纯文本 `result_detail`；清除 [router.py](../src/trivae/query/router.py)（`486 → 260` 行）、[orchestrator.py](../src/trivae/query/orchestrator.py) 与 [checks.py](../src/trivae/evaluation/checks.py) 中不可达的 Jev & `shadow` 壳代码。
+  - **移除零调用与旧版评测模块**：删除 `src/trivae/feedback/`、`src/trivae/evaluation/prompt_screening.py`（测试辅助 `ProviderCallBudget` 内联至 [test_chatgpt_responses.py](../tests/test_chatgpt_responses.py)）、`langsmith_sync.py`（辅助函数迁入 [reporting.py](../src/trivae/evaluation/reporting.py)）、`suite_maintenance.py` 及对应 5 条 CLI 子命令；[capability_judge.py](../src/trivae/evaluation/capability_judge.py) 收敛为只执行 `eval-rubric-v3` + `eval-pairwise-v1`。
+  - **清理历史评测数据与收紧审查边界**：移除 `evaluation/` 下 125+ 个已退役历史目录/文件及 `docs/evaluation/langsmith-and-suites.md`（仅保留 `suites/eval-v2.json`、13 个 Seed 合同样例与 `regressions/`）；在 [REVIEW.md](../REVIEW.md) 明确离线实验脚本的偏门手工误用边界不记为阻塞性 `[Important]`。
+- 审查与验证：`uv run ruff check src tests`（含保留脚本）、`uv run mypy src`（136 源文件）、`uv run pytest -q`（**869 passed, 1 skipped**）、`pnpm -C web test && pnpm -C web build`（12 文件 / 67 passed + 构建通过）、`uv run trivae eval cases validate evaluation/cases && uv run trivae eval regression` 与全仓现行文档 0 死链扫描均退出 `0`；经 3 轮 Codex `--deep` 审查（第 1、2 轮所报历史 v2.1 报告兼容问题全部修复验证，第 3 轮剩余 1 项离线脚本跨版本续跑旧目录的偏门误用经用户确认按说明关闭）。
+
 ## 2026-12-06 · `refactor/slim-and-clean` Wave 1–6：移除 TUI、CLI Chat、历史实验脚本与停用评测子系统
 
 - 在独立分支 `refactor/slim-and-clean` 完成 6 轮等价精简与显式功能退役（相对 `main` 累计 `158 files changed, +3,088 / -33,685`，Python 代码 `100,545 → 70,081` 行，净减 **30.3%**；`src/trivae/` `56,475 → 42,009` 行，净减 **25.6%**），核心 Web UI、导入检索、邮件晚报及现行 `eval@v1/v2` + `eval-rubric-v3` + APFS 隔离工作库保持完整：
@@ -73,7 +81,7 @@
 - 实测增量更新（最终 `866,001` 规范 + `16,728` 转发 = `882,729` 条消息、`104,935` 分块）：仅重切 7 群 35 个时间连通段（`3,601` 条消息、`429` 个受影响分块），移入复用池 `235` 个旧块，实际仅新算 `197` 个 Embedding（28 batches），复用 `104,738` 个旧向量，**向量复用率 / 计算节省率 `99.812%`**。同会话配对下暖模型增量耗时 `223.56 s`（`3.73 min`，其中编码 `142.60 s`、写入 `3.76 s`、转发清单与事务校验等其余开销 `77.20 s`），冷启动 `231.30 s`（`3.86 min`，含模型加载 `10.69 s`）；无变更二次更新 `2.04 s`（0 模型调用）。
 - 一致性核验：全库真实流式扫描分块（`132.69 s`）逐字段比对全部 `104,935 / 104,935` 个分块 100% 一致（0 缺失、0 字段差异）；全部 `197` 个新增向量独立重算比对 `float32` 最大绝对误差 `7.42e-09`；`integrity_report` 为 `valid`；真实语义检索烟雾返回 5 条命中（`top_score=0.888338`）并恢复 72 条原文。
 - 全量重建对照：在全库流式分块上做 `16 × 64 = 1,024` 块系统分层连续窗口采样（保持真实相邻分块 padding、长输入 `>2048` 隔离与 `sqlite-vec` 写入），实测吞吐 `3.29 chunks/s`（`303.85 ± 110.51 ms/chunk`），外推全库 `104,935` 块暖模型全量重建约 `8.89 h`（95% CI `7.18–10.61 h`，相对暖模型增量约 `143.2×`），与只读核对本机 `auto_import_runs` 历史 78.9 万 / 79.7 万条两次真实全量重建墙钟（`7.94 h` / `7.43 h`）一致。同时识别出本地千级追增为分钟级而非秒级，且 `~62–77 s` 固定开销来自转发清单全库扫描。
-- 验证：实测脚本 `ruff check` 与 `py_compile` 通过，端到端完整实跑 exit 0（总时长 `1,252.7 s`）；未修改产品源码。完整报告见 [report.md](../evaluation/experiments/semantic-incremental-large-20261122/report.md)，面试口径与简历替换见 [增量语义索引大库实测-简历与面试.md](../interview-docs/增量语义索引大库实测-简历与面试.md)，私有原始 JSON 留存 ignored `data/evaluation/semantic-incremental-large-20261122/benchmark_result.json`。
+- 验证：实测脚本 `ruff check` 与 `py_compile` 通过，端到端完整实跑 exit 0（总时长 `1,252.7 s`）；未修改产品源码。完整报告原存于 `evaluation/experiments/semantic-incremental-large-20261122/report.md`（归档于 Git 提交 `f40839c5`），面试口径与简历替换见 [增量语义索引大库实测-简历与面试.md](../interview-docs/增量语义索引大库实测-简历与面试.md)，私有原始 JSON 留存 ignored `data/evaluation/semantic-incremental-large-20261122/benchmark_result.json`。
 
 ## 2026-11-09 · 集成已验收改动并修复 CI 前置条件
 

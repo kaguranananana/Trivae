@@ -12,7 +12,6 @@ from trivae.capabilities import ExecutionScope
 from trivae.observability.collector import TraceCollector
 from trivae.observability.contracts import FailureInfo, NormalizedQueryEvent, TracePhase, TraceStage
 from trivae.query.contracts import QueryRequest
-from trivae.query.evidence import ToolMessageItem, ToolResultRecord
 from trivae.query.runtime.contracts import RuntimeEvent, RuntimeResult
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from trivae.query.streaming import (
@@ -21,7 +20,6 @@ from trivae.query.streaming import (
     QueryStreamAdapter,
     QueryStreamEvent,
 )
-from trivae.retrieval.structured import MessageProjection
 
 
 class _StreamingAnswerRuntime:
@@ -424,94 +422,6 @@ class QueryStreamProjectionTests(unittest.TestCase):
             engine_order,
             ["thinking.started", "tool.started", "thinking.started", "tool.started", "thinking.started", "answer.delta"],
         )
-
-    def test_tool_result_detail_is_bounded_and_separate_from_business_completeness(self) -> None:
-        """TUI 省略只影响 result_detail，不伪造 partial/truncated 业务事实。"""
-
-        message_items = tuple(
-            ToolMessageItem(
-                result_item_id=f"result-{index}",
-                message=MessageProjection(
-                    internal_message_id=f"internal-{index}",
-                    session_id="session-1",
-                    source_message_id=None,
-                    sender_user_id=f"user-{index}",
-                    sender_platform_id=None,
-                    sender_uin=None,
-                    sender_name=f"成员{index}",
-                    timestamp=1_700_000_000 + index,
-                    seq=index,
-                    message_type="text",
-                    normalized_content="正文" * 450,
-                    reply_to_source_message_id=None,
-                    recalled=False,
-                    system=False,
-                    session_display="测试群",
-                ),
-            )
-            for index in range(25)
-        )
-        record = ToolResultRecord(
-            run_id="run-1",
-            tool_call_id="tool:a",
-            tool_result_id="tool:a/result",
-            tool_name="search_messages",
-            status="ok",
-            scope_snapshot={},
-            query_scope_snapshot={},
-            message_items=message_items,
-        )
-        events: list[QueryStreamEvent] = []
-        QueryStreamAdapter(events.append).handle_runtime_event(
-            RuntimeEvent(
-                "tool_completed",
-                "test",
-                "model",
-                1,
-                tool_name="search_messages",
-                tool_call_id="tool:a",
-                tool_result=record,
-            )
-        )
-
-        detail = events[0].result_detail or ""
-        self.assertLessEqual(len(detail), 16_000)
-        self.assertIn("仅显示", detail)
-        self.assertIn("25 条", detail)
-        self.assertIsNone(events[0].result_summary)
-
-    def test_empty_record_detail_states_no_displayable_body(self) -> None:
-        """message_items/structured_items 双空的 record 展开后必须有明确的"无可展示正文"文案。
-
-        背景（handoff A2）：聚合型工具可能产出双空 record；expanded 视图不能留空白，
-        至少要让用户看到状态事实与明确的空正文说明。
-        """
-
-        record = ToolResultRecord(
-            run_id="run-1",
-            tool_call_id="tool:a",
-            tool_result_id="tool:a/result",
-            tool_name="find_members",
-            status="ok",
-            scope_snapshot={},
-            query_scope_snapshot={},
-        )
-        events: list[QueryStreamEvent] = []
-        QueryStreamAdapter(events.append).handle_runtime_event(
-            RuntimeEvent(
-                "tool_completed",
-                "test",
-                "model",
-                1,
-                tool_name="find_members",
-                tool_call_id="tool:a",
-                tool_result=record,
-            )
-        )
-
-        detail = events[0].result_detail or ""
-        self.assertIn("结果无可展示正文", detail)
-        self.assertIn("状态: ok", detail)
 
     def test_trace_store_failure_still_notifies_same_normalized_event(self) -> None:
         observed: list[NormalizedQueryEvent] = []

@@ -21,7 +21,7 @@
 | 风险等级 | 典型路径 / 改动范围 | 门禁要求 |
 | --- | --- | --- |
 | **Low（低风险）** | `docs/`（非契约文档）、`README.md`、注释/文案修正、纯单测补充（不改生产代码）、局部无行为变化整理 | 跑通对应验证命令后，可直接提交推送 |
-| **Medium（中风险）** | `src/trivae/` 常规模块（`conversation/`、`digest/`、`feedback/`、`interfaces/`、`observability/`、`query/`、`retrieval/`、`capabilities/`）、`web/`、`scripts/` | 验证命令全绿 + **Codex 独立上下文 review（`0 Important`）** 后自动提交推送并附主线摘要（超 3 轮未收敛时升级人工） |
+| **Medium（中风险）** | `src/trivae/` 常规模块（`conversation/`、`digest/`、`interfaces/`、`observability/`、`query/`、`retrieval/`、`capabilities/`）、`web/`、`scripts/` | 验证命令全绿 + **Codex 独立上下文 review（`0 Important`）** 后自动提交推送并附主线摘要（超 3 轮未收敛时升级人工） |
 | **High（高风险）** | `src/trivae/auth/`、`src/trivae/data/`、`src/trivae/evaluation/`、`src/trivae/config/`、`config/models.yaml`、`.github/workflows/`、`AGENTS.md`、`REVIEW.md`、`.codex/`、`.agents/` | 验证命令全绿 + **Codex 深度 review（`--deep`）** + **人类按 VS Code 重点文件导览审阅核心改动** 后确认提交 |
 
 ## 3. 跳过路径（无需审查）
@@ -38,7 +38,7 @@
    - `[Nit]`：可读性或轻微结构建议。**每次 review 最多 2 条**；已被 `ruff` / `mypy` 覆盖的格式与类型问题直接忽略。
    - `[Pre-existing]`：diff 之外的存量问题。仅记录，不阻塞当前提交。
 4. **验证与回滚检查（Medium / High）**：检查本次改动是否附带真实命令与退出码，以及出问题时如何回滚（如 `git revert` 或配置回退）。
-5. **禁止制造过度防御**：只对真实可触发的生产或开发路径报 `[Important]`；不得为几乎不可能出现的极端输入要求堆砌额外防御分支或校验逻辑。
+5. **禁止制造过度防御与偏门边界纠缠**：只对真实可触发的生产或常规开发路径报 `[Important]`；不得为几乎不可能出现的极端输入、或离线实验脚本（`scripts/`）的手工误用/跨版本混用旧目录等偏门边界（未触碰真实线上库、冻结主库或破坏正常主路径）要求堆砌额外防御分支，此类建议最多记为 `[Nit]`。
 
 ## 5. 收敛规则与演进闭环
 

@@ -293,7 +293,7 @@ def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp
 @pytest.mark.parametrize("stage", ["runtime", "planner", "router"])
 def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path, stage):
     """真实 Application 路径回放 SSE 额度错误，三阶段都只能发送最初的一次 HTTP，且绝不泄露凭据。"""
-    from trivae.evaluation.prompt_screening import ProviderCallBudget, read_artifact
+    from tests.test_chatgpt_responses import ProviderCallBudget, read_artifact
     from trivae.query.router import RuleRouter
 
     sent = []

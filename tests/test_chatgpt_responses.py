@@ -27,6 +27,37 @@ MODEL = "account-catalog-model"
 TOKEN = "test-oauth-secret"
 
 
+def read_artifact(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class ProviderCallBudget:
+    """在 mock httpx request hook 计数并拒绝超额请求。"""
+
+    def __init__(self, maximum: int, *, total_ledger=None, total_maximum: int | None = None):
+        self.maximum = maximum
+        self.requests: list[dict[str, object]] = []
+        self.total_ledger = total_ledger
+        self.total_maximum = total_maximum
+        if self.total_ledger is not None and not self.total_ledger.exists():
+            self.total_ledger.parent.mkdir(parents=True, exist_ok=True)
+            self.total_ledger.write_text(
+                json.dumps({"maximum": self.total_maximum, "provider_calls": 0}) + "\n", encoding="utf-8"
+            )
+
+    async def before_request(self, request) -> None:
+        if len(self.requests) >= self.maximum:
+            raise ValueError("maximum provider calls exhausted before sending request")
+        body = json.loads(request.content)
+        if self.total_ledger is not None:
+            total = read_artifact(self.total_ledger)
+            if total["provider_calls"] >= total["maximum"]:
+                raise ValueError("total provider calls exhausted before sending request")
+            total["provider_calls"] += 1
+            self.total_ledger.write_text(json.dumps(total) + "\n", encoding="utf-8")
+        self.requests.append(body)
+
+
 class FakeAuth:
     """模型目录和短期凭证的本地 fake，模拟刷新后读取新 token。"""
 
@@ -496,7 +527,6 @@ def test_auth_scope_failure_preserves_structured_root_cause_and_stops_inference(
 
 def test_tls_eof_context_is_visible_redacted_and_keeps_original_http_budget(tmp_path):
     """复现 AnyIO 隐藏 EOF 上下文的实际异常形状；不能只遍历显式 cause。"""
-    from trivae.evaluation.prompt_screening import ProviderCallBudget, read_artifact
 
     sent = []
 
@@ -708,8 +738,6 @@ def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
     """真实 HTTP body 证明三条路径使用同一显式档位，失败请求也计入同一预算。"""
     from dataclasses import replace
 
-    from trivae.evaluation.prompt_screening import ProviderCallBudget, ScreeningRuntime
-
     sent = []
 
     def handler(request):
@@ -720,13 +748,15 @@ def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
                               text=sse(completed([message('{"ok":true}')])))
 
     async def run():
-        runtime = ScreeningRuntime(settings=replace(settings(), model_name="gpt-6.1-sol",
-                                                    chatgpt_reasoning_effort=effort),
-                                   chatgpt_auth=FakeAuth(models=[{"slug": "gpt-6.1-sol"}]))
+        runtime = OpenAIAgentsRuntimeAdapter(settings=replace(settings(), model_name="gpt-6.1-sol",
+                                                              chatgpt_reasoning_effort=effort),
+                                             chatgpt_auth=FakeAuth(models=[{"slug": "gpt-6.1-sol"}]))
         await runtime._model._client.aclose()
-        runtime._model._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         budget = ProviderCallBudget(3)
-        runtime.install_provider_budget(budget)
+        runtime._model._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            event_hooks={"request": [budget.before_request]},
+        )
         try:
             # Runtime SDK Model 与 completion 共用同一序列化入口。
             await runtime._model.get_response(**sdk_args())
@@ -764,7 +794,6 @@ def nested_quota_event():
 
 def test_metadata_then_nested_quota_preserves_leaf_code_and_stops_without_usage(tmp_path):
     """HTTP 200 和 metadata 不是成功；嵌套叶子额度必须触发既有推理硬停。"""
-    from trivae.evaluation.prompt_screening import ProviderCallBudget, read_artifact
 
     async def run():
         event = nested_quota_event()

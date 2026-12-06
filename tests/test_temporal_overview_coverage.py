@@ -42,7 +42,7 @@ from trivae.query.evidence import (
     validate_answer_artifact,
 )
 from trivae.query.runtime.openai_tools import GetRecentMessagesSDKToolAdapter
-from trivae.query.streaming import project_tool_result_detail, project_tool_result_structure
+from trivae.query.streaming import project_tool_result_structure
 from trivae.retrieval.structured import (
     Coverage,
     InvalidRetrievalQuery,
@@ -713,10 +713,7 @@ class TemporalOverviewContractTests(unittest.TestCase):
             envelope=envelope,
             scope=self.scope,
         )
-        detail = project_tool_result_detail(record)
         structure = project_tool_result_structure(record)
-        self.assertIn("total_hits: 12", detail)
-        self.assertIn("returned: 3", detail)
         result = structure["result"]
         self.assertEqual(result["total_hits"], 12)
         self.assertEqual(result["retrieved_count"], 3)

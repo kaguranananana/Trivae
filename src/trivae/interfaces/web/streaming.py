@@ -72,7 +72,6 @@ def encode_stream_event(event: QueryStreamEvent) -> bytes:
         "tool_call_id",
         "arguments",
         "result_summary",
-        "result_detail",
         "result_projection",
         "provisional",
         "error_code",

@@ -70,8 +70,6 @@ from trivae.evaluation import (
     SQLiteEvaluationStore,
     create_paired_comparison,
 )
-from trivae.feedback import FeedbackRecord, SQLiteFeedbackStore
-from trivae.feedback.contracts import FeedbackError, FeedbackRating, FeedbackStore, feedback_for_query
 from trivae.observability.collector import TraceCollector
 from trivae.observability.contracts import (
     FailureInfo,
@@ -143,7 +141,6 @@ class TrivaeApplication:
         import_diagnostics_reader: SQLiteImportDiagnosticsReader | None = None,
         evaluation_store: EvaluationStore | None = None,
         evaluation_runner: EvaluationRunner | None = None,
-        feedback_store: FeedbackStore | None = None,
     ) -> None:
         self.store = store
         self.importer = importer
@@ -165,9 +162,6 @@ class TrivaeApplication:
         )
         self.evaluation_store = evaluation_store or SQLiteEvaluationStore(
             store.database_path.with_name(f"{store.database_path.stem}.evaluation.sqlite3")
-        )
-        self._feedback_store = feedback_store or SQLiteFeedbackStore(
-            store.database_path.with_name(f"{store.database_path.stem}.feedback.sqlite3")
         )
         self._lexical_index = lexical_index
         self._semantic_index = semantic_index
@@ -389,64 +383,6 @@ class TrivaeApplication:
                 "conversation scope metadata is unavailable; this conversation cannot be resumed"
             )
         return conversation
-
-    def save_feedback(
-        self,
-        *,
-        conversation_id: str,
-        trace_id: str,
-        run_id: str | None,
-        scope: ExecutionScope,
-        rating: FeedbackRating,
-        note: str | None = None,
-    ) -> FeedbackRecord:
-        """将 good/bad 保存到独立反馈 Store，不进入 Evaluation Ground Truth。"""
-
-        self._ensure_open()
-        if run_id is None or not run_id:
-            raise FeedbackError("feedback requires a completed runtime run identity")
-        try:
-            trace = self.read_trace(trace_id)
-        except TraceStoreError as exc:
-            raise FeedbackError("feedback trace is unavailable") from exc
-        if trace.terminal_status != "completed":
-            raise FeedbackError("feedback requires a completed query trace")
-        context_events = tuple(
-            event
-            for event in trace.timeline
-            if event.operation == "context.prepared"
-        )
-        if not any(event.payload.get("conversation_id") == conversation_id for event in context_events):
-            raise FeedbackError("feedback trace does not belong to the conversation")
-        trace_run_ids = {
-            event.payload.get("run_id")
-            for event in trace.timeline
-            if isinstance(event.payload.get("run_id"), str)
-        }
-        if run_id not in trace_run_ids:
-            raise FeedbackError("feedback run identity does not match the trace")
-        conversation = self.read_conversation(conversation_id)
-        if conversation.scope is None:
-            raise ConversationScopeError(
-                "feedback cannot be bound because conversation scope metadata is unavailable"
-            )
-        if conversation.scope != scope:
-            raise ConversationScopeError("feedback scope does not match the conversation scope")
-        pending = feedback_for_query(
-            conversation_id=conversation_id,
-            trace_id=trace_id,
-            run_id=run_id,
-            scope=scope,
-            rating=rating,
-            note=note,
-        )
-        return self._feedback_store.save(pending)
-
-    def read_feedback(self, conversation_id: str, trace_id: str) -> FeedbackRecord | None:
-        """读取当前 Query 的用户体验反馈。"""
-
-        self._ensure_open()
-        return self._feedback_store.get(conversation_id, trace_id)
 
     def inspect_message_source(
         self,
@@ -1014,7 +950,6 @@ class TrivaeApplication:
                 self._import_diagnostics_reader,
                 self._trace_store,
                 self.evaluation_store,
-                self._feedback_store,
                 self.store,
             )
             if callable(fn := getattr(target, "close", None))
@@ -1095,8 +1030,6 @@ def create_application(
     conversation_store: ConversationStore | None = None,
     evaluation_database_path: Path | None = None,
     evaluation_store: EvaluationStore | None = None,
-    feedback_database_path: Path | None = None,
-    feedback_store: FeedbackStore | None = None,
     semantic_index_path: Path | None = None,
     semantic_index: SQLiteSemanticIndex | None = None,
     semantic_provider: EmbeddingProvider | None = None,
@@ -1171,10 +1104,6 @@ def create_application(
         evaluation_database_path
         or database_path.with_name(f"{database_path.stem}.evaluation.sqlite3")
     )
-    owned_feedback_store = feedback_store or SQLiteFeedbackStore(
-        feedback_database_path
-        or database_path.with_name(f"{database_path.stem}.feedback.sqlite3")
-    )
     return TrivaeApplication(
         store=store,
         importer=importer,
@@ -1192,5 +1121,4 @@ def create_application(
         planner=planner,
         trace_store=trace_store,
         evaluation_store=owned_evaluation_store,
-        feedback_store=owned_feedback_store,
     )

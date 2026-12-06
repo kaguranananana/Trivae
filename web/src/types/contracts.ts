@@ -209,7 +209,6 @@ export interface StreamEvent {
   tool_call_id?: string | null
   arguments?: Record<string, unknown> | null
   result_summary?: Record<string, unknown> | null
-  result_detail?: string | null
   result_projection?: ToolResultProjection | null
   provisional?: boolean
   error_code?: string | null

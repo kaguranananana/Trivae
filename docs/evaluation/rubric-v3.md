@@ -2,7 +2,7 @@
 
 `eval-rubric-v3` upgrades the offline capability judge from the two-axis `eval-rubric-v2`/`v2.1` schema to **three orthogonal 0–4/`unknown` dimensions**, fixes input-layer evidence blind spots, compacts deduplicated evidence threads, introduces **tiered adjudication priority**, and adds **position-swapped blind pairwise comparison** (`eval-pairwise-v1`).
 
-Historical rubrics (`eval-rubric-v1`, `eval-rubric-v2`, `eval-rubric-v2.1`) and their saved Reviews remain immutable and readable via [capability_judge.py](../../src/trivae/evaluation/capability_judge.py).
+Active judge entrypoints in [capability_judge.py](../../src/trivae/evaluation/capability_judge.py) execute `eval-rubric-v3` and `eval-pairwise-v1`; historical `eval-rubric-v1`/`v2`/`v2.1` prompts and parsers are archived in Git history (`f40839c5` and earlier), while saved historical `EvaluationReview` JSON records remain deserializable via `EvaluationReview.from_dict`.
 
 ## Why v3 (empirical motivation)
 

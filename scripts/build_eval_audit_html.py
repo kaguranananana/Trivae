@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from trivae.evaluation.capability_judge import (
-    JUDGE_PROMPT_V2_1,
     JUDGE_PROMPT_V3,
     PAIRWISE_JUDGE_PROMPT,
 )
@@ -281,7 +280,6 @@ def collect_audit_dataset(experiment_dir: Path) -> dict[str, Any]:
         "ab_summary_v2_1": summary_v2,
         "prompts": {
             "eval-rubric-v3": JUDGE_PROMPT_V3.strip(),
-            "eval-rubric-v2.1": JUDGE_PROMPT_V2_1.strip(),
             "eval-pairwise-v1": PAIRWISE_JUDGE_PROMPT.strip(),
         },
         "cases": cases,
@@ -1806,15 +1804,14 @@ table.matrix td.q-col { white-space: normal; min-width: 240px; max-width: 360px;
         <div style="font-size:13.5px;font-weight:700;color:var(--text);margin-bottom:6px;">一、每次调用 LLM Judge 时，系统到底传了什么上下文？</div>
         <p style="margin:4px 0;">离线裁判模型为 <span class="mono">chatgpt-plan / gpt-6.1-sol (medium)</span>，通过 <span class="mono">complete_json(system_prompt, user_prompt)</span> 单轮无工具调用完成评分。</p>
         <ul style="margin:6px 0 6px 18px;">
-          <li><strong>System Prompt：</strong>下方完整展示的评分准则（<span class="mono">eval-rubric-v3</span> / <span class="mono">eval-rubric-v2.1</span> / <span class="mono">eval-pairwise-v1</span>）。</li>
+          <li><strong>System Prompt：</strong>下方完整展示的现行评分准则（<span class="mono">eval-rubric-v3</span> / <span class="mono">eval-pairwise-v1</span>）。</li>
           <li><strong>User Prompt (JSON)：</strong>包含 7 个顶层字段——<span class="mono">query</span>（原始问题）、<span class="mono">as_of</span>（查询时点与数据截止时间）、<span class="mono">ground_truth</span>（开放式参考事实，明确非穷尽）、<span class="mono">reference_evidence</span>（参考消息及其上下文）、<span class="mono">answer</span>（被测系统的 <span class="mono">content_blocks</span> + <span class="mono">citation_bindings</span> + 精简 <span class="mono">evidence_links</span> + <span class="mono">limitations</span>）、<span class="mono">evidence_threads</span>（<strong>所有被回答引用的消息从 864k 冻结库重新回读</strong>，补齐前后 ±3 条邻居、跨窗口远距离回复目标、可读时间 <span class="mono">timestamp_iso</span> 与群友显示名 <span class="mono">sender_display</span>，并按群聊去重排时间线）、以及 <span class="mono">limitations</span>（输入层边界声明）。</li>
           <li><strong>明确不传给 Judge 的信息（盲评隔离）：</strong>不传 Baseline/Candidate 分组名、不传被测 Agent 的中间思考/工具 Trace、<strong>不重新执行 SQL</strong>（若回答核心依赖 SQL 数值统计且原文无法验证，v3 要求给 <span class="mono">unknown</span>）。</li>
           <li><strong>v3 相比 v2.1 的输入升级：</strong>修复了 v2.1 的 3 处盲区（原始 Unix 毫秒戳 → <span class="mono">timestamp_iso</span>；邻居缺发言人名 → 100% 补齐 <span class="mono">sender_display</span>；±3 窗口外远回复断裂 → 自动回读 <span class="mono">is_reply_target</span>），同时合并去重重叠上下文并剥离重复 snapshot，使输入字符数中位数下降 <strong>45.8%</strong>、Token 下降 <strong>25.3%</strong>。</li>
         </ul>
       </div>
       <div class="sub-tabs" id="modal-prompt-tabs">
-        <button class="sub-tab active" data-pkey="eval-rubric-v3">eval-rubric-v3 (三正交维度 · 最新)</button>
-        <button class="sub-tab" data-pkey="eval-rubric-v2.1">eval-rubric-v2.1 (双维度 · 历史对照)</button>
+        <button class="sub-tab active" data-pkey="eval-rubric-v3">eval-rubric-v3 (三正交维度 · 现行)</button>
         <button class="sub-tab" data-pkey="eval-pairwise-v1">eval-pairwise-v1 (换位匿名盲比)</button>
       </div>
       <pre class="code-pre" id="modal-prompt-pre">${esc(prompts['eval-rubric-v3'] || '')}</pre>

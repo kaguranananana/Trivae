@@ -184,12 +184,10 @@ class QueryOrchestrator:
                 "degraded": decision.degraded,
                 "degradation_code": decision.degradation_code,
                 "usage": None if decision.usage is None else dict(decision.usage),
-                "probabilities": None if decision.probabilities is None else dict(decision.probabilities),
                 "provider": decision.provider,
                 "model": decision.model,
                 "provider_error_type": decision.provider_error_type,
                 "primary_latency_ms": decision.primary_latency_ms,
-                "shadow_latency_ms": None if decision.shadow is None else decision.shadow.latency_ms,
                 "execution_override": request.execution_override.to_dict(),
             }
             if decision.provider_transport is not None:
@@ -204,54 +202,6 @@ class QueryOrchestrator:
                 duration_ms=None if forced_route is not None else (perf_counter() - router_started) * 1000,
                 payload=decision_payload,
             )
-
-        if decision.shadow is not None:
-            shadow = decision.shadow
-            if shadow.degraded:
-                diagnostics.append(
-                    QueryDiagnostic(
-                        stage="router",
-                        code=shadow.degradation_code or "JEV_ROUTER_PROVIDER_ERROR",
-                        message="shadow Jev decision was unavailable; primary route was retained",
-                    )
-                )
-            if trace is not None:
-                shadow_payload: dict[str, object] = {
-                    "provider": shadow.provider or "openrouter",
-                    "model": shadow.model,
-                    "route": shadow.route,
-                    "confidence": shadow.confidence,
-                    "probabilities": None if shadow.probabilities is None else dict(shadow.probabilities),
-                    "usage": None if shadow.usage is None else dict(shadow.usage),
-                    "latency_ms": shadow.latency_ms,
-                    "degraded": shadow.degraded,
-                    "provider_error_type": shadow.provider_error_type,
-                }
-                if shadow.degraded:
-                    shadow_payload["degradation_code"] = shadow.degradation_code
-                trace.emit(
-                    stage="router",
-                    operation="router.shadow_decision",
-                    phase="degraded" if shadow.degraded else "completed",
-                    operation_id="router.shadow",
-                    parent_operation_id="query",
-                    outcome="partial" if shadow.degraded else "ok",
-                    duration_ms=shadow.latency_ms,
-                    payload=shadow_payload,
-                    limitations=("shadow_only", "primary_route_retained"),
-                    failure=(
-                        FailureInfo(
-                            error_code=shadow.degradation_code or "JEV_ROUTER_PROVIDER_ERROR",
-                            origin_stage="router",
-                            observed_stage="router",
-                            category="degradation",
-                            handling="shadow_only",
-                            cause_operation_id="router.shadow",
-                        )
-                        if shadow.degraded
-                        else None
-                    ),
-                )
 
         if decision.degraded:
             diagnostics.append(

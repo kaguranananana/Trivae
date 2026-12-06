@@ -928,7 +928,7 @@ class CrossSourceToolProjectionTests(unittest.TestCase):
             self.assertIn("keyword", started.arguments)
             matching_completed = [event for event in completed_events if event.tool_call_id == tool_call_id]
             self.assertTrue(any(event.result_summary for event in matching_completed))
-            self.assertTrue(any("message" in (event.result_detail or "") for event in matching_completed))
+            self.assertTrue(any(event.result_projection is not None for event in matching_completed))
 
         keyword_values = sorted(
             str(event.arguments.get("keyword", ""))

@@ -208,7 +208,6 @@ class StructuredToolResultProjectionTests(unittest.TestCase):
             ("message", "发送者0", "测试群", "内容 0", "m1-1"),
         )
         self.assertFalse(result["transport_truncated"])
-        self.assertIsNotNone(completed[0].result_detail)
 
 
 class _AbortedStreamRuntime:

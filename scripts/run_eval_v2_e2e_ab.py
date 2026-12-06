@@ -467,7 +467,7 @@ def _build_blind_judge_payload(
     packet: dict[str, Any],
     artifact: dict[str, Any],
     con: sqlite3.Connection,
-    rubric_version: str = "eval-rubric-v2.1",
+    rubric_version: str = "eval-rubric-v3",
 ) -> dict[str, Any]:
     """Delegate directly to capability_judge.build_review_payload (single source of truth)."""
     from trivae.evaluation.capability_judge import build_review_payload
@@ -773,18 +773,28 @@ async def _run_pairwise_async(
 
 
 def _detect_review_axes(reviews: list[dict[str, Any]]) -> tuple[str, ...]:
-    from trivae.evaluation.capability_judge import CAPABILITY_AXES_V2, CAPABILITY_AXES_V3
+    from trivae.evaluation.capability_judge import CAPABILITY_AXES_V3
 
+    legacy_v2_axes = ("task_satisfaction", "answer_reliability")
     for rev in reviews:
         qa = rev.get("quality_axes", {})
         if set(qa) == set(CAPABILITY_AXES_V3):
             return CAPABILITY_AXES_V3
-        if set(qa) == set(CAPABILITY_AXES_V2):
-            return CAPABILITY_AXES_V2
-    return CAPABILITY_AXES_V2
+        if set(qa) == set(legacy_v2_axes):
+            return legacy_v2_axes
+        if isinstance(qa, dict) and qa:
+            return tuple(qa.keys())
+    return CAPABILITY_AXES_V3
 
 
-def _summarize_arm(arm: str, arm_dir: Path, judge_dir: Path, case_ids: list[str]) -> dict[str, Any]:
+def _summarize_arm(
+    arm: str,
+    arm_dir: Path,
+    judge_dir: Path,
+    case_ids: list[str],
+    *,
+    axes: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     rows = []
     for cid in case_ids:
         s_path = arm_dir / "cases" / cid / "summary.json"
@@ -805,9 +815,9 @@ def _summarize_arm(arm: str, arm_dir: Path, judge_dir: Path, case_ids: list[str]
     sem_trunc_runs = sum(1 for _, s, _ in rows if (s.get("telemetry") or {}).get("semantic_truncation_affected"))
 
     judged = [(cid, s, rev) for cid, s, rev in rows if rev is not None]
-    axes = _detect_review_axes([rev for _, _, rev in judged])
+    resolved_axes = axes if axes is not None else _detect_review_axes([rev for _, _, rev in judged])
     axis_stats: dict[str, Any] = {}
-    for axis in axes:
+    for axis in resolved_axes:
         scores = [
             rev["quality_axes"][axis]["score"]
             for _, _, rev in judged
@@ -826,7 +836,7 @@ def _summarize_arm(arm: str, arm_dir: Path, judge_dir: Path, case_ids: list[str]
         for _, _, rev in judged
         if all(
             isinstance(rev["quality_axes"][ax]["score"], int) and rev["quality_axes"][ax]["score"] >= 3
-            for ax in axes
+            for ax in resolved_axes
         )
     )
     needs_adj = sum(1 for _, _, rev in judged if rev.get("needs_adjudication"))
@@ -858,7 +868,7 @@ def _summarize_arm(arm: str, arm_dir: Path, judge_dir: Path, case_ids: list[str]
         "semantic_search_runs": sem_runs,
         "semantic_truncation_affected_runs": sem_trunc_runs,
         "judged": len(judged),
-        "axes": list(axes),
+        "axes": list(resolved_axes),
         "axis_stats": axis_stats,
         "all_axes_ge3": all_axes_ge3,
         "all_axes_ge3_rate_of_judged": round(all_axes_ge3 / len(judged), 4) if judged else None,
@@ -889,9 +899,15 @@ def _generate_report(
     suite = EvaluationSuite.from_json(SUITE_PATH)
     case_ids = [ref.case_id for ref in suite.case_references]
 
-    base_summary = _summarize_arm("baseline", baseline_dir, judge_dir, case_ids)
-    cand_summary = _summarize_arm("candidate", candidate_dir, judge_dir, case_ids)
-    axes = tuple(base_summary["axes"])
+    all_reviews = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for arm in ("baseline", "candidate")
+        for cid in case_ids
+        if (p := judge_dir / arm / cid / "review.json").exists()
+    ]
+    axes = _detect_review_axes(all_reviews)
+    base_summary = _summarize_arm("baseline", baseline_dir, judge_dir, case_ids, axes=axes)
+    cand_summary = _summarize_arm("candidate", candidate_dir, judge_dir, case_ids, axes=axes)
 
     per_case = []
     paired_both = []

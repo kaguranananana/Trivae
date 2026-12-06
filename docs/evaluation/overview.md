@@ -4,8 +4,6 @@ Trivae 的评测用于回答两个不同的问题：系统有没有按合同完�
 
 自动化测试通过数量、Runtime 的 `completed` 状态、Token 减少或调用次数减少，都不能直接当作答案准确率。
 
-需要冻结真实数据库与索引、维护 Regression / Capability Suite 或将已有结果同步到 LangSmith 时，参见[长期评测与 LangSmith](langsmith-and-suites.md)。
-
 ## 复用生产查询链路
 
 [EvaluationRunner](../../src/trivae/evaluation/runner.py) 通过 `TrivaeApplication.query()` 执行 Case，读取同一条链路的答案与 Trace，再保存运行和检查结果。Runner 不持有另一套 Router、Runtime 或检索实例。
@@ -65,7 +63,7 @@ Planner Utility 使用 forced standard / forced planned 路径：绕过 Router �
 
 当前可确认的质量边界是：缺少广泛人工裁决的代表性 Benchmark 与穷尽 Reference；检索和工具结果受范围及预算限制，不能保证全库覆盖；模型辅助 Review 仍是 provisional。预算耗尽会以明确的预算停止结果记录，可能使模型看不到更多证据；当前 Runtime 不把它当作“已完整检索”。网络、协议、额度错误与答案质量问题应分别归因，不能混入同一个“准确率”分母。本文不发布跨模型排名、总体回答准确率或稳定提速数字。
 
-历史基线与废弃候选（如 2026-10-28 [Eval v1](../archive/eval-v1.md)、2026-10-20 [回答质量候选实验](../../evaluation/experiments/answer-quality-20261020/README.md) 及 2026-10-29 [Prompt 取舍记录](../archive/devlog-2026-10.md#2026-10-29--人工比较后采纳四行证据约束)）仅反映各自实验条件，不代表当前默认模型表现；当前 Prompt 以 [prompt.py](../../src/trivae/query/runtime/prompt.py) 为准。
+历史基线与废弃候选（如 2026-10-28 [Eval v1](../archive/eval-v1.md)、2026-10-20 回答质量候选实验〔归档于 Git 提交 `f40839c5`〕及 2026-10-29 [Prompt 取舍记录](../archive/devlog-2026-10.md#2026-10-29--人工比较后采纳四行证据约束)）仅反映各自实验条件，不代表当前默认模型表现；当前 Prompt 以 [prompt.py](../../src/trivae/query/runtime/prompt.py) 为准。
 
 ## 本地验证入口
 
@@ -106,4 +104,4 @@ Case 格式与历史评测工具入口见 [evaluation/README.md](../../evaluatio
 
 ## CJK 字面检索对照的解释边界
 
-2026-10-20 的[独立 CJK 实验](../../evaluation/experiments/cjk-bigram-v1/report.md)将字面完整性、top10 排序和真实 Agent 分开。LIKE 会在原文 NUL 处截断，完整正文 Oracle 改用 `instr(lower(text), lower(term))`；mixed-script 分隔符等价、ASCII exact token 和单字限制均独立说明。实验中的 99.993% 是 44 个固定中文/混排 Query 的全深度字面 micro 覆盖，不能称为 Agent 准确率。
+2026-10-20 的独立 CJK 实验（原始报告归档于 Git 提交 `f40839c5`）将字面完整性、top10 排序和真实 Agent 分开。LIKE 会在原文 NUL 处截断，完整正文 Oracle 改用 `instr(lower(text), lower(term))`；mixed-script 分隔符等价、ASCII exact token 和单字限制均独立说明。实验中的 99.993% 是 44 个固定中文/混排 Query 的全深度字面 micro 覆盖，不能称为 Agent 准确率。

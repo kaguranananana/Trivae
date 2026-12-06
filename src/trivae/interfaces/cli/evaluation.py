@@ -154,56 +154,6 @@ def _run_cases_subcommand(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_langsmith_sync_subcommand(args: argparse.Namespace) -> int:
-    from trivae.evaluation.langsmith_sync import export_experiment
-
-    suite = EvaluationSuite.from_json(args.suite)
-    run_ids = args.run_id
-    if args.variant_id is not None:
-        if run_ids or args.records is None:
-            raise EvaluationContractError("--variant-id requires --records and cannot be combined with --run-id")
-        try:
-            raw = json.loads(args.records.read_text(encoding="utf-8"))
-            case_ids = {ref.case_id for ref in suite.case_references}
-            run_ids = [
-                record["run_id"]
-                for record in raw
-                if record.get("variant_id") == args.variant_id and record.get("case_id") in case_ids
-            ]
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-            raise EvaluationContractError("benchmark records cannot be selected") from exc
-    if not run_ids and args.manifest is not None:
-        try:
-            record = json.loads(args.manifest.read_text(encoding="utf-8"))
-            run_ids = [item["run_id"] for item in record["runs"]]
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            raise EvaluationContractError("experiment manifest runs cannot be selected") from exc
-    if not run_ids:
-        raise EvaluationContractError("select --run-id, --variant-id with --records, or --manifest")
-    result = export_experiment(
-        evaluation_db=args.evaluation_database,
-        suite=suite,
-        cases=_cli._load_cases(args.cases_dir),
-        include_content=not args.metadata_only and args.content is None,
-        run_ids=run_ids,
-        experiment=args.experiment,
-        ledger_path=args.ledger,
-        trace_db=args.trace_database,
-        content_path=args.content,
-        records_path=args.records,
-        judgments_path=args.judgments,
-        failures_path=args.failures,
-        manifest_path=args.manifest,
-        variant_path=args.variant_file,
-        import_time=args.import_time,
-        history_report_path=args.history_report,
-        history_note=args.history_note,
-        require_complete=args.require_complete,
-    )
-    _print_json(result)
-    return 0
-
-
 def _run_eval_suite_subcommand(args: argparse.Namespace) -> int:
     agent_settings = _cli.load_settings(
         model_id=args.agent_model,
@@ -345,15 +295,6 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
             report = cleanup_stale_workspaces(args.manifest, max_age=timedelta(days=args.max_age_days))
             _print_json(report)
             return 1 if report["errors"] else 0
-        if cmd == "suite-candidates":
-            from trivae.evaluation.suite_maintenance import rebase_suite
-            _print_json(rebase_suite(
-                suite=EvaluationSuite.from_json(args.suite),
-                cases=_cli._load_cases(args.cases_dir),
-                freeze_path=args.freeze_manifest,
-                output_dir=args.output_dir,
-            ))
-            return 0
         if cmd == "compare-experiments":
             from trivae.evaluation.experiment_manifest import compare_experiments
             comparison = compare_experiments(args.baseline, args.candidate)
@@ -367,24 +308,6 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
             else:
                 _write_exclusive_json(args.output, report, "report output cannot be created")
                 _print_json({"status": "created", "counts": report["counts"]}, indent=None)
-            return 0
-        if cmd == "langsmith-map":
-            from trivae.evaluation.langsmith_sync import lookup_mapping
-            _print_json(lookup_mapping(args.ledger, args.run_id))
-            return 0
-        if cmd == "langsmith-resolve":
-            from trivae.evaluation.langsmith_sync import resolve_remote
-            result = resolve_remote(ledger_path=args.ledger, experiment=args.experiment)
-            _print_json(result)
-            return 0 if result["status"] == "resolved" else 1
-        if cmd == "langsmith-review-sync":
-            from trivae.evaluation.langsmith_sync import sync_review
-            _print_json(sync_review(
-                evaluation_db=args.evaluation_database,
-                ledger_path=args.ledger,
-                experiment=args.experiment,
-                review_id=args.review_id,
-            ))
             return 0
         if cmd == "review":
             from trivae.evaluation.contracts import EvaluationReview
@@ -410,8 +333,6 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
                 store.close()
             print(json.dumps({"status": "saved", "review_id": review.review_id}))
             return 0
-        if cmd == "langsmith-sync":
-            return _run_langsmith_sync_subcommand(args)
         if cmd == "regression":
             _print_json(dict(M6_FAILURE_REGRESSION_MAP), sort_keys=True)
             return 0

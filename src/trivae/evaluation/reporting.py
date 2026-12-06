@@ -2,12 +2,39 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from .contracts import EvaluationContractError, EvaluationReview, EvaluationRun
-from .langsmith_sync import _index_records, _read_db
+
+
+def _read_db(path: Path) -> sqlite3.Connection:
+    if not path.is_file():
+        raise EvaluationContractError("evaluation or trace database does not exist")
+    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _index_records(path: Path | None) -> dict[str, dict[str, Any]]:
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EvaluationContractError("judgments JSON cannot be read") from exc
+    if not isinstance(data, list):
+        raise EvaluationContractError("judgment records must be a JSON array")
+    result: dict[str, dict[str, Any]] = {}
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("run_id"), str):
+            raise EvaluationContractError("judgment record requires a run_id")
+        if item["run_id"] in result:
+            raise EvaluationContractError("judgment records contain duplicate run_id")
+        result[item["run_id"]] = item
+    return result
 
 
 def run_report(database: Path, *, suite_id: str | None = None, judgments: Path | None = None) -> dict[str, Any]:

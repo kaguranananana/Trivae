@@ -30,7 +30,6 @@
 | 文档 | 说明 |
 | --- | --- |
 | [Evaluation 与质量边界](evaluation/overview.md) | 生产链路评测原则、质量轴、APFS 工作库生命周期与本地验证命令 |
-| [长期评测与 LangSmith](evaluation/langsmith-and-suites.md) | 冻结真实快照、生成候选题、维护 Suite 与按需同步 LangSmith |
 | [Eval rubric v3](evaluation/rubric-v3.md) | 现行离线 Judge 三正交维度、输入富化、分级复核与换位盲比标准 |
 
 ## 参考与声明（`reference/`）

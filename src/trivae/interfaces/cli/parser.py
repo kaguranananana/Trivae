@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 _DEFAULT_DB = Path("data/trivae.sqlite3")
-_DEFAULT_LANGSMITH_LEDGER = Path("data/evaluation/langsmith-external.sqlite3")
 
 
 def _add_db(parser: argparse.ArgumentParser, *, default: Path | None = _DEFAULT_DB, help_text: str = "SQLite Canonical Store path") -> None:
@@ -73,10 +72,6 @@ def _configure_eval_parser(subparsers: Any) -> None:
     cleanup.add_argument("--manifest", type=Path, required=True, help="Validated frozen master manifest")
     cleanup.add_argument("--max-age-days", type=float, default=7.0, help="Expiry for abandoned workspaces; retained debug copies have their own expiry")
 
-    candidates = sub.add_parser("suite-candidates", help="Prepare unreviewed Cases on new data")
-    for flag in ("--suite", "--cases-dir", "--freeze-manifest", "--output-dir"):
-        candidates.add_argument(flag, type=Path, required=True)
-
     exp_compare = sub.add_parser("compare-experiments", help="Check experiment comparability")
     exp_compare.add_argument("--baseline", type=Path, required=True)
     exp_compare.add_argument("--candidate", type=Path, required=True)
@@ -90,39 +85,6 @@ def _configure_eval_parser(subparsers: Any) -> None:
     review = sub.add_parser("review", help="Save a structured human or model-assisted Review")
     _add_eval_db(review, required=True)
     review.add_argument("--review", type=Path, required=True)
-
-    sync = sub.add_parser("langsmith-sync", help="Upload saved runs as a LangSmith experiment")
-    sync.add_argument("--suite", type=Path, required=True)
-    sync.add_argument("--cases-dir", type=Path, required=True)
-    _add_eval_db(sync, required=True)
-    sync.add_argument("--run-id", action="append", help="Select one persisted Run; repeat for a suite")
-    sync.add_argument("--variant-id", help="Select this variant from benchmark --records")
-    sync.add_argument("--variant-file", type=Path, help="Declared historical Variant configuration")
-    sync.add_argument("--experiment", required=True)
-    sync.add_argument("--trace-database", type=Path)
-    sync.add_argument("--records", type=Path, help="Existing benchmark raw-records.json")
-    sync.add_argument("--judgments", type=Path, help="Existing benchmark judge results")
-    sync.add_argument("--failures", type=Path, help="Existing benchmark failure details")
-    sync.add_argument("--manifest", type=Path, help="Formal experiment.json with runtime conditions")
-    sync.add_argument("--history-report", type=Path, help="Original benchmark report with environment and Variant")
-    sync.add_argument("--history-note", help="Historical stage and comparison limitations")
-    sync.add_argument("--require-complete", action="store_true", help="Require matching Case, Result and complete Trace")
-    sync.add_argument("--import-time", action="store_true", help="Use import time on LangSmith; keep original run times and duration in outputs")
-    sync.add_argument("--content", type=Path, help="Optional explicitly prepared case/run text")
-    sync.add_argument("--metadata-only", action="store_true", help="Do not export original questions/answers")
-    sync.add_argument("--ledger", type=Path, default=_DEFAULT_LANGSMITH_LEDGER)
-
-    for cmd_name, help_text, req_flags in (
-        ("langsmith-map", "Look up LangSmith IDs for a local Run", ("--run-id",)),
-        ("langsmith-resolve", "Resolve remote Run IDs after ingestion", ("--experiment",)),
-        ("langsmith-review-sync", "Upload a later local Review", ("--review-id", "--experiment")),
-    ):
-        p = sub.add_parser(cmd_name, help=help_text)
-        if cmd_name == "langsmith-review-sync":
-            _add_eval_db(p, required=True)
-        for flag in req_flags:
-            p.add_argument(flag, required=True)
-        p.add_argument("--ledger", type=Path, default=_DEFAULT_LANGSMITH_LEDGER)
 
     show = sub.add_parser("show", help="Show one persisted Evaluation Run")
     show.add_argument("run_id", help="Evaluation Run identity")
