@@ -7,7 +7,6 @@ widget 只渲染 TuiBlock 快照并回传用户交互；
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from time import monotonic
 
 from rich.text import Text
@@ -29,7 +28,6 @@ _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 __all__ = [
     "AnswerBlock",
-    "BlockToggleRequest",
     "ProcessGroupWidget",
     "ProcessRow",
     "format_duration_ms",
@@ -38,14 +36,6 @@ __all__ = [
     "render_thinking_detail",
     "render_tool_detail",
 ]
-
-
-@dataclass(frozen=True)
-class BlockToggleRequest:
-    """用户切换某个 block 开合的 UI 请求。"""
-
-    block_id: str
-    expanded: bool
 
 
 def format_duration_ms(duration_ms: float | None) -> str:

@@ -9,15 +9,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from trivae.capabilities.contracts import ExecutionScope
-from trivae.evaluation.contracts import EvaluationCaseBundle, EvaluationContractError
-from trivae.evaluation.retrieval_evaluation import (
-    RetrievalEvaluationQuery,
-    RetrievalQuerySet,
-    SealedRetrievalPacket,
-)
+from trivae.evaluation.contracts import EvaluationContractError
+from trivae.evaluation.retrieval_evaluation import SealedRetrievalPacket
 from trivae.evaluation.variant import ControlledVariant
 
 from .gt import CaseGroundTruth
@@ -29,63 +22,6 @@ from .metrics import (
     score_ranking,
     score_ranking_with_ranges,
 )
-
-
-@dataclass(frozen=True)
-class RetrievalCaseConfig:
-    """一个 case 的 module-level 检索参数；query-set-controlled，非模型可控。"""
-
-    lexical_query: str
-    context_before: int = 2
-    context_after: int = 2
-    candidate_limit: int = 10
-    dense_top_k: int = 40
-
-
-def build_retrieval_query_set(
-    *,
-    query_set_id: str,
-    version: int,
-    snapshot_id: str,
-    cases: tuple[EvaluationCaseBundle, ...],
-    configs: dict[str, RetrievalCaseConfig],
-    description: str = "",
-) -> RetrievalQuerySet:
-    """把 benchmark case 编译为现有 RetrievalQuerySet；query_id == case_id 保证 GT join。"""
-
-    queries: list[RetrievalEvaluationQuery] = []
-    for case in cases:
-        config = configs.get(case.case_id)
-        if config is None:
-            raise EvaluationContractError(f"case {case.case_id} has no benchmark retrieval config")
-        if case.case_id != case.case_id.strip():
-            raise EvaluationContractError("benchmark case_id must not contain surrounding whitespace")
-        scope: ExecutionScope = case.data_access_scope
-        if config.candidate_limit > scope.max_results:
-            raise EvaluationContractError(
-                f"case {case.case_id} candidate_limit exceeds scope.max_results"
-            )
-        queries.append(
-            RetrievalEvaluationQuery(
-                query_id=case.case_id,
-                query=case.query,
-                lexical_query=config.lexical_query,
-                query_types=(f"benchmark:{case.case_id}",),
-                scope=scope,
-                candidate_limit=config.candidate_limit,
-                context_before=config.context_before,
-                context_after=config.context_after,
-                dense_top_k=config.dense_top_k,
-                diagnostic=False,
-            )
-        )
-    return RetrievalQuerySet(
-        query_set_id=query_set_id,
-        version=version,
-        snapshot_id=snapshot_id,
-        queries=tuple(queries),
-        description=description,
-    )
 
 
 def score_sealed_packet(

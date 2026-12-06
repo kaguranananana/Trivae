@@ -7,7 +7,7 @@ import json
 import logging
 import sqlite3
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
@@ -1008,61 +1008,42 @@ class TrivaeApplication:
         if self._closed:
             return
         self._closed = True
-        runtime = self._agent_runtime
-        try:
-            if runtime is not None:
-                close = getattr(runtime, "aclose", None)
-                if callable(close):
-                    result = close()
-                    if inspect.isawaitable(result):
-                        await result
-        finally:
-            # 即使某一个 close 失败，也继续释放其余资源；原始 close 异常最终仍会向上暴露。
+        closers: list[Callable[[], object]] = [
+            fn
+            for target in (self._agent_runtime, self._router)
+            if callable(fn := getattr(target, "aclose", None))
+        ] + [
+            fn
+            for target in (
+                self._lexical_index,
+                self._semantic_index,
+                self.conversation_store,
+                self.read_repository,
+                self._import_diagnostics_reader,
+                self._trace_store,
+                self.evaluation_store,
+                self._feedback_store,
+                self.store,
+            )
+            if callable(fn := getattr(target, "close", None))
+        ]
+
+        async def _close_in_order(index: int) -> None:
+            if index >= len(closers):
+                return
             try:
-                try:
-                    router_close = getattr(self._router, "aclose", None)
-                    if callable(router_close):
-                        router_result = router_close()
-                        if inspect.isawaitable(router_result):
-                            await router_result
-                finally:
-                    try:
-                        if self._lexical_index is not None:
-                            self._lexical_index.close()
-                    finally:
-                        try:
-                            if self._semantic_index is not None:
-                                self._semantic_index.close()
-                        finally:
-                            try:
-                                self.conversation_store.close()
-                            finally:
-                                try:
-                                    self.read_repository.close()
-                                finally:
-                                    try:
-                                        self._import_diagnostics_reader.close()
-                                    finally:
-                                        try:
-                                            close_trace_store = getattr(self._trace_store, "close", None)
-                                            if callable(close_trace_store):
-                                                close_trace_store()
-                                        finally:
-                                            try:
-                                                close_evaluation_store = getattr(self.evaluation_store, "close", None)
-                                                if callable(close_evaluation_store):
-                                                    close_evaluation_store()
-                                            finally:
-                                                try:
-                                                    close_feedback_store = getattr(self._feedback_store, "close", None)
-                                                    if callable(close_feedback_store):
-                                                        close_feedback_store()
-                                                finally:
-                                                    self.store.close()
+                result = closers[index]()
+                if inspect.isawaitable(result):
+                    await result
             finally:
-                self._agent_runtime = None
-                self._router = None
-                self._query_orchestrator = None
+                await _close_in_order(index + 1)
+
+        try:
+            await _close_in_order(0)
+        finally:
+            self._agent_runtime = None
+            self._router = None
+            self._query_orchestrator = None
 
     def close(self) -> None:
         """同步 lifecycle 包装；运行中的 event loop 必须显式使用 await aclose。"""

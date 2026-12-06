@@ -197,22 +197,6 @@ class ToolResultRecord:
                 return "structured", structured_item
         return None
 
-    def message_item_by_internal_id(self, internal_message_id: str) -> ToolMessageItem:
-        """把 canonical message identity 解析为当前 record item，缺失时显式暴露 record bug。"""
-
-        for item in self.message_items:
-            if item.message.internal_message_id == internal_message_id:
-                return item
-        raise ToolResultProjectionError("message projection is missing from the canonical tool record")
-
-    def structured_item_by_locator(self, locator_kind: str, locator: str) -> ToolStructuredItem:
-        """把 structured locator 解析为当前 record item，避免模型自行拼 row identity。"""
-
-        for item in self.structured_items:
-            if item.locator_kind == locator_kind and item.locator == locator:
-                return item
-        raise ToolResultProjectionError("structured projection is missing from the canonical tool record")
-
     def to_model_provenance(self, *, source_ids: set[str] | None = None) -> dict[str, object]:
         """只向模型暴露短 source handle，不重复 full provenance 或 trusted snapshot。"""
 

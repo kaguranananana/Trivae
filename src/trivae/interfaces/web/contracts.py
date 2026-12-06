@@ -12,8 +12,6 @@ from pydantic import BaseModel, Field, field_validator
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope
 from trivae.config.limits import DEFAULT_TRUSTED_RESULT_LIMIT
 
-MAX_WEB_CONVERSATION_LIMIT = 100
-
 
 class ScopeRequest(BaseModel):
     """Web scope 选择；``all`` 表示全部聊天，``sessions`` 必须携带非空 session ids。"""

@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import json
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from typing import Literal, Mapping, Protocol, Sequence
+from dataclasses import dataclass, fields
+from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from trivae.config.limits import MAX_SEMANTIC_RESULT_LIMIT
 from trivae.retrieval.structured import (
@@ -97,6 +97,14 @@ def _json_safe(value: object, name: str, depth: int = 0) -> None:
     raise SemanticQueryError(f"{name} contains unsupported value {type(value).__name__}")
 
 
+def _to_dict(obj: Any) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for item in fields(obj):
+        val = getattr(obj, item.name)
+        out[item.name] = val.to_dict() if hasattr(val, "to_dict") and callable(val.to_dict) else val
+    return out
+
+
 def _reject_secret_key(key: str, path: str) -> None:
     """身份禁止出现凭据字段；这是 contract 要求，不是通用输入清洗。"""
 
@@ -138,16 +146,7 @@ class EmbeddingModelIdentity:
             raise SemanticQueryError("embedding normalized must be a boolean")
 
     def to_dict(self) -> dict[str, object]:
-        """返回不含 provider secret 的普通 identity projection。"""
-
-        return {
-            "provider": self.provider,
-            "model": self.model,
-            "dimension": self.dimension,
-            "pooling": self.pooling,
-            "normalized": self.normalized,
-            "query_instruction": self.query_instruction,
-        }
+        return _to_dict(self)
 
 
 @dataclass(frozen=True)
@@ -197,38 +196,20 @@ class SemanticIndexIdentity:
         embedding = value.get("embedding")
         if not isinstance(embedding, Mapping):
             raise SemanticQueryError("stored semantic identity embedding is invalid")
-        database_identity = value.get("database_identity")
-        chunker_version = value.get("chunker_version")
         chunker_config = value.get("chunker_config")
-        provider = embedding.get("provider")
-        model = embedding.get("model")
-        dimension = embedding.get("dimension")
-        pooling = embedding.get("pooling")
-        normalized = embedding.get("normalized")
-        query_instruction = embedding.get("query_instruction")
-        if not isinstance(database_identity, str) or not isinstance(chunker_version, str):
-            raise SemanticQueryError("stored semantic identity text fields are invalid")
         if not isinstance(chunker_config, Mapping):
             raise SemanticQueryError("stored semantic identity chunker config is invalid")
-        if not isinstance(provider, str) or not isinstance(model, str) or not isinstance(query_instruction, str):
-            raise SemanticQueryError("stored semantic identity embedding text fields are invalid")
-        if not isinstance(dimension, int) or isinstance(dimension, bool):
-            raise SemanticQueryError("stored semantic identity embedding dimension is invalid")
-        if pooling not in ("last_token", "mean", "cls"):
-            raise SemanticQueryError("stored semantic identity embedding pooling is invalid")
-        if not isinstance(normalized, bool):
-            raise SemanticQueryError("stored semantic identity embedding normalized is invalid")
         return cls(
-            database_identity=database_identity,
+            database_identity=value.get("database_identity"),  # type: ignore[arg-type]
             embedding=EmbeddingModelIdentity(
-                provider=provider,
-                model=model,
-                dimension=dimension,
-                pooling=pooling,
-                normalized=normalized,
-                query_instruction=query_instruction,
+                provider=embedding.get("provider"),  # type: ignore[arg-type]
+                model=embedding.get("model"),  # type: ignore[arg-type]
+                dimension=embedding.get("dimension"),  # type: ignore[arg-type]
+                pooling=embedding.get("pooling"),  # type: ignore[arg-type]
+                normalized=embedding.get("normalized"),  # type: ignore[arg-type]
+                query_instruction=embedding.get("query_instruction"),  # type: ignore[arg-type]
             ),
-            chunker_version=chunker_version,
+            chunker_version=value.get("chunker_version"),  # type: ignore[arg-type]
             chunker_config=chunker_config,
         )
 
@@ -315,20 +296,7 @@ class SemanticIndexState:
     indexed_forwarded_message_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
-        """投影持久化 state，供 status CLI/Trace 使用，不暴露向量正文。"""
-
-        return {
-            "identity": self.identity.to_dict(),
-            "status": self.status,
-            "canonical_message_count": self.canonical_message_count,
-            "indexed_message_count": self.indexed_message_count,
-            "chunk_count": self.chunk_count,
-            "last_error": self.last_error,
-            "updated_at": self.updated_at,
-            "canonical_revision": self.canonical_revision,
-            "forwarded_message_count": self.forwarded_message_count,
-            "indexed_forwarded_message_count": self.indexed_forwarded_message_count,
-        }
+        return _to_dict(self)
 
 
 @dataclass(frozen=True)
@@ -393,24 +361,7 @@ class SemanticIndexStatusReport:
         )
 
     def to_dict(self) -> dict[str, object]:
-        """返回 secret-free status；不包含消息正文或向量数据。"""
-
-        return {
-            "status": self.status,
-            "configured_identity": self.configured_identity.to_dict(),
-            "persisted_identity": None
-            if self.persisted_identity is None
-            else self.persisted_identity.to_dict(),
-            "canonical_message_count": self.canonical_message_count,
-            "indexed_message_count": self.indexed_message_count,
-            "chunk_count": self.chunk_count,
-            "last_error": self.last_error,
-            "updated_at": self.updated_at,
-            "canonical_revision": self.canonical_revision,
-            "indexed_canonical_revision": self.indexed_canonical_revision,
-            "forwarded_message_count": self.forwarded_message_count,
-            "indexed_forwarded_message_count": self.indexed_forwarded_message_count,
-        }
+        return _to_dict(self)
 
 
 @dataclass(frozen=True)
@@ -448,41 +399,11 @@ class SemanticBuildStats:
     removed_chunk_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
-        """返回 rebuild 结果的 bounded JSON projection。"""
-
+        seconds = self.elapsed_ms / 1000
         return {
-            "status": self.status,
-            "canonical_message_count": self.canonical_message_count,
-            "indexed_message_count": self.indexed_message_count,
-            "eligible_message_count": self.eligible_message_count,
-            "semantic_void_message_count": self.semantic_void_message_count,
-            "parent_count": self.parent_count,
-            "chunk_count": self.chunk_count,
-            "skipped_void_chunks": self.skipped_void_chunks,
-            "embedding_count": self.embedding_count,
-            "reused_chunk_count": self.reused_chunk_count,
-            "build_mode": self.build_mode,
-            "affected_message_count": self.affected_message_count,
-            "affected_chunk_count": self.affected_chunk_count,
-            "removed_chunk_count": self.removed_chunk_count,
-            "embedding_batch_size": self.embedding_batch_size,
-            "embedding_batch_count": self.embedding_batch_count,
-            "model_load_elapsed_ms": self.model_load_elapsed_ms,
-            "embedding_elapsed_ms": self.embedding_elapsed_ms,
-            "index_write_elapsed_ms": self.index_write_elapsed_ms,
-            "elapsed_ms": self.elapsed_ms,
-            "messages_per_second": (
-                0.0 if self.elapsed_ms <= 0 else self.indexed_message_count / (self.elapsed_ms / 1000)
-            ),
-            "chunks_per_second": (
-                0.0 if self.elapsed_ms <= 0 else self.embedding_count / (self.elapsed_ms / 1000)
-            ),
-            "index_size_bytes": self.index_size_bytes,
-            "identity": self.identity.to_dict(),
-            "forwarded_message_count": self.forwarded_message_count,
-            "indexed_forwarded_message_count": self.indexed_forwarded_message_count,
-            "eligible_forwarded_message_count": self.eligible_forwarded_message_count,
-            "semantic_void_forwarded_message_count": self.semantic_void_forwarded_message_count,
+            **_to_dict(self),
+            "messages_per_second": 0.0 if self.elapsed_ms <= 0 else self.indexed_message_count / seconds,
+            "chunks_per_second": 0.0 if self.elapsed_ms <= 0 else self.embedding_count / seconds,
         }
 
 
@@ -505,23 +426,7 @@ class SemanticIndexIntegrityReport:
     invalid_range_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
-        """输出不含聊天正文和原始向量的完整性事实。"""
-
-        return {
-            "status": self.status,
-            "identity": self.identity.to_dict(),
-            "dimension": self.dimension,
-            "parent_count": self.parent_count,
-            "metadata_chunk_count": self.metadata_chunk_count,
-            "vector_count": self.vector_count,
-            "missing_vector_count": self.missing_vector_count,
-            "orphan_vector_count": self.orphan_vector_count,
-            "sampled_vector_count": self.sampled_vector_count,
-            "max_sample_norm_deviation": self.max_sample_norm_deviation,
-            "sampled_range_count": self.sampled_range_count,
-            "recovered_range_count": self.recovered_range_count,
-            "invalid_range_count": self.invalid_range_count,
-        }
+        return _to_dict(self)
 
 
 @dataclass(frozen=True)

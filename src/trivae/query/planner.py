@@ -56,12 +56,6 @@ class PlanStep:
     suggested_tools: tuple[str, ...] = ()
     evidence_needed: tuple[str, ...] = ()
 
-    @property
-    def suggested_capabilities(self) -> tuple[str, ...]:
-        """提供 domain-neutral 读取别名，但公开 plan 字段以 suggested_tools 为准。"""
-
-        return self.suggested_tools
-
 
 @dataclass(frozen=True)
 class Plan:
@@ -139,9 +133,6 @@ class Planner(Protocol):
 
     async def plan(self, context: QueryContext) -> PlannerResult:
         """生成一次 bounded soft plan。"""
-
-
-PlannerInput = QueryContext
 
 
 class SoftPlanner:

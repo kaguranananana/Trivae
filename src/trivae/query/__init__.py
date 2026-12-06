@@ -25,7 +25,7 @@ from trivae.query.evidence import (
     parse_model_answer_candidate,
 )
 from trivae.query.orchestrator import QueryOrchestrator
-from trivae.query.planner import Plan, PlannerFailure, PlannerInput, PlannerResult, PlanStep, SoftPlanner
+from trivae.query.planner import Plan, PlannerFailure, PlannerResult, PlanStep, SoftPlanner
 from trivae.query.router import RouteDecision, RuleRouter
 from trivae.query.runtime.contracts import ModelContextMessage
 
@@ -48,7 +48,6 @@ __all__ = [
     "Plan",
     "PlanStep",
     "PlannerFailure",
-    "PlannerInput",
     "PlannerResult",
     "QueryContext",
     "QueryDiagnostic",
@@ -64,8 +63,5 @@ __all__ = [
     "finalize_answer",
     "finalize_answer_gracefully",
     "parse_model_answer_candidate",
-    "parse_model_no_result_candidate",
-    "tool_results_have_result_facts",
-    "has_verified_zero_result_evidence",
     "ModelContextMessage",
 ]

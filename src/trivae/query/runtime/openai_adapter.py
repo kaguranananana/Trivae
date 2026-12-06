@@ -603,48 +603,23 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
     def _build_agent(self, request: AgentRunRequest, context: RuntimeContext, state: _RunState) -> Any:
         """按 request 白名单注册工具，并动态追加 soft plan/final synthesis instructions。"""
 
-        tools: list[Any] = []
-        if "search_messages" in context.available_capabilities:
-            # 只把当前结果数量上限投影到 provider schema；完整 scope 仍保留在 RuntimeContext 内执行。
-            tools.append(
-                SearchMessagesSDKToolAdapter(context.capability_registry).as_sdk_tool(
-                    trusted_max_results=context.scope.max_results
-                )
+        tool_specs: tuple[tuple[str, type[Any], bool], ...] = (
+            ("search_messages", SearchMessagesSDKToolAdapter, True),
+            ("lexical_search", LexicalSearchSDKToolAdapter, True),
+            ("semantic_search", SemanticSearchSDKToolAdapter, True),
+            ("get_recent_messages", GetRecentMessagesSDKToolAdapter, True),
+            ("get_message_context", GetMessageContextSDKToolAdapter, False),
+            ("find_members", FindMembersSDKToolAdapter, True),
+            ("get_schema", GetSchemaSDKToolAdapter, False),
+            ("execute_sql", ExecuteSQLSDKToolAdapter, True),
+        )
+        tools: list[Any] = [
+            adapter_cls(context.capability_registry).as_sdk_tool(
+                **({"trusted_max_results": context.scope.max_results} if bounded else {})
             )
-        if "lexical_search" in context.available_capabilities:
-            tools.append(
-                LexicalSearchSDKToolAdapter(context.capability_registry).as_sdk_tool(
-                    trusted_max_results=context.scope.max_results
-                )
-            )
-        if "semantic_search" in context.available_capabilities:
-            tools.append(
-                SemanticSearchSDKToolAdapter(context.capability_registry).as_sdk_tool(
-                    trusted_max_results=context.scope.max_results
-                )
-            )
-        if "get_recent_messages" in context.available_capabilities:
-            tools.append(
-                GetRecentMessagesSDKToolAdapter(context.capability_registry).as_sdk_tool(
-                    trusted_max_results=context.scope.max_results
-                )
-            )
-        if "get_message_context" in context.available_capabilities:
-            tools.append(GetMessageContextSDKToolAdapter(context.capability_registry).as_sdk_tool())
-        if "find_members" in context.available_capabilities:
-            tools.append(
-                FindMembersSDKToolAdapter(context.capability_registry).as_sdk_tool(
-                    trusted_max_results=context.scope.max_results
-                )
-            )
-        if "get_schema" in context.available_capabilities:
-            tools.append(GetSchemaSDKToolAdapter(context.capability_registry).as_sdk_tool())
-        if "execute_sql" in context.available_capabilities:
-            tools.append(
-                ExecuteSQLSDKToolAdapter(context.capability_registry).as_sdk_tool(
-                    trusted_max_results=context.scope.max_results
-                )
-            )
+            for name, adapter_cls, bounded in tool_specs
+            if name in context.available_capabilities
+        ]
 
         def instructions(_wrapper: Any, _agent: Any) -> str:
             # 计划只作为模型提示；预算事实直接读取当前 run state，避免模型误判并行调用的消耗。

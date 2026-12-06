@@ -6,9 +6,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -28,23 +27,6 @@ from .gt import CaseGroundTruth, build_ground_truth_index
 from .metrics import evaluate_end_to_end_case
 from .report import build_report, write_report_outputs
 from .retrieval import assert_benchmark_variants, score_sealed_packet
-
-
-@dataclass(frozen=True)
-class BenchmarkRunOutcome:
-    """一次 benchmark 编排的完整产出引用。"""
-
-    runs: tuple[EvaluationRun, ...]
-    end_to_end_records: tuple[dict[str, object], ...]
-    failures: tuple[BenchmarkFailure, ...]
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "run_count": len(self.runs),
-            "end_to_end_record_count": len(self.end_to_end_records),
-            "failure_count": len(self.failures),
-            "failures": [item.to_dict() for item in self.failures],
-        }
 
 
 class BenchmarkOrchestrator:
@@ -361,33 +343,6 @@ async def run_benchmark_async(
         raw_records=tuple(all_records),
     )
     return {"status": "completed", "report": report}
-
-
-def run_benchmark(
-    *,
-    application: TrivaeApplication,
-    database_path: Path,
-    manifest_path: Path,
-    suite: EvaluationSuite,
-    cases_dir: Path | Sequence[Path],
-    variant_paths: tuple[Path, ...],
-    output_dir: Path,
-    repetitions: int = 1,
-) -> dict[str, object]:
-    """同步包装 benchmark 主入口；CLI 需要使用 async 入口管理 Application lifecycle。"""
-
-    return asyncio.run(
-        run_benchmark_async(
-            application=application,
-            database_path=database_path,
-            manifest_path=manifest_path,
-            suite=suite,
-            cases_dir=cases_dir,
-            variant_paths=variant_paths,
-            output_dir=output_dir,
-            repetitions=repetitions,
-        )
-    )
 
 
 def run_module_retrieval_scoring(

@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 from trivae.evaluation.contracts import EvaluationContractError
-from trivae.evaluation.retrieval_evaluation import RetrievalRunRecord
 
 from .gt import CaseGroundTruth
 
@@ -31,7 +30,6 @@ DEFAULT_MRR_K = 10
 
 # Answer Artifact 的 no_result 确定性形态标签（checks.py 落盘的 answer_form）。
 NO_RESULT_FORM = "no_result_signature"
-CLAIMS_FORM = "claims"
 
 
 @dataclass(frozen=True)
@@ -496,46 +494,3 @@ def evaluate_end_to_end_case(
         "metrics": [item.to_dict() for item in metrics],
         "flags": flags,
     }
-
-
-def aggregate_metric_outcomes(
-    outcomes: Sequence[MetricOutcome],
-) -> dict[str, object]:
-    """同名同 scope 同 k 的 metric 做 macro 聚合；not_applicable 不进分母。"""
-
-    grouped: dict[tuple[str, int | None, str], list[MetricOutcome]] = {}
-    for outcome in outcomes:
-        grouped.setdefault((outcome.name, outcome.k, outcome.scope), []).append(outcome)
-    aggregates: list[dict[str, object]] = []
-    for (name, k, scope), items in sorted(grouped.items(), key=lambda item: (item[0][0], item[0][1] or 0, item[0][2])):
-        scored = [item for item in items if item.availability == "available"]
-        unavailable_reasons = sorted(
-            {item.reason for item in items if item.availability == "unavailable" and item.reason}
-        )
-        not_applicable = sum(1 for item in items if item.availability == "not_applicable")
-        hits = sum(float(item.hits) for item in scored if item.hits is not None)
-        denominator = len(scored)
-        aggregates.append(
-            {
-                "name": name,
-                "k": k,
-                "scope": scope,
-                "n": denominator,
-                "hits": hits,
-                "value": hits / denominator if denominator else None,
-                "not_applicable_count": not_applicable,
-                "unavailable_count": len(items) - denominator - not_applicable,
-                "unavailable_reasons": unavailable_reasons,
-            }
-        )
-    return {"metrics": aggregates}
-
-
-def retrieval_run_record_rankings(
-    record: RetrievalRunRecord,
-) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    """从 sealed packet 的 RetrievalRunRecord 读取 (strategy, ranked, expanded)。"""
-
-    if not isinstance(record, RetrievalRunRecord):
-        raise EvaluationContractError("retrieval ranking scoring requires RetrievalRunRecord")
-    return record.strategy, record.ranked_candidate_ids, record.expanded_message_ids

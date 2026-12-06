@@ -821,62 +821,35 @@ def run_deterministic_checks(
     else:
         checks.append(_check("query_terminal_state", "passed", "hard", f"Query returned terminal state {result.termination}"))
 
-    if result is None:
-        checks.append(_check("answer_artifact_contract", "not_applicable", "hard", "Query did not produce a successful Answer Artifact"))
-        checks.append(_check("finalization_state", "not_applicable", "hard", "Finalization was not successful"))
-        checks.append(_check("citation_provenance", "not_applicable", "hard", "No successful citation finalization to validate"))
-    elif result.finalization_error is not None:
-        # Finalizer/Citation 已明确返回 failure 时必须成为 hard gate，不能被归类为“未适用”。
-        checks.append(_check("answer_artifact_contract", "failed", "hard", "Answer Artifact was rejected by production Finalizer"))
-        checks.append(
-            _check(
-                "finalization_state",
-                "failed",
-                "hard",
-                f"Production Finalizer failed with {result.finalization_error.code}",
-            )
-        )
-        checks.append(
-            _check(
-                "citation_provenance",
-                "failed",
-                "hard",
-                f"Citation/provenance validation failed with {result.finalization_error.code}",
-            )
-        )
-    elif not result.is_successful:
-        checks.append(_check("answer_artifact_contract", "not_applicable", "hard", "Query did not produce a successful Answer Artifact"))
-        checks.append(_check("finalization_state", "not_applicable", "hard", "Finalization was not successful"))
-        checks.append(_check("citation_provenance", "not_applicable", "hard", "No successful citation finalization to validate"))
+    if result is not None and result.finalization_error is not None:
+        code = result.finalization_error.code
+        checks.extend((
+            _check("answer_artifact_contract", "failed", "hard", "Answer Artifact was rejected by production Finalizer"),
+            _check("finalization_state", "failed", "hard", f"Production Finalizer failed with {code}"),
+            _check("citation_provenance", "failed", "hard", f"Citation/provenance validation failed with {code}"),
+        ))
+    elif result is None or not result.is_successful:
+        checks.extend((
+            _check("answer_artifact_contract", "not_applicable", "hard", "Query did not produce a successful Answer Artifact"),
+            _check("finalization_state", "not_applicable", "hard", "Finalization was not successful"),
+            _check("citation_provenance", "not_applicable", "hard", "No successful citation finalization to validate"),
+        ))
     else:
-        if isinstance(result.answer_artifact, AnswerArtifact):
-            checks.append(_check("answer_artifact_contract", "passed", "hard", "Answer Artifact passed the production contract"))
-        else:
-            checks.append(_check("answer_artifact_contract", "failed", "hard", "Successful QueryResult has no Answer Artifact"))
+        checks.append(
+            _check("answer_artifact_contract", "passed", "hard", "Answer Artifact passed the production contract")
+            if isinstance(result.answer_artifact, AnswerArtifact)
+            else _check("answer_artifact_contract", "failed", "hard", "Successful QueryResult has no Answer Artifact")
+        )
         if result.finalization_status == "degraded":
-            # degraded Artifact 可交付但不能被质量检查误认为已完成 grounded citation。
-            checks.append(_check("finalization_state", "degraded", "diagnostic", "Production Finalizer delivered a degraded Artifact"))
-            checks.append(_check("citation_provenance", "degraded", "diagnostic", "Citation provenance was partially dropped or normalized"))
-        elif result.finalization_error is None:
-            checks.append(_check("finalization_state", "passed", "hard", "Production Finalizer completed"))
-            checks.append(_check("citation_provenance", "passed", "hard", "Production citation/provenance validation completed"))
+            checks.extend((
+                _check("finalization_state", "degraded", "diagnostic", "Production Finalizer delivered a degraded Artifact"),
+                _check("citation_provenance", "degraded", "diagnostic", "Citation provenance was partially dropped or normalized"),
+            ))
         else:
-            checks.append(
-                _check(
-                    "finalization_state",
-                    "failed",
-                    "hard",
-                    f"Production Finalizer failed with {result.finalization_error.code}",
-                )
-            )
-            checks.append(
-                _check(
-                    "citation_provenance",
-                    "failed",
-                    "hard",
-                    f"Citation/provenance validation failed with {result.finalization_error.code}",
-                )
-            )
+            checks.extend((
+                _check("finalization_state", "passed", "hard", "Production Finalizer completed"),
+                _check("citation_provenance", "passed", "hard", "Production citation/provenance validation completed"),
+            ))
 
     if trace is None:
         checks.append(_check("trace_exists", "failed", "hard", "Trace reference could not be read"))

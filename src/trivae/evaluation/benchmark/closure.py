@@ -23,6 +23,11 @@ from trivae.evaluation.contracts import (
     EvaluationContractError,
     EvaluationSuite,
     _json_safe,
+    _optional_text,
+    _read_json_file,
+    _serialize_dataclass,
+    _text,
+    _write_json_file,
     utc_now,
 )
 from trivae.evaluation.variant import ControlledVariant
@@ -39,31 +44,8 @@ HOLDOUT_RUN_CLAIM_SCHEMA_VERSION = "benchmark-holdout-run-claim-v1"
 RunClaimStatus = Literal["started", "completed", "failed"]
 
 
-def _read_json(path: Path, field_name: str) -> object:
-    """读取本地 artifact，并把文件损坏显式转换成 Evaluation contract error。"""
-
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise EvaluationContractError(f"{field_name} cannot be read: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise EvaluationContractError(f"{field_name} is not valid JSON: {path}") from exc
-
-
 def _required_text(value: object, field_name: str) -> str:
-    """读取生命周期记录中的必填文本，不把缺失字段悄悄转成字符串。"""
-
-    if not isinstance(value, str) or not value.strip():
-        raise EvaluationContractError(f"{field_name} must be a non-empty string")
-    return value.strip()
-
-
-def _optional_text(value: object, field_name: str) -> str | None:
-    """读取可选诊断文本；错误信息为空时仍保持缺失语义。"""
-
-    if value is None:
-        return None
-    return _required_text(value, field_name)
+    return _text(value, field_name, max_chars=None)
 
 
 def _canonical_json(value: object, field_name: str) -> str:
@@ -251,22 +233,12 @@ class BenchmarkFinalFreezeRecord:
             _required_text(self.gate2_freeze_path, "final freeze gate2_freeze_path")
 
     def to_dict(self) -> dict[str, object]:
-        """输出可审阅的完整配置；variant text 保持 canonical 顺序。"""
-
-        return {
-            "schema_version": self.schema_version,
-            "benchmark": self.benchmark,
-            "frozen_at": self.frozen_at,
-            "execution_commit": self.execution_commit,
-            "development_suite_identity": self.development_suite_identity,
-            "ordered_dev_case_identities": list(self.ordered_dev_case_identities),
-            "development_case_configurations": {
-                key: dict(value) for key, value in sorted(self.development_case_configurations.items())
-            },
-            "variant_configurations": dict(sorted(self.variant_configurations.items())),
-            "environment": dict(self.environment),
-            "gate2_freeze_path": self.gate2_freeze_path,
+        payload = _serialize_dataclass(self)
+        payload["development_case_configurations"] = {
+            key: dict(value) for key, value in sorted(self.development_case_configurations.items())
         }
+        payload["variant_configurations"] = dict(sorted(self.variant_configurations.items()))
+        return payload
 
     @classmethod
     def from_dict(cls, value: object) -> BenchmarkFinalFreezeRecord:
@@ -299,16 +271,11 @@ class BenchmarkFinalFreezeRecord:
         )
 
     def to_json(self, path: Path) -> None:
-        """写入 Gate 3 final freeze artifact。"""
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        _write_json_file(path, self.to_dict())
 
     @classmethod
     def from_json(cls, path: Path) -> BenchmarkFinalFreezeRecord:
-        """读取 Gate 3 final freeze artifact。"""
-
-        return cls.from_dict(_read_json(path, "benchmark final freeze"))
+        return cls.from_dict(_read_json_file(path, "benchmark final freeze"))
 
 
 def capture_final_freeze(
@@ -435,19 +402,10 @@ class HoldoutRegistrationRecord:
                 raise EvaluationContractError(f"holdout Case {identity} is not marked adjudicated")
 
     def to_dict(self) -> dict[str, object]:
-        """输出 holdout 完整配置和人工裁决状态，供漂移检查与人工审阅。"""
-
-        return {
-            "schema_version": self.schema_version,
-            "benchmark": self.benchmark,
-            "registered_at": self.registered_at,
-            "freeze_path": self.freeze_path,
-            "freeze_identity": dict(self.freeze_identity),
-            "holdout_suite_identity": self.holdout_suite_identity,
-            "ordered_holdout_case_identities": list(self.ordered_holdout_case_identities),
-            "case_configurations": {key: dict(value) for key, value in sorted(self.case_configurations.items())},
-            "adjudication": {key: dict(value) for key, value in sorted(self.adjudication.items())},
-        }
+        payload = _serialize_dataclass(self)
+        payload["case_configurations"] = {key: dict(value) for key, value in sorted(self.case_configurations.items())}
+        payload["adjudication"] = {key: dict(value) for key, value in sorted(self.adjudication.items())}
+        return payload
 
     @classmethod
     def from_dict(cls, value: object) -> HoldoutRegistrationRecord:
@@ -481,16 +439,11 @@ class HoldoutRegistrationRecord:
         )
 
     def to_json(self, path: Path) -> None:
-        """写入 local-only holdout registration。"""
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        _write_json_file(path, self.to_dict())
 
     @classmethod
     def from_json(cls, path: Path) -> HoldoutRegistrationRecord:
-        """读取 local-only holdout registration。"""
-
-        return cls.from_dict(_read_json(path, "holdout registration"))
+        return cls.from_dict(_read_json_file(path, "holdout registration"))
 
 
 def register_holdout(
@@ -693,7 +646,7 @@ class HoldoutRunClaim:
         if self.status not in ("started", "completed", "failed"):
             raise EvaluationContractError("holdout run claim status is invalid")
         for name in ("finished_at", "report_path", "error_type", "error"):
-            _optional_text(getattr(self, name), f"holdout run claim {name}")
+            _optional_text(getattr(self, name), f"holdout run claim {name}", max_chars=None)
         if self.status == "started" and any(
             getattr(self, name) is not None for name in ("finished_at", "report_path", "error_type", "error")
         ):
@@ -712,21 +665,7 @@ class HoldoutRunClaim:
                 raise EvaluationContractError("failed holdout run claim cannot contain report_path")
 
     def to_dict(self) -> dict[str, object]:
-        """输出 claim 状态，保留 started/failed 事实供人工复查。"""
-
-        return {
-            "schema_version": self.schema_version,
-            "benchmark": self.benchmark,
-            "freeze_path": self.freeze_path,
-            "registration_path": self.registration_path,
-            "output_dir": self.output_dir,
-            "status": self.status,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "report_path": self.report_path,
-            "error_type": self.error_type,
-            "error": self.error,
-        }
+        return _serialize_dataclass(self)
 
     @classmethod
     def from_dict(cls, value: object) -> HoldoutRunClaim:
@@ -752,15 +691,11 @@ class HoldoutRunClaim:
         )
 
     def to_json(self, path: Path) -> None:
-        """写入 claim；仅供内部状态迁移使用。"""
-
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        _write_json_file(path, self.to_dict())
 
     @classmethod
     def from_json(cls, path: Path) -> HoldoutRunClaim:
-        """读取现有 claim；损坏时拒绝继续执行。"""
-
-        return cls.from_dict(_read_json(path, "holdout run claim"))
+        return cls.from_dict(_read_json_file(path, "holdout run claim"))
 
 
 def holdout_run_claim_path(freeze_path: Path) -> Path:
@@ -867,9 +802,9 @@ def fail_holdout_run(claim_path: Path, error: BaseException) -> HoldoutRunClaim:
 def _load_report_artifacts(output_dir: Path, expected_split: str) -> tuple[dict[str, object], list[dict[str, object]], list[dict[str, object]]]:
     """读取一个 split 的 report/raw/failures 三件产物。"""
 
-    report_value = _read_json(output_dir / "report.json", f"{expected_split} report")
-    raw_value = _read_json(output_dir / "raw-records.json", f"{expected_split} raw records")
-    failure_value = _read_json(output_dir / "failures" / "failures.json", f"{expected_split} failures")
+    report_value = _read_json_file(output_dir / "report.json", f"{expected_split} report")
+    raw_value = _read_json_file(output_dir / "raw-records.json", f"{expected_split} raw records")
+    failure_value = _read_json_file(output_dir / "failures" / "failures.json", f"{expected_split} failures")
     if not isinstance(report_value, Mapping):
         raise EvaluationContractError(f"{expected_split} report must be an object")
     if expected_split == "holdout" and report_value.get("holdout_sealed") is not True:

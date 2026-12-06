@@ -35,7 +35,6 @@ class LexicalIndexError(RetrievalError):
 
 
 CoverageStatus = Literal["complete", "partial", "none", "unknown", "not_applicable"]
-Strategy = Literal["structured", "lexical", "semantic"]
 GroupBy = Literal["session", "sender", "month"]
 
 ORDERING_DESCRIPTION = (

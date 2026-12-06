@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +11,9 @@ from trivae.evaluation.contracts import (
     EvaluationContractError,
     EvaluationSuite,
     _json_safe,
+    _read_json_file,
+    _serialize_dataclass,
+    _write_json_file,
     scope_identity,
 )
 from trivae.evaluation.variant import ControlledVariant
@@ -25,30 +27,6 @@ INVALID_CASE_REPLACEMENT_REASONS = (
     "duplicate",
     "corruption",
 )
-FROZEN_CASE_FIELDS = (
-    "query",
-    "ground_truth",
-    "relevant_message_ids",
-    "required_context_message_ids",
-    "expected_facts",
-    "expected_coverage_status",
-    "expected_truncated",
-    "expected_zero_result",
-    "category",
-    "scope_identity",
-    "difficulty",
-)
-
-
-def _read_json(path: Path, field_name: str) -> object:
-    """读取冻结记录 JSON，并把文件错误转成 Evaluation contract error。"""
-
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise EvaluationContractError(f"{field_name} cannot be read: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise EvaluationContractError(f"{field_name} is not valid JSON: {path}") from exc
 
 
 def _required_text(payload: Mapping[str, object], field_name: str) -> str:
@@ -241,26 +219,9 @@ class BenchmarkFreezeRecord:
             _json_safe(snapshot, f"freeze.case_snapshots[{index}]")
 
     def to_dict(self) -> dict[str, object]:
-        """输出稳定 JSON projection；variant map 按 variant_id 排序。"""
-
-        return {
-            "schema_version": self.schema_version,
-            "benchmark": self.benchmark,
-            "split": self.split,
-            "frozen_at": self.frozen_at,
-            "execution_commit": self.execution_commit,
-            "suite_identity": self.suite_identity,
-            "ordered_dev_case_identities": list(self.ordered_dev_case_identities),
-            "calibration_case_identities": list(self.calibration_case_identities),
-            "case_snapshots": [dict(item) for item in self.case_snapshots],
-            "variant_fingerprints": dict(sorted(self.variant_fingerprints.items())),
-            "environment": dict(self.environment),
-            "gt_adjudication": dict(self.gt_adjudication),
-            "invalid_case_replacement_reasons": list(self.invalid_case_replacement_reasons),
-            "calibration_excluded": self.calibration_excluded,
-            "holdout_absent": self.holdout_absent,
-            "identity_method": self.identity_method,
-        }
+        payload = _serialize_dataclass(self)
+        payload["variant_fingerprints"] = dict(sorted(self.variant_fingerprints.items()))
+        return payload
 
     @classmethod
     def from_dict(cls, value: object) -> BenchmarkFreezeRecord:
@@ -306,19 +267,11 @@ class BenchmarkFreezeRecord:
         )
 
     def to_json(self, path: Path) -> None:
-        """写入 version-controlled freeze record。"""
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        _write_json_file(path, self.to_dict())
 
     @classmethod
     def from_json(cls, path: Path) -> BenchmarkFreezeRecord:
-        """读取 version-controlled freeze record。"""
-
-        return cls.from_dict(_read_json(path, "benchmark freeze record"))
+        return cls.from_dict(_read_json_file(path, "benchmark freeze record"))
 
 
 @dataclass(frozen=True)

@@ -83,18 +83,6 @@ def _write_json_projection(payload: object, output_path: Path | None) -> None:
     print(output_path.resolve())
 
 
-def _write_create_only_json(path: Path, payload: object) -> None:
-    """Save a complete local evaluation projection without replacing earlier evidence."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-    except FileExistsError as exc:
-        raise EvaluationContractError(f"evaluation artifact already exists: {path.name}") from exc
-
-
 def _write_json_checkpoint(path: Path, payload: object) -> None:
     """Atomically refresh a recovery projection while an experiment is still running."""
 

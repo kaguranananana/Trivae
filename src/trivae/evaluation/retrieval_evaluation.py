@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from trivae.capabilities.contracts import (
     ExecutionScope,
@@ -23,6 +22,9 @@ from .contracts import (
     DatasetSnapshot,
     EvaluationContractError,
     _mapping,
+    _read_json_file,
+    _serialize_dataclass,
+    _set_texts,
     _text,
     scope_from_dict,
     utc_now,
@@ -42,24 +44,18 @@ _CONTEXT_MESSAGE_LIMIT = 10
 
 
 def _positive_integer(value: object, field_name: str) -> int:
-    """统一校验 query/packet 中的正整数边界。"""
-
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise EvaluationContractError(f"{field_name} must be a positive integer")
     return value
 
 
 def _non_negative_integer(value: object, field_name: str) -> int:
-    """统一校验 context 等允许为零的整数边界。"""
-
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise EvaluationContractError(f"{field_name} must be a non-negative integer")
     return value
 
 
 def _finite_number(value: object, field_name: str) -> float:
-    """拒绝 bool、NaN 与 infinity，避免 confidence/score 进入不可比较状态。"""
-
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise EvaluationContractError(f"{field_name} must be a finite number")
     normalized = float(value)
@@ -68,28 +64,10 @@ def _finite_number(value: object, field_name: str) -> float:
     return normalized
 
 
-def _scope_to_dict(scope: ExecutionScope) -> dict[str, object]:
-    """使用现有 ExecutionScope 语义输出 query-set JSON。"""
-
-    return {
-        "allowed_session_ids": None
-        if scope.allowed_session_ids is None
-        else list(scope.allowed_session_ids),
-        "start_timestamp": scope.start_timestamp,
-        "end_timestamp": scope.end_timestamp,
-        "max_results": scope.max_results,
-    }
-
-
-def _read_json(path: Path, field_name: str) -> object:
-    """读取本地 Evaluation artifact，并把 I/O/JSON 错误保留在 Evaluation 边界。"""
-
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise EvaluationContractError(f"{field_name} cannot be read: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise EvaluationContractError(f"{field_name} is not valid JSON: {path}") from exc
+def _require_seq(value: object, message: str) -> Sequence[Any]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise EvaluationContractError(message)
+    return value
 
 
 @dataclass(frozen=True)
@@ -109,9 +87,7 @@ class RetrievalEvaluationQuery:
     notes: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query_id", _text(self.query_id, "query_id"))
-        object.__setattr__(self, "query", _text(self.query, "query"))
-        object.__setattr__(self, "lexical_query", _text(self.lexical_query, "lexical_query"))
+        _set_texts(self, ("query_id", "query", "lexical_query"))
         if not isinstance(self.query_types, tuple) or not self.query_types:
             raise EvaluationContractError("query_types must be a non-empty tuple")
         normalized_types = tuple(_text(item, "query_types") for item in self.query_types)
@@ -132,37 +108,27 @@ class RetrievalEvaluationQuery:
             raise EvaluationContractError("notes must be a string")
 
     def to_dict(self) -> dict[str, object]:
-        """返回不含聊天正文的 version-controlled query metadata。"""
-
-        return {
-            "query_id": self.query_id,
-            "query": self.query,
-            "lexical_query": self.lexical_query,
-            "query_types": list(self.query_types),
-            "scope": _scope_to_dict(self.scope),
-            "candidate_limit": self.candidate_limit,
-            "context_before": self.context_before,
-            "context_after": self.context_after,
-            "dense_top_k": self.dense_top_k,
-            "diagnostic": self.diagnostic,
-            "notes": self.notes,
+        payload = _serialize_dataclass(self)
+        payload["scope"] = {
+            "allowed_session_ids": None
+            if self.scope.allowed_session_ids is None
+            else list(self.scope.allowed_session_ids),
+            "start_timestamp": self.scope.start_timestamp,
+            "end_timestamp": self.scope.end_timestamp,
+            "max_results": self.scope.max_results,
         }
+        return payload
 
     @classmethod
     def from_dict(cls, value: object) -> RetrievalEvaluationQuery:
-        """从 query-set JSON 恢复并复用同一边界校验。"""
-
         payload = _mapping(value, "retrieval_query")
-        query_types = payload.get("query_types")
-        if not isinstance(query_types, Sequence) or isinstance(query_types, (str, bytes)):
-            raise EvaluationContractError("retrieval_query.query_types must be an array")
-        scope = scope_from_dict(payload.get("scope", {}))
+        query_types = _require_seq(payload.get("query_types"), "retrieval_query.query_types must be an array")
         return cls(
             query_id=payload.get("query_id"),
             query=payload.get("query"),
             lexical_query=payload.get("lexical_query"),
             query_types=tuple(query_types),
-            scope=scope,
+            scope=scope_from_dict(payload.get("scope", {})),
             candidate_limit=payload.get("candidate_limit", 8),
             context_before=payload.get("context_before", 2),
             context_after=payload.get("context_after", 2),
@@ -183,15 +149,13 @@ class RetrievalQuerySet:
     description: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query_set_id", _text(self.query_set_id, "query_set_id"))
+        _set_texts(self, ("query_set_id", "snapshot_id"))
         _positive_integer(self.version, "query_set version")
-        object.__setattr__(self, "snapshot_id", _text(self.snapshot_id, "snapshot_id"))
         if not isinstance(self.queries, tuple) or not self.queries:
             raise EvaluationContractError("retrieval query set must contain queries")
         if any(not isinstance(item, RetrievalEvaluationQuery) for item in self.queries):
             raise EvaluationContractError("retrieval query set contains an invalid query")
-        identities = [item.query_id for item in self.queries]
-        if len(set(identities)) != len(identities):
+        if len({item.query_id for item in self.queries}) != len(self.queries):
             raise EvaluationContractError("retrieval query IDs must be unique")
         if not isinstance(self.description, str):
             raise EvaluationContractError("retrieval query-set description must be a string")
@@ -201,21 +165,12 @@ class RetrievalQuerySet:
         return f"{self.query_set_id}:v{self.version}:{self.snapshot_id}"
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": RETRIEVAL_PACKET_SCHEMA_VERSION,
-            "query_set_id": self.query_set_id,
-            "version": self.version,
-            "snapshot_id": self.snapshot_id,
-            "description": self.description,
-            "queries": [item.to_dict() for item in self.queries],
-        }
+        return {"schema_version": RETRIEVAL_PACKET_SCHEMA_VERSION, **_serialize_dataclass(self)}
 
     @classmethod
     def from_dict(cls, value: object) -> RetrievalQuerySet:
         payload = _mapping(value, "retrieval_query_set")
-        queries = payload.get("queries")
-        if not isinstance(queries, Sequence) or isinstance(queries, (str, bytes)):
-            raise EvaluationContractError("retrieval_query_set.queries must be an array")
+        queries = _require_seq(payload.get("queries"), "retrieval_query_set.queries must be an array")
         return cls(
             query_set_id=payload.get("query_set_id"),
             version=payload.get("version"),
@@ -226,7 +181,7 @@ class RetrievalQuerySet:
 
     @classmethod
     def from_json(cls, path: Path) -> RetrievalQuerySet:
-        return cls.from_dict(_read_json(path, "retrieval query set"))
+        return cls.from_dict(_read_json_file(path, "retrieval query set"))
 
 
 @dataclass(frozen=True)
@@ -246,18 +201,10 @@ class RetrievalAppearance:
         _positive_integer(self.rank, "retrieval appearance rank")
         _positive_integer(self.source_rank, "retrieval appearance source_rank")
         _finite_number(self.score, "retrieval appearance score")
-        object.__setattr__(self, "score_type", _text(self.score_type, "score_type"))
-        object.__setattr__(self, "hit_identity", _text(self.hit_identity, "hit_identity"))
+        _set_texts(self, ("score_type", "hit_identity"))
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "strategy": self.strategy,
-            "rank": self.rank,
-            "source_rank": self.source_rank,
-            "score": self.score,
-            "score_type": self.score_type,
-            "hit_identity": self.hit_identity,
-        }
+        return _serialize_dataclass(self)
 
     @classmethod
     def from_dict(cls, value: object) -> RetrievalAppearance:
@@ -286,20 +233,14 @@ class SealedCandidate:
     context_message_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        for name in ("blind_id", "query_id", "canonical_message_id", "session_id"):
-            object.__setattr__(self, name, _text(getattr(self, name), name))
+        _set_texts(self, ("blind_id", "query_id", "canonical_message_id", "session_id"))
         if self.source_message_id is not None:
-            object.__setattr__(
-                self,
-                "source_message_id",
-                _text(self.source_message_id, "source_message_id"),
-            )
+            object.__setattr__(self, "source_message_id", _text(self.source_message_id, "source_message_id"))
         if isinstance(self.timestamp, bool) or not isinstance(self.timestamp, int):
             raise EvaluationContractError("sealed candidate timestamp must be an integer")
         if not isinstance(self.appearances, tuple) or not self.appearances:
             raise EvaluationContractError("sealed candidate must have retrieval appearances")
-        strategies = [item.strategy for item in self.appearances]
-        if len(set(strategies)) != len(strategies):
+        if len({item.strategy for item in self.appearances}) != len(self.appearances):
             raise EvaluationContractError("sealed candidate has duplicate strategy appearances")
         if not isinstance(self.context_message_ids, tuple) or not self.context_message_ids:
             raise EvaluationContractError("sealed candidate context IDs must be non-empty")
@@ -307,26 +248,15 @@ class SealedCandidate:
             raise EvaluationContractError("sealed candidate context IDs are invalid")
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "blind_id": self.blind_id,
-            "query_id": self.query_id,
-            "canonical_message_id": self.canonical_message_id,
-            "session_id": self.session_id,
-            "source_message_id": self.source_message_id,
-            "timestamp": self.timestamp,
-            "appearances": [item.to_dict() for item in self.appearances],
-            "context_message_ids": list(self.context_message_ids),
-        }
+        return _serialize_dataclass(self)
 
     @classmethod
     def from_dict(cls, value: object) -> SealedCandidate:
         payload = _mapping(value, "sealed_candidate")
-        appearances = payload.get("appearances")
-        context_ids = payload.get("context_message_ids")
-        if not isinstance(appearances, Sequence) or isinstance(appearances, (str, bytes)):
-            raise EvaluationContractError("sealed_candidate.appearances must be an array")
-        if not isinstance(context_ids, Sequence) or isinstance(context_ids, (str, bytes)):
-            raise EvaluationContractError("sealed_candidate.context_message_ids must be an array")
+        appearances = _require_seq(payload.get("appearances"), "sealed_candidate.appearances must be an array")
+        context_ids = _require_seq(
+            payload.get("context_message_ids"), "sealed_candidate.context_message_ids must be an array"
+        )
         return cls(
             blind_id=payload.get("blind_id"),
             query_id=payload.get("query_id"),
@@ -359,27 +289,16 @@ class RetrievalRunRecord:
     index_identity: str
 
     def __post_init__(self) -> None:
-        for name in (
-            "query_id",
-            "variant_id",
-            "variant_identity",
-            "coverage_status",
-            "coverage_basis",
-            "index_identity",
-        ):
-            object.__setattr__(self, name, _text(getattr(self, name), name))
+        _set_texts(self, ("query_id", "variant_id", "variant_identity", "coverage_status", "coverage_basis", "index_identity"))
         if self.strategy not in ("lexical", "semantic"):
             raise EvaluationContractError("retrieval run strategy is invalid")
-        if not isinstance(self.ranked_candidate_ids, tuple):
-            raise EvaluationContractError("ranked_candidate_ids must be a tuple")
-        if any(not isinstance(item, str) or not item for item in self.ranked_candidate_ids):
-            raise EvaluationContractError("ranked_candidate_ids contain invalid IDs")
-        if not isinstance(self.expanded_message_ids, tuple):
-            raise EvaluationContractError("expanded_message_ids must be a tuple")
-        if any(not isinstance(item, str) or not item for item in self.expanded_message_ids):
-            raise EvaluationContractError("expanded_message_ids contain invalid IDs")
-        if isinstance(self.total_hits, bool) or not isinstance(self.total_hits, int) or self.total_hits < 0:
-            raise EvaluationContractError("retrieval run total_hits must be non-negative")
+        for attr in ("ranked_candidate_ids", "expanded_message_ids"):
+            vals = getattr(self, attr)
+            if not isinstance(vals, tuple):
+                raise EvaluationContractError(f"{attr} must be a tuple")
+            if any(not isinstance(item, str) or not item for item in vals):
+                raise EvaluationContractError(f"{attr} contain invalid IDs")
+        _non_negative_integer(self.total_hits, "retrieval run total_hits")
         _finite_number(self.latency_ms, "retrieval run latency_ms")
         if not isinstance(self.partial, bool) or not isinstance(self.truncated, bool):
             raise EvaluationContractError("retrieval run partial/truncated must be booleans")
@@ -387,32 +306,17 @@ class RetrievalRunRecord:
             raise EvaluationContractError("retrieval run parameters must be a mapping")
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "query_id": self.query_id,
-            "strategy": self.strategy,
-            "variant_id": self.variant_id,
-            "variant_identity": self.variant_identity,
-            "ranked_candidate_ids": list(self.ranked_candidate_ids),
-            "expanded_message_ids": list(self.expanded_message_ids),
-            "total_hits": self.total_hits,
-            "latency_ms": self.latency_ms,
-            "coverage_status": self.coverage_status,
-            "coverage_basis": self.coverage_basis,
-            "partial": self.partial,
-            "truncated": self.truncated,
-            "parameters": dict(self.parameters),
-            "index_identity": self.index_identity,
-        }
+        return _serialize_dataclass(self)
 
     @classmethod
     def from_dict(cls, value: object) -> RetrievalRunRecord:
         payload = _mapping(value, "retrieval_run")
-        ranked_ids = payload.get("ranked_candidate_ids")
-        expanded_ids = payload.get("expanded_message_ids")
-        if not isinstance(ranked_ids, Sequence) or isinstance(ranked_ids, (str, bytes)):
-            raise EvaluationContractError("retrieval_run.ranked_candidate_ids must be an array")
-        if not isinstance(expanded_ids, Sequence) or isinstance(expanded_ids, (str, bytes)):
-            raise EvaluationContractError("retrieval_run.expanded_message_ids must be an array")
+        ranked_ids = _require_seq(
+            payload.get("ranked_candidate_ids"), "retrieval_run.ranked_candidate_ids must be an array"
+        )
+        expanded_ids = _require_seq(
+            payload.get("expanded_message_ids"), "retrieval_run.expanded_message_ids must be an array"
+        )
         return cls(
             query_id=payload.get("query_id"),
             strategy=payload.get("strategy"),
@@ -442,8 +346,7 @@ class BlindCandidate:
     context: tuple[Mapping[str, object], ...]
 
     def __post_init__(self) -> None:
-        for name in ("blind_id", "query_id", "query"):
-            object.__setattr__(self, name, _text(getattr(self, name), name))
+        _set_texts(self, ("blind_id", "query_id", "query"))
         if not isinstance(self.candidate, Mapping):
             raise EvaluationContractError("blind candidate message must be a mapping")
         if not isinstance(self.context, tuple) or not self.context:
@@ -453,20 +356,14 @@ class BlindCandidate:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "blind_id": self.blind_id,
-            "query_id": self.query_id,
-            "query": self.query,
-            "candidate": dict(self.candidate),
-            "context": [dict(item) for item in self.context],
+            **_serialize_dataclass(self),
             "annotation": {"label": None, "confidence": None, "notes": ""},
         }
 
     @classmethod
     def from_dict(cls, value: object) -> BlindCandidate:
         payload = _mapping(value, "blind_candidate")
-        context = payload.get("context")
-        if not isinstance(context, Sequence) or isinstance(context, (str, bytes)):
-            raise EvaluationContractError("blind_candidate.context must be an array")
+        context = _require_seq(payload.get("context"), "blind_candidate.context must be an array")
         candidate = payload.get("candidate")
         if not isinstance(candidate, Mapping):
             raise EvaluationContractError("blind_candidate.candidate must be an object")
@@ -492,24 +389,17 @@ class BlindAnnotationPacket:
     candidates: tuple[BlindCandidate, ...]
 
     def __post_init__(self) -> None:
-        for name in ("packet_id", "query_set_id", "snapshot_id", "rubric_version", "created_at"):
-            object.__setattr__(self, name, _text(getattr(self, name), name))
+        _set_texts(self, ("packet_id", "query_set_id", "snapshot_id", "rubric_version", "created_at"))
         _positive_integer(self.query_set_version, "query_set_version")
         if not isinstance(self.candidates, tuple):
             raise EvaluationContractError("blind packet candidates must be a tuple")
-        identities = [item.blind_id for item in self.candidates]
-        if len(set(identities)) != len(identities):
+        if len({item.blind_id for item in self.candidates}) != len(self.candidates):
             raise EvaluationContractError("blind packet candidate IDs must be unique")
 
     def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": RETRIEVAL_PACKET_SCHEMA_VERSION,
-            "packet_id": self.packet_id,
-            "query_set_id": self.query_set_id,
-            "query_set_version": self.query_set_version,
-            "snapshot_id": self.snapshot_id,
-            "rubric_version": self.rubric_version,
-            "created_at": self.created_at,
+            **_serialize_dataclass(self),
             "blindness": {
                 "retrieval_source_hidden": True,
                 "rank_hidden": True,
@@ -517,15 +407,12 @@ class BlindAnnotationPacket:
                 "variant_identity_hidden": True,
             },
             "labels": ["relevant", "partially_relevant", "not_relevant", "uncertain"],
-            "candidates": [item.to_dict() for item in self.candidates],
         }
 
     @classmethod
     def from_dict(cls, value: object) -> BlindAnnotationPacket:
         payload = _mapping(value, "blind_annotation_packet")
-        candidates = payload.get("candidates")
-        if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes)):
-            raise EvaluationContractError("blind_annotation_packet.candidates must be an array")
+        candidates = _require_seq(payload.get("candidates"), "blind_annotation_packet.candidates must be an array")
         return cls(
             packet_id=payload.get("packet_id"),
             query_set_id=payload.get("query_set_id"),
@@ -538,7 +425,7 @@ class BlindAnnotationPacket:
 
     @classmethod
     def from_json(cls, path: Path) -> BlindAnnotationPacket:
-        return cls.from_dict(_read_json(path, "blind annotation packet"))
+        return cls.from_dict(_read_json_file(path, "blind annotation packet"))
 
 
 @dataclass(frozen=True)
@@ -556,8 +443,7 @@ class SealedRetrievalPacket:
     diagnostics: tuple[Mapping[str, object], ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "packet_id", _text(self.packet_id, "packet_id"))
-        object.__setattr__(self, "created_at", _text(self.created_at, "created_at"))
+        _set_texts(self, ("packet_id", "created_at"))
         if not isinstance(self.query_set, RetrievalQuerySet):
             raise EvaluationContractError("sealed packet query_set is invalid")
         if not isinstance(self.snapshot, DatasetSnapshot):
@@ -570,43 +456,24 @@ class SealedRetrievalPacket:
             raise EvaluationContractError("sealed packet variants are invalid")
         if not isinstance(self.runs, tuple) or not isinstance(self.candidates, tuple):
             raise EvaluationContractError("sealed packet runs/candidates must be tuples")
-        run_keys = [(item.query_id, item.strategy) for item in self.runs]
-        if len(set(run_keys)) != len(run_keys):
+        if len({(item.query_id, item.strategy) for item in self.runs}) != len(self.runs):
             raise EvaluationContractError("sealed packet has duplicate strategy runs")
-        blind_ids = [item.blind_id for item in self.candidates]
-        if len(set(blind_ids)) != len(blind_ids):
+        if len({item.blind_id for item in self.candidates}) != len(self.candidates):
             raise EvaluationContractError("sealed packet blind IDs must be unique")
-        candidate_keys = [(item.query_id, item.canonical_message_id) for item in self.candidates]
-        if len(set(candidate_keys)) != len(candidate_keys):
+        if len({(item.query_id, item.canonical_message_id) for item in self.candidates}) != len(self.candidates):
             raise EvaluationContractError("sealed packet candidates must be query-local unique")
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": RETRIEVAL_PACKET_SCHEMA_VERSION,
-            "packet_id": self.packet_id,
-            "query_set": self.query_set.to_dict(),
-            "snapshot": self.snapshot.to_dict(),
-            "lexical_variant": self.lexical_variant.to_dict(),
-            "semantic_variant": self.semantic_variant.to_dict(),
-            "created_at": self.created_at,
-            "runs": [item.to_dict() for item in self.runs],
-            "candidates": [item.to_dict() for item in self.candidates],
-            "diagnostics": [dict(item) for item in self.diagnostics],
-        }
+        return {"schema_version": RETRIEVAL_PACKET_SCHEMA_VERSION, **_serialize_dataclass(self)}
 
     @classmethod
     def from_dict(cls, value: object) -> SealedRetrievalPacket:
         payload = _mapping(value, "sealed_retrieval_packet")
-        runs = payload.get("runs")
-        candidates = payload.get("candidates")
-        diagnostics = payload.get("diagnostics", ())
-        for field_name, field_value in (
-            ("runs", runs),
-            ("candidates", candidates),
-            ("diagnostics", diagnostics),
-        ):
-            if not isinstance(field_value, Sequence) or isinstance(field_value, (str, bytes)):
-                raise EvaluationContractError(f"sealed_retrieval_packet.{field_name} must be an array")
+        runs = _require_seq(payload.get("runs"), "sealed_retrieval_packet.runs must be an array")
+        candidates = _require_seq(payload.get("candidates"), "sealed_retrieval_packet.candidates must be an array")
+        diagnostics = _require_seq(
+            payload.get("diagnostics", ()), "sealed_retrieval_packet.diagnostics must be an array"
+        )
         return cls(
             packet_id=payload.get("packet_id"),
             query_set=RetrievalQuerySet.from_dict(payload.get("query_set")),
@@ -621,7 +488,7 @@ class SealedRetrievalPacket:
 
     @classmethod
     def from_json(cls, path: Path) -> SealedRetrievalPacket:
-        return cls.from_dict(_read_json(path, "sealed retrieval packet"))
+        return cls.from_dict(_read_json_file(path, "sealed retrieval packet"))
 
 
 @dataclass(frozen=True)
@@ -636,12 +503,7 @@ class RelevanceAnnotation:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "blind_id", _text(self.blind_id, "blind_id"))
-        if self.label not in (
-            "relevant",
-            "partially_relevant",
-            "not_relevant",
-            "uncertain",
-        ):
+        if self.label not in ("relevant", "partially_relevant", "not_relevant", "uncertain"):
             raise EvaluationContractError("relevance label is invalid")
         confidence = _finite_number(self.confidence, "annotation confidence")
         if confidence < 0.0 or confidence > 1.0:
@@ -653,13 +515,7 @@ class RelevanceAnnotation:
             raise EvaluationContractError("annotation verification status is invalid")
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "blind_id": self.blind_id,
-            "label": self.label,
-            "confidence": self.confidence,
-            "notes": self.notes,
-            "verification_status": self.verification_status,
-        }
+        return _serialize_dataclass(self)
 
     @classmethod
     def from_dict(cls, value: object) -> RelevanceAnnotation:
@@ -686,21 +542,14 @@ class RelevanceAnnotationSet:
     annotations: tuple[RelevanceAnnotation, ...]
 
     def __post_init__(self) -> None:
-        for name in (
-            "packet_id",
-            "snapshot_id",
-            "rubric_version",
-            "annotator_identity",
-            "created_at",
-        ):
-            object.__setattr__(self, name, _text(getattr(self, name), name))
+        _set_texts(self, ("packet_id", "snapshot_id", "rubric_version", "annotator_identity", "created_at"))
         if self.annotator_type not in ("llm_assisted", "human", "mixed"):
             raise EvaluationContractError("annotator_type is invalid")
         if not isinstance(self.annotations, tuple):
             raise EvaluationContractError("annotations must be a tuple")
-        identities = [item.blind_id for item in self.annotations]
-        if len(set(identities)) != len(identities):
+        if len({item.blind_id for item in self.annotations}) != len(self.annotations):
             raise EvaluationContractError("annotation blind IDs must be unique")
+        statuses = {item.verification_status for item in self.annotations}
         if self.annotator_type == "llm_assisted" and any(
             item.verification_status != "llm_assisted_provisional" for item in self.annotations
         ):
@@ -709,17 +558,11 @@ class RelevanceAnnotationSet:
             item.verification_status != "human_verified" for item in self.annotations
         ):
             raise EvaluationContractError("human annotation set must be fully human_verified")
-        statuses = {item.verification_status for item in self.annotations}
-        if self.annotator_type == "mixed" and statuses != {
-            "llm_assisted_provisional",
-            "human_verified",
-        }:
+        if self.annotator_type == "mixed" and statuses != {"llm_assisted_provisional", "human_verified"}:
             raise EvaluationContractError("mixed annotation set must contain both verification statuses")
 
     @property
-    def reference_status(self) -> Literal[
-        "llm_assisted_provisional", "human_verified", "mixed"
-    ]:
+    def reference_status(self) -> Literal["llm_assisted_provisional", "human_verified", "mixed"]:
         statuses = {item.verification_status for item in self.annotations}
         if statuses == {"llm_assisted_provisional"}:
             return "llm_assisted_provisional"
@@ -730,23 +573,17 @@ class RelevanceAnnotationSet:
     def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": RETRIEVAL_PACKET_SCHEMA_VERSION,
-            "packet_id": self.packet_id,
-            "snapshot_id": self.snapshot_id,
-            "rubric_version": self.rubric_version,
-            "annotator_type": self.annotator_type,
-            "annotator_identity": self.annotator_identity,
-            "created_at": self.created_at,
+            **_serialize_dataclass(self),
             "reference_status": self.reference_status,
             "ground_truth_claim": False,
-            "annotations": [item.to_dict() for item in self.annotations],
         }
 
     @classmethod
     def from_dict(cls, value: object) -> RelevanceAnnotationSet:
         payload = _mapping(value, "relevance_annotation_set")
-        annotations = payload.get("annotations")
-        if not isinstance(annotations, Sequence) or isinstance(annotations, (str, bytes)):
-            raise EvaluationContractError("relevance_annotation_set.annotations must be an array")
+        annotations = _require_seq(
+            payload.get("annotations"), "relevance_annotation_set.annotations must be an array"
+        )
         return cls(
             packet_id=payload.get("packet_id"),
             snapshot_id=payload.get("snapshot_id"),
@@ -759,7 +596,7 @@ class RelevanceAnnotationSet:
 
     @classmethod
     def from_json(cls, path: Path) -> RelevanceAnnotationSet:
-        return cls.from_dict(_read_json(path, "relevance annotation set"))
+        return cls.from_dict(_read_json_file(path, "relevance annotation set"))
 
 
 @dataclass(frozen=True)
@@ -775,15 +612,7 @@ class RetrievalMetric:
     reference_status: str
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "name": self.name,
-            "availability": self.availability,
-            "value": self.value,
-            "reason": self.reason,
-            "k": self.k,
-            "scope": self.scope,
-            "reference_status": self.reference_status,
-        }
+        return _serialize_dataclass(self)
 
 
 ToolInvoker = Callable[
@@ -1277,48 +1106,6 @@ class RetrievalAnnotationWorkflow:
         }
 
 
-def _available_metric(
-    name: str,
-    value: float,
-    *,
-    k: int | None,
-    scope: str,
-    reference_status: str,
-) -> RetrievalMetric:
-    """构造可用数值，并统一保留标签 provenance。"""
-
-    return RetrievalMetric(
-        name=name,
-        availability="available",
-        value=value,
-        reason=None,
-        k=k,
-        scope=scope,
-        reference_status=reference_status,
-    )
-
-
-def _unavailable_metric(
-    name: str,
-    reason: str,
-    *,
-    k: int | None,
-    scope: str,
-    reference_status: str,
-) -> RetrievalMetric:
-    """缺标签或 denominator 不成立时显式 unavailable，绝不返回伪零。"""
-
-    return RetrievalMetric(
-        name=name,
-        availability="unavailable",
-        value=None,
-        reason=reason,
-        k=k,
-        scope=scope,
-        reference_status=reference_status,
-    )
-
-
 def _deduplicate_ranked(values: Sequence[str]) -> tuple[tuple[str, ...], int]:
     """只保留首次出现位置，duplicate 不得重复贡献 Precision/Recall。"""
 
@@ -1334,21 +1121,14 @@ def _deduplicate_ranked(values: Sequence[str]) -> tuple[tuple[str, ...], int]:
     return tuple(output), duplicates
 
 
-def _resolved_annotation(
-    label_by_message: Mapping[str, RelevanceAnnotation | None],
-    message_id: str,
-) -> bool:
+def _resolved_annotation(label_by_message: Mapping[str, RelevanceAnnotation | None], message_id: str) -> bool:
     annotation = label_by_message.get(message_id)
     return annotation is not None and annotation.label in _RESOLVED_LABELS
 
 
 def _has_label(
-    label_by_message: Mapping[str, RelevanceAnnotation | None],
-    message_id: str,
-    label: RelevanceLabel,
+    label_by_message: Mapping[str, RelevanceAnnotation | None], message_id: str, label: RelevanceLabel
 ) -> bool:
-    """在一个局部变量内完成 None narrowing，供指标计数复用。"""
-
     annotation = label_by_message.get(message_id)
     return annotation is not None and annotation.label == label
 
@@ -1365,100 +1145,41 @@ def _strategy_query_metrics(
 ) -> tuple[list[RetrievalMetric], dict[str, object]]:
     """按保守语义计算单 query/strategy 指标。"""
 
+    def avail(name: str, value: float, scope: str, k: int | None = None) -> RetrievalMetric:
+        return RetrievalMetric(name, "available", value, None, k, scope, reference_status)
+
+    def unavail(name: str, reason: str, scope: str, k: int | None = None) -> RetrievalMetric:
+        return RetrievalMetric(name, "unavailable", None, reason, k, scope, reference_status)
+
     ranked, duplicate_count = _deduplicate_ranked(run.ranked_candidate_ids)
     metrics: list[RetrievalMetric] = []
     for k in ks:
         top = ranked[:k]
         top_resolved = all(_resolved_annotation(label_by_message, item) for item in top)
-        if top_resolved:
-            relevant_hits = sum(
-                1
-                for item in top
-                if _has_label(label_by_message, item, "relevant")
-            )
-            metrics.append(
-                _available_metric(
-                    "precision_at_k",
-                    relevant_hits / k,
-                    k=k,
-                    scope="retrieved_top_k",
-                    reference_status=reference_status,
-                )
-            )
-        else:
-            metrics.append(
-                _unavailable_metric(
-                    "precision_at_k",
-                    "top_k_contains_missing_or_uncertain_label",
-                    k=k,
-                    scope="retrieved_top_k",
-                    reference_status=reference_status,
-                )
-            )
-
-        if not pool_complete:
-            recall = _unavailable_metric(
-                "recall_at_k",
-                "merged_candidate_pool_has_missing_or_uncertain_label",
-                k=k,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
-        elif relevant_total == 0:
-            recall = _unavailable_metric(
-                "recall_at_k",
-                "no_relevant_candidate_in_annotated_pool",
-                k=k,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
-        else:
-            relevant_hits = sum(
-                1
-                for item in top
-                if _has_label(label_by_message, item, "relevant")
-            )
-            recall = _available_metric(
-                "recall_at_k",
-                relevant_hits / relevant_total,
-                k=k,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
-
-        # 已知正例已经命中时，后排 unknown 不会改变 hit=1；零值则必须有完整 top-k
-        # 且至少存在一个已知 relevant，避免把 unresolved query 当作 miss。
-        known_relevant_hit = any(
-            _has_label(label_by_message, item, "relevant") for item in top
+        relevant_hits = sum(1 for item in top if _has_label(label_by_message, item, "relevant"))
+        metrics.append(
+            avail("precision_at_k", relevant_hits / k, "retrieved_top_k", k)
+            if top_resolved
+            else unavail("precision_at_k", "top_k_contains_missing_or_uncertain_label", "retrieved_top_k", k)
         )
-        if known_relevant_hit:
-            hit = _available_metric(
-                "top_k_hit_success",
-                1.0,
-                k=k,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
-        elif top_resolved and relevant_total > 0:
-            hit = _available_metric(
-                "top_k_hit_success",
-                0.0,
-                k=k,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
+        if not pool_complete:
+            recall = unavail("recall_at_k", "merged_candidate_pool_has_missing_or_uncertain_label", "merged_candidate_pool", k)
+        elif relevant_total == 0:
+            recall = unavail("recall_at_k", "no_relevant_candidate_in_annotated_pool", "merged_candidate_pool", k)
         else:
-            hit = _unavailable_metric(
-                "top_k_hit_success",
-                (
-                    "top_k_contains_missing_or_uncertain_label"
-                    if not top_resolved
-                    else "no_relevant_candidate_in_annotated_pool"
-                ),
-                k=k,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
+            recall = avail("recall_at_k", relevant_hits / relevant_total, "merged_candidate_pool", k)
+
+        if relevant_hits > 0:
+            hit = avail("top_k_hit_success", 1.0, "merged_candidate_pool", k)
+        elif top_resolved and relevant_total > 0:
+            hit = avail("top_k_hit_success", 0.0, "merged_candidate_pool", k)
+        else:
+            reason = (
+                "top_k_contains_missing_or_uncertain_label"
+                if not top_resolved
+                else "no_relevant_candidate_in_annotated_pool"
             )
+            hit = unavail("top_k_hit_success", reason, "merged_candidate_pool", k)
         metrics.extend((recall, hit))
 
     reciprocal_rank: float | None = None
@@ -1472,112 +1193,43 @@ def _strategy_query_metrics(
             reciprocal_rank = 1.0 / rank
             break
     if reciprocal_rank is not None:
-        metrics.append(
-            _available_metric(
-                "mrr",
-                reciprocal_rank,
-                k=None,
-                scope="retrieved_ranking",
-                reference_status=reference_status,
-            )
-        )
+        metrics.append(avail("mrr", reciprocal_rank, "retrieved_ranking"))
     elif unresolved_before_relevant:
-        metrics.append(
-            _unavailable_metric(
-                "mrr",
-                "unresolved_label_precedes_first_known_relevant",
-                k=None,
-                scope="retrieved_ranking",
-                reference_status=reference_status,
-            )
-        )
+        metrics.append(unavail("mrr", "unresolved_label_precedes_first_known_relevant", "retrieved_ranking"))
     elif relevant_total == 0:
-        metrics.append(
-            _unavailable_metric(
-                "mrr",
-                (
-                    "no_relevant_candidate_in_annotated_pool"
-                    if pool_complete
-                    else "merged_candidate_pool_has_missing_or_uncertain_label"
-                ),
-                k=None,
-                scope="retrieved_ranking",
-                reference_status=reference_status,
-            )
+        reason = (
+            "no_relevant_candidate_in_annotated_pool"
+            if pool_complete
+            else "merged_candidate_pool_has_missing_or_uncertain_label"
         )
+        metrics.append(unavail("mrr", reason, "retrieved_ranking"))
     else:
-        metrics.append(
-            _available_metric(
-                "mrr",
-                0.0,
-                k=None,
-                scope="retrieved_ranking",
-                reference_status=reference_status,
-            )
-        )
+        metrics.append(avail("mrr", 0.0, "retrieved_ranking"))
 
     if not pool_complete:
-        relevant_coverage = _unavailable_metric(
-            "relevant_message_coverage",
-            "merged_candidate_pool_has_missing_or_uncertain_label",
-            k=None,
-            scope="merged_candidate_pool",
-            reference_status=reference_status,
+        relevant_coverage = unavail(
+            "relevant_message_coverage", "merged_candidate_pool_has_missing_or_uncertain_label", "merged_candidate_pool"
         )
-        partial_coverage = _unavailable_metric(
-            "partial_relevant_coverage",
-            "merged_candidate_pool_has_missing_or_uncertain_label",
-            k=None,
-            scope="merged_candidate_pool",
-            reference_status=reference_status,
+        partial_coverage = unavail(
+            "partial_relevant_coverage", "merged_candidate_pool_has_missing_or_uncertain_label", "merged_candidate_pool"
         )
     else:
-        retrieved_relevant = sum(
-            1
-            for item in ranked
-            if _has_label(label_by_message, item, "relevant")
-        )
+        retrieved_relevant = sum(1 for item in ranked if _has_label(label_by_message, item, "relevant"))
         relevant_coverage = (
-            _unavailable_metric(
-                "relevant_message_coverage",
-                "no_relevant_candidate_in_annotated_pool",
-                k=None,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
+            unavail("relevant_message_coverage", "no_relevant_candidate_in_annotated_pool", "merged_candidate_pool")
             if relevant_total == 0
-            else _available_metric(
-                "relevant_message_coverage",
-                retrieved_relevant / relevant_total,
-                k=None,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
+            else avail("relevant_message_coverage", retrieved_relevant / relevant_total, "merged_candidate_pool")
         )
-        retrieved_partial = sum(
-            1
-            for item in ranked
-            if _has_label(label_by_message, item, "partially_relevant")
-        )
+        retrieved_partial = sum(1 for item in ranked if _has_label(label_by_message, item, "partially_relevant"))
         partial_coverage = (
-            _unavailable_metric(
-                "partial_relevant_coverage",
-                "no_partially_relevant_candidate_in_annotated_pool",
-                k=None,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
+            unavail(
+                "partial_relevant_coverage", "no_partially_relevant_candidate_in_annotated_pool", "merged_candidate_pool"
             )
             if partial_total == 0
-            else _available_metric(
-                "partial_relevant_coverage",
-                retrieved_partial / partial_total,
-                k=None,
-                scope="merged_candidate_pool",
-                reference_status=reference_status,
-            )
+            else avail("partial_relevant_coverage", retrieved_partial / partial_total, "merged_candidate_pool")
         )
     metrics.extend((relevant_coverage, partial_coverage))
-    diagnostics = {
+    return metrics, {
         "retrieved_unique_candidates": len(ranked),
         "duplicate_candidate_count": duplicate_count,
         "latency_ms": run.latency_ms,
@@ -1585,7 +1237,6 @@ def _strategy_query_metrics(
         "truncated": run.truncated,
         "coverage_status": run.coverage_status,
     }
-    return metrics, diagnostics
 
 
 def _aggregate_metrics(

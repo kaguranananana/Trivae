@@ -6,7 +6,6 @@ from datetime import datetime
 from typing import Literal, Mapping
 
 from trivae.observability.contracts import (
-    ImportDiagnosticsProjection,
     StoredTrace,
     TraceFailure,
     TraceMetrics,
@@ -194,11 +193,3 @@ def _duration_between(started_at: str, terminal_at: str | None) -> float | None:
         return None
     duration = (terminal - started).total_seconds() * 1000
     return duration if duration >= 0 else None
-
-
-def project_import_diagnostics(
-    projection: ImportDiagnosticsProjection,
-) -> ImportDiagnosticsProjection:
-    """保持 Import read model 的稳定入口，明确 projection 不重写 ingestion 事实。"""
-
-    return projection

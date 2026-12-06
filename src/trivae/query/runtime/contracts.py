@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Literal, Mapping, Protocol
+from typing import Literal, Mapping, Protocol
 
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.capabilities.registry import CapabilityRegistry
@@ -245,22 +245,10 @@ class RuntimeResult:
         return self.final_answer
 
     @property
-    def termination_reason(self) -> str:
-        """返回供接口层使用的终止原因字符串。"""
-
-        return self.termination
-
-    @property
     def tool_count(self) -> int:
         """返回已进入本地 tool adapter 的调用数量。"""
 
         return len(self.tool_calls)
-
-    @property
-    def is_terminal(self) -> bool:
-        """返回执行是否已经进入不可继续的 terminal state。"""
-
-        return self.termination in {"completed", "max_turns_exceeded", "failed", "aborted"}
 
 
 @dataclass(frozen=True)
@@ -310,26 +298,8 @@ class RuntimeEvent:
     budget_kind: Literal["tool_rounds", "tool_result_tokens"] | None = None
 
 
-RuntimeStream = AsyncIterator[RuntimeEvent]
-
-
 class AgentRuntime(Protocol):
     """Trivae-owned 的异步 Runtime 边界。"""
 
     async def run(self, request: AgentRunRequest) -> RuntimeResult:
         """执行一次 bounded Agent run。"""
-
-
-class AgentRuntimeStreaming(AgentRuntime, Protocol):
-    """支持事件流和取消的 runtime 扩展协议。"""
-
-    def stream(
-        self,
-        request: AgentRunRequest,
-        abort_event: object | None = None,
-    ) -> AsyncIterator[RuntimeEvent]:
-        """启动一次 stream；abort_event 由 adapter 解释为异步取消信号。"""
-
-
-# 语义别名让 Application/未来接口可以使用 execution terminology，仍共用同一个契约。
-AgentExecutionInput = AgentRunRequest

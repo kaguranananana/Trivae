@@ -22,7 +22,7 @@ from trivae.observability.contracts import (
     TraceStore,
     TraceTimelineItem,
 )
-from trivae.observability.projection import project_import_diagnostics, project_trace
+from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import (
     ImportDiagnosticsError,
     SQLiteImportDiagnosticsReader,
@@ -63,7 +63,6 @@ __all__ = [
     "TraceTimelineItem",
     "TraceableAgentRuntime",
     "TranscriptContextMode",
-    "project_import_diagnostics",
     "project_trace",
     "format_trace_text",
     "format_execution_transcript",

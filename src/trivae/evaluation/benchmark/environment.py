@@ -10,7 +10,6 @@ per-variant index identity 或独立 environment matrix；v1 不解决该问题�
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import subprocess
 from dataclasses import dataclass, field
@@ -22,20 +21,14 @@ from trivae.evaluation.contracts import (
     EvaluationContractError,
     _json_safe,
     _mapping,
-    _text,
+    _read_json_file,
+    _serialize_dataclass,
+    _set_texts,
+    _write_json_file,
     utc_now,
 )
 
 BENCHMARK_ENV_SCHEMA_VERSION = "benchmark-environment-v1"
-
-
-def _read_json(path: Path, field_name: str) -> object:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise EvaluationContractError(f"{field_name} cannot be read: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise EvaluationContractError(f"{field_name} is not valid JSON: {path}") from exc
 
 
 def _fts_message_count(database_path: Path) -> tuple[bool, int | None]:
@@ -107,29 +100,14 @@ class BenchmarkEnvironmentManifest:
     notes: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "benchmark", _text(self.benchmark, "benchmark"))
-        object.__setattr__(
-            self, "canonical_snapshot_id", _text(self.canonical_snapshot_id, "canonical_snapshot_id")
-        )
+        _set_texts(self, ("benchmark", "canonical_snapshot_id", "semantic_index", "git_commit", "created_at"))
         object.__setattr__(self, "lexical_index", _mapping(self.lexical_index, "lexical_index"))
-        object.__setattr__(self, "semantic_index", _text(self.semantic_index, "semantic_index"))
-        object.__setattr__(self, "git_commit", _text(self.git_commit, "git_commit"))
-        object.__setattr__(self, "created_at", _text(self.created_at, "created_at"))
         if self.schema_version != BENCHMARK_ENV_SCHEMA_VERSION:
             raise EvaluationContractError("unsupported benchmark environment schema_version")
         object.__setattr__(self, "notes", _mapping(self.notes, "notes"))
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": self.schema_version,
-            "benchmark": self.benchmark,
-            "canonical_snapshot_id": self.canonical_snapshot_id,
-            "lexical_index": dict(self.lexical_index),
-            "semantic_index": self.semantic_index,
-            "git_commit": self.git_commit,
-            "created_at": self.created_at,
-            "notes": dict(self.notes),
-        }
+        return _serialize_dataclass(self)
 
     @classmethod
     def from_dict(cls, value: object) -> BenchmarkEnvironmentManifest:
@@ -146,16 +124,13 @@ class BenchmarkEnvironmentManifest:
         )
 
     def to_json(self, path: Path) -> None:
-        _json_safe(self.to_dict(), "benchmark_environment")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        payload = self.to_dict()
+        _json_safe(payload, "benchmark_environment")
+        _write_json_file(path, payload)
 
     @classmethod
     def from_json(cls, path: Path) -> BenchmarkEnvironmentManifest:
-        return cls.from_dict(_read_json(path, "benchmark environment manifest"))
+        return cls.from_dict(_read_json_file(path, "benchmark environment manifest"))
 
 
 @dataclass(frozen=True)

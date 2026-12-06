@@ -2,7 +2,6 @@
 
 from trivae.feedback.contracts import (
     FeedbackError,
-    FeedbackNotFoundError,
     FeedbackPersistenceError,
     FeedbackRating,
     FeedbackRecord,
@@ -12,7 +11,6 @@ from trivae.feedback.sqlite import SQLiteFeedbackStore
 
 __all__ = [
     "FeedbackError",
-    "FeedbackNotFoundError",
     "FeedbackPersistenceError",
     "FeedbackRating",
     "FeedbackRecord",

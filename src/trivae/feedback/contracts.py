@@ -16,10 +16,6 @@ class FeedbackError(ValueError):
     """反馈字段或持久化边界违反契约。"""
 
 
-class FeedbackNotFoundError(FeedbackError):
-    """请求的反馈记录不存在。"""
-
-
 class FeedbackPersistenceError(FeedbackError):
     """SQLite 反馈 Store 无法完成读写。"""
 
