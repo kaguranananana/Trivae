@@ -5,12 +5,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import cast
 
 import trivae.interfaces.cli as _cli
+from trivae.bootstrap.application import TrivaeApplication
 from trivae.config.settings import SettingsError
 from trivae.evaluation import (
+    ControlledVariant,
     EvaluationCaseBundle,
     EvaluationContractError,
     EvaluationRun,
@@ -19,15 +24,85 @@ from trivae.evaluation import (
 from trivae.evaluation.contracts import select_suite_references
 from trivae.evaluation.review import M6_FAILURE_REGRESSION_MAP
 from trivae.evaluation.store import EvaluationStoreError
-from trivae.interfaces.cli.benchmark import (
-    _persist_formal_run_artifacts,
-    _run_benchmark_command,
-    _run_retrieval_annotation_command,
-    _run_retrieval_metrics_command,
-    _run_retrieval_packet_command,
-    _run_router_jev_evaluation,
-    _write_json_projection,
-)
+
+
+def _load_variant(path: Path) -> ControlledVariant:
+    """从 version-controlled JSON 读取 Variant；CLI 不在这里推断配置。"""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationContractError(f"variant JSON cannot be read: {path}") from exc
+    return ControlledVariant.from_dict(payload)
+
+
+def _case_paths(path: Path) -> tuple[Path, ...]:
+    """解析单文件或 Case 目录，保持目录顺序确定。"""
+
+    if path.is_file():
+        return (path,)
+    if path.is_dir():
+        paths = tuple(sorted(path.glob("*.json")))
+        if not paths:
+            raise EvaluationContractError(f"Case directory contains no JSON files: {path}")
+        return paths
+    raise EvaluationContractError(f"Case path does not exist: {path}")
+
+
+def _load_cases(path: Path) -> dict[str, EvaluationCaseBundle]:
+    """加载 Case，并同时建立 identity 与 case_id 索引供 Suite reference 解析。"""
+
+    cases: dict[str, EvaluationCaseBundle] = {}
+    for case_path in _case_paths(path):
+        case = EvaluationCaseBundle.from_json(case_path)
+        cases[case.identity] = case
+        cases[case.case_id] = case
+    return cases
+
+
+def _write_json_projection(payload: object, output_path: Path | None) -> None:
+    """把 bounded JSON projection 输出到 stdout 或用户明确指定的文件。"""
+
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    if output_path is None:
+        print(serialized)
+        return
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(serialized + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise EvaluationContractError(f"JSON output cannot be written: {output_path}") from exc
+    print(output_path.resolve())
+
+
+def _write_json_checkpoint(path: Path, payload: object) -> None:
+    """Atomically refresh a recovery projection while an experiment is still running."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise EvaluationContractError(f"evaluation recovery projection cannot be written: {path.name}") from exc
+
+
+def _persist_formal_run_artifacts(application: TrivaeApplication, record_dir: Path) -> tuple[EvaluationRun, ...]:
+    """Copy durable Run and full Trace projections out before a temporary database is removed."""
+
+    from trivae.evaluation.store import SQLiteEvaluationStore
+
+    store = cast(SQLiteEvaluationStore, application.evaluation_store)
+    runs = store.list_runs()
+    _write_json_checkpoint(record_dir / "runs.json", [run.to_dict() for run in runs])
+    trace_directory = record_dir / "traces"
+    trace_directory.mkdir(parents=True, exist_ok=True)
+    for index, run in enumerate(runs, start=1):
+        if run.trace_id is None:
+            raise EvaluationContractError("formal run has no persisted Trace identity")
+        trace = application.read_trace(run.trace_id)
+        _write_json_checkpoint(trace_directory / f"trace-{index:03d}.json", asdict(trace))
+    return runs
 
 
 def _print_json(payload: object, *, indent: int | None = 2, sort_keys: bool = False) -> None:
@@ -340,21 +415,11 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
         if cmd == "regression":
             _print_json(dict(M6_FAILURE_REGRESSION_MAP), sort_keys=True)
             return 0
-        if cmd == "router-jev":
-            return _run_router_jev_evaluation(args)
         if cmd == "snapshot":
             with _cli.create_application(args.database) as application:
                 snapshot = application.materialize_evaluation_snapshot()
             _write_json_projection(snapshot.to_dict(), args.output)
             return 0
-        if cmd == "retrieval-packet":
-            return _run_retrieval_packet_command(args)
-        if cmd == "retrieval-annotate":
-            return _run_retrieval_annotation_command(args)
-        if cmd == "retrieval-metrics":
-            return _run_retrieval_metrics_command(args)
-        if cmd == "benchmark":
-            return _run_benchmark_command(args)
         if cmd == "run":
             return _run_eval_suite_subcommand(args)
         if cmd == "show":

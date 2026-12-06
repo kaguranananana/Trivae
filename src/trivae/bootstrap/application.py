@@ -42,7 +42,7 @@ from trivae.capabilities.tools import (
     SearchMessagesTool,
     SemanticSearchTool,
 )
-from trivae.config.settings import ModelSettings, SettingsError, load_router_jev_settings, load_settings
+from trivae.config.settings import ModelSettings, SettingsError, load_settings
 from trivae.conversation import (
     Conversation,
     ConversationScopeError,
@@ -58,7 +58,6 @@ from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_lexical import LexicalIndexStats, SQLiteLexicalIndex
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.evaluation import (
-    BlindAnnotationPacket,
     ControlledVariant,
     DatasetSnapshot,
     EvaluationCaseBundle,
@@ -68,9 +67,6 @@ from trivae.evaluation import (
     EvaluationStore,
     EvaluationSuite,
     PairedComparison,
-    RetrievalAnnotationWorkflow,
-    RetrievalQuerySet,
-    SealedRetrievalPacket,
     SQLiteEvaluationStore,
     create_paired_comparison,
 )
@@ -325,23 +321,6 @@ class TrivaeApplication:
         self._ensure_open()
         # Snapshot contract 自己使用 read-only connection；Application 不复制其 SQL 语义。
         return DatasetSnapshot.from_database(self.store.database_path)
-
-    def generate_retrieval_annotation_packet(
-        self,
-        query_set: RetrievalQuerySet,
-        lexical_variant: ControlledVariant,
-        semantic_variant: ControlledVariant,
-    ) -> tuple[BlindAnnotationPacket, SealedRetrievalPacket]:
-        """通过 Tool facade 运行 paired retrieval，并生成分离的 blind/sealed packet。"""
-
-        self._ensure_open()
-        workflow = RetrievalAnnotationWorkflow(
-            snapshot_resolver=self.materialize_evaluation_snapshot,
-            tool_invoker=self.invoke_tool,
-            context_reader=self.read_repository.read_message_context,
-            range_reader=self.read_repository.read_message_range,
-        )
-        return workflow.generate(query_set, lexical_variant, semantic_variant)
 
     def invoke_tool(
         self,
@@ -774,20 +753,7 @@ class TrivaeApplication:
             planner_request = None
         # 两者复用同一 Provider client；只有 Planner completion 的 mode 不同。
         if self._router is None:
-            # 只有构造默认 Router 时才读取专属配置，注入 Router 的测试/调用方不受影响。
-            jev_settings = load_router_jev_settings()
-            jev_provider = None
-            # Existing-LLM A 组不创建 Jev transport；shadow/jev 才延迟创建 adapter。
-            if jev_settings.enabled and jev_settings.mode in {"jev", "shadow"}:
-                from trivae.query.jev_provider import JevRouteDecisionProvider
-
-                jev_provider = JevRouteDecisionProvider(jev_settings)
-            self._router = RuleRouter(
-                completion=router_completion,
-                decision_provider=jev_provider,
-                jev_enabled=jev_settings.enabled,
-                provider_mode=cast(Literal["existing_llm", "jev", "shadow"], jev_settings.mode),
-            )
+            self._router = RuleRouter(completion=router_completion)
         self._planner = self._planner or SoftPlanner(
             completion=planner_completion,
             completion_request=planner_request,

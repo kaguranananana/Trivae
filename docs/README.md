@@ -14,7 +14,7 @@
 | 文档 | 适合什么时候阅读 |
 | --- | --- |
 | [本地安装与使用](guides/getting-started.md) | 首次安装、导入 QQChatExporter JSON、构建索引、启动 Web / CLI |
-| [配置、索引与故障定位](guides/configuration.md) | 调整模型 profile、OAuth、运行预算、Jev 开关与排障 |
+| [配置、索引与故障定位](guides/configuration.md) | 调整模型 profile、OAuth、运行预算与排障 |
 | [QCE 本地增量导入与 macOS 调度](guides/qce-auto-import.md) | 配置本机 QCE 增量导出、去重入库与 launchd 定时任务 |
 | [群聊邮件晚报](guides/daily-digest.md) | 生成群聊晚报样稿、配置 SMTP / 隧道代理与补发恢复 |
 

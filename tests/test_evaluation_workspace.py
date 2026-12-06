@@ -244,8 +244,6 @@ def test_formal_cli_persists_run_and_trace_before_workspace_cleanup(
         database, kwargs["evaluation_database_path"],
     ))
     monkeypatch.setattr(experiment_manifest, "_git_commit", lambda: "commit:test")
-    monkeypatch.setattr(experiment_manifest, "load_router_jev_settings",
-                        lambda: SimpleNamespace(to_safe_dict=lambda: {}))
     suite_path = tmp_path / "suite.json"
     suite_path.write_text(json.dumps(suite.to_dict()), encoding="utf-8")
     args = SimpleNamespace(

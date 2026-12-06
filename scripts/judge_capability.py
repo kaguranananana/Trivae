@@ -7,9 +7,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-from scripts.verify_capability_bundle import verify
 from trivae.config.dotenv import load_environment_file
 from trivae.config.settings import load_settings
+from trivae.evaluation.capability_audit import verify_capability_bundle as verify
 from trivae.evaluation.capability_judge import (
     RUBRIC_VERSION,
     RUBRIC_VERSIONS,

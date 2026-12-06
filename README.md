@@ -61,12 +61,11 @@ cp .env.example .env
 
 ```dotenv
 DEEPSEEK_API_KEY=<你的 DeepSeek API Key>
-TRIVIAE_ROUTER_JEV_ENABLED=false
 ```
 
 如使用 ChatGPT OAuth，可先执行 `uv run trivae auth login --provider chatgpt` 完成授权，并在 `.env` 中设置 `TRIVAE_MODEL_ID=gpt-plus`。
 
-这里的 `TRIVIAE_ROUTER_JEV_ENABLED` 是现有配置的历史拼写，用于关闭可选的独立 Router 实验；主模型仍正常工作。其他模型、配置优先级及排障说明见[配置指南](docs/guides/configuration.md)。
+其他模型、配置优先级及排障说明见[配置指南](docs/guides/configuration.md)。
 
 ### 3. 导入聊天记录
 
@@ -89,7 +88,7 @@ uv run trivae semantic status --database data/trivae.sqlite3
 uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 ```
 
-打开 **http://127.0.0.1:8710**，选择聊天范围后输入问题；在回答中展开 Sources 检查原始依据。终端也可以运行 `uv run trivae chat --database data/trivae.sqlite3`。
+打开 **http://127.0.0.1:8710**，选择聊天范围后输入问题；在回答中展开 Sources 检查原始依据。
 
 更多环境选项、手动重建索引与故障排查见[完整上手指南](docs/guides/getting-started.md)。
 
@@ -147,7 +146,7 @@ pnpm -C web build
 ## 当前范围与隐私
 
 - **数据接入**：目前面向 QQChatExporter JSON，不是通用聊天平台导入器；媒体元素可保留来源结构，但**不提供 OCR 或语音转写**。
-- **本地优先，不等于离线**：原始聊天、索引与会话主要保存在本机；模型调用仍可能把问题、会话上下文和相关检索结果发送至配置的 Provider，启用 Jev 时还会涉及 OpenRouter。
+- **本地优先，不等于离线**：原始聊天、索引与会话主要保存在本机；模型调用仍可能把问题、会话上下文和相关检索结果发送至配置的 Provider。
 - **部署边界**：当前 Web 服务面向本机使用，尚无公网多用户认证与租户隔离；请勿直接作为公开服务部署。
 - **授权说明**：仓库当前未提供根目录 `LICENSE` 文件。源码公开可见不代表自动授予复用或再分发许可；第三方来源见[相关声明](docs/reference/third-party-notices.md)。
 

@@ -9,7 +9,7 @@ import shlex
 import trivae.interfaces.cli as _cli
 from trivae.bootstrap.application import TrivaeApplication
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope, SemanticSearchInput
-from trivae.interfaces.cli.benchmark import _write_json_projection
+from trivae.interfaces.cli.evaluation import _write_json_projection
 from trivae.retrieval.semantic.contracts import (
     SemanticError,
     SemanticIndexStatusReport,

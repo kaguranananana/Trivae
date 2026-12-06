@@ -49,16 +49,9 @@ uv run trivae auth login --provider chatgpt
 uv run trivae auth status --provider chatgpt
 ```
 
-Jev 是独立的可选 Router 实验。若只准备使用主模型，在 `.env` 中明确关闭它：
+profile 定义和覆盖顺序见[配置说明](configuration.md#配置加载与模型profile)；旧 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 配置仍可覆盖 profile。Shell 已导出的同名变量优先于 `.env`，修改后重启进程。
 
-```dotenv
-# 不调用独立 OpenRouter Jev；主模型 Router 与 Runtime 仍照常工作。
-TRIVIAE_ROUTER_JEV_ENABLED=false
-```
-
-`.env.example` 默认保留 Jev `enabled=true / mode=shadow`，其凭据是独立的 `OPENROUTER_API_KEY`。只使用主模型时可在 `.env` 设置 `TRIVIAE_ROUTER_JEV_ENABLED=false`。profile 定义和覆盖顺序见[配置说明](configuration.md#配置加载与模型profile)；旧 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 配置仍可覆盖 profile。Shell 已导出的同名变量优先于 `.env`，修改后重启进程。
-
-本地优先指原始导出、数据库、索引和会话存于本机；模型分析仍会向配置的外部 Provider 发送问题、会话上下文和工具取得的相关内容。启用 Jev 还会向 OpenRouter 发送其路由上下文。请使用有权处理的数据；这不是全离线推理模式。
+本地优先指原始导出、数据库、索引和会话存于本机；模型分析仍会向配置的外部 Provider 发送问题、会话上下文和工具取得的相关内容。请使用有权处理的数据；这不是全离线推理模式。
 
 ## 3. 导入数据并构建索引
 
@@ -117,14 +110,6 @@ uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 浏览器默认自动打开 `http://127.0.0.1:8710`；加 `--no-open` 可手动打开。命令是 `web`，仓库没有 `webui` 子命令。
 
 先选择来源范围，再输入问题。例如，在自己包含对应讨论的演示数据中提问：“这段时间大家讨论了哪些部署问题？请列出结论和原始依据。”等待回答完成后，点击引用复核原始消息与上下文；展开过程查看实际路由、计划和工具调用。多轮追问沿用当前会话，切换来源前确认提问范围。
-
-需要终端界面时可执行：
-
-```sh
-uv run trivae chat --database data/trivae.sqlite3
-# 输出详细路由、计划与工具诊断，便于终端记录与排障。
-uv run trivae chat --database data/trivae.sqlite3 --verbose
-```
 
 Web 服务目前面向本机使用，默认绑定回环地址。绑定其他地址会关闭 Finder 等本机集成能力，不代表已提供面向公网的用户认证或多租户部署方案。
 

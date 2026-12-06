@@ -10,7 +10,7 @@
 
 ## How to get to it (user POV)
 
-在 Web 或 `trivae chat` 提问并查看回答附带的来源。返回的 Trace ID 可通过 `trivae trace show <trace_id> --database <db>` 检查。
+在 Web UI 提问并查看回答附带的来源。返回的 Trace ID 可通过 `trivae trace show <trace_id> --database <db>` 检查。
 
 ## Driving it with pytest
 

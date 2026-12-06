@@ -77,17 +77,15 @@ FTS 仍使用原来包含转发投影的单事务全量 rebuild，执行顺序�
 
 真实模型采用现有缓存离线加载，维度 1024、normalized、last_token，真实 sqlite-vec 0.1.9。初建冷加载约 6.92 秒；上述全量和增量对比均在模型已加载后进行。该实验实际最大向量差为 0；脚本允许真实 batching 浮点舍入的绝对差不超过 1e-4。无变更批次两种实验均不 preload、不调用 document Embedding。
 
-可复现命令（`--output` 必须是尚不存在的新文件）：
+现行回归验证命令：
 
 ```sh
-uv run --extra dev python scripts/verify_semantic_incremental.py --messages 3000 --output /tmp/semantic-fake.json
-HF_HUB_OFFLINE=1 .venv/bin/python scripts/verify_semantic_incremental.py --real --messages 150 --output /tmp/semantic-real.json
-uv run --extra dev pytest -q
-uv run --extra dev ruff check src tests scripts/verify_semantic_incremental.py
+uv run --extra dev pytest tests/test_semantic_incremental.py tests/test_semantic_index_incremental.py tests/test_semantic_canonical_changes.py tests/test_import_index_updates.py -q
+uv run --extra dev ruff check src tests
 uv run --extra dev mypy src
 ```
 
-最终样本保存为 `final-fake-benchmark.json` / `final-real-benchmark.json`（早期原始计数与计时归档于 Git 标签 `archive/pre-trellis-cleanup`）；不同轮次墙钟耗时有自然波动，不推导固定提升百分比。独立 Builder 全量对照、真实进程退出和正式自动导入工具回归分别在 `test_semantic_incremental.py`、`test_semantic_index_incremental.py`、`test_semantic_canonical_changes.py`、`test_import_index_updates.py`。
+历史上生成上表基准样本的一次性脚本 `scripts/verify_semantic_incremental.py` 已归档于 Git 历史（`cc874473` 及更早提交），如需复现当年一次性计时需先检出该提交。最终样本保存为 `final-fake-benchmark.json` / `final-real-benchmark.json`（早期原始计数与计时归档于 Git 标签 `archive/pre-trellis-cleanup`）；不同轮次墙钟耗时有自然波动，不推导固定提升百分比。独立 Builder 全量对照、真实进程退出和正式自动导入工具回归分别在 `test_semantic_incremental.py`、`test_semantic_index_incremental.py`、`test_semantic_canonical_changes.py`、`test_import_index_updates.py`。
 
 ## 局限与后续触发条件
 

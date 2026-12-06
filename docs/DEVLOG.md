@@ -4,6 +4,13 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-06 · `refactor/slim-and-clean` Wave 1–6：移除 TUI、CLI Chat、历史实验脚本与停用评测子系统
+
+- 在独立分支 `refactor/slim-and-clean` 完成 6 轮等价精简与显式功能退役（相对 `main` 累计 `158 files changed, +3,088 / -33,685`，Python 代码 `100,545 → 70,081` 行，净减 **30.3%**；`src/trivae/` `56,475 → 42,009` 行，净减 **25.6%**），核心 Web UI、导入检索、邮件晚报及现行 `eval@v1/v2` + `eval-rubric-v3` + APFS 隔离工作库保持完整：
+  - **Wave 1–5（`ae4b6e0d`、`cc874473`）**：清理死代码与重复逻辑（工具层、SQLite 事务/错误包装、Observability、Conversation、Semantic 索引与评测契约去重），并完整移除 TUI（`src/trivae/interfaces/tui/`、`process_warmup.py`、`textual` / `tqdm` 依赖）。
+  - **Wave 6**：移除 CLI 交互聊天（`trivae chat`：`cli/chat.py`、`cli/chat_display.py`、`cli_renderer.py`）、53 个历史一次性实验脚本（`scripts/` 仅保留 `macos/`、`qce-incremental/` 与 3 个现行 `eval@v2` 脚本，将 `verify_capability_bundle` 迁入 [capability_audit.py](../src/trivae/evaluation/capability_audit.py)），以及三块已停用历史评测子系统（`evaluation/benchmark/` + `cli/benchmark.py`、`retrieval_evaluation.py` + `retrieval_annotation.py`、`router_jev.py` + `router_utility.py` + `query/jev_provider.py` + `RouterJevSettings`），同时将 `_git_commit` 及脏工作树拒绝回归迁入 [experiment_manifest.py](../src/trivae/evaluation/experiment_manifest.py) / [test_evaluation_platform.py](../tests/test_evaluation_platform.py) 并同步现行文档与 `verify-trivae` 验收清单。
+- 审查与验证：Wave 6 经 3 轮独立只读上下文 Codex `--deep` 审查收敛至 **`0 Important`**（`Found 0 Important, 1 Nit, 0 Pre-existing`，文档 Nit 已一并修正）；`uv run ruff check src tests`、`uv run mypy src`（142 源文件）、`uv run pytest -q`（**890 passed, 1 skipped**）、`pnpm -C web test && pnpm -C web build`（12 文件 / 67 passed + 构建通过）、`uv run trivae eval cases validate evaluation/cases && uv run trivae eval regression` 均退出 `0`。
+
 ## 2026-12-02 · 全仓 `test-audit` 测试瘦身、死缝隙清理与测试防膨胀纪律
 
 - 按 7 条模块泳道对全仓测试与历史夹具完成审计瘦身，并在 [AGENTS.md](../AGENTS.md) 增补「测试纪律」（单 Owner 测试文件 + 禁 `TestCase` 继承复用、一次性实验脚本不进默认 CI、禁止留存无回归引用的大快照夹具）：

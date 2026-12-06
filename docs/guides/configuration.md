@@ -1,10 +1,10 @@
 # 配置、索引与故障定位
 
-基础安装、导入和 Web 启动见[本地上手](getting-started.md)。本文保留模型 profile、环境变量覆盖、OAuth、多账号、Jev、索引升级和真实链路验证的操作细节。命令中的 `<…>` 均为待替换占位，不包含真实账号或群聊标识。
+基础安装、导入和 Web 启动见[本地上手](getting-started.md)。本文保留模型 profile、环境变量覆盖、OAuth、索引升级和真实链路验证的操作细节。命令中的 `<…>` 均为待替换占位，不包含真实账号或群聊标识。
 
 ## 配置加载与模型profile
 
-CLI 的 `web`、`chat` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经存在于进程环境的同名变量优先，包括空字符串。修改 `.env` 后重启进程。`chat` 与 `eval` 可指定 `--env-file`，`web` 当前没有这个参数；直接从 Python 调用 Application 时，由调用者负责加载环境。
+CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经存在于进程环境的同名变量优先，包括空字符串。修改 `.env` 后重启进程。`eval` 可指定 `--env-file`，`web` 当前没有这个参数；直接从 Python 调用 Application 时，由调用者负责加载环境。
 
 受跟踪的 [`config/models.yaml`](../../config/models.yaml) 是 profile 注册表：
 
@@ -116,28 +116,6 @@ uv run trivae auth logout --provider chatgpt --account '<已签发client_id>'
 
 退出会撤销 renewable session 并清除所选会话的本地 token，保留注册身份和主机标识，方便再次登录。远端撤销失败会报告错误，本地 token 仍会清除；随后可在 ChatGPT Settings → Usage 管理对应应用。切回 DeepSeek profile 时，在 `.env` 设置 `TRIVAE_MODEL_ID=deepseek-flash` 与 `DEEPSEEK_API_KEY`，然后重启进程。
 
-## 独立 Router Jev
-
-Jev 只服务于 Router 的模糊决策，不替代主模型、Planner 或 Runtime。主模型切换不改变 Jev 配置，OAuth token 不会发给 Jev。
-
-```dotenv
-# 与主模型分离的 OpenRouter 凭据；值为占位。
-OPENROUTER_API_KEY=<你的OpenRouter_API_key>
-# 历史变量按现有契约保留 TRIVIAE 拼写。
-TRIVIAE_ROUTER_JEV_ENABLED=true
-TRIVIAE_ROUTER_JEV_MODEL=typesafe/jev-1.13
-TRIVIAE_ROUTER_JEV_ENDPOINT=https://openrouter.ai/api/alpha/decisions
-TRIVIAE_ROUTER_JEV_MODE=shadow
-```
-
-| 模式 | 行为 |
-| --- | --- |
-| `existing_llm` | 模糊决策由现有主模型 Router 处理，不创建 Jev transport |
-| `jev` | 模糊决策使用 Jev；失败保留静态路由并记录原因 |
-| `shadow` | 同时观测现有 Router 与 Jev，真实路由由现有 Router 决定 |
-
-高置信规则直接返回，不额外请求上述 Provider。默认 `enabled=true / mode=shadow`；Jev 缺 key 不阻止启动，真正调用时以 `JEV_ROUTER_API_KEY_MISSING` 记录失败。只使用主模型时，明确设置 `TRIVIAE_ROUTER_JEV_ENABLED=false`。启用 Jev 会增加独立的外部请求及可能的 OpenRouter 费用。
-
 ## 语义索引与升级
 
 默认嵌入模型是本地 `sentence-transformers / Qwen/Qwen3-Embedding-0.6B`，1024 维、last-token pooling、normalized，并为 query 添加检索 instruction。模型惰性加载；查看身份或启动 Application 不会主动下载模型。默认 Runtime 仍暴露语义工具，不能把未安装 `semantic` extra 理解为关闭该工具。
@@ -188,27 +166,18 @@ Trace / Evaluation 可能含问题、工具结果及聊天摘录，导出后仍�
 
 ### 合并转发核验
 
-以下群聊 ID、关键词均为占位；替换为有权使用的数据中的实际内容，输出目录必须尚不存在：
+离线契约与端到端回归通过以下命令核验（覆盖 FTS5、语义检索投影、子消息引用与 Canonical 来源回读）：
 
 ```sh
-uv run python scripts/verify_forward_retrieval.py \
-  --database data/trivae.sqlite3 --session-id '<session_id>' \
-  --keyword '<数据中存在的关键词>' --run-agent \
-  --output data/evaluation/forward-new-run
+uv run pytest tests/test_forward_evidence.py tests/test_import_index_updates.py
 ```
 
-脚本核验 FTS5、真实 embedding、Agent 实际工具调用、子消息引用和 Canonical 来源回读；`--run-agent` 调用当前主模型。默认模式明确要求实际调用全文与语义检索；增加 `--agent-query-mode natural` 可检查不指定工具与转发类型的日常问法。
+如需在真实私有库上核验，请在 Web UI（`uv run trivae web --database data/trivae.sqlite3`）发起提问并检查来源面板与 `trivae trace show <trace_id>`。历史上的一次性核验脚本 `scripts/verify_forward_retrieval.py` 已归档于 Git 历史（`cc874473` 及更早提交）。
 
 ### ChatGPT 真实生产 Query 核验
 
-本人完成授权、确认模型目录并设置 `.env` 后，再执行四类真实 Query：
+本人完成授权（`uv run trivae auth login --provider chatgpt`）、确认模型目录（`uv run trivae auth models --provider chatgpt`）并设置 `.env` 后，可在 Web UI 发起事实检索、复杂工具分析、多轮追问与结构化引用查询，并用 `trivae trace show <trace_id>` 核对实际传输与引用；离线回归见 `uv run pytest tests/test_chatgpt_settings.py tests/test_chatgpt_query.py`。历史上的一次性核验脚本 `scripts/verify_chatgpt_plan.py` 已归档于 Git 历史（`cc874473` 及更早提交）。
 
-```sh
-uv run python scripts/verify_chatgpt_plan.py --database data/trivae.sqlite3 \
-  --topic '<自己的数据中存在的主题>' \
-  --output data/evaluation/chatgpt-plan/new-run
-```
+Mock 测试通过不等于真实授权、token 自然过期刷新、模型调用均已验证。历史本机曾完成 OAuth、模型目录与四类有效 Query 验证；自然过期后的真实刷新当时未执行，刷新和轮换由 Mock 覆盖。该记录证明接入链路，不构成模型质量 Benchmark 或检索提升结论。
 
-每次使用新目录，脚本覆盖事实检索、复杂工具分析、多轮追问与结构化引用，并保存结果与 Trace。Mock 测试通过不等于真实授权、token 自然过期刷新、模型调用均已验证。历史本机曾完成 OAuth、模型目录与四类有效 Query 验证；自然过期后的真实刷新当时未执行，刷新和轮换由 Mock 覆盖。该记录证明接入链路，不构成模型质量 Benchmark 或检索提升结论。
-
-生产 Evaluation 使用相同 Runtime，实际配置从 `runtime.configuration` Trace 派生。切换 Provider 必须建立新 Variant 和结果目录，不改写历史 frozen Variant / Baseline，也不能把模型变化归因于检索改善。独立 retrieval annotator 与 claim judge 当前使用 Chat Completions，明确拒绝 `chatgpt-plan`；运行时显式选用 DeepSeek 或 OpenCode Go 的配置文件，不借用 OAuth、不自动改变计费。完整实验方法见[Evaluation 文档](../evaluation/overview.md)。
+生产 Evaluation 使用相同 Runtime，实际配置从 `runtime.configuration` Trace 派生。切换 Provider 必须建立新 Variant 和结果目录，不改写历史 frozen Variant / Baseline，也不能把模型变化归因于检索改善。完整实验方法见[Evaluation 文档](../evaluation/overview.md)。

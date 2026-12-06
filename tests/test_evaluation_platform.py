@@ -362,8 +362,6 @@ def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monke
                              model_name="deepseek-flash", **FORMAL_RUNTIME)
     monkeypatch.setattr(module, "_git_commit", lambda: "commit1")
     monkeypatch.setattr(module, "load_settings", lambda: settings)
-    monkeypatch.setattr(module, "load_router_jev_settings",
-                        lambda: type("R", (), {"to_safe_dict": lambda self: {"enabled": False}})())
     args = dict(suite=suite, cases={case.identity: case}, variant=variant,
                 database=tmp_path / "work" / canonical.name, freeze_path=tmp_path / "work/freeze.json",
                 repetitions=1, judge_version="none")
@@ -572,7 +570,6 @@ def test_formal_selected_run_records_selection_and_compares_same_subset(tmp_path
     from trivae.evaluation import experiment_manifest as module
     monkeypatch.setattr(module, "_git_commit", lambda: "commit1")
     monkeypatch.setattr(module, "load_settings", lambda: ModelSettings("key", "https://example.com", "test-provider", "test-model", 8))
-    monkeypatch.setattr(module, "load_router_jev_settings", lambda: type("R", (), {"to_safe_dict": lambda self: {}})())
     args = dict(suite=suite, cases={first.identity: first, second.identity: second}, variant=variant,
                 database=tmp_path / "work" / canonical.name, freeze_path=tmp_path / "work/freeze.json",
                 repetitions=1, judge_version="none", selected_cases=[second.identity])
@@ -666,3 +663,39 @@ def test_model_comparison_detects_budget_prompt_router_and_protocol_changes(tmp_
     a.write_text(json.dumps(base))
     b.write_text(json.dumps(other))
     assert "effective_model_treatment missing" in compare_model_experiments(a, b)["reasons"]
+
+
+def test_git_commit_rejects_dirty_worktree_and_returns_clean_head(monkeypatch):
+    """Formal experiment identity must reject dirty worktrees and return HEAD only when clean."""
+    from types import SimpleNamespace
+
+    from trivae.evaluation import experiment_manifest as module
+
+    expected_kwargs = {"capture_output": True, "text": True, "check": True, "timeout": 10}
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def dirty_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(stdout=" M src/changed.py\n")
+
+    monkeypatch.setattr(module.subprocess, "run", dirty_run)
+    with pytest.raises(EvaluationContractError, match="git worktree is dirty"):
+        module._git_commit()
+    assert calls == [(["git", "status", "--porcelain", "--untracked-files=all"], expected_kwargs)]
+
+    calls.clear()
+    responses = iter([
+        SimpleNamespace(stdout=""),
+        SimpleNamespace(stdout="cd973588e0b5e99304770b4a159e21ff20c2baf9\n"),
+    ])
+
+    def clean_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return next(responses)
+
+    monkeypatch.setattr(module.subprocess, "run", clean_run)
+    assert module._git_commit() == "cd973588e0b5e99304770b4a159e21ff20c2baf9"
+    assert calls == [
+        (["git", "status", "--porcelain", "--untracked-files=all"], expected_kwargs),
+        (["git", "rev-parse", "HEAD"], expected_kwargs),
+    ]

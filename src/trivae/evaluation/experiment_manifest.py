@@ -4,15 +4,15 @@ from __future__ import annotations
 import json
 import platform
 import sqlite3
+import subprocess
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from trivae.config.settings import ModelSettings, load_router_jev_settings, load_settings
+from trivae.config.settings import ModelSettings, load_settings
 
-from .benchmark.environment import _git_commit
 from .contracts import (
     DatasetSnapshot,
     EvaluationCaseBundle,
@@ -24,6 +24,36 @@ from .contracts import (
 )
 from .frozen_data import _metadata
 from .variant import ControlledVariant
+
+
+def _git_commit() -> str:
+    """Capture HEAD commit; fail explicitly if git is unavailable or worktree is dirty."""
+
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+        if status:
+            raise EvaluationContractError(
+                "git worktree is dirty; clean tracked/untracked files before capturing experiment environment:\n"
+                f"{status}"
+            )
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EvaluationContractError("git commit could not be captured for environment lock") from exc
+    if not commit:
+        raise EvaluationContractError("git rev-parse returned an empty commit")
+    return commit
 
 
 def prepare_experiment(*, suite: EvaluationSuite, cases: Mapping[str, EvaluationCaseBundle], variant: ControlledVariant,
@@ -66,7 +96,7 @@ def prepare_experiment(*, suite: EvaluationSuite, cases: Mapping[str, Evaluation
         settings = model_settings or load_settings()
         if (settings.provider, settings.model_name) != (variant.provider, variant.model):
             raise EvaluationContractError("declared variant provider/model differs from actual runtime settings")
-        router_settings = load_router_jev_settings().to_safe_dict()
+        router_settings: dict[str, object] = {"enabled": False, "mode": "existing_llm"}
         model_treatment = None
         if (suite.suite_id, suite.version) == ("eval", 1):
             from .capability_conditions import effective_model_treatment, validate_formal_conditions

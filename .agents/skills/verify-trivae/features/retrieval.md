@@ -12,7 +12,7 @@
 
 ## How to get to it (user POV)
 
-在 Web 问答中选择群聊范围并发起查询，或从 `trivae chat --database <db>` 提问。Agent 可使用 `lexical_search` 和 `semantic_search`。导入并自动更新索引的用户入口是 `trivae import-once`。
+在 Web UI 问答中选择群聊范围并发起查询。Agent 可使用 `lexical_search` 和 `semantic_search`。导入并自动更新索引的用户入口是 `trivae import-once`。
 
 ## Driving it with pytest
 

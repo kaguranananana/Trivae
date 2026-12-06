@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 import pytest
 
-from scripts.verify_capability_bundle import verify
 from tests.test_capability_audit import _message_case
 from tests.test_evaluation_platform import _suite
+from trivae.evaluation.capability_audit import verify_capability_bundle as verify
 from trivae.evaluation.contracts import EvaluationContractError
 
 
@@ -52,7 +52,7 @@ def test_bundle_detects_changed_context_and_requires_distinct_review_search(tmp_
     }
     for name, value in files.items():
         (tmp_path / name).write_text(json.dumps(value))
-    with patch("scripts.verify_capability_bundle.audit_evidence", return_value={}):
+    with patch("trivae.evaluation.capability_audit.audit_evidence", return_value={}):
         result = verify(tmp_path, tmp_path / "suite.json", tmp_path / "freeze.json", database)
         assert result["context_rows_checked"] == 1
         assert "do not establish semantic" in result["limitations"]

@@ -19,10 +19,7 @@ from trivae.config.settings import (
     SettingsError,
     load_settings,
 )
-from trivae.evaluation.benchmark.judge import LLMClaimJudge
 from trivae.evaluation.checks import operational_measurements
-from trivae.evaluation.contracts import EvaluationContractError
-from trivae.evaluation.retrieval_annotation import LLMRetrievalAnnotator
 from trivae.evaluation.runner import EvaluationRunner
 from trivae.evaluation.store import SQLiteEvaluationStore
 from trivae.observability.contracts import TraceTimelineItem
@@ -110,13 +107,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
                 self.assertEqual(readiness.error_code, expected_code)
                 self.assertEqual(readiness.provider, "chatgpt-plan")
                 self.assertEqual(readiness.to_dict()["protocol"], "responses")
-
-    def test_independent_judge_uses_subscription_profile_while_retrieval_annotator_stays_api_only(self) -> None:
-        settings = load_settings(_settings_env())
-        judge = LLMClaimJudge(settings)
-        self.assertEqual(judge.identity, f"chatgpt-plan:{settings.model_name}:benchmark-judge-v1")
-        with self.assertRaisesRegex(EvaluationContractError, "does not support chatgpt-plan"):
-            LLMRetrievalAnnotator(settings)
 
     def test_readiness_exposes_unreadable_credentials(self) -> None:
         # 本机存储失败应成为明确 readiness 原因，不把无效会话误报为 ready。

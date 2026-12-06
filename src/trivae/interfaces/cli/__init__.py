@@ -2,45 +2,57 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from collections.abc import Sequence
 from dataclasses import asdict
 
 from trivae.bootstrap.application import create_application
+from trivae.capabilities.contracts import CapabilityContractError
 from trivae.config.dotenv import DotenvError, load_environment_file
 from trivae.config.settings import SettingsError, load_settings
+from trivae.conversation.contracts import ConversationError
 from trivae.data.model import IngestionError
 from trivae.evaluation import EvaluationContractError
-from trivae.evaluation.benchmark.orchestrator import run_benchmark_async
-from trivae.interfaces.cli.benchmark import (
-    _load_cases,
-    _load_variant,
-    _run_benchmark_command,
-    _run_benchmark_with_application,
-    _run_holdout_with_application,
-)
-from trivae.interfaces.cli.chat import (
-    _run_chat_command,
-    _run_interactive_chat,
-    _run_web_command,
-)
-from trivae.interfaces.cli.chat_display import (
-    _answer_limitations,
-    _print_chat_commands,
-    _print_evidence_block,
-    _print_feedback,
-    _print_history,
-    _print_query_result,
-    _print_readiness,
-    _print_scope,
-    _print_source_block,
-    _print_source_detail,
-    _scope_name_from_sessions,
-)
-from trivae.interfaces.cli.evaluation import _run_evaluation_command
+from trivae.interfaces.cli.evaluation import _load_cases, _load_variant, _run_evaluation_command
 from trivae.interfaces.cli.parser import build_parser
 from trivae.interfaces.cli.semantic import _run_semantic_command
 from trivae.observability.sqlite import ImportDiagnosticsError, TraceStoreError
+from trivae.query.contracts import QueryContractError
+from trivae.retrieval.structured import RetrievalError
+
+_WEB_CLASSIFIED_ERRORS = (
+    DotenvError,
+    CapabilityContractError,
+    ConversationError,
+    QueryContractError,
+    RetrievalError,
+    SettingsError,
+    TraceStoreError,
+)
+
+
+def _run_web_command(args: argparse.Namespace) -> int:
+    """启动 Local Web UI；执行链路仍然完全复用 Application。"""
+
+    # 延迟导入保持其他 CLI 子命令不加载 FastAPI。
+    from trivae.interfaces.web.server import WebServerSettings, run_web_server
+
+    try:
+        return run_web_server(
+            WebServerSettings(
+                database_path=args.database,
+                host=args.host,
+                port=args.port,
+                open_browser=not args.no_open,
+            )
+        )
+    except KeyboardInterrupt:
+        print("Web server stopped.")
+        return 0
+    except _WEB_CLASSIFIED_ERRORS as exc:
+        print(f"Error: {exc}")
+        return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -62,8 +74,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         from trivae.interfaces.auth_cli import run_auth_command
 
         return run_auth_command(args)
-    if args.command == "chat":
-        return _run_chat_command(args)
     if args.command == "web":
         return _run_web_command(args)
     if args.command == "eval":
@@ -126,28 +136,12 @@ __all__ = [
     "DotenvError",
     "EvaluationContractError",
     "SettingsError",
-    "_answer_limitations",
     "_load_cases",
     "_load_variant",
-    "_print_chat_commands",
-    "_print_evidence_block",
-    "_print_feedback",
-    "_print_history",
-    "_print_query_result",
-    "_print_readiness",
-    "_print_scope",
-    "_print_source_block",
-    "_print_source_detail",
-    "_run_benchmark_command",
-    "_run_benchmark_with_application",
     "_run_evaluation_command",
-    "_run_holdout_with_application",
-    "_run_interactive_chat",
-    "_scope_name_from_sessions",
     "build_parser",
     "create_application",
     "load_environment_file",
     "load_settings",
     "main",
-    "run_benchmark_async",
 ]

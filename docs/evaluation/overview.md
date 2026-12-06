@@ -57,7 +57,7 @@ Reference 按具体 Finding 保存证据、标注方法、Snapshot、Scope 和�
 
 Planner Utility 使用 forced standard / forced planned 路径：绕过 Router 选择，两侧继续经过同一个 QueryOrchestrator 和 Runtime，只有 Planner 介入及其指导不同。它回答“这类问题是否值得规划”；随后才能评价 Router 是否正确识别这些问题。路由标签正确率本身不能证明 Planner 提高了答案质量。
 
-工程合同有离线回归覆盖，包括两条路径共用 Runtime、Planner 调用零次或一次、快照漂移拒绝、配对身份保存、异常持久化以及降级答案不会被误判为 grounded pass。入口见 [评测测试](../../tests/test_evaluation.py)、[查询执行核心测试](../../tests/test_query_execution_core.py) 和 [Router Utility 测试](../../tests/test_router_utility.py)。
+工程合同有离线回归覆盖，包括两条路径共用 Runtime、Planner 调用零次或一次、快照漂移拒绝、配对身份保存、异常持久化以及降级答案不会被误判为 grounded pass。入口见 [评测测试](../../tests/test_evaluation.py) 和 [查询执行核心测试](../../tests/test_query_execution_core.py)。
 
 ## 当前可以公开说明的结论
 

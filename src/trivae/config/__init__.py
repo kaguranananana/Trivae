@@ -34,9 +34,7 @@ from trivae.config.models import ModelCatalog, ModelConfigurationError, ModelPro
 from trivae.config.settings import (
     DEFAULT_DEEPSEEK_BASE_URL,
     ModelSettings,
-    RouterJevSettings,
     SettingsError,
-    load_router_jev_settings,
     load_settings,
 )
 
@@ -72,9 +70,7 @@ __all__ = [
     "resolve_reasoning_effort",
     "DEFAULT_DEEPSEEK_BASE_URL",
     "ModelSettings",
-    "RouterJevSettings",
     "SettingsError",
-    "load_router_jev_settings",
     "load_model_catalog",
     "load_settings",
 ]

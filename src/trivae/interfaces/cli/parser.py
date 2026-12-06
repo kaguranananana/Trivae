@@ -8,7 +8,6 @@ from typing import Any
 
 _DEFAULT_DB = Path("data/trivae.sqlite3")
 _DEFAULT_LANGSMITH_LEDGER = Path("data/evaluation/langsmith-external.sqlite3")
-_DEFAULT_RETRIEVAL_OUT = Path("data/evaluation/semantic-vs-lexical-provisional-v1")
 
 
 def _add_db(parser: argparse.ArgumentParser, *, default: Path | None = _DEFAULT_DB, help_text: str = "SQLite Canonical Store path") -> None:
@@ -29,90 +28,6 @@ def _add_env_file(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional dotenv path; defaults to .env in the current directory when present",
     )
-
-
-def _configure_benchmark_parser(evaluation_subparsers: Any) -> None:
-    benchmark_parser = evaluation_subparsers.add_parser(
-        "benchmark",
-        help="resume-benchmark orchestration: environment gate, end-to-end runs, scoring and report",
-    )
-    sub = benchmark_parser.add_subparsers(dest="benchmark_command", required=True)
-
-    gate = sub.add_parser("gate", help="Verify the pinned environment manifest against the live environment")
-    _add_db(gate)
-    gate.add_argument("--manifest", type=Path, required=True)
-
-    capture = sub.add_parser("capture-environment", help="Capture and persist a BenchmarkEnvironmentManifest")
-    _add_db(capture)
-    capture.add_argument("--benchmark", required=True, help="Benchmark name, e.g. resume-benchmark-v1")
-    capture.add_argument("--output", type=Path, required=True)
-
-    run = sub.add_parser("run", help="Run a benchmark suite across variants and write scoring outputs")
-    _add_db(run)
-    _add_eval_db(run)
-    run.add_argument("--manifest", type=Path, required=True)
-    run.add_argument("--suite", type=Path, required=True)
-    run.add_argument("--cases-dir", type=Path, action="append", required=True)
-    run.add_argument("--variant", type=Path, action="append", required=True)
-    run.add_argument("--output-dir", type=Path, required=True)
-    run.add_argument("--repeat", type=int, default=1)
-    run.add_argument(
-        "--paired-by-case",
-        action="store_true",
-        help="Interleave variants for each Case to limit time-window drift in paired experiments",
-    )
-    run.add_argument(
-        "--paired-order",
-        choices=("fixed", "counterbalanced"),
-        default="fixed",
-        help="Use an opt-in deterministic AB/BA order for paired-by-case runs",
-    )
-
-    ret_score = sub.add_parser("retrieval-score", help="Deterministic module-level lexical/semantic scoring against benchmark GT")
-    _add_db(ret_score)
-    for flag in ("--manifest", "--queries", "--cases-dir", "--lexical-variant", "--semantic-variant", "--output"):
-        ret_score.add_argument(flag, type=Path, required=True)
-
-    judge = sub.add_parser("judge", help="Tier 2 atomic-claim/citation judgment over persisted benchmark runs")
-    _add_db(judge)
-    _add_eval_db(judge)
-    judge.add_argument("--records", type=Path, required=True, help="raw-records.json from a benchmark run")
-    judge.add_argument("--cases-dir", type=Path, required=True)
-    judge.add_argument("--output", type=Path, required=True)
-
-    freeze = sub.add_parser("freeze-final", help="Capture the Gate 3 Development identity after final review")
-    _add_db(freeze)
-    for flag in ("--manifest", "--suite", "--cases-dir", "--output"):
-        freeze.add_argument(flag, type=Path, required=True)
-    freeze.add_argument("--variant", type=Path, action="append", required=True)
-    freeze.add_argument(
-        "--development-dir",
-        type=Path,
-        required=True,
-        help="Completed final Development output directory to bind into the Gate 3 review",
-    )
-    freeze.add_argument("--gate2-freeze", type=Path, default=None)
-
-    seal = sub.add_parser("seal-holdout", help="Register manually adjudicated holdout cases after Gate 3")
-    for flag in ("--freeze", "--suite", "--cases-dir", "--output"):
-        seal.add_argument(flag, type=Path, required=True)
-
-    holdout_run = sub.add_parser("run-holdout", help="Run the sealed holdout once through the production query path")
-    _add_db(holdout_run)
-    _add_eval_db(holdout_run)
-    for flag in ("--manifest", "--freeze", "--registration", "--suite", "--cases-dir", "--output-dir"):
-        holdout_run.add_argument(flag, type=Path, required=True)
-    holdout_run.add_argument("--variant", type=Path, action="append", required=True)
-    holdout_run.add_argument("--repeat", type=int, default=1)
-
-    merge = sub.add_parser("merge-report", help="Merge sealed Development and holdout reports when identities match")
-    for flag in ("--development-dir", "--holdout-dir", "--freeze", "--output-dir"):
-        merge.add_argument(flag, type=Path, required=True)
-
-    audit = sub.add_parser("audit", help="Deterministic GT consistency audit over version-controlled benchmark cases")
-    _add_db(audit)
-    audit.add_argument("--cases-dir", type=Path, action="append", required=True)
-    audit.add_argument("--output", type=Path, default=None)
 
 
 def _configure_eval_parser(subparsers: Any) -> None:
@@ -226,37 +141,9 @@ def _configure_eval_parser(subparsers: Any) -> None:
 
     sub.add_parser("regression", help="Show M6 failure regression coverage")
 
-    router_jev = sub.add_parser(
-        "router-jev",
-        help="Run a paired ambiguous-Router evaluation against the existing LLM and OpenRouter Jev",
-    )
-    router_jev.add_argument("--cases", type=Path, default=Path("evaluation/router-jev/cases-v1.json"), help="Versioned Router case manifest")
-    router_jev.add_argument("--output", type=Path, required=True, help="Create-only path for the secret-free diagnostic report")
-    router_jev.add_argument("--repeat", type=int, default=1, help="Paired repetitions per case")
-
     snapshot = sub.add_parser("snapshot", help="Materialize a secret-free Canonical Dataset Snapshot manifest")
     _add_db(snapshot)
     snapshot.add_argument("--output", type=Path, default=None, help="Optional JSON output path; stdout is used when omitted")
-
-    ret_packet = sub.add_parser("retrieval-packet", help="Generate local-only blind and sealed lexical/semantic annotation packets")
-    for flag in ("--queries", "--lexical-variant", "--semantic-variant"):
-        ret_packet.add_argument(flag, type=Path, required=True)
-    _add_db(ret_packet)
-    ret_packet.add_argument("--semantic-index", type=Path, default=None, help="Optional independent semantic SQLite path")
-    ret_packet.add_argument("--output-dir", type=Path, default=_DEFAULT_RETRIEVAL_OUT, help="Gitignored local artifact directory")
-
-    ret_annotate = sub.add_parser("retrieval-annotate", help="Create LLM-assisted provisional blind labels and a human audit queue")
-    ret_annotate.add_argument("--packet", type=Path, required=True)
-    ret_annotate.add_argument("--sealed", type=Path, required=True)
-    ret_annotate.add_argument("--batch-size", type=int, default=12)
-    ret_annotate.add_argument("--output-dir", type=Path, default=_DEFAULT_RETRIEVAL_OUT, help="Gitignored local artifact directory")
-
-    ret_metrics = sub.add_parser("retrieval-metrics")
-    ret_metrics.add_argument("--sealed", type=Path, required=True)
-    ret_metrics.add_argument("--annotations", type=Path, required=True)
-    ret_metrics.add_argument("--output", type=Path, default=None, help="Optional metrics JSON path; stdout is used when omitted")
-
-    _configure_benchmark_parser(sub)
 
 
 def _configure_semantic_parser(subparsers: Any) -> None:
@@ -307,12 +194,6 @@ def build_parser() -> argparse.ArgumentParser:
     _add_import_diagnostics_args(
         import_sub.add_parser("diagnostics", help="Read existing ImportBatch and ImportError diagnostics")
     )
-
-    chat = subparsers.add_parser("chat", help="Interactively query the Canonical chat store")
-    _add_db(chat)
-    chat.add_argument("--verbose", action="store_true", help="Show detailed route, plan, tool, retrieval, usage, and normalized event metadata")
-    chat.add_argument("--plain", action="store_true", help="Use the plain streaming stdout renderer (default)")
-    _add_env_file(chat)
 
     trace_parser = subparsers.add_parser("trace", help="Read a persisted Trace projection")
     trace_sub = trace_parser.add_subparsers(dest="trace_command", required=True)

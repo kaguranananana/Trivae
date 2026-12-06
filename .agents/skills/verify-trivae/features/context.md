@@ -11,7 +11,7 @@
 
 ## How to get to it (user POV)
 
-在 Web 或 `trivae chat` 询问一条消息的原文或直接回复。Agent 使用 `get_message_context`，例如请求 `source_id="m1-1"` 并设置 `include_replies=true`。
+在 Web UI 询问一条消息的原文或直接回复。Agent 使用 `get_message_context`，例如请求 `source_id="m1-1"` 并设置 `include_replies=true`。
 
 ## Driving it with pytest
 

@@ -20,7 +20,6 @@ from trivae.conversation import (
     deserialize_answer_artifact,
     serialize_answer_artifact,
 )
-from trivae.interfaces.cli import _print_source_block, _print_source_detail
 from trivae.interfaces.web.projection import project_context_messages, project_source_snapshot
 from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import (
@@ -397,14 +396,6 @@ def test_production_agent_child_handle_context_citation_inspection_and_replay(tm
         with pytest.raises(SourceInspectionError):
             application.inspect_message_source(reference, ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=9_000))
 
-        lines = []
-        summary = answer_source_summaries(artifact)[0]
-        _print_source_block((summary,), output_fn=lines.append, verbose=False)
-        _print_source_detail(summary, application=application, scope=scope, output_fn=lines.append, verbose=False)
-        rendered = "\n".join(lines)
-        assert "forwarded at" in rendered and "Original sent at" in rendered
-        assert target.forward.path in rendered and "forward(100).json" in rendered
-        assert "qq:100:outer" in rendered and "inside" in rendered
         # 普通上下文行为与 Canonical 数量不受子消息投影影响。
         assert application.read_repository.count_messages(MessageQuery()) == 2
         ordinary = application.invoke_tool("get_message_context", GetMessageContextInput("qq:100:plain"), scope)
