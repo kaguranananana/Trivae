@@ -202,11 +202,40 @@ def serialize_answer_artifact(artifact: AnswerArtifact) -> str:
         raise ConversationCodecError("answer artifact cannot be serialized") from exc
 
 
+def _required_text(mapping: Mapping[str, object], key: str, path: str) -> str:
+    return _text(f"{path}.{key}", _required(mapping, key))
+
+
+def _optional_text(mapping: Mapping[str, object], key: str, path: str) -> str | None:
+    value = mapping.get(key)
+    return None if value is None else _text(f"{path}.{key}", value)
+
+
+def _text_tuple(mapping: Mapping[str, object], key: str, path: str, *, required: bool = True) -> tuple[str, ...]:
+    field_path = f"{path}.{key}" if path else key
+    raw_value = _required(mapping, key) if required else mapping.get(key, [])
+    return tuple(_text(f"{field_path}[{index}]", item) for index, item in enumerate(_sequence(field_path, raw_value)))
+
+
+def _strict_int(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConversationCodecError(f"{name} must be an integer")
+    return value
+
+
 def _optional_integer(name: str, value: object) -> int | None:
     """原始时间允许未知；已保存的数值必须保持整数语义。"""
 
     if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
         raise ConversationCodecError(f"{name} must be an integer or null")
+    return value
+
+
+def _optional_mapping(mapping: Mapping[str, object], key: str, path: str) -> Mapping[str, object] | None:
+    value = mapping.get(key)
+    if value is not None and not isinstance(value, Mapping):
+        field_path = f"{path}.{key}" if path else key
+        raise ConversationCodecError(f"{field_path} must be an object or null")
     return value
 
 
@@ -217,16 +246,12 @@ def _parse_forward(value: object, path: str) -> ForwardProvenance | None:
         return None
     raw = _mapping(path, value)
     return ForwardProvenance(
-        root_message_id=_text(f"{path}.root_message_id", _required(raw, "root_message_id")),
-        parent_message_id=_text(f"{path}.parent_message_id", _required(raw, "parent_message_id")),
-        path=_text(f"{path}.path", _required(raw, "path")),
+        root_message_id=_required_text(raw, "root_message_id", path),
+        parent_message_id=_required_text(raw, "parent_message_id", path),
+        path=_required_text(raw, "path", path),
         original_timestamp=_optional_integer(f"{path}.original_timestamp", _required(raw, "original_timestamp")),
-        root_source_message_id=(
-            None
-            if raw.get("root_source_message_id") is None
-            else _text(f"{path}.root_source_message_id", raw["root_source_message_id"])
-        ),
-        source_file=None if raw.get("source_file") is None else _text(f"{path}.source_file", raw["source_file"]),
+        root_source_message_id=_optional_text(raw, "root_source_message_id", path),
+        source_file=_optional_text(raw, "source_file", path),
         source_record_index=_optional_integer(f"{path}.source_record_index", raw.get("source_record_index")),
     )
 
@@ -237,56 +262,27 @@ def _parse_snapshot(value: object, path: str) -> MessageDisplaySnapshot | None:
     if value is None:
         return None
     raw = _mapping(path, value)
-    timestamp_ms = _required(raw, "timestamp_ms")
+    timestamp_ms = _strict_int(f"{path}.timestamp_ms", _required(raw, "timestamp_ms"))
     excerpt_truncated = _required(raw, "excerpt_truncated")
-    if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
-        raise ConversationCodecError(f"{path}.timestamp_ms must be an integer")
     if not isinstance(excerpt_truncated, bool):
         raise ConversationCodecError(f"{path}.excerpt_truncated must be a boolean")
-    excerpt_offset = raw.get("excerpt_offset", 0)
-    content_total_chars = raw.get("content_total_chars")
-    # 先解析持久化整数，再由领域对象校验偏移范围。
-    if isinstance(excerpt_offset, bool) or not isinstance(excerpt_offset, int):
-        raise ConversationCodecError(f"{path}.excerpt_offset must be an integer")
-    if content_total_chars is not None and (
-        isinstance(content_total_chars, bool) or not isinstance(content_total_chars, int)
-    ):
-        raise ConversationCodecError(f"{path}.content_total_chars must be an integer or null")
-    raw_urls = raw.get("urls", [])
-    if not isinstance(raw_urls, list):
-        raise ConversationCodecError(f"{path}.urls must be an array")
+    excerpt_offset = _strict_int(f"{path}.excerpt_offset", raw.get("excerpt_offset", 0))
+    content_total_chars = _optional_integer(f"{path}.content_total_chars", raw.get("content_total_chars"))
     return MessageDisplaySnapshot(
-        session_display=_text(f"{path}.session_display", _required(raw, "session_display")),
-        author_display=(
-            None
-            if raw.get("author_display") is None
-            else _text(f"{path}.author_display", raw["author_display"])
-        ),
+        session_display=_required_text(raw, "session_display", path),
+        author_display=_optional_text(raw, "author_display", path),
         timestamp_ms=timestamp_ms,
-        timezone=_text(f"{path}.timezone", _required(raw, "timezone")),
-        excerpt=_text(f"{path}.excerpt", _required(raw, "excerpt")),
+        timezone=_required_text(raw, "timezone", path),
+        excerpt=_required_text(raw, "excerpt", path),
         excerpt_truncated=excerpt_truncated,
         excerpt_offset=excerpt_offset,
         content_total_chars=content_total_chars,
-        source_message_id=(
-            None
-            if raw.get("source_message_id") is None
-            else _text(f"{path}.source_message_id", raw["source_message_id"])
-        ),
-        urls=tuple(_text(f"{path}.urls[{index}]", url) for index, url in enumerate(raw_urls)),
+        source_message_id=_optional_text(raw, "source_message_id", path),
+        urls=_text_tuple(raw, "urls", path, required=False),
         forward=_parse_forward(raw.get("forward"), f"{path}.forward"),
-        unexpanded_forward_paths=tuple(
-            _text(f"{path}.unexpanded_forward_paths[{index}]", nested_path)
-            for index, nested_path in enumerate(
-                _sequence(f"{path}.unexpanded_forward_paths", raw.get("unexpanded_forward_paths", []))
-            )
-        ),
-        sender_platform_id=(
-            None
-            if raw.get("sender_platform_id") is None
-            else _text(f"{path}.sender_platform_id", raw["sender_platform_id"])
-        ),
-        sender_uin=None if raw.get("sender_uin") is None else _text(f"{path}.sender_uin", raw["sender_uin"]),
+        unexpanded_forward_paths=_text_tuple(raw, "unexpanded_forward_paths", path, required=False),
+        sender_platform_id=_optional_text(raw, "sender_platform_id", path),
+        sender_uin=_optional_text(raw, "sender_uin", path),
     )
 
 
@@ -294,38 +290,28 @@ def _parse_reference(value: object, path: str) -> MessageSource | StructuredSour
     """按 source discriminator 恢复 union，未知类型显式失败。"""
 
     raw = _mapping(path, value)
-    source_type = _text(f"{path}.type", _required(raw, "type"))
+    source_type = _required_text(raw, "type", path)
     if source_type == "message":
         return MessageSource(
-            run_id=_text(f"{path}.run_id", _required(raw, "run_id")),
-            tool_call_id=_text(f"{path}.tool_call_id", _required(raw, "tool_call_id")),
-            tool_result_id=_text(f"{path}.tool_result_id", _required(raw, "tool_result_id")),
-            result_item_id=_text(f"{path}.result_item_id", _required(raw, "result_item_id")),
-            session_id=_text(f"{path}.session_id", _required(raw, "session_id")),
-            internal_message_id=_text(f"{path}.internal_message_id", _required(raw, "internal_message_id")),
+            run_id=_required_text(raw, "run_id", path),
+            tool_call_id=_required_text(raw, "tool_call_id", path),
+            tool_result_id=_required_text(raw, "tool_result_id", path),
+            result_item_id=_required_text(raw, "result_item_id", path),
+            session_id=_required_text(raw, "session_id", path),
+            internal_message_id=_required_text(raw, "internal_message_id", path),
             snapshot=_parse_snapshot(raw.get("snapshot"), f"{path}.snapshot"),
         )
     if source_type == "structured":
-        query_scope = raw.get("query_scope_snapshot")
-        if query_scope is not None and not isinstance(query_scope, Mapping):
-            raise ConversationCodecError(f"{path}.query_scope_snapshot must be an object or null")
         return StructuredSource(
-            run_id=_text(f"{path}.run_id", _required(raw, "run_id")),
-            tool_call_id=_text(f"{path}.tool_call_id", _required(raw, "tool_call_id")),
-            tool_result_id=_text(f"{path}.tool_result_id", _required(raw, "tool_result_id")),
-            locator_kind=_text(f"{path}.locator_kind", _required(raw, "locator_kind")),  # type: ignore[arg-type]
-            locator=_text(f"{path}.locator", _required(raw, "locator")),
+            run_id=_required_text(raw, "run_id", path),
+            tool_call_id=_required_text(raw, "tool_call_id", path),
+            tool_result_id=_required_text(raw, "tool_result_id", path),
+            locator_kind=_required_text(raw, "locator_kind", path),  # type: ignore[arg-type]
+            locator=_required_text(raw, "locator", path),
             value_snapshot=_required(raw, "value_snapshot"),
-            query_scope_snapshot=query_scope,
-            execution_limitations=tuple(
-                _text(f"{path}.execution_limitations[{index}]", item)
-                for index, item in enumerate(_sequence(f"{path}.execution_limitations", _required(raw, "execution_limitations")))
-            ),
-            source_id=(
-                None
-                if raw.get("source_id") is None
-                else _text(f"{path}.source_id", raw["source_id"])
-            ),
+            query_scope_snapshot=_optional_mapping(raw, "query_scope_snapshot", path),
+            execution_limitations=_text_tuple(raw, "execution_limitations", path),
+            source_id=_optional_text(raw, "source_id", path),
         )
     raise ConversationCodecError(f"{path}.type must be message or structured")
 
@@ -334,9 +320,8 @@ def _parse_evidence_source(value: object, path: str) -> EvidenceSource:
     """恢复 source relation，并把 relation 与 reference 保持在同一 EvidenceSource 内。"""
 
     raw = _mapping(path, value)
-    relation = _text(f"{path}.relation", _required(raw, "relation"))
     return EvidenceSource(
-        relation=relation,  # type: ignore[arg-type]
+        relation=_required_text(raw, "relation", path),  # type: ignore[arg-type]
         reference=_parse_reference(_required(raw, "reference"), f"{path}.reference"),
     )
 
@@ -347,61 +332,40 @@ def _parse_artifact(value: object) -> AnswerArtifact:
     raw = _mapping("artifact", value)
     content_blocks = tuple(
         AnswerContentBlock(
-            block_id=_text(f"content_blocks[{index}].block_id", _required(_mapping("content block", item), "block_id")),
-            text=_text(f"content_blocks[{index}].text", _required(_mapping("content block", item), "text")),
+            block_id=_required_text(block_map, "block_id", f"content_blocks[{index}]"),
+            text=_required_text(block_map, "text", f"content_blocks[{index}]"),
         )
         for index, item in enumerate(_sequence("content_blocks", _required(raw, "content_blocks")))
+        for block_map in (_mapping("content block", item),)
     )
     bindings = tuple(
         CitationBinding(
-            content_block_id=_text(
-                f"citation_bindings[{index}].content_block_id",
-                _required(_mapping("citation binding", item), "content_block_id"),
-            ),
-            evidence_ids=tuple(
-                _text(f"citation_bindings[{index}].evidence_ids[{evidence_index}]", evidence_id)
-                for evidence_index, evidence_id in enumerate(
-                    _sequence(
-                        f"citation_bindings[{index}].evidence_ids",
-                        _required(_mapping("citation binding", item), "evidence_ids"),
-                    )
-                )
-            ),
+            content_block_id=_required_text(binding_map, "content_block_id", f"citation_bindings[{index}]"),
+            evidence_ids=_text_tuple(binding_map, "evidence_ids", f"citation_bindings[{index}]"),
         )
         for index, item in enumerate(_sequence("citation_bindings", _required(raw, "citation_bindings")))
+        for binding_map in (_mapping("citation binding", item),)
     )
     evidence_items = tuple(
         EvidenceItem(
-            evidence_id=_text(f"evidence_items[{index}].evidence_id", _required(item_mapping, "evidence_id")),
-            finding=_text(f"evidence_items[{index}].finding", _required(item_mapping, "finding")),
-            criterion=_text(f"evidence_items[{index}].criterion", _required(item_mapping, "criterion")),
-            sufficiency=_text(f"evidence_items[{index}].sufficiency", _required(item_mapping, "sufficiency")),  # type: ignore[arg-type]
+            evidence_id=_required_text(item_map, "evidence_id", f"evidence_items[{index}]"),
+            finding=_required_text(item_map, "finding", f"evidence_items[{index}]"),
+            criterion=_required_text(item_map, "criterion", f"evidence_items[{index}]"),
+            sufficiency=_required_text(item_map, "sufficiency", f"evidence_items[{index}]"),  # type: ignore[arg-type]
             sources=tuple(
                 _parse_evidence_source(source, f"evidence_items[{index}].sources[{source_index}]")
                 for source_index, source in enumerate(
-                    _sequence(f"evidence_items[{index}].sources", _required(item_mapping, "sources"))
+                    _sequence(f"evidence_items[{index}].sources", _required(item_map, "sources"))
                 )
             ),
-            limitations=tuple(
-                _text(f"evidence_items[{index}].limitations[{limit_index}]", limitation)
-                for limit_index, limitation in enumerate(
-                    _sequence(f"evidence_items[{index}].limitations", _required(item_mapping, "limitations"))
-                )
-            ),
+            limitations=_text_tuple(item_map, "limitations", f"evidence_items[{index}]"),
         )
         for index, item in enumerate(_sequence("evidence_items", _required(raw, "evidence_items")))
-        for item_mapping in (_mapping(f"evidence_items[{index}]", item),)
+        for item_map in (_mapping(f"evidence_items[{index}]", item),)
     )
-    limitations = tuple(
-        _text(f"limitations[{index}]", limitation)
-        for index, limitation in enumerate(_sequence("limitations", _required(raw, "limitations")))
-    )
-    raw_time_range = raw.get("resolved_time_range")
-    if raw_time_range is not None and not isinstance(raw_time_range, Mapping):
-        raise ConversationCodecError("resolved_time_range must be an object or null")
-    raw_retrieval_coverage = raw.get("retrieval_coverage")
-    if raw_retrieval_coverage is not None and not isinstance(raw_retrieval_coverage, Mapping):
-        raise ConversationCodecError("retrieval_coverage must be an object or null")
+    limitations = _text_tuple(raw, "limitations", "")
+    raw_time_range = _optional_mapping(raw, "resolved_time_range", "")
+    raw_retrieval_coverage = _optional_mapping(raw, "retrieval_coverage", "")
     try:
         # 旧持久化记录没有此字段；缺省为空表示沿用其原有单窗事实。
         windows = tuple(
@@ -413,8 +377,8 @@ def _parse_artifact(value: object) -> AnswerArtifact:
                     else _mapping("window.retrieval_coverage", window["retrieval_coverage"])
                 ),
             )
-            for value in _sequence("retrieval_windows", raw.get("retrieval_windows", []))
-            for window in (_mapping("retrieval_windows item", value),)
+            for item in _sequence("retrieval_windows", raw.get("retrieval_windows", []))
+            for window in (_mapping("retrieval_windows item", item),)
         )
         return AnswerArtifact(
             content_blocks=content_blocks,

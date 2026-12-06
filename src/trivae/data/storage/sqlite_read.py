@@ -16,12 +16,6 @@ from trivae.data.storage.sqlite_lexical_read import (
     count_lexical_hits as _count_lexical_hits,
 )
 from trivae.data.storage.sqlite_lexical_read import (
-    ensure_lexical_ready as _ensure_lexical_ready_fn,
-)
-from trivae.data.storage.sqlite_lexical_read import (
-    lexical_match_union as _lexical_match_union_fn,
-)
-from trivae.data.storage.sqlite_lexical_read import (
     read_lexical_hits as _read_lexical_hits,
 )
 from trivae.data.storage.sqlite_read_helpers import (
@@ -441,16 +435,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         )
         return AggregateData(total_count=total_count, buckets=buckets)
 
-    def _ensure_lexical_ready(self) -> None:
-        """显式区分 index 缺失、stale 与 canonical data 问题，不做 LIKE 降级。"""
-
-        _ensure_lexical_ready_fn(self._connection, get_canonical_revision=self.canonical_revision)
-
-    def _lexical_match_union(self, query: LexicalQuery, *, scored: bool) -> tuple[str, list[object]]:
-        """按查询形态选择主索引；普通/转发共用既有 Scope SQL 与事实恢复。"""
-
-        return _lexical_match_union_fn(query, scored=scored)
-
     def count_lexical_hits(self, query: LexicalQuery) -> int:
         """统计普通消息与各转发位置的命中，重复转发不会被正文或 source ID 合并。"""
 
@@ -559,52 +543,33 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         anchor_seq = 0 if anchor_row["seq"] is None else int(anchor_row["seq"])
         anchor = self._read_message_by_id(session_id, internal_message_id)
 
-        before_messages: tuple[MessageProjection, ...] = ()
-        if before:
+        def _fetch_neighbors(operator: str, order_by: str, limit: int, *, reverse: bool) -> tuple[MessageProjection, ...]:
+            if not limit:
+                return ()
             boundary_sql, boundary_parameters = self._order_boundary(
                 alias="m",
-                operator="<",
+                operator=operator,
                 timestamp=anchor_timestamp,
                 missing_seq=anchor_missing_seq,
                 seq=anchor_seq,
                 internal_message_id=internal_message_id,
             )
-            before_rows = self._connection.execute(
+            rows = self._connection.execute(
                 f"""
                 SELECT {PROJECTION_COLUMNS}
                 FROM messages AS m
                 INNER JOIN chat_sessions AS s ON s.session_id = m.session_id
                 WHERE m.session_id = ? AND {scope_sql} AND {boundary_sql}
-                ORDER BY {ORDER_BY_SQL_DESC}
+                ORDER BY {order_by}
                 LIMIT ?
                 """,
-                [session_id, *scope_parameters, *boundary_parameters, before],
+                [session_id, *scope_parameters, *boundary_parameters, limit],
             ).fetchall()
-            before_messages = tuple(_row_to_projection(row) for row in reversed(before_rows))
+            ordered = reversed(rows) if reverse else rows
+            return tuple(_row_to_projection(row) for row in ordered)
 
-        after_messages: tuple[MessageProjection, ...] = ()
-        if after:
-            boundary_sql, boundary_parameters = self._order_boundary(
-                alias="m",
-                operator=">",
-                timestamp=anchor_timestamp,
-                missing_seq=anchor_missing_seq,
-                seq=anchor_seq,
-                internal_message_id=internal_message_id,
-            )
-            after_rows = self._connection.execute(
-                f"""
-                SELECT {PROJECTION_COLUMNS}
-                FROM messages AS m
-                INNER JOIN chat_sessions AS s ON s.session_id = m.session_id
-                WHERE m.session_id = ? AND {scope_sql} AND {boundary_sql}
-                ORDER BY {ORDER_BY_SQL}
-                LIMIT ?
-                """,
-                [session_id, *scope_parameters, *boundary_parameters, after],
-            ).fetchall()
-            after_messages = tuple(_row_to_projection(row) for row in after_rows)
-
+        before_messages = _fetch_neighbors("<", ORDER_BY_SQL_DESC, before, reverse=True)
+        after_messages = _fetch_neighbors(">", ORDER_BY_SQL, after, reverse=False)
         return (*before_messages, anchor, *after_messages)
 
     def read_message_replies_scoped(

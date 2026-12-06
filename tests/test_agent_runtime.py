@@ -24,7 +24,6 @@ from trivae.config.settings import (
     SettingsError,
     load_settings,
 )
-from trivae.interfaces.tui.models import TuiProjectionEngine
 from trivae.query.contracts import QueryRequest
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntimeContractError, RuntimeEvent
 from trivae.query.runtime.openai_adapter import (
@@ -912,37 +911,29 @@ class CrossSourceToolProjectionTests(unittest.TestCase):
             application.close()
             shutil.rmtree(directory)
 
-        started_ids = {event.tool_call_id for event in events if event.type == "tool.started"}
-        terminal_ids = {event.tool_call_id for event in events if event.type == "tool.completed"}
+        started_by_id = {event.tool_call_id: event for event in events if event.type == "tool.started"}
+        completed_events = [event for event in events if event.type == "tool.completed"]
+        terminal_ids = {event.tool_call_id for event in completed_events}
         retrieval_ids = {event.tool_call_id for event in events if event.type == "retrieval.completed"}
         # runtime detail 终态与 normalized summary 终态必须指向同一 identity 集合，
         # 且 retrieval 的宿主 identity 不能超出真实 tool 调用集合。
-        self.assertEqual(len(started_ids), 2)
-        self.assertEqual(terminal_ids, started_ids)
-        self.assertTrue(retrieval_ids.issubset(started_ids))
-        self.assertNotIn(None, started_ids | terminal_ids)
+        self.assertEqual(len(started_by_id), 2)
+        self.assertEqual(terminal_ids, set(started_by_id))
+        self.assertTrue(retrieval_ids.issubset(started_by_id))
+        self.assertNotIn(None, set(started_by_id) | terminal_ids)
 
-        engine = TuiProjectionEngine()
-        round_id, _ = engine.begin_round("两次检索 alpha 和 beta")
-        for event in events:
-            engine.apply(event)
+        for tool_call_id, started in started_by_id.items():
+            self.assertIsNotNone(started.arguments)
+            assert started.arguments is not None
+            self.assertIn("keyword", started.arguments)
+            matching_completed = [event for event in completed_events if event.tool_call_id == tool_call_id]
+            self.assertTrue(any(event.result_summary for event in matching_completed))
+            self.assertTrue(any("message" in (event.result_detail or "") for event in matching_completed))
 
-        blocks = engine.blocks_for_debug(round_id)
-        tools = [block for block in blocks if block.kind == "tool"]
-        self.assertEqual(len(tools), 2)
-        for block in tools:
-            self.assertNotEqual(block.block_id, "tool:None")
-            self.assertIsNotNone(block.arguments)
-            assert block.arguments is not None
-            self.assertIn("keyword", block.arguments)
-            self.assertIsNotNone(block.result_summary)
-            self.assertIn("message", block.result_detail or "")
-        # 有宿主 tool 行时不得出现孤儿 kind="retrieval" 行。
-        orphan_retrievals = [block for block in blocks if block.kind == "retrieval"]
-        self.assertEqual(orphan_retrievals, [])
-        # 关键词参数必须归属各自的调用：一个含 alpha、一个含 beta。
         keyword_values = sorted(
-            str(block.arguments.get("keyword", "")) for block in tools  # type: ignore[union-attr]
+            str(event.arguments.get("keyword", ""))
+            for event in started_by_id.values()
+            if event.arguments is not None
         )
         self.assertEqual(keyword_values, ["alpha", "beta"])
 

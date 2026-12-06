@@ -13,6 +13,7 @@ from scripts.run_runtime_budget_followup import RequestLedger, configured_runtim
 from trivae.capabilities import ExecutionScope
 from trivae.config.limits import DEFAULT_TRUSTED_RESULT_LIMIT
 from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
+from trivae.data.storage.sqlite_lexical_read import ensure_lexical_ready
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.evaluation.contracts import DatasetSnapshot
 from trivae.query.contracts import ExecutionOverride, QueryRequest
@@ -45,7 +46,7 @@ async def prepare(root: Path, *, query: str = QUERY, snapshot_template: Path | N
         repository = SQLiteCanonicalReadRepository(root / "snapshot/trivae.sqlite3")
         try:
             # 复用现有策略/版本/计数校验；旧索引直接报错，不能静默重建或降级。
-            repository._ensure_lexical_ready()
+            ensure_lexical_ready(repository._connection, get_canonical_revision=repository.canonical_revision)
         finally:
             repository.close()
         build = {"reused_from": str(snapshot_template), "source_build": frozen["lexical_build"]}

@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -53,6 +54,13 @@ def _json_file(path: Path | None) -> Any:
         raise EvaluationContractError("export input JSON cannot be read") from exc
 
 
+def _assert_no_env_secrets(serialized: str, message: str) -> None:
+    for name, value in os.environ.items():
+        if len(value) >= 8 and any(word in name.upper() for word in ("API_KEY", "TOKEN", "SECRET", "PASSWORD")):
+            if value in serialized:
+                raise EvaluationContractError(message)
+
+
 def _redacted_content(path: Path | None) -> dict[str, Any]:
     data = _json_file(path)
     if data is None:
@@ -67,11 +75,7 @@ def _redacted_content(path: Path | None) -> dict[str, Any]:
             _identifier(key)
             if not isinstance(value, dict) or set(value) - fields or any(not isinstance(v, str) for v in value.values()):
                 raise EvaluationContractError("redacted content entry has unsupported fields")
-    encoded = json.dumps(data, ensure_ascii=False)
-    for name, value in os.environ.items():
-        if len(value) >= 8 and any(word in name.upper() for word in ("API_KEY", "TOKEN", "SECRET", "PASSWORD")):
-            if value in encoded:
-                raise EvaluationContractError("redacted content contains a configured secret")
+    _assert_no_env_secrets(json.dumps(data, ensure_ascii=False), "redacted content contains a configured secret")
     return data
 
 
@@ -220,28 +224,26 @@ class ExportLedger:
 
 
 def lookup_mapping(ledger_path: Path, run_id: str) -> list[dict[str, Any]]:
-    con = _read_db(ledger_path)
-    try:
-        rows = con.execute(
-            "SELECT r.experiment,r.local_run_id,r.remote_run_id,r.example_id,e.dataset_id,e.project_id,"
-            "e.state AS export_state FROM external_runs r JOIN external_exports e ON e.experiment=r.experiment "
-            "WHERE r.local_run_id=? ORDER BY r.experiment", (run_id,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-    except sqlite3.Error as exc:
-        raise EvaluationContractError("LangSmith ledger is invalid") from exc
-    finally:
-        con.close()
+    with closing(_read_db(ledger_path)) as con:
+        try:
+            rows = con.execute(
+                "SELECT r.experiment,r.local_run_id,r.remote_run_id,r.example_id,e.dataset_id,e.project_id,"
+                "e.state AS export_state FROM external_runs r JOIN external_exports e ON e.experiment=r.experiment "
+                "WHERE r.local_run_id=? ORDER BY r.experiment", (run_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error as exc:
+            raise EvaluationContractError("LangSmith ledger is invalid") from exc
 
 
-def _connection(api_key: str | None = None) -> tuple[str, str]:
+def _connection(api_key: str | None = None, endpoint: str | None = None) -> tuple[str, str]:
     key = api_key if api_key is not None else os.environ.get("LANGSMITH_API_KEY", "")
     if not key:
         raise EvaluationContractError("LANGSMITH_API_KEY is missing")
-    base = os.environ.get("LANGSMITH_ENDPOINT") or "https://api.smith.langchain.com"
+    base = (endpoint or os.environ.get("LANGSMITH_ENDPOINT") or "https://api.smith.langchain.com").rstrip("/")
     if not base.startswith("https://"):
         raise EvaluationContractError("LangSmith endpoint must use HTTPS")
-    return base.rstrip("/"), key
+    return base, key
 
 
 def export_experiment(*, evaluation_db: Path, suite: EvaluationSuite, run_ids: Sequence[str], experiment: str,
@@ -258,12 +260,7 @@ def export_experiment(*, evaluation_db: Path, suite: EvaluationSuite, run_ids: S
     _identifier(experiment)
     if not run_ids or len(set(run_ids)) != len(run_ids):
         raise EvaluationContractError("select one or more distinct run IDs")
-    key = api_key if api_key is not None else os.environ.get("LANGSMITH_API_KEY", "")
-    if not key:
-        raise EvaluationContractError("LANGSMITH_API_KEY is missing")
-    base = (endpoint or os.environ.get("LANGSMITH_ENDPOINT") or "https://api.smith.langchain.com").rstrip("/")
-    if not base.startswith("https://"):
-        raise EvaluationContractError("LangSmith endpoint must use HTTPS")
+    base, key = _connection(api_key, endpoint)
     content = _redacted_content(content_path)
     records, judgments, failures = (_index_records(records_path), _index_records(judgments_path),
                                    _index_records(failures_path))
@@ -448,10 +445,7 @@ def export_experiment(*, evaluation_db: Path, suite: EvaluationSuite, run_ids: S
             project_metadata["selected_cases"] = manifest["selected_cases"]
     serialized = json.dumps({"rows": [{k: v for k, v in row.items() if k not in ("run", "reviews")}
                                        for row in rows], "metadata": project_metadata}, ensure_ascii=False)
-    for name, value in os.environ.items():
-        if len(value) >= 8 and any(word in name.upper() for word in ("API_KEY", "TOKEN", "SECRET", "PASSWORD")):
-            if value in serialized:
-                raise EvaluationContractError("export data contains a configured secret")
+    _assert_no_env_secrets(serialized, "export data contains a configured secret")
     if key in serialized:
         raise EvaluationContractError("export data contains the LangSmith API key")
     started = (datetime.now(timezone.utc) if import_time else

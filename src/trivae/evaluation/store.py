@@ -159,185 +159,160 @@ class SQLiteEvaluationStore:
         if self._closed:
             raise EvaluationStoreError("evaluation store is closed")
 
-    def save_run(self, run: EvaluationRun) -> None:
+    def _upsert(self, sql: str, params: tuple[object, ...], label: str, entity_id: str) -> None:
         self._ensure_open()
-        payload = _json_dumps(run.to_dict())
         try:
-            self.connection.execute(
-                """
-                INSERT INTO evaluation_runs(
-                    run_id, case_id, case_version, suite_id, suite_version, snapshot_id,
-                    scope_identity, variant_id, query_request_id, trace_id,
-                    answer_artifact_reference, terminal_status, started_at, completed_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    payload_json=excluded.payload_json,
-                    trace_id=excluded.trace_id,
-                    answer_artifact_reference=excluded.answer_artifact_reference,
-                    terminal_status=excluded.terminal_status,
-                    completed_at=excluded.completed_at
-                """,
-                (
-                    run.run_id,
-                    run.case_id,
-                    run.case_version,
-                    run.suite_id,
-                    run.suite_version,
-                    run.snapshot_id,
-                    run.scope_identity,
-                    run.variant_id,
-                    run.query_request_id,
-                    run.trace_id,
-                    run.answer_artifact_reference,
-                    run.terminal_status,
-                    run.started_at,
-                    run.completed_at,
-                    payload,
-                ),
-            )
+            self.connection.execute(sql, params)
             self.connection.commit()
         except sqlite3.Error as exc:
             self.connection.rollback()
-            raise EvaluationStoreError(f"evaluation run save failed: {run.run_id}") from exc
+            raise EvaluationStoreError(f"evaluation {label} save failed: {entity_id}") from exc
+
+    def _get(
+        self,
+        table: str,
+        key_column: str,
+        key: str,
+        factory: Callable[[object], _Decoded],
+        label: str,
+    ) -> _Decoded:
+        self._ensure_open()
+        row = self.connection.execute(
+            f"SELECT payload_json FROM {table} WHERE {key_column} = ?", (key,)
+        ).fetchone()
+        if row is None:
+            raise EvaluationStoreError(f"evaluation {label} not found: {key}")
+        return self._decode(factory, row["payload_json"], label)
+
+    def save_run(self, run: EvaluationRun) -> None:
+        payload = _json_dumps(run.to_dict())
+        self._upsert(
+            """
+            INSERT INTO evaluation_runs(
+                run_id, case_id, case_version, suite_id, suite_version, snapshot_id,
+                scope_identity, variant_id, query_request_id, trace_id,
+                answer_artifact_reference, terminal_status, started_at, completed_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                payload_json=excluded.payload_json,
+                trace_id=excluded.trace_id,
+                answer_artifact_reference=excluded.answer_artifact_reference,
+                terminal_status=excluded.terminal_status,
+                completed_at=excluded.completed_at
+            """,
+            (
+                run.run_id,
+                run.case_id,
+                run.case_version,
+                run.suite_id,
+                run.suite_version,
+                run.snapshot_id,
+                run.scope_identity,
+                run.variant_id,
+                run.query_request_id,
+                run.trace_id,
+                run.answer_artifact_reference,
+                run.terminal_status,
+                run.started_at,
+                run.completed_at,
+                payload,
+            ),
+            "run",
+            run.run_id,
+        )
 
     def save_result(self, result: EvaluationResult) -> None:
-        self._ensure_open()
         payload = _json_dumps(result.to_dict())
-        try:
-            self.connection.execute(
-                """
-                INSERT INTO evaluation_results(result_id, run_id, status, payload_json)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(result_id) DO UPDATE SET
-                    run_id=excluded.run_id, status=excluded.status, payload_json=excluded.payload_json
-                """,
-                (result.result_id, result.run_id, result.status, payload),
-            )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise EvaluationStoreError(f"evaluation result save failed: {result.result_id}") from exc
+        self._upsert(
+            """
+            INSERT INTO evaluation_results(result_id, run_id, status, payload_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(result_id) DO UPDATE SET
+                run_id=excluded.run_id, status=excluded.status, payload_json=excluded.payload_json
+            """,
+            (result.result_id, result.run_id, result.status, payload),
+            "result",
+            result.result_id,
+        )
 
     def save_review(self, review: EvaluationReview) -> None:
-        self._ensure_open()
         payload = _json_dumps(review.to_dict())
-        try:
-            self.connection.execute(
-                """
-                INSERT INTO evaluation_reviews(review_id, run_id, comparison_id, reviewer_type, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(review_id) DO UPDATE SET
-                    run_id=excluded.run_id,
-                    comparison_id=excluded.comparison_id,
-                    reviewer_type=excluded.reviewer_type,
-                    created_at=excluded.created_at,
-                    payload_json=excluded.payload_json
-                """,
-                (review.review_id, review.run_id, review.comparison_id, review.reviewer_type, review.created_at, payload),
-            )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise EvaluationStoreError(f"evaluation review save failed: {review.review_id}") from exc
+        self._upsert(
+            """
+            INSERT INTO evaluation_reviews(review_id, run_id, comparison_id, reviewer_type, created_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(review_id) DO UPDATE SET
+                run_id=excluded.run_id,
+                comparison_id=excluded.comparison_id,
+                reviewer_type=excluded.reviewer_type,
+                created_at=excluded.created_at,
+                payload_json=excluded.payload_json
+            """,
+            (review.review_id, review.run_id, review.comparison_id, review.reviewer_type, review.created_at, payload),
+            "review",
+            review.review_id,
+        )
 
     def save_comparison(self, comparison: PairedComparison) -> None:
-        self._ensure_open()
         payload = _json_dumps(comparison.to_dict())
-        try:
-            self.connection.execute(
-                """
-                INSERT INTO evaluation_comparisons(
-                    comparison_id, case_id, case_version, snapshot_id, scope_identity,
-                    baseline_variant_id, candidate_variant_id, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(comparison_id) DO UPDATE SET
-                    payload_json=excluded.payload_json,
-                    snapshot_id=excluded.snapshot_id,
-                    scope_identity=excluded.scope_identity,
-                    baseline_variant_id=excluded.baseline_variant_id,
-                    candidate_variant_id=excluded.candidate_variant_id
-                """,
-                (
-                    comparison.comparison_id,
-                    comparison.case_id,
-                    comparison.case_version,
-                    comparison.snapshot_id,
-                    comparison.scope_identity,
-                    comparison.baseline_variant_id,
-                    comparison.candidate_variant_id,
-                    payload,
-                ),
-            )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise EvaluationStoreError(f"evaluation comparison save failed: {comparison.comparison_id}") from exc
+        self._upsert(
+            """
+            INSERT INTO evaluation_comparisons(
+                comparison_id, case_id, case_version, snapshot_id, scope_identity,
+                baseline_variant_id, candidate_variant_id, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(comparison_id) DO UPDATE SET
+                payload_json=excluded.payload_json,
+                snapshot_id=excluded.snapshot_id,
+                scope_identity=excluded.scope_identity,
+                baseline_variant_id=excluded.baseline_variant_id,
+                candidate_variant_id=excluded.candidate_variant_id
+            """,
+            (
+                comparison.comparison_id,
+                comparison.case_id,
+                comparison.case_version,
+                comparison.snapshot_id,
+                comparison.scope_identity,
+                comparison.baseline_variant_id,
+                comparison.candidate_variant_id,
+                payload,
+            ),
+            "comparison",
+            comparison.comparison_id,
+        )
 
     def save_diagnosis(self, diagnosis: FailureDiagnosis) -> None:
-        self._ensure_open()
         payload = _json_dumps(diagnosis.to_dict())
-        try:
-            self.connection.execute(
-                """
-                INSERT INTO evaluation_diagnoses(diagnosis_id, run_id, primary_cause, status, payload_json)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(diagnosis_id) DO UPDATE SET
-                    run_id=excluded.run_id,
-                    primary_cause=excluded.primary_cause,
-                    status=excluded.status,
-                    payload_json=excluded.payload_json
-                """,
-                (diagnosis.diagnosis_id, diagnosis.run_id, diagnosis.primary_cause, diagnosis.status, payload),
-            )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise EvaluationStoreError(f"evaluation diagnosis save failed: {diagnosis.diagnosis_id}") from exc
+        self._upsert(
+            """
+            INSERT INTO evaluation_diagnoses(diagnosis_id, run_id, primary_cause, status, payload_json)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(diagnosis_id) DO UPDATE SET
+                run_id=excluded.run_id,
+                primary_cause=excluded.primary_cause,
+                status=excluded.status,
+                payload_json=excluded.payload_json
+            """,
+            (diagnosis.diagnosis_id, diagnosis.run_id, diagnosis.primary_cause, diagnosis.status, payload),
+            "diagnosis",
+            diagnosis.diagnosis_id,
+        )
 
     def get_run(self, run_id: str) -> EvaluationRun:
-        self._ensure_open()
-        row = self.connection.execute(
-            "SELECT payload_json FROM evaluation_runs WHERE run_id = ?", (run_id,)
-        ).fetchone()
-        if row is None:
-            raise EvaluationStoreError(f"evaluation run not found: {run_id}")
-        return self._decode(EvaluationRun.from_dict, row["payload_json"], "run")
+        return self._get("evaluation_runs", "run_id", run_id, EvaluationRun.from_dict, "run")
 
     def get_result(self, result_id: str) -> EvaluationResult:
-        self._ensure_open()
-        row = self.connection.execute(
-            "SELECT payload_json FROM evaluation_results WHERE result_id = ?", (result_id,)
-        ).fetchone()
-        if row is None:
-            raise EvaluationStoreError(f"evaluation result not found: {result_id}")
-        return self._decode(EvaluationResult.from_dict, row["payload_json"], "result")
+        return self._get("evaluation_results", "result_id", result_id, EvaluationResult.from_dict, "result")
 
     def get_review(self, review_id: str) -> EvaluationReview:
-        self._ensure_open()
-        row = self.connection.execute(
-            "SELECT payload_json FROM evaluation_reviews WHERE review_id = ?", (review_id,)
-        ).fetchone()
-        if row is None:
-            raise EvaluationStoreError(f"evaluation review not found: {review_id}")
-        return self._decode(EvaluationReview.from_dict, row["payload_json"], "review")
+        return self._get("evaluation_reviews", "review_id", review_id, EvaluationReview.from_dict, "review")
 
     def get_comparison(self, comparison_id: str) -> PairedComparison:
-        self._ensure_open()
-        row = self.connection.execute(
-            "SELECT payload_json FROM evaluation_comparisons WHERE comparison_id = ?", (comparison_id,)
-        ).fetchone()
-        if row is None:
-            raise EvaluationStoreError(f"evaluation comparison not found: {comparison_id}")
-        return self._decode(PairedComparison.from_dict, row["payload_json"], "comparison")
+        return self._get("evaluation_comparisons", "comparison_id", comparison_id, PairedComparison.from_dict, "comparison")
 
     def get_diagnosis(self, diagnosis_id: str) -> FailureDiagnosis:
-        self._ensure_open()
-        row = self.connection.execute(
-            "SELECT payload_json FROM evaluation_diagnoses WHERE diagnosis_id = ?", (diagnosis_id,)
-        ).fetchone()
-        if row is None:
-            raise EvaluationStoreError(f"evaluation diagnosis not found: {diagnosis_id}")
-        return self._decode(FailureDiagnosis.from_dict, row["payload_json"], "diagnosis")
+        return self._get("evaluation_diagnoses", "diagnosis_id", diagnosis_id, FailureDiagnosis.from_dict, "diagnosis")
 
     def list_runs(self, *, case_id: str | None = None) -> tuple[EvaluationRun, ...]:
         """按 started_at 返回单次 Run，便于 CLI 回溯而不是只看 aggregate。"""

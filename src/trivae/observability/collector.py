@@ -211,7 +211,7 @@ class TraceCollector:
             self.store.create_trace(self.trace_id, self.request_id, self.profile, self.started_at)
         except Exception as exc:
             # 这里只捕获 Store 写入异常；Router/Runtime 等业务异常不会经过此分支。
-            self._record_store_failure("CREATE_FAILED", exc)
+            self._record_diagnostic_failure("CREATE_FAILED", exc)
 
     @property
     def is_degraded(self) -> bool:
@@ -291,66 +291,35 @@ class TraceCollector:
                 limitations=tuple(dict.fromkeys(all_limitations)),
                 failure=failure,
             )
-            live_event = NormalizedQueryEvent(
-                schema_version=self.schema_version,
-                event_id=event_id,
-                trace_id=self.trace_id,
-                request_id=self.request_id,
-                sequence=self._sequence,
-                occurred_at=event_occurred_at,
-                observed_at=event_observed_at,
-                stage=stage,
-                operation=operation,
-                phase=phase,
-                operation_id=operation_id,
-                parent_operation_id=parent_operation_id,
-                outcome=outcome,
-                duration_ms=duration_ms,
+            live_event = replace(
+                event,
                 payload=raw_payload,
                 limitations=tuple(dict.fromkeys(live_limitations)),
-                failure=failure,
             )
         except (TraceCaptureError, TraceContractError) as exc:
-            self._record_capture_failure("PAYLOAD_INVALID", exc)
+            self._record_diagnostic_failure("PAYLOAD_INVALID", exc)
             return None
 
         try:
             self.store.append_event(event)
         except Exception as exc:
             # append/constraint/connection failure 是 Trace degradation，不是业务 fallback。
-            self._record_store_failure("APPEND_FAILED", exc)
+            self._record_diagnostic_failure("APPEND_FAILED", exc)
 
         if stage == "query" and operation in {"query.completed", "query.failed", "query.aborted"}:
-            terminal = {
-                "query.completed": "completed",
-                "query.failed": "failed",
-                "query.aborted": "aborted",
-            }[operation]
+            terminal = operation.removeprefix("query.")
             try:
                 self.store.mark_terminal(self.trace_id, terminal, event.observed_at)
             except Exception as exc:
-                self._record_store_failure("TERMINAL_UPDATE_FAILED", exc)
+                self._record_diagnostic_failure("TERMINAL_UPDATE_FAILED", exc)
         if self._event_observer is not None:
             # Store 使用 captured event；live consumer 使用同 identity 的 pre-capture event，避免答案被截断。
             # Observer 异常属于实时 consumer 本身，不能被误记为 Trace degradation 或静默吞掉。
             self._event_observer(live_event)
         return event
 
-    def _record_capture_failure(self, code: str, exc: Exception) -> None:
-        """把 capture failure 写入进程日志和 collector 状态，不伪造 persisted event。"""
-
-        self._degraded = True
-        self._warnings.append(f"TRACE.{code}")
-        self.logger.error(
-            "TRACE.%s trace_id=%s request_id=%s exception_type=%s",
-            code,
-            self.trace_id,
-            self.request_id,
-            type(exc).__name__,
-        )
-
-    def _record_store_failure(self, code: str, exc: Exception) -> None:
-        """Store failure 必须可见，但不能阻塞原本可继续的 Query。"""
+    def _record_diagnostic_failure(self, code: str, exc: Exception) -> None:
+        """把 capture/store failure 写入进程日志和 collector 状态，不阻塞业务主流程。"""
 
         self._degraded = True
         self._warnings.append(f"TRACE.{code}")
@@ -628,62 +597,43 @@ class TraceableAgentRuntime(AgentRuntime):
             # Provider 诊断只落 shape/status/id/usage 等 bounded facts，不落正文或 hidden reasoning。
             payload["provider_observation"] = dict(event.provider_observation)
 
-        if event.type == "run_started":
+        simple_events: dict[
+            str,
+            tuple[TraceStage, str, Literal["started", "completed", "observed"], str, str | None, TraceOutcome | None],
+        ] = {
+            "run_started": ("runtime", "runtime.run", "started", run_operation, None, None),
+            "turn_started": ("model", "model.turn", "started", turn_operation, run_operation, None),
+            "model_output": ("model", "model.output", "completed", turn_operation, run_operation, "ok"),
+            "usage_update": ("model", "model.usage", "observed", turn_operation, run_operation, None),
+            "tool_started": (
+                "runtime",
+                "runtime.tool.started",
+                "started",
+                f"{run_operation}:runtime-tool:{event.tool_call_id or event.sequence}",
+                run_operation,
+                None,
+            ),
+            "turn_completed": ("model", "model.turn", "completed", turn_operation, run_operation, "ok"),
+        }
+        mapped = simple_events.get(event.type)
+        if mapped is not None:
+            stage, operation, phase, operation_id, parent_operation_id, outcome = mapped
             self.collector.emit(
-                stage="runtime",
-                operation="runtime.run",
-                phase="started",
-                operation_id=run_operation,
+                stage=stage,
+                operation=operation,
+                phase=phase,
+                operation_id=operation_id,
+                parent_operation_id=parent_operation_id,
+                outcome=outcome,
                 payload=payload,
             )
-        elif event.type == "turn_started":
-            self.collector.emit(
-                stage="model",
-                operation="model.turn",
-                phase="started",
-                operation_id=turn_operation,
-                parent_operation_id=run_operation,
-                payload=payload,
-            )
-        elif event.type == "model_output":
-            self.collector.emit(
-                stage="model",
-                operation="model.output",
-                phase="completed",
-                operation_id=turn_operation,
-                parent_operation_id=run_operation,
-                outcome="ok",
-                payload=payload,
-            )
-        elif event.type == "usage_update":
-            self.collector.emit(
-                stage="model",
-                operation="model.usage",
-                phase="observed",
-                operation_id=turn_operation,
-                parent_operation_id=run_operation,
-                payload=payload,
-            )
-        elif event.type == "tool_started":
-            tool_operation = f"{run_operation}:runtime-tool:{event.tool_call_id or event.sequence}"
-            self.collector.emit(
-                stage="runtime",
-                operation="runtime.tool.started",
-                phase="started",
-                operation_id=tool_operation,
-                parent_operation_id=run_operation,
-                payload=payload,
-            )
-        elif event.type == "tool_completed":
+            return
+        if event.type == "tool_completed":
             tool_operation = f"{run_operation}:runtime-tool:{event.tool_call_id or event.sequence}"
             status = event.tool_call.status if event.tool_call is not None else "ok"
-            failure = None
-            outcome: TraceOutcome = "ok"
-            phase: Literal["completed", "failed"] = "completed"
-            if status in {"error", "failed"}:
-                outcome = "error"
-                phase = "failed"
-                failure = FailureInfo(
+            is_error = status in {"error", "failed"}
+            failure = (
+                FailureInfo(
                     error_code=(event.tool_call.error_code if event.tool_call is not None else None)
                     or "TOOL_EXECUTION_FAILED",
                     origin_stage="tool",
@@ -692,27 +642,20 @@ class TraceableAgentRuntime(AgentRuntime):
                     handling="returned_to_agent" if status == "error" else "terminal",
                     cause_operation_id=tool_operation,
                 )
+                if is_error
+                else None
+            )
             self.collector.emit(
                 stage="runtime",
                 operation="runtime.tool.completed",
-                phase=phase,
+                phase="failed" if is_error else "completed",
                 operation_id=tool_operation,
                 parent_operation_id=run_operation,
-                outcome=outcome,
+                outcome="error" if is_error else "ok",
                 payload=payload,
                 # canonical ToolResult 已确认的限制必须进入 Trace 顶层，不能只留在最终 Artifact。
                 limitations=event.tool_result.limitations if event.tool_result is not None else (),
                 failure=failure,
-            )
-        elif event.type == "turn_completed":
-            self.collector.emit(
-                stage="model",
-                operation="model.turn",
-                phase="completed",
-                operation_id=turn_operation,
-                parent_operation_id=run_operation,
-                outcome="ok",
-                payload=payload,
             )
         elif event.type == "finalizing":
             payload["budget_kind"] = event.budget_kind or "tool_rounds"
@@ -771,18 +714,15 @@ class TraceableAgentRuntime(AgentRuntime):
         payload["tool_result_projection_truncated_count"] = sum(
             1 for call in result.tool_calls if call.model_result_truncated is True
         )
-        payload["tool_result_projection_omitted_hit_messages"] = sum(
-            call.model_result_omitted_hit_messages or 0 for call in result.tool_calls
-        )
-        payload["tool_result_projection_omitted_context_messages"] = sum(
-            call.model_result_omitted_context_messages or 0 for call in result.tool_calls
-        )
-        payload["tool_result_projection_projected_messages"] = sum(
-            call.model_result_projected_messages or 0 for call in result.tool_calls
-        )
-        payload["tool_result_projection_omitted_messages"] = sum(
-            call.model_result_omitted_messages or 0 for call in result.tool_calls
-        )
+        for attr in (
+            "omitted_hit_messages",
+            "omitted_context_messages",
+            "projected_messages",
+            "omitted_messages",
+        ):
+            payload[f"tool_result_projection_{attr}"] = sum(
+                getattr(call, f"model_result_{attr}") or 0 for call in result.tool_calls
+            )
         budget_snapshots = [
             call.tool_result_budget
             for call in result.tool_calls
@@ -791,18 +731,20 @@ class TraceableAgentRuntime(AgentRuntime):
         if budget_snapshots:
             # 同一 Runtime run 的配置一致；terminal 额外保存首个配置和最后余额，具体调用仍在 timeline。
             first_budget = budget_snapshots[0]
-            last_budget = budget_snapshots[-1]
-            payload["budget_mode"] = first_budget.budget_mode
-            payload["context_window_tokens"] = first_budget.context_window_tokens
-            payload["context_window_source"] = first_budget.context_window_source
-            payload["per_call_tool_result_percent"] = first_budget.per_call_tool_result_percent
-            payload["per_call_tool_result_cap"] = first_budget.per_call_tool_result_cap
-            payload["per_call_tool_result_ceiling"] = first_budget.per_call_tool_result_ceiling
-            payload["run_tool_evidence_percent"] = first_budget.run_tool_evidence_percent
-            payload["run_tool_evidence_cap"] = first_budget.run_tool_evidence_cap
-            payload["run_tool_evidence_budget"] = first_budget.run_tool_evidence_budget
+            for field_name in (
+                "budget_mode",
+                "context_window_tokens",
+                "context_window_source",
+                "per_call_tool_result_percent",
+                "per_call_tool_result_cap",
+                "per_call_tool_result_ceiling",
+                "run_tool_evidence_percent",
+                "run_tool_evidence_cap",
+                "run_tool_evidence_budget",
+            ):
+                payload[field_name] = getattr(first_budget, field_name)
             payload["remaining_run_tool_evidence_budget"] = (
-                last_budget.remaining_run_tool_evidence_budget_after_call
+                budget_snapshots[-1].remaining_run_tool_evidence_budget_after_call
             )
             payload["tool_result_budget_call_count"] = len(budget_snapshots)
         if result.final_answer is not None:

@@ -61,18 +61,18 @@ class SQLiteFeedbackStore:
                 """,
                 (record.conversation_id, record.trace_id),
             ).fetchone()
+            persisted = FeedbackRecord(
+                feedback_id=uuid.uuid4().hex if existing is None else existing["feedback_id"],
+                created_at=timestamp if existing is None else existing["created_at"],
+                updated_at=timestamp,
+                conversation_id=record.conversation_id,
+                trace_id=record.trace_id,
+                run_id=record.run_id,
+                scope_snapshot=record.scope_snapshot,
+                rating=record.rating,
+                note=record.note,
+            )
             if existing is None:
-                persisted = FeedbackRecord(
-                    feedback_id=uuid.uuid4().hex,
-                    created_at=timestamp,
-                    updated_at=timestamp,
-                    conversation_id=record.conversation_id,
-                    trace_id=record.trace_id,
-                    run_id=record.run_id,
-                    scope_snapshot=record.scope_snapshot,
-                    rating=record.rating,
-                    note=record.note,
-                )
                 self.connection.execute(
                     """
                     INSERT INTO user_feedback(
@@ -94,17 +94,6 @@ class SQLiteFeedbackStore:
                     ),
                 )
             else:
-                persisted = FeedbackRecord(
-                    feedback_id=existing["feedback_id"],
-                    created_at=existing["created_at"],
-                    updated_at=timestamp,
-                    conversation_id=record.conversation_id,
-                    trace_id=record.trace_id,
-                    run_id=record.run_id,
-                    scope_snapshot=record.scope_snapshot,
-                    rating=record.rating,
-                    note=record.note,
-                )
                 self.connection.execute(
                     """
                     UPDATE user_feedback

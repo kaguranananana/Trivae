@@ -34,6 +34,23 @@ from trivae.evaluation.benchmark.orchestrator import BenchmarkOrchestrator
 from trivae.evaluation.store import EvaluationStoreError
 
 
+def _print_json(payload: object) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _benchmark_run_summary(args: argparse.Namespace, outcome: Mapping[str, object], *, include_claim: bool = False) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "status": outcome["status"],
+        "gate": outcome.get("gate"),
+        "report_path": str(args.output_dir / "report.json"),
+        "markdown_path": str(args.output_dir / "report.md"),
+        "failures_path": str(args.output_dir / "failures" / "failures.json"),
+    }
+    if include_claim:
+        summary["holdout_run_claim"] = outcome.get("holdout_run_claim")
+    return summary
+
+
 def _load_variant(path: Path) -> ControlledVariant:
     """从 version-controlled JSON 读取 Variant；CLI 不在这里推断配置。"""
 
@@ -220,15 +237,16 @@ def _run_router_jev_evaluation(args: argparse.Namespace) -> int:
         write_router_evaluation_report(report, args.output)
     except RouterEvaluationError as exc:
         raise EvaluationContractError(str(exc)) from exc
-    summary = {
-        "status": report["status"],
-        "suite_id": suite_id,
-        "case_count": len(cases),
-        "repetitions": args.repeat,
-        "output": str(args.output),
-        "promotion_recommendation": report["promotion_recommendation"],
-    }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    _print_json(
+        {
+            "status": report["status"],
+            "suite_id": suite_id,
+            "case_count": len(cases),
+            "repetitions": args.repeat,
+            "output": str(args.output),
+            "promotion_recommendation": report["promotion_recommendation"],
+        }
+    )
     return 0
 
 
@@ -290,8 +308,8 @@ async def _run_holdout_with_application(args: argparse.Namespace) -> dict[str, o
     suite = EvaluationSuite.from_json(args.suite)
     cases = _cli._load_cases(args.cases_dir)
     variants = tuple(_cli._load_variant(path) for path in args.variant)
-    freeze = _load_final_freeze(args.freeze)
-    registration = _load_holdout_registration(args.registration)
+    freeze = BenchmarkFinalFreezeRecord.from_json(args.freeze)
+    registration = HoldoutRegistrationRecord.from_json(args.registration)
     async with _cli.create_application(
         args.database,
         evaluation_database_path=args.evaluation_database,
@@ -342,31 +360,20 @@ async def _run_holdout_with_application(args: argparse.Namespace) -> dict[str, o
     return outcome
 
 
-def _load_final_freeze(path: Path) -> BenchmarkFinalFreezeRecord:
-    """读取 final freeze；schema 或 identity 损坏由 contract 显式拒绝。"""
-
-    return BenchmarkFinalFreezeRecord.from_json(path)
-
-
-def _load_holdout_registration(path: Path) -> HoldoutRegistrationRecord:
-    """读取 holdout registration；损坏或 schema 漂移由 contract 显式拒绝。"""
-
-    return HoldoutRegistrationRecord.from_json(path)
-
-
 def _run_benchmark_command(args: argparse.Namespace) -> int:
     """Benchmark 编排 CLI：gate、冻结、封存、运行、评分和报告合并。"""
 
     try:
-        if args.benchmark_command == "gate":
+        cmd = args.benchmark_command
+        if cmd == "gate":
             with _cli.create_application(args.database) as application:
                 orchestrator = BenchmarkOrchestrator(application=application, database_path=args.database)
                 manifest = orchestrator.load_manifest(args.manifest)
                 gate = orchestrator.preflight_gate(manifest)
-            print(json.dumps({"status": "passed" if gate.passed else "failed", "gate": gate.to_dict()}, ensure_ascii=False, indent=2))
+            _print_json({"status": "passed" if gate.passed else "failed", "gate": gate.to_dict()})
             return 0 if gate.passed else 1
 
-        if args.benchmark_command == "capture-environment":
+        if cmd == "capture-environment":
             with _cli.create_application(args.database) as application:
                 snapshot = application.materialize_evaluation_snapshot()
                 status = application.semantic_index_status()
@@ -380,10 +387,10 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                     semantic_index_identity=persisted.serialized,
                 )
             manifest.to_json(args.output)
-            print(json.dumps(manifest.to_dict(), ensure_ascii=False, indent=2))
+            _print_json(manifest.to_dict())
             return 0
 
-        if args.benchmark_command == "freeze-final":
+        if cmd == "freeze-final":
             from trivae.evaluation.benchmark.closure import assert_development_acceptance, capture_final_freeze
 
             if args.output.exists():
@@ -398,7 +405,7 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                 manifest = orchestrator.load_manifest(args.manifest)
                 gate = orchestrator.preflight_gate(manifest)
                 if not gate.passed:
-                    print(json.dumps({"status": "gate_failed", "gate": gate.to_dict()}, ensure_ascii=False, indent=2))
+                    _print_json({"status": "gate_failed", "gate": gate.to_dict()})
                     return 1
                 development_acceptance = assert_development_acceptance(
                     output_dir=args.development_dir,
@@ -414,25 +421,21 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                     gate2_freeze_path=args.gate2_freeze,
                 )
             freeze.to_json(args.output)
-            print(
-                json.dumps(
-                    {
-                        "status": "completed",
-                        "development_acceptance": development_acceptance,
-                        "freeze": freeze.to_dict(),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+            _print_json(
+                {
+                    "status": "completed",
+                    "development_acceptance": development_acceptance,
+                    "freeze": freeze.to_dict(),
+                }
             )
             return 0
 
-        if args.benchmark_command == "seal-holdout":
+        if cmd == "seal-holdout":
             from trivae.evaluation.benchmark.closure import register_holdout
 
             if args.output.exists():
                 raise EvaluationContractError(f"holdout registration already exists: {args.output}")
-            freeze = _load_final_freeze(args.freeze)
+            freeze = BenchmarkFinalFreezeRecord.from_json(args.freeze)
             suite = EvaluationSuite.from_json(args.suite)
             cases = _cli._load_cases(args.cases_dir)
             registration = register_holdout(
@@ -442,43 +445,28 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                 holdout_cases=cases,
             )
             registration.to_json(args.output)
-            print(
-                json.dumps(
-                    {"status": "completed", "registration": registration.to_dict()},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            _print_json({"status": "completed", "registration": registration.to_dict()})
             return 0
 
-        if args.benchmark_command == "run-holdout":
-            outcome = asyncio.run(_run_holdout_with_application(args))
-            summary = {
-                "status": outcome["status"],
-                "gate": outcome.get("gate"),
-                "report_path": str(args.output_dir / "report.json"),
-                "markdown_path": str(args.output_dir / "report.md"),
-                "failures_path": str(args.output_dir / "failures" / "failures.json"),
-                "holdout_run_claim": outcome.get("holdout_run_claim"),
-            }
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        if cmd in {"run-holdout", "run"}:
+            is_holdout = cmd == "run-holdout"
+            runner = _run_holdout_with_application if is_holdout else _run_benchmark_with_application
+            outcome = asyncio.run(runner(args))
+            _print_json(_benchmark_run_summary(args, outcome, include_claim=is_holdout))
             return 0 if outcome["status"] == "completed" else 1
 
-        if args.benchmark_command == "merge-report":
+        if cmd == "merge-report":
             from trivae.evaluation.benchmark.closure import merge_reports, read_holdout_run_claim
 
-            freeze = _load_final_freeze(args.freeze)
+            freeze = BenchmarkFinalFreezeRecord.from_json(args.freeze)
             claim = read_holdout_run_claim(args.freeze)
             if claim.status != "completed":
-                raise EvaluationContractError(
-                    f"holdout run claim is not completed: {claim.status}"
-                )
+                raise EvaluationContractError(f"holdout run claim is not completed: {claim.status}")
             if claim.benchmark != freeze.benchmark:
                 raise EvaluationContractError("holdout run claim benchmark differs from final freeze")
             if claim.output_dir != str(args.holdout_dir.resolve()):
                 raise EvaluationContractError("holdout run claim output_dir differs from --holdout-dir")
-            expected_report = str((args.holdout_dir / "report.json").resolve())
-            if claim.report_path != expected_report:
+            if claim.report_path != str((args.holdout_dir / "report.json").resolve()):
                 raise EvaluationContractError("holdout run claim report_path differs from holdout report")
             report = merge_reports(
                 development_dir=args.development_dir,
@@ -487,22 +475,17 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                 freeze=freeze,
             )
             metadata = report.get("metadata")
-            full_available = metadata.get("full_available") if isinstance(metadata, Mapping) else None
-            print(
-                json.dumps(
-                    {
-                        "status": "completed",
-                        "full_available": full_available,
-                        "report_path": str(args.output_dir / "report.json"),
-                        "markdown_path": str(args.output_dir / "report.md"),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+            _print_json(
+                {
+                    "status": "completed",
+                    "full_available": metadata.get("full_available") if isinstance(metadata, Mapping) else None,
+                    "report_path": str(args.output_dir / "report.json"),
+                    "markdown_path": str(args.output_dir / "report.md"),
+                }
             )
             return 0
 
-        if args.benchmark_command == "retrieval-score":
+        if cmd == "retrieval-score":
             from trivae.evaluation.benchmark.orchestrator import run_module_retrieval_scoring
 
             with _cli.create_application(args.database) as application:
@@ -516,10 +499,10 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                     semantic_variant_path=args.semantic_variant,
                     output_path=args.output,
                 )
-            print(json.dumps({"status": outcome["status"]}, ensure_ascii=False, indent=2))
+            _print_json({"status": outcome["status"]})
             return 0 if outcome["status"] == "completed" else 1
 
-        if args.benchmark_command == "judge":
+        if cmd == "judge":
             from trivae.evaluation.benchmark.orchestrator import judge_records
 
             records = json.loads(Path(args.records).read_text(encoding="utf-8"))
@@ -535,10 +518,10 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                     settings=settings,
                     output_path=args.output,
                 )
-            print(json.dumps(outcome, ensure_ascii=False, indent=2))
+            _print_json(outcome)
             return 0 if outcome["status"] == "completed" else 1
 
-        if args.benchmark_command == "audit":
+        if cmd == "audit":
             from trivae.evaluation.benchmark.audit import CaseAudit
 
             audit = CaseAudit(database_path=args.database, case_dirs=tuple(args.cases_dir))
@@ -551,21 +534,9 @@ def _run_benchmark_command(args: argparse.Namespace) -> int:
                 Path(args.output).write_text(
                     json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            _print_json(result)
             return 0 if result["passed"] else 1
-
-        if args.benchmark_command == "run":
-            outcome = asyncio.run(_run_benchmark_with_application(args))
-            summary = {
-                "status": outcome["status"],
-                "gate": outcome.get("gate"),
-                "report_path": str(args.output_dir / "report.json"),
-                "markdown_path": str(args.output_dir / "report.md"),
-                "failures_path": str(args.output_dir / "failures" / "failures.json"),
-            }
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            return 0 if outcome["status"] == "completed" else 1
     except (EvaluationContractError, EvaluationStoreError, SettingsError) as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
+        _print_json({"status": "error", "error": str(exc)})
         return 1
     raise EvaluationContractError("unsupported benchmark command")

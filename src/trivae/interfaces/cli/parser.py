@@ -310,8 +310,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     chat = subparsers.add_parser("chat", help="Interactively query the Canonical chat store")
     _add_db(chat)
-    chat.add_argument("--verbose", action="store_true", help="Show detailed route, plan, tool, retrieval, usage, and normalized event metadata (plain mode only)")
-    chat.add_argument("--plain", action="store_true", help="Use the streaming stdout renderer instead of the interactive Textual TUI")
+    chat.add_argument("--verbose", action="store_true", help="Show detailed route, plan, tool, retrieval, usage, and normalized event metadata")
+    chat.add_argument("--plain", action="store_true", help="Use the plain streaming stdout renderer (default)")
     _add_env_file(chat)
 
     trace_parser = subparsers.add_parser("trace", help="Read a persisted Trace projection")

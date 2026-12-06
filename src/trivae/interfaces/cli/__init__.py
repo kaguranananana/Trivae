@@ -22,7 +22,6 @@ from trivae.interfaces.cli.benchmark import (
 from trivae.interfaces.cli.chat import (
     _run_chat_command,
     _run_interactive_chat,
-    _run_tui_chat,
     _run_web_command,
 )
 from trivae.interfaces.cli.chat_display import (
@@ -94,20 +93,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(log_path)
         return 0
 
-    if args.command == "import" and getattr(args, "import_command", None) == "diagnostics":
-        try:
-            with create_application(args.database) as application:
-                import_projection = application.read_import_diagnostics(
-                    source_file=args.source_file,
-                    batch_id=args.batch_id,
-                )
-        except ImportDiagnosticsError as exc:
-            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
-            return 1
-        print(json.dumps(asdict(import_projection), ensure_ascii=False, indent=2))
-        return 0
-
-    if args.command == "import-diagnostics":
+    if (args.command == "import" and getattr(args, "import_command", None) == "diagnostics") or args.command == "import-diagnostics":
         try:
             with create_application(args.database) as application:
                 import_projection = application.read_import_diagnostics(
@@ -157,7 +143,6 @@ __all__ = [
     "_run_evaluation_command",
     "_run_holdout_with_application",
     "_run_interactive_chat",
-    "_run_tui_chat",
     "_scope_name_from_sessions",
     "build_parser",
     "create_application",

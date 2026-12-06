@@ -15,6 +15,7 @@ from time import perf_counter
 from trivae.data.ingestion.qq_forward import _own_content_text
 from trivae.data.storage.sqlite_forward import FORWARD_CONTENT_PREDICATE
 from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
+from trivae.data.storage.sqlite_lexical_read import lexical_match_union
 from trivae.data.storage.sqlite_lexical_text import normalize_lexical_index_text
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.evaluation.benchmark.gt import CaseGroundTruth
@@ -140,7 +141,7 @@ def match_sql(repository: SQLiteCanonicalReadRepository, case: dict, strategy: s
     """复用生产 Scope 和 union SQL，只让 A 使用未归一化的 literal MATCH。"""
     query = LexicalQuery(keyword=case['term'], limit=10,
                          session_ids=None if case.get('sessions') is None else tuple(case['sessions']))
-    sql, parameters = repository._lexical_match_union(query, scored=scored)
+    sql, parameters = lexical_match_union(query, scored=scored)
     if strategy == 'A':
         # 两个 union 分支各有一个 MATCH 参数；其余绑定完全保留生产实现。
         expression = ' AND '.join('"' + term.replace('"', '""') + '"' for term in query.terms)

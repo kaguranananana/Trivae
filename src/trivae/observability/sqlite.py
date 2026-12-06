@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Mapping, cast
 
@@ -141,6 +143,26 @@ class SQLiteTraceStore(TraceStore):
         self._text_log_writer = TraceTextLogWriter(database_path.parent / "traces")
         self._closed = False
 
+    @contextmanager
+    def _write_tx(self, error_message: str) -> Iterator[None]:
+        self._ensure_open()
+        try:
+            yield
+            self.connection.commit()
+        except TraceStoreError:
+            self.connection.rollback()
+            raise
+        except sqlite3.Error as exc:
+            self.connection.rollback()
+            raise TraceStoreError(error_message) from exc
+
+    @contextmanager
+    def _text_log_guard(self, error_message: str) -> Iterator[None]:
+        try:
+            yield
+        except TraceTextLogError as exc:
+            raise TraceStoreError(error_message) from exc
+
     def create_trace(
         self,
         trace_id: str,
@@ -150,8 +172,7 @@ class SQLiteTraceStore(TraceStore):
     ) -> None:
         """创建 Trace metadata；同一 trace identity 不允许静默复用。"""
 
-        self._ensure_open()
-        try:
+        with self._write_tx("trace metadata creation failed"):
             self.connection.execute(
                 """
                 INSERT INTO traces(trace_id, request_id, profile, started_at)
@@ -159,22 +180,15 @@ class SQLiteTraceStore(TraceStore):
                 """,
                 (trace_id, request_id, profile, started_at),
             )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise TraceStoreError("trace metadata creation failed") from exc
-        try:
-            # 先提交 canonical metadata，再创建 sidecar，避免文本文件成为事实来源。
+        # 先提交 canonical metadata，再创建 sidecar，避免文本文件成为事实来源。
+        with self._text_log_guard("trace text log creation failed"):
             self._text_log_writer.create_trace(trace_id, request_id, profile, started_at)
-        except TraceTextLogError as exc:
-            raise TraceStoreError("trace text log creation failed") from exc
 
     def append_event(self, event: NormalizedQueryEvent) -> None:
         """只 INSERT event row，不更新或覆盖已有事实。"""
 
-        self._ensure_open()
         row = event.to_row()
-        try:
+        with self._write_tx("trace event append failed"):
             self.connection.execute(
                 """
                 INSERT INTO trace_events(
@@ -202,21 +216,14 @@ class SQLiteTraceStore(TraceStore):
                     None if row["failure"] is None else _json_dumps(row["failure"]),
                 ),
             )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise TraceStoreError("trace event append failed") from exc
-        try:
-            # event 已经安全投影并写入 SQLite，文本 writer 只复制同一事实。
+        # event 已经安全投影并写入 SQLite，文本 writer 只复制同一事实。
+        with self._text_log_guard("trace text log event append failed"):
             self._text_log_writer.append_event(event)
-        except TraceTextLogError as exc:
-            raise TraceStoreError("trace text log event append failed") from exc
 
     def mark_terminal(self, trace_id: str, terminal_outcome: str, terminal_at: str) -> None:
         """更新 trace summary convenience columns，不修改任何 event row。"""
 
-        self._ensure_open()
-        try:
+        with self._write_tx("trace terminal projection update failed"):
             cursor = self.connection.execute(
                 """
                 UPDATE traces
@@ -227,18 +234,9 @@ class SQLiteTraceStore(TraceStore):
             )
             if cursor.rowcount != 1:
                 raise TraceStoreError(f"trace not found while marking terminal: {trace_id}")
-            self.connection.commit()
-        except TraceStoreError:
-            self.connection.rollback()
-            raise
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise TraceStoreError("trace terminal projection update failed") from exc
-        try:
-            # terminal metadata 写入后追加可读结尾；完整导出仍可修复不完整的 sidecar。
+        # terminal metadata 写入后追加可读结尾；完整导出仍可修复不完整的 sidecar。
+        with self._text_log_guard("trace text log terminal append failed"):
             self._text_log_writer.append_terminal(trace_id, terminal_outcome, terminal_at)
-        except TraceTextLogError as exc:
-            raise TraceStoreError("trace text log terminal append failed") from exc
 
     def read_trace(self, trace_id: str) -> StoredTrace:
         """按 sequence 读取 metadata 与 canonical event history。"""
@@ -266,8 +264,6 @@ class SQLiteTraceStore(TraceStore):
                 """,
                 (trace_id,),
             ).fetchall()
-        except TraceStoreError:
-            raise
         except sqlite3.Error as exc:
             raise TraceStoreError("trace read failed") from exc
 

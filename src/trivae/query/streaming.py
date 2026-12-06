@@ -169,7 +169,7 @@ def project_tool_result_detail(record: ToolResultRecord) -> str:
         sections.append(f"限制: {bounded}")
         field_truncated = field_truncated or limitations_truncated
     if omitted_count:
-        sections.append(f"仅显示 {displayed_count} / {available_count} 条；{omitted_count} 条未在 TUI 展示")
+        sections.append(f"仅显示 {displayed_count} / {available_count} 条；{omitted_count} 条未在预览中展示")
     if field_truncated:
         sections.append(f"部分字段已按 {_TOOL_DETAIL_MAX_FIELD_CHARS} 字符上限截断")
     if not sections:

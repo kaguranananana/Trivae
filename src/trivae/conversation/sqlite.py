@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope
@@ -85,6 +86,21 @@ class SQLiteConversationStore:
         self._closed = True
         self.connection.close()
 
+    @contextmanager
+    def _transaction(self, error_message: str, *, immediate: bool = False) -> Iterator[None]:
+        self._ensure_open()
+        try:
+            if immediate:
+                self.connection.execute("BEGIN IMMEDIATE")
+            yield
+            self.connection.commit()
+        except sqlite3.Error as exc:
+            self.connection.rollback()
+            raise ConversationPersistenceError(error_message) from exc
+        except Exception:
+            self.connection.rollback()
+            raise
+
     def create_conversation(self, scope: ExecutionScope | None = None) -> Conversation:
         """创建并立即提交一个带可选 scope 快照的空 conversation。"""
 
@@ -94,7 +110,7 @@ class SQLiteConversationStore:
         conversation_id = uuid.uuid4().hex
         timestamp = utc_now()
         scope_json = self._encode_scope(scope)
-        try:
+        with self._transaction("conversation creation failed"):
             self.connection.execute(
                 """
                 INSERT INTO conversations(
@@ -103,10 +119,6 @@ class SQLiteConversationStore:
                 """,
                 (conversation_id, timestamp, timestamp, scope_json),
             )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise ConversationPersistenceError("conversation creation failed") from exc
         return Conversation(conversation_id, timestamp, timestamp, scope=scope)
 
     def get_conversation(self, conversation_id: str) -> Conversation:
@@ -284,13 +296,12 @@ class SQLiteConversationStore:
 
         # 先完成 JSON 编码和领域对象检查，避免 transaction 中途才发现 Artifact 不可持久化。
         artifact_json = serialize_answer_artifact(answer_artifact)
-        normalized_user_content = self._normalize_content(user_content)
-        normalized_trace_id = self._normalize_trace_id(trace_id)
+        normalized_user_content = self._normalize_identity(user_content, "user_content")
+        normalized_trace_id = None if trace_id is None else self._normalize_identity(trace_id, "trace_id")
         projection_json = self._encode_process_projection(process_projection)
 
-        try:
-            # BEGIN IMMEDIATE 让 ordinal 分配和两个 message insert 在同一写锁内完成。
-            self.connection.execute("BEGIN IMMEDIATE")
+        # BEGIN IMMEDIATE 让 ordinal 分配和两个 message insert 在同一写锁内完成。
+        with self._transaction("conversation turn transaction failed", immediate=True):
             conversation_row = self.connection.execute(
                 "SELECT conversation_id, created_at, updated_at FROM conversations WHERE conversation_id = ?",
                 (conversation_id,),
@@ -318,7 +329,7 @@ class SQLiteConversationStore:
                 answer_artifact=answer_artifact,
             )
 
-            # User insert 成功不等于 turn 成功；assistant 或 update 失败时外层 except 会整体 rollback。
+            # User insert 成功不等于 turn 成功；assistant 或 update 失败时外层 transaction 会整体 rollback。
             self._insert_message(user_message, None, trace_id=None, projection_json=None)
             self._insert_message(
                 assistant_message,
@@ -330,17 +341,6 @@ class SQLiteConversationStore:
                 "UPDATE conversations SET updated_at = ? WHERE conversation_id = ?",
                 (timestamp, conversation_id),
             )
-            self.connection.commit()
-        except ConversationNotFoundError:
-            self.connection.rollback()
-            raise
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise ConversationPersistenceError("conversation turn transaction failed") from exc
-        except Exception:
-            # 测试注入或领域异常也必须回滚，且不能被静默转换成成功结果。
-            self.connection.rollback()
-            raise
 
         return self._load_conversation(conversation_id)
 
@@ -352,15 +352,11 @@ class SQLiteConversationStore:
         if not isinstance(title, str) or not title.strip():
             raise ConversationPersistenceError("conversation title must be a non-empty string")
         normalized_title = title.strip()[:MAX_TITLE_OVERRIDE_CHARS]
-        try:
+        with self._transaction("conversation rename failed"):
             cursor = self.connection.execute(
                 "UPDATE conversations SET title_override = ? WHERE conversation_id = ?",
                 (normalized_title, normalized_id),
             )
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise ConversationPersistenceError("conversation rename failed") from exc
         if cursor.rowcount == 0:
             raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
         return self._load_conversation(normalized_id)
@@ -370,14 +366,12 @@ class SQLiteConversationStore:
 
         self._ensure_open()
         normalized_id = self._normalize_identity(conversation_id, "conversation_id")
-        try:
-            self.connection.execute("BEGIN IMMEDIATE")
+        with self._transaction("conversation deletion failed", immediate=True):
             cursor = self.connection.execute(
                 "SELECT conversation_id FROM conversations WHERE conversation_id = ?",
                 (normalized_id,),
             ).fetchone()
             if cursor is None:
-                self.connection.rollback()
                 raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
             # 先删子行再删父行；FK 开启且无 cascade，顺序颠倒会违反约束。
             self.connection.execute(
@@ -388,12 +382,6 @@ class SQLiteConversationStore:
                 "DELETE FROM conversations WHERE conversation_id = ?",
                 (normalized_id,),
             )
-            self.connection.commit()
-        except ConversationNotFoundError:
-            raise
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise ConversationPersistenceError("conversation deletion failed") from exc
 
     def _insert_message(
         self,
@@ -474,24 +462,18 @@ class SQLiteConversationStore:
     def _ensure_additive_columns(self) -> None:
         """为旧版 Conversation 表执行 nullable additive migration。"""
 
-        conversation_columns = {
-            row["name"]
-            for row in self.connection.execute("PRAGMA table_info(conversations)").fetchall()
-        }
-        if "scope_snapshot_json" not in conversation_columns:
-            self.connection.execute("ALTER TABLE conversations ADD COLUMN scope_snapshot_json TEXT")
-        if "title_override" not in conversation_columns:
-            self.connection.execute("ALTER TABLE conversations ADD COLUMN title_override TEXT")
-        message_columns = {
-            row["name"]
-            for row in self.connection.execute("PRAGMA table_info(conversation_messages)").fetchall()
-        }
-        if "trace_id" not in message_columns:
-            self.connection.execute("ALTER TABLE conversation_messages ADD COLUMN trace_id TEXT")
-        if "process_projection_json" not in message_columns:
-            self.connection.execute(
-                "ALTER TABLE conversation_messages ADD COLUMN process_projection_json TEXT"
-            )
+        migrations = (
+            ("conversations", ("scope_snapshot_json", "title_override")),
+            ("conversation_messages", ("trace_id", "process_projection_json")),
+        )
+        for table, required_columns in migrations:
+            existing = {
+                row["name"]
+                for row in self.connection.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for column in required_columns:
+                if column not in existing:
+                    self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
     @staticmethod
     def _encode_scope(scope: ExecutionScope | None) -> str | None:
@@ -591,15 +573,6 @@ class SQLiteConversationStore:
         return value.strip()
 
     @staticmethod
-    def _normalize_trace_id(trace_id: str | None) -> str | None:
-        """可选 trace 引用；非空时必须是纯 identity 文本。"""
-
-        if trace_id is None:
-            return None
-        normalized = SQLiteConversationStore._normalize_identity(trace_id, "trace_id")
-        return normalized
-
-    @staticmethod
     def _encode_process_projection(process_projection: Mapping[str, object] | None) -> str | None:
         """把 bounded 过程摘要编码为 JSON；超限显式失败，不静默截断回放数据。"""
 
@@ -616,12 +589,6 @@ class SQLiteConversationStore:
                 f"process projection exceeds {MAX_PROCESS_PROJECTION_CHARS} characters"
             )
         return encoded
-
-    @classmethod
-    def _normalize_content(cls, value: str) -> str:
-        """User content 采用与 Query contract 相同的非空文本语义。"""
-
-        return cls._normalize_identity(value, "user_content")
 
     def _ensure_open(self) -> None:
         """关闭后拒绝静默重建连接，保持 Application lifecycle 显式。"""

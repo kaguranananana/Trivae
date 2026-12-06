@@ -13,7 +13,7 @@ flowchart TB
     Canonical --> Index[FTS5 / sqlite-vec 派生索引]
 
     Web[Web UI / HTTP API] --> App[TrivaeApplication]
-    CLI[CLI / TUI] --> App
+    CLI[CLI] --> App
     Eval[EvaluationRunner] -->|复用 query| App
     App --> Query[QueryOrchestrator]
     Query <-->|路由决策| Router[Router]
@@ -108,6 +108,6 @@ Trace 的完整性、请求耗时、Token 与工具次数用于定位工程问�
 
 ## 已实现与待验证的边界
 
-当前源码包含 Web UI、CLI/TUI、多轮会话、真实 Provider 工具调用、数据导入、三类查询能力、证据检查、Trace 和生产链路评测。仓库测试验证了这些组件的确定性合同，已有真实运行也覆盖导入、索引和部分查询场景。
+当前源码包含 Web UI、CLI、多轮会话、真实 Provider 工具调用、数据导入、三类查询能力、证据检查、Trace 和生产链路评测。仓库测试验证了这些组件的确定性合同，已有真实运行也覆盖导入、索引和部分查询场景。
 
 上述事实不构成全场景答案准确率、稳定性能或生产部署承诺。Planner 是否有收益、Router 是否能识别有收益的问题、检索是否覆盖目标语料，以及提示词改动能否发布，都需要在固定数据与配置下分别评测。长期质量阈值、广泛人工标注与跨环境性能仍需更多证据。

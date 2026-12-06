@@ -122,8 +122,8 @@ uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 
 ```sh
 uv run trivae chat --database data/trivae.sqlite3
-# 使用纯文本流输出，便于终端记录与排障。
-uv run trivae chat --database data/trivae.sqlite3 --plain --verbose
+# 输出详细路由、计划与工具诊断，便于终端记录与排障。
+uv run trivae chat --database data/trivae.sqlite3 --verbose
 ```
 
 Web 服务目前面向本机使用，默认绑定回环地址。绑定其他地址会关闭 Finder 等本机集成能力，不代表已提供面向公网的用户认证或多租户部署方案。

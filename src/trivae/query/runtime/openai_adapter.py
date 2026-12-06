@@ -112,7 +112,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             self._model, self._provider_client = self._build_openai_compatible_model(resolved_settings)
             self._provider_name = resolved_settings.provider
             self._model_name = resolved_settings.model_name
-            self._secret = resolved_settings.api_key
             configured_max_turns = resolved_settings.max_turns
             configured_max_tool_rounds = resolved_settings.max_tool_rounds
             configured_max_output_tokens = resolved_settings.max_output_tokens
@@ -122,7 +121,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             self._model = model
             self._provider_name = provider_name or (settings.provider if settings is not None else "injected")
             self._model_name = model_name or (settings.model_name if settings is not None else "injected-model")
-            self._secret = settings.api_key if settings is not None else ""
             configured_max_turns = settings.max_turns if settings is not None else 8
             # 注入模型与真实Provider共用轮次默认值，避免测试或其他入口仍停留在旧的三轮。
             configured_max_tool_rounds = settings.max_tool_rounds if settings is not None else DEFAULT_MAX_TOOL_ROUNDS
@@ -1055,11 +1053,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         if self._provider_client is not None:
             await self._provider_client.close()
             self._provider_client = None
-
-    def _redact(self, message: str) -> str:
-        """保留兼容的本地 secret replacement helper，不把原始异常用于对外消息。"""
-
-        return message.replace(self._secret, "[REDACTED]") if self._secret else message
 
     @staticmethod
     def _project_usage(

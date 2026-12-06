@@ -5,9 +5,11 @@ import ctypes
 import errno
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +19,11 @@ from .contracts import DatasetSnapshot, EvaluationContractError, utc_now
 def _backup(source: Path, destination: Path) -> None:
     if not source.is_file():
         raise EvaluationContractError("snapshot source database does not exist")
-    src = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
-    try:
-        dst = sqlite3.connect(destination)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
+    with (
+        closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src,
+        closing(sqlite3.connect(destination)) as dst,
+    ):
+        src.backup(dst)
 
 
 def _clone_file(source: Path, destination: Path) -> None:
@@ -159,6 +157,15 @@ def freeze_data(canonical: Path, semantic: Path | None, output_dir: Path) -> dic
     return manifest
 
 
+def _cleanup_clone_dir(output_dir: Path, error_message: str) -> None:
+    try:
+        shutil.rmtree(output_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as cleanup_error:
+        raise EvaluationContractError(error_message) from cleanup_error
+
+
 def clone_frozen(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
     """Make an isolated APFS working copy of a validated frozen master."""
 
@@ -192,23 +199,9 @@ def clone_frozen(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
                 "semantic_file": semantic_name, "clone_method": "apfs_clonefile"}
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
         if created_output:
-            import shutil
-
-            try:
-                shutil.rmtree(output_dir)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_error:
-                raise EvaluationContractError("clone failed and partial output could not be cleaned") from cleanup_error
+            _cleanup_clone_dir(output_dir, "clone failed and partial output could not be cleaned")
         raise EvaluationContractError("cannot clone frozen data; inspect the local manifest and databases") from exc
     except BaseException:
         if created_output:
-            import shutil
-
-            try:
-                shutil.rmtree(output_dir)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_error:
-                raise EvaluationContractError("interrupted clone and partial output could not be cleaned") from cleanup_error
+            _cleanup_clone_dir(output_dir, "interrupted clone and partial output could not be cleaned")
         raise

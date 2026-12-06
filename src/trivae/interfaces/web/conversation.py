@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from fastapi import HTTPException
 
 from trivae.bootstrap.application import TrivaeApplication
@@ -34,6 +37,18 @@ def _conversation_http_error(exc: Exception, status_code: int, error_code: str) 
     """把 Conversation Store 的分类异常映射为稳定 API 错误信封。"""
 
     return HTTPException(status_code=status_code, detail={"error_code": error_code, "message": str(exc)})
+
+
+@contextmanager
+def _map_conversation_store_errors() -> Iterator[None]:
+    """把 Conversation Store 常见异常统一映射为稳定的 HTTP 错误。"""
+
+    try:
+        yield
+    except ConversationNotFoundError as exc:
+        raise _conversation_http_error(exc, 404, "CONVERSATION_NOT_FOUND") from exc
+    except ConversationPersistenceError as exc:
+        raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
 
 
 def compile_conversation_list_selector(
@@ -89,10 +104,8 @@ def list_conversations(
                     "message": f"source session does not exist: {missing}",
                 },
             )
-    try:
+    with _map_conversation_store_errors():
         summaries = application.list_conversations(limit, selector=selector, query=query, offset=offset)
-    except ConversationPersistenceError as exc:
-        raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
     return [project_conversation_summary(summary) for summary in summaries]
 
 
@@ -100,24 +113,19 @@ def create_conversation(application: TrivaeApplication, payload: ConversationCre
     """New Chat：先创建带 trusted scope 的 conversation，再在其上发送 query。"""
 
     try:
-        scope = payload.scope.to_scope()
-        conversation = application.create_conversation(scope)
-    except ConversationPersistenceError as exc:
-        raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
+        with _map_conversation_store_errors():
+            scope = payload.scope.to_scope()
+            conversation = application.create_conversation(scope)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail={"error_code": "SCOPE_INVALID", "message": str(exc)}) from exc
+        raise _conversation_http_error(exc, 422, "SCOPE_INVALID") from exc
     return project_conversation(conversation)
 
 
 def read_conversation(application: TrivaeApplication, conversation_id: str) -> dict[str, object]:
     """Open/Resume conversation：完整历史 + sources + trace 引用。"""
 
-    try:
+    with _map_conversation_store_errors():
         conversation = application.read_conversation(conversation_id)
-    except ConversationNotFoundError as exc:
-        raise _conversation_http_error(exc, 404, "CONVERSATION_NOT_FOUND") from exc
-    except ConversationPersistenceError as exc:
-        raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
     return project_conversation(conversation)
 
 
@@ -128,24 +136,16 @@ def rename_conversation(
 ) -> dict[str, object]:
     """Rename 只改 AI conversation title。"""
 
-    try:
+    with _map_conversation_store_errors():
         conversation = application.rename_conversation(conversation_id, payload.title)
-    except ConversationNotFoundError as exc:
-        raise _conversation_http_error(exc, 404, "CONVERSATION_NOT_FOUND") from exc
-    except ConversationPersistenceError as exc:
-        raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
     return project_conversation(conversation)
 
 
 def delete_conversation(application: TrivaeApplication, conversation_id: str) -> dict[str, object]:
     """Delete 只删除 AI conversation；绝不触碰 canonical chat messages。"""
 
-    try:
+    with _map_conversation_store_errors():
         application.delete_conversation(conversation_id)
-    except ConversationNotFoundError as exc:
-        raise _conversation_http_error(exc, 404, "CONVERSATION_NOT_FOUND") from exc
-    except ConversationPersistenceError as exc:
-        raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
     return {"status": "deleted", "conversation_id": conversation_id}
 
 

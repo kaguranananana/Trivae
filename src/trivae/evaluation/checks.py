@@ -607,10 +607,12 @@ def _finalization_measurements(
     finalization_state = "not_available"
     finalization_status = "not_available"
     user_answer_preserved: bool | None = None
-    dropped_field_count = 0
-    dropped_citation_count = 0
-    normalization_count = 0
-    validated_citation_count = 0
+    counts = {
+        "dropped_field_count": 0,
+        "dropped_citation_count": 0,
+        "normalization_count": 0,
+        "validated_citation_count": 0,
+    }
     if trace is not None:
         for item in trace.timeline:
             if item.operation == "evidence.prepare.completed":
@@ -630,7 +632,7 @@ def _finalization_measurements(
                     finalization_status = status
                 validated = item.payload.get("validated_citation_count")
                 if isinstance(validated, int) and not isinstance(validated, bool):
-                    validated_citation_count = validated
+                    counts["validated_citation_count"] = validated
                 citation_state = (
                     "degraded"
                     if status == "degraded" or unresolved not in (0, None)
@@ -649,17 +651,10 @@ def _finalization_measurements(
                 preserved = item.payload.get("user_answer_preserved")
                 if isinstance(preserved, bool):
                     user_answer_preserved = preserved
-                for name in ("dropped_field_count", "dropped_citation_count", "normalization_count", "validated_citation_count"):
+                for name in counts:
                     value = item.payload.get(name)
                     if isinstance(value, int) and not isinstance(value, bool):
-                        if name == "dropped_field_count":
-                            dropped_field_count = value
-                        elif name == "dropped_citation_count":
-                            dropped_citation_count = value
-                        elif name == "normalization_count":
-                            normalization_count = value
-                        else:
-                            validated_citation_count = value
+                        counts[name] = value
             elif item.operation == "answer.finalization.failed":
                 finalization_state = "failed"
                 finalization_status = "failed"
@@ -685,10 +680,8 @@ def _finalization_measurements(
             if result.finalization_diagnostics is not None:
                 diagnostics = result.finalization_diagnostics
                 user_answer_preserved = diagnostics.user_answer_preserved
-                dropped_field_count = diagnostics.dropped_field_count
-                dropped_citation_count = diagnostics.dropped_citation_count
-                normalization_count = diagnostics.normalization_count
-                validated_citation_count = diagnostics.validated_citation_count
+                for name in counts:
+                    counts[name] = getattr(diagnostics, name)
 
     return {
         "evidence_count": evidence_count,
@@ -697,10 +690,7 @@ def _finalization_measurements(
         "finalization_state": finalization_state,
         "finalization_status": finalization_status,
         "user_answer_preserved": user_answer_preserved,
-        "dropped_field_count": dropped_field_count,
-        "dropped_citation_count": dropped_citation_count,
-        "normalization_count": normalization_count,
-        "validated_citation_count": validated_citation_count,
+        **counts,
     }
 
 

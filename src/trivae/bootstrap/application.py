@@ -12,7 +12,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
 
-from trivae.bootstrap.process_warmup import warm_tqdm_multiprocessing_lock
 from trivae.bootstrap.status import ApplicationReadiness, ProviderReadiness
 from trivae.capabilities.contracts import (
     ExecuteSQLInput,
@@ -684,6 +683,11 @@ class TrivaeApplication:
             },
         )
         terminal_emitted = False
+
+        def mark_terminal() -> None:
+            nonlocal terminal_emitted
+            terminal_emitted = True
+
         try:
             conversation = self._conversation_for_request(traced_request)
             effective_request = traced_request
@@ -720,240 +724,262 @@ class TrivaeApplication:
                     outcome="ok",
                     payload=safe_configuration(),
                 )
-            if self._query_orchestrator is None:
-                # Router 仍只需要文本；Planner 优先使用同一 runtime 提供的 metadata-aware boundary。
-                completion = getattr(runtime, "complete_text", None)
-                if not callable(completion):
-                    completion = None
-                router_completion = getattr(runtime, "complete_text_with_observation", None)
-                if not callable(router_completion):
-                    router_completion = completion
-                completion_request = getattr(runtime, "completion_request_projection", None)
-                # Planner 在已实测 Provider 上使用独立的非思考请求；Router 继续原档位。
-                planner_completion = getattr(runtime, "complete_planner_text_with_observation", None)
-                if not callable(planner_completion):
-                    planner_completion = router_completion
-                planner_request_projection = getattr(runtime, "planner_completion_request_projection", None)
-                if callable(planner_request_projection):
-                    planner_request = planner_request_projection()
-                elif callable(completion_request):
-                    planner_request = completion_request()
-                else:
-                    planner_request = None
-                # 两者复用同一 Provider client；只有 Planner completion 的 mode 不同。
-                if self._router is None:
-                    # 只有构造默认 Router 时才读取专属配置，注入 Router 的测试/调用方不受影响。
-                    jev_settings = load_router_jev_settings()
-                    jev_provider = None
-                    # Existing-LLM A 组不创建 Jev transport；shadow/jev 才延迟创建 adapter。
-                    if jev_settings.enabled and jev_settings.mode in {"jev", "shadow"}:
-                        from trivae.query.jev_provider import JevRouteDecisionProvider
-
-                        jev_provider = JevRouteDecisionProvider(jev_settings)
-                    # completion boundary 同时保留 LLM usage/model observation，且仍使用主模型配置。
-                    self._router = RuleRouter(
-                        completion=router_completion,
-                        decision_provider=jev_provider,
-                        jev_enabled=jev_settings.enabled,
-                        provider_mode=cast(Literal["existing_llm", "jev", "shadow"], jev_settings.mode),
-                    )
-                self._planner = self._planner or SoftPlanner(
-                    completion=planner_completion,
-                    completion_request=planner_request,
-                    capability_metadata=self.capability_registry.metadata(),
-                )
-                self._query_orchestrator = QueryOrchestrator(
-                    runtime,
-                    self._router,
-                    self._planner,
-                    capability_names=self.capability_registry.names(),
-                )
-            result = await self._query_orchestrator.run(
+            orchestrator = self._ensure_query_orchestrator(runtime)
+            result = await orchestrator.run(
                 effective_request,
                 trace=trace,
-                runtime_event_observer=(
-                    stream_adapter.handle_runtime_event
-                ),
+                runtime_event_observer=stream_adapter.handle_runtime_event,
                 abort_event=abort_event,
             )
-            artifact = result.answer_artifact
             if result.is_successful:
-                if artifact is None:
-                    # QueryResult contract 若出现不一致必须显式暴露，不能伪造持久化成功。
-                    raise RuntimeError("successful query is missing its validated answer artifact")
-                trace.emit(
-                    stage="conversation",
-                    operation="answer.commit.started",
-                    phase="started",
-                    operation_id="conversation.commit",
-                    parent_operation_id="query",
-                    payload={"conversation_id": conversation.conversation_id},
+                self._commit_successful_turn(
+                    trace=trace,
+                    conversation=conversation,
+                    query=request.query,
+                    result=result,
+                    process_collector=process_collector,
+                    mark_terminal=mark_terminal,
                 )
-                try:
-                    self.conversation_store.commit_turn(
-                        conversation.conversation_id,
-                        request.query,
-                        artifact,
-                        trace_id=trace.trace_id,
-                        process_projection=process_collector.to_projection(),
-                    )
-                except Exception as exc:
-                    trace.emit(
-                        stage="conversation",
-                        operation="answer.commit.failed",
-                        phase="failed",
-                        operation_id="conversation.commit",
-                        parent_operation_id="query",
-                        outcome="error",
-                        payload={"exception_type": type(exc).__name__},
-                        failure=FailureInfo(
-                            error_code="CONVERSATION_COMMIT_FAILED",
-                            origin_stage="conversation",
-                            observed_stage="conversation",
-                            category="persistence",
-                            handling="propagated",
-                            cause_operation_id="conversation.commit",
-                            diagnostic_reference=type(exc).__name__,
-                        ),
-                    )
-                    trace.emit(
-                        stage="query",
-                        operation="query.failed",
-                        phase="failed",
-                        operation_id="query",
-                        outcome="error",
-                        payload={
-                            "error_code": "CONVERSATION_COMMIT_FAILED",
-                            "error_message": "conversation commit failed",
-                        },
-                        failure=FailureInfo(
-                            error_code="CONVERSATION_COMMIT_FAILED",
-                            origin_stage="conversation",
-                            observed_stage="query",
-                            category="persistence",
-                            handling="propagated",
-                            cause_operation_id="conversation.commit",
-                        ),
-                    )
-                    terminal_emitted = True
-                    logging.getLogger(__name__).error(
-                        "QUERY_COMMIT_FAILED trace_id=%s request_id=%s exception_type=%s",
-                        trace.trace_id,
-                        trace.request_id,
-                        type(exc).__name__,
-                    )
-                    setattr(exc, "trace_id", trace.trace_id)
-                    raise
-                trace.emit(
-                    stage="conversation",
-                    operation="answer.commit.completed",
-                    phase="completed",
-                    operation_id="conversation.commit",
-                    parent_operation_id="query",
-                    outcome="ok",
-                    payload={"conversation_id": conversation.conversation_id},
-                )
-                trace.emit(
-                    stage="query",
-                    operation="query.completed",
-                    phase="completed",
-                    operation_id="query",
-                    outcome="partial" if result.is_degraded else "ok",
-                    payload={
-                        "conversation_id": conversation.conversation_id,
-                        "execution_status": result.execution_status,
-                        "finalization_status": result.finalization_status,
-                        "finalization_diagnostics": (
-                            None
-                            if result.finalization_diagnostics is None
-                            else result.finalization_diagnostics.to_dict()
-                        ),
-                    },
-                )
-                terminal_emitted = True
             else:
-                is_aborted = result.termination == "aborted"
-                error_code = (
-                    result.finalization_error.code
-                    if result.finalization_error is not None
-                    else result.runtime_result.error.code
-                    if result.runtime_result.error is not None
-                    else "QUERY_NOT_COMPLETED"
-                )
-                origin_stage: TraceStage = (
-                    "citation"
-                    if result.finalization_error is not None
-                    else "runtime"
-                )
-                error_message = (
-                    result.finalization_error.message
-                    if result.finalization_error is not None
-                    else result.runtime_result.error.message
-                    if result.runtime_result.error is not None
-                    else "query did not complete"
-                )
-                trace.emit(
-                    stage="query",
-                    operation="query.aborted" if is_aborted else "query.failed",
-                    phase="aborted" if is_aborted else "failed",
-                    operation_id="query",
-                    outcome="aborted" if is_aborted else "error",
-                    payload={
-                        "termination": result.termination,
-                        "error_code": error_code,
-                        # Finalizer/Runtime message 已是 Trivae-owned secret-safe contract。
-                        "error_message": error_message,
-                    },
-                    failure=FailureInfo(
-                        error_code=error_code,
-                        origin_stage=origin_stage,
-                        observed_stage="query",
-                        category="cancellation" if is_aborted else "query_terminal",
-                        handling="returned_to_caller",
-                        cause_operation_id="runtime.run" if origin_stage == "runtime" else "answer.finalization",
-                    ),
-                )
-                terminal_emitted = True
+                self._emit_unsuccessful_terminal(trace, result)
+                mark_terminal()
             return replace(result, conversation_id=conversation.conversation_id, trace_id=trace.trace_id)
         except Exception as exc:
             if not terminal_emitted:
-                # 只有 Provider-neutral 安全异常允许公开根因，未知异常仍沿用类型诊断。
-                safe_error = exc if isinstance(exc, CompletionProviderError) else None
-                observation = None if safe_error is None else safe_error.completion_observation
-                transport = None if observation is None else observation.transport
-                error_code = str(transport.get("error_code", "QUERY_EXCEPTION")) if transport else "QUERY_EXCEPTION"
-                failure_payload: dict[str, object] = {
-                    "exception_type": type(exc).__name__,
-                    "error_code": error_code,
-                    "error_message": "query execution failed" if safe_error is None else str(safe_error),
-                }
-                if observation is not None:
-                    # HTTP 状态、请求 ID 与公开错误形状已经在 Provider 边界完成脱敏。
-                    failure_payload.update({
-                        "provider": observation.provider,
-                        "model": observation.model,
-                        "provider_observation": transport,
-                        "completion_request": observation.request,
-                    })
-                trace.emit(
-                    stage="query",
-                    operation="query.failed",
-                    phase="failed",
-                    operation_id="query",
-                    outcome="error",
-                    payload=failure_payload,
-                    failure=FailureInfo(
-                        error_code=error_code,
-                        origin_stage="query" if safe_error is None else safe_error.origin_stage or "query",
-                        observed_stage="query",
-                        category="exception",
-                        handling="propagated",
-                        cause_operation_id="query",
-                        diagnostic_reference=type(exc).__name__,
-                    ),
-                )
+                self._emit_query_exception(trace, exc)
             setattr(exc, "trace_id", trace.trace_id)
             raise
+
+    def _ensure_query_orchestrator(self, runtime: AgentRuntime) -> QueryOrchestrator:
+        if self._query_orchestrator is not None:
+            return self._query_orchestrator
+        # Router 仍只需要文本；Planner 优先使用同一 runtime 提供的 metadata-aware boundary。
+        completion = getattr(runtime, "complete_text", None)
+        if not callable(completion):
+            completion = None
+        router_completion = getattr(runtime, "complete_text_with_observation", None)
+        if not callable(router_completion):
+            router_completion = completion
+        completion_request = getattr(runtime, "completion_request_projection", None)
+        # Planner 在已实测 Provider 上使用独立的非思考请求；Router 继续原档位。
+        planner_completion = getattr(runtime, "complete_planner_text_with_observation", None)
+        if not callable(planner_completion):
+            planner_completion = router_completion
+        planner_request_projection = getattr(runtime, "planner_completion_request_projection", None)
+        if callable(planner_request_projection):
+            planner_request = planner_request_projection()
+        elif callable(completion_request):
+            planner_request = completion_request()
+        else:
+            planner_request = None
+        # 两者复用同一 Provider client；只有 Planner completion 的 mode 不同。
+        if self._router is None:
+            # 只有构造默认 Router 时才读取专属配置，注入 Router 的测试/调用方不受影响。
+            jev_settings = load_router_jev_settings()
+            jev_provider = None
+            # Existing-LLM A 组不创建 Jev transport；shadow/jev 才延迟创建 adapter。
+            if jev_settings.enabled and jev_settings.mode in {"jev", "shadow"}:
+                from trivae.query.jev_provider import JevRouteDecisionProvider
+
+                jev_provider = JevRouteDecisionProvider(jev_settings)
+            self._router = RuleRouter(
+                completion=router_completion,
+                decision_provider=jev_provider,
+                jev_enabled=jev_settings.enabled,
+                provider_mode=cast(Literal["existing_llm", "jev", "shadow"], jev_settings.mode),
+            )
+        self._planner = self._planner or SoftPlanner(
+            completion=planner_completion,
+            completion_request=planner_request,
+            capability_metadata=self.capability_registry.metadata(),
+        )
+        self._query_orchestrator = QueryOrchestrator(
+            runtime,
+            self._router,
+            self._planner,
+            capability_names=self.capability_registry.names(),
+        )
+        return self._query_orchestrator
+
+    def _commit_successful_turn(
+        self,
+        *,
+        trace: TraceCollector,
+        conversation: Conversation,
+        query: str,
+        result: QueryResult,
+        process_collector: TurnProcessCollector,
+        mark_terminal: Callable[[], None],
+    ) -> None:
+        artifact = result.answer_artifact
+        if artifact is None:
+            # QueryResult contract 若出现不一致必须显式暴露，不能伪造持久化成功。
+            raise RuntimeError("successful query is missing its validated answer artifact")
+        trace.emit(
+            stage="conversation",
+            operation="answer.commit.started",
+            phase="started",
+            operation_id="conversation.commit",
+            parent_operation_id="query",
+            payload={"conversation_id": conversation.conversation_id},
+        )
+        try:
+            self.conversation_store.commit_turn(
+                conversation.conversation_id,
+                query,
+                artifact,
+                trace_id=trace.trace_id,
+                process_projection=process_collector.to_projection(),
+            )
+        except Exception as exc:
+            trace.emit(
+                stage="conversation",
+                operation="answer.commit.failed",
+                phase="failed",
+                operation_id="conversation.commit",
+                parent_operation_id="query",
+                outcome="error",
+                payload={"exception_type": type(exc).__name__},
+                failure=FailureInfo(
+                    error_code="CONVERSATION_COMMIT_FAILED",
+                    origin_stage="conversation",
+                    observed_stage="conversation",
+                    category="persistence",
+                    handling="propagated",
+                    cause_operation_id="conversation.commit",
+                    diagnostic_reference=type(exc).__name__,
+                ),
+            )
+            trace.emit(
+                stage="query",
+                operation="query.failed",
+                phase="failed",
+                operation_id="query",
+                outcome="error",
+                payload={
+                    "error_code": "CONVERSATION_COMMIT_FAILED",
+                    "error_message": "conversation commit failed",
+                },
+                failure=FailureInfo(
+                    error_code="CONVERSATION_COMMIT_FAILED",
+                    origin_stage="conversation",
+                    observed_stage="query",
+                    category="persistence",
+                    handling="propagated",
+                    cause_operation_id="conversation.commit",
+                ),
+            )
+            mark_terminal()
+            logging.getLogger(__name__).error(
+                "QUERY_COMMIT_FAILED trace_id=%s request_id=%s exception_type=%s",
+                trace.trace_id,
+                trace.request_id,
+                type(exc).__name__,
+            )
+            setattr(exc, "trace_id", trace.trace_id)
+            raise
+        trace.emit(
+            stage="conversation",
+            operation="answer.commit.completed",
+            phase="completed",
+            operation_id="conversation.commit",
+            parent_operation_id="query",
+            outcome="ok",
+            payload={"conversation_id": conversation.conversation_id},
+        )
+        trace.emit(
+            stage="query",
+            operation="query.completed",
+            phase="completed",
+            operation_id="query",
+            outcome="partial" if result.is_degraded else "ok",
+            payload={
+                "conversation_id": conversation.conversation_id,
+                "execution_status": result.execution_status,
+                "finalization_status": result.finalization_status,
+                "finalization_diagnostics": (
+                    None
+                    if result.finalization_diagnostics is None
+                    else result.finalization_diagnostics.to_dict()
+                ),
+            },
+        )
+        mark_terminal()
+
+    @staticmethod
+    def _emit_unsuccessful_terminal(trace: TraceCollector, result: QueryResult) -> None:
+        is_aborted = result.termination == "aborted"
+        if result.finalization_error is not None:
+            error_code = result.finalization_error.code
+            error_message = result.finalization_error.message
+            origin_stage: TraceStage = "citation"
+        elif result.runtime_result.error is not None:
+            error_code = result.runtime_result.error.code
+            error_message = result.runtime_result.error.message
+            origin_stage = "runtime"
+        else:
+            error_code = "QUERY_NOT_COMPLETED"
+            error_message = "query did not complete"
+            origin_stage = "runtime"
+        trace.emit(
+            stage="query",
+            operation="query.aborted" if is_aborted else "query.failed",
+            phase="aborted" if is_aborted else "failed",
+            operation_id="query",
+            outcome="aborted" if is_aborted else "error",
+            payload={
+                "termination": result.termination,
+                "error_code": error_code,
+                # Finalizer/Runtime message 已是 Trivae-owned secret-safe contract。
+                "error_message": error_message,
+            },
+            failure=FailureInfo(
+                error_code=error_code,
+                origin_stage=origin_stage,
+                observed_stage="query",
+                category="cancellation" if is_aborted else "query_terminal",
+                handling="returned_to_caller",
+                cause_operation_id="runtime.run" if origin_stage == "runtime" else "answer.finalization",
+            ),
+        )
+
+    @staticmethod
+    def _emit_query_exception(trace: TraceCollector, exc: Exception) -> None:
+        # 只有 Provider-neutral 安全异常允许公开根因，未知异常仍沿用类型诊断。
+        safe_error = exc if isinstance(exc, CompletionProviderError) else None
+        observation = None if safe_error is None else safe_error.completion_observation
+        transport = None if observation is None else observation.transport
+        error_code = str(transport.get("error_code", "QUERY_EXCEPTION")) if transport else "QUERY_EXCEPTION"
+        failure_payload: dict[str, object] = {
+            "exception_type": type(exc).__name__,
+            "error_code": error_code,
+            "error_message": "query execution failed" if safe_error is None else str(safe_error),
+        }
+        if observation is not None:
+            # HTTP 状态、请求 ID 与公开错误形状已经在 Provider 边界完成脱敏。
+            failure_payload.update({
+                "provider": observation.provider,
+                "model": observation.model,
+                "provider_observation": transport,
+                "completion_request": observation.request,
+            })
+        trace.emit(
+            stage="query",
+            operation="query.failed",
+            phase="failed",
+            operation_id="query",
+            outcome="error",
+            payload=failure_payload,
+            failure=FailureInfo(
+                error_code=error_code,
+                origin_stage="query" if safe_error is None else safe_error.origin_stage or "query",
+                observed_stage="query",
+                category="exception",
+                handling="propagated",
+                cause_operation_id="query",
+                diagnostic_reference=type(exc).__name__,
+            ),
+        )
 
     @staticmethod
     def _resolve_thinking_policy(
@@ -1129,11 +1155,6 @@ def create_application(
     _reject_frozen_master_write(resolved_database_path, "canonical_file", "Canonical")
     _reject_frozen_master_write(resolved_semantic_index_path, "semantic_file", "semantic-index")
 
-    # 在 stdio 仍是真实终端的阶段预热 tqdm multiprocessing lock：
-    # 所有 CLI 命令路径共用本工厂，而 chat 的 TUI 分支在 TrivaeChatApp.run()
-    # 中才会把 sys.stderr 替换成 _PrintCapture(fileno()==-1)；提前建锁使后续
-    # 嵌入模型加载不再触发 CPython 3.14 resource_tracker 的坏 fd 缺陷窗口。
-    warm_tqdm_multiprocessing_lock()
     store = SQLiteCanonicalStore(database_path)
     importer = SharedImporter(store)
     read_repository = SQLiteCanonicalReadRepository(database_path)

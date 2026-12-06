@@ -17,6 +17,7 @@ from trivae.bootstrap.application import create_application
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.config.dotenv import load_environment_file
 from trivae.config.settings import load_settings
+from trivae.data.storage.sqlite_lexical_read import lexical_match_union
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.evaluation.contracts import (
     CaseProvenance,
@@ -43,7 +44,7 @@ class ExperimentLexicalReader:
 
     def sql(self, query: LexicalQuery, *, scored: bool) -> tuple[str, list]:
         """两侧共用生产 Scope SQL，A 仅移除查询文本的 bigram 转换。"""
-        sql, parameters = self.canonical._lexical_match_union(query, scored=scored)
+        sql, parameters = lexical_match_union(query, scored=scored)
         if self.strategy == 'A':
             # 每个 term 仍是独立 quoted literal，保留生产多词 AND 契约。
             expression = ' AND '.join('"' + term.replace('"', '""') + '"' for term in query.terms)

@@ -39,26 +39,13 @@ def format_trace_summary(trace: StoredTrace) -> str:
     truncated_retrievals = sum(
         1 for event in retrieval_events if event.payload.get("truncated") is True
     )
-    explicit_context_calls = sum(
-        1
-        for event in trace.events
-        if event.operation == "context.expansion.completed" and event.phase == "completed"
-    )
-    member_lookups = sum(
-        1
-        for event in trace.events
-        if event.operation == "member.lookup.completed" and event.phase == "completed"
-    )
-    schema_inspections = sum(
-        1
-        for event in trace.events
-        if event.operation == "schema.inspect.completed" and event.phase == "completed"
-    )
-    sql_executions = sum(
-        1
-        for event in trace.events
-        if event.operation == "sql.execute.completed" and event.phase == "completed"
-    )
+    def _count_completed(operation: str) -> int:
+        return sum(1 for event in trace.events if event.operation == operation and event.phase == "completed")
+
+    explicit_context_calls = _count_completed("context.expansion.completed")
+    member_lookups = _count_completed("member.lookup.completed")
+    schema_inspections = _count_completed("schema.inspect.completed")
+    sql_executions = _count_completed("sql.execute.completed")
     final_answer_available = any(
         event.operation == "answer.finalization.completed"
         and isinstance(event.payload.get("answer_text"), str)
@@ -115,15 +102,35 @@ def format_execution_transcript(
     turn_number = 0
     previous_model_context: tuple[Mapping[str, object], ...] | None = None
 
+    _terminal_phases = {"completed", "failed", "skipped"}
     for event in events:
         if event.operation == "query.received":
             _render_query(lines, event)
         elif event.operation == "context.prepared":
-            _render_context(lines, event)
+            _kv_section(
+                lines,
+                "[CONTEXT PREPARATION]",
+                (
+                    ("conversation_id", _display_identity(event.payload.get("conversation_id"))),
+                    ("prior_context_count", _pretty_value(event.payload.get("prior_context_count"))),
+                ),
+            )
         elif event.operation == "router.decision":
-            _render_router(lines, event)
+            _payload_section(
+                lines,
+                "[ROUTER]",
+                event.payload,
+                ("route", "confidence", "source", "reason", "degraded", "degradation_code"),
+            )
         elif event.operation == "router.degraded":
-            _render_router_degradation(lines, event)
+            _kv_section(
+                lines,
+                "[ROUTER DEGRADATION]",
+                (
+                    ("code", _pretty_value(event.payload.get("degradation_code"))),
+                    ("handling", _failure_field(event, "handling", "static_route_retained")),
+                ),
+            )
         elif event.operation == "planner.started":
             _render_planner_started(lines, event)
         elif event.operation in {"planner.completed", "planner.failed", "planner.skipped"}:
@@ -131,7 +138,7 @@ def format_execution_transcript(
         elif event.operation == "model.turn" and event.phase == "started":
             if event.operation_id not in rendered_turns:
                 turn_number += 1
-                current_model_context = _render_model_turn_with_context(
+                previous_model_context = _render_model_turn_with_context(
                     lines,
                     turn_number,
                     event,
@@ -140,44 +147,40 @@ def format_execution_transcript(
                     context_mode=context_mode,
                     previous_context=previous_model_context,
                 )
-                previous_model_context = current_model_context
                 rendered_turns.add(event.operation_id)
         elif event.operation == "runtime.tool.completed":
-            _render_tool_execution(lines, event)
-        elif event.operation.startswith("retrieval.search.") and event.phase in {
-            "completed",
-            "failed",
-            "skipped",
-        }:
+            payload = event.payload
+            _kv_section(
+                lines,
+                "[TOOL EXECUTION]",
+                (
+                    ("tool", _pretty_value(payload.get("tool_name"))),
+                    ("status", _pretty_value(payload.get("tool_status") or payload.get("status") or event.outcome)),
+                    ("error_code", _pretty_value(payload.get("tool_error_code") or payload.get("error_code"))),
+                ),
+            )
+        elif event.operation.startswith("retrieval.search.") and event.phase in _terminal_phases:
             _render_retrieval(lines, event)
-        elif event.operation.startswith("context.expansion.") and event.phase in {
-            "completed",
-            "failed",
-            "skipped",
-        }:
-            _render_context_expansion(lines, event)
-        elif event.operation.startswith("member.lookup.") and event.phase in {
-            "completed",
-            "failed",
-            "skipped",
-        }:
-            _render_member_lookup(lines, event)
-        elif event.operation.startswith("schema.inspect.") and event.phase in {
-            "completed",
-            "failed",
-            "skipped",
-        }:
-            _render_schema_inspection(lines, event)
-        elif event.operation.startswith("sql.execute.") and event.phase in {
-            "completed",
-            "failed",
-            "skipped",
-        }:
-            _render_sql_execution(lines, event)
+        elif event.phase in _terminal_phases and _render_capability_section(lines, event):
+            pass
         elif event.operation == "evidence.prepare.completed":
-            _render_evidence(lines, event)
+            _payload_section(
+                lines,
+                "[EVIDENCE]",
+                event.payload,
+                (
+                    ("selected sources", "selected_source_count"),
+                    ("evidence items", "evidence_count"),
+                    ("limitations", "limitations"),
+                ),
+            )
         elif event.operation == "citation.validation.completed":
-            _render_citation(lines, event)
+            _payload_section(
+                lines,
+                "[CITATION]",
+                event.payload,
+                (("citation bindings", "binding_count"), ("unresolved", "unresolved_count")),
+            )
 
         if event.operation == "answer.finalization.completed":
             answer_text = event.payload.get("answer_text")
@@ -243,63 +246,17 @@ def _render_query(lines: list[str], event: NormalizedQueryEvent) -> None:
     lines.extend(("[USER]", str(payload.get("query", "-")), ""))
     scope = payload.get("scope")
     if isinstance(scope, Mapping):
-        _section(
+        _kv_section(
             lines,
             "[CONTEXT]",
             (
-                f"conversation_id: {_display_identity(payload.get('conversation_id'))}",
-                f"allowed_session_ids: {_pretty_value(scope.get('allowed_session_ids'))}",
-                f"start_timestamp: {_pretty_value(scope.get('start_timestamp'))}",
-                f"end_timestamp: {_pretty_value(scope.get('end_timestamp'))}",
-                f"max_results: {_pretty_value(scope.get('max_results'))}",
+                ("conversation_id", _display_identity(payload.get("conversation_id"))),
+                ("allowed_session_ids", _pretty_value(scope.get("allowed_session_ids"))),
+                ("start_timestamp", _pretty_value(scope.get("start_timestamp"))),
+                ("end_timestamp", _pretty_value(scope.get("end_timestamp"))),
+                ("max_results", _pretty_value(scope.get("max_results"))),
             ),
         )
-
-
-def _render_context(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """渲染 context preparation 的数量事实，不重复恢复会话正文。"""
-
-    payload = event.payload
-    _section(
-        lines,
-        "[CONTEXT PREPARATION]",
-        (
-            f"conversation_id: {_display_identity(payload.get('conversation_id'))}",
-            f"prior_context_count: {_pretty_value(payload.get('prior_context_count'))}",
-        ),
-    )
-
-
-def _render_router(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """渲染 Router 显式 reason；它是 execution fact，不是 hidden reasoning。"""
-
-    payload = event.payload
-    _section(
-        lines,
-        "[ROUTER]",
-        (
-            f"route: {_pretty_value(payload.get('route'))}",
-            f"confidence: {_pretty_value(payload.get('confidence'))}",
-            f"source: {_pretty_value(payload.get('source'))}",
-            f"reason: {_pretty_value(payload.get('reason'))}",
-            f"degraded: {_pretty_value(payload.get('degraded'))}",
-            f"degradation_code: {_pretty_value(payload.get('degradation_code'))}",
-        ),
-    )
-
-
-def _render_router_degradation(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """把 Router degradation 单独显示，避免 reason 被 failure metadata 淹没。"""
-
-    payload = event.payload
-    _section(
-        lines,
-        "[ROUTER DEGRADATION]",
-        (
-            f"code: {_pretty_value(payload.get('degradation_code'))}",
-            f"handling: {_failure_field(event, 'handling', 'static_route_retained')}",
-        ),
-    )
 
 
 def _render_planner(lines: list[str], event: NormalizedQueryEvent) -> None:
@@ -617,6 +574,33 @@ def _message_entry_lines(message: Mapping[str, object]) -> list[str]:
     return [prefix, *(_content_lines(content)), ""]
 
 
+_TOOL_METADATA_KEYS = (
+    "returned_messages",
+    "returned_count",
+    "returned_candidates",
+    "total_candidates",
+    "total_hits",
+    "returned_tables",
+    "returned_rows",
+    "columns",
+    "sql_rewritten",
+    "partial",
+    "truncated",
+    "coverage",
+)
+_TOOL_META_FALLBACK_KEYS = (
+    "returned_messages",
+    "returned_candidates",
+    "total_candidates",
+    "total_hits",
+    "returned_tables",
+    "returned_rows",
+    "columns",
+    "sql_rewritten",
+    "truncated",
+)
+
+
 def _tool_result_metadata(parsed: Mapping[str, object], data: object) -> dict[str, object]:
     """只展示人工定位需要的 Tool/Retrieval 完整性字段。"""
 
@@ -625,53 +609,15 @@ def _tool_result_metadata(parsed: Mapping[str, object], data: object) -> dict[st
     if status is not None:
         metadata["status"] = status
     if isinstance(data, Mapping):
-        for key in (
-            "returned_messages",
-            "returned_count",
-            "returned_candidates",
-            "total_candidates",
-            "total_hits",
-            "returned_tables",
-            "returned_rows",
-            "columns",
-            "sql_rewritten",
-            "partial",
-            "truncated",
-            "coverage",
-        ):
+        for key in _TOOL_METADATA_KEYS:
             if key in data:
                 metadata[key] = data[key]
     meta = parsed.get("meta")
     if isinstance(meta, Mapping):
-        for key in (
-            "returned_messages",
-            "returned_candidates",
-            "total_candidates",
-            "total_hits",
-            "returned_tables",
-            "returned_rows",
-            "columns",
-            "sql_rewritten",
-            "truncated",
-        ):
+        for key in _TOOL_META_FALLBACK_KEYS:
             if key not in metadata and key in meta:
                 metadata[key] = meta[key]
     return metadata
-
-
-def _render_tool_execution(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """保留没有出现在下一轮 input 中的工具终态，避免失败调用失去可见状态。"""
-
-    payload = event.payload
-    _section(
-        lines,
-        "[TOOL EXECUTION]",
-        (
-            f"tool: {_pretty_value(payload.get('tool_name'))}",
-            f"status: {_pretty_value(payload.get('tool_status') or payload.get('status') or event.outcome)}",
-            f"error_code: {_pretty_value(payload.get('tool_error_code') or payload.get('error_code'))}",
-        ),
-    )
 
 
 def _render_retrieval(lines: list[str], event: NormalizedQueryEvent) -> None:
@@ -683,123 +629,62 @@ def _render_retrieval(lines: list[str], event: NormalizedQueryEvent) -> None:
     returned = payload.get("returned_messages", payload.get("returned_count"))
     total = payload.get("total_hits")
     ratio = f"{_pretty_value(returned)} / {_pretty_value(total)}" if total is not None else _pretty_value(returned)
-    _section(
+    _kv_section(
         lines,
         "[RETRIEVAL]",
         (
-            f"status: {event.phase}",
-            f"strategy: {_pretty_value(payload.get('strategy'))}",
-            f"query: {_pretty_value(query_text)}",
-            f"returned / total: {ratio}",
-            f"partial: {_pretty_value(payload.get('partial'))}",
-            f"truncated: {_pretty_value(payload.get('truncated'))}",
-            f"coverage: {_pretty_value(payload.get('coverage'))}",
+            ("status", event.phase),
+            ("strategy", _pretty_value(payload.get("strategy"))),
+            ("query", _pretty_value(query_text)),
+            ("returned / total", ratio),
+            ("partial", _pretty_value(payload.get("partial"))),
+            ("truncated", _pretty_value(payload.get("truncated"))),
+            ("coverage", _pretty_value(payload.get("coverage"))),
         ),
     )
 
 
-def _render_context_expansion(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """区分 Search 自动 context 与 Agent 明确请求的 explicit deepening。"""
-
-    payload = event.payload
-    _section(
-        lines,
+_CAPABILITY_SECTION_SPECS: tuple[tuple[str, str, tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]], ...] = (
+    (
+        "context.expansion.",
         "[CONTEXT EXPANSION]",
-        (
-            f"status: {event.phase}",
-            "mode: explicit_deepening",
-            f"message_id: {_pretty_value(payload.get('message_id'))}",
-            f"returned messages: {_pretty_value(payload.get('returned_messages'))}",
-            f"partial: {_pretty_value(payload.get('partial'))}",
-            f"truncated: {_pretty_value(payload.get('truncated'))}",
-            f"error_code: {_pretty_value(payload.get('error_code') or _failure_value(event.failure, 'error_code'))}",
-        ),
-    )
-
-
-def _render_member_lookup(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """渲染成员候选数量和 ambiguity 事实，不替 Agent 做唯一身份判断。"""
-
-    payload = event.payload
-    _section(
-        lines,
+        (("mode", "explicit_deepening"),),
+        (("message_id", "message_id"), ("returned messages", "returned_messages"), ("partial", "partial"), ("truncated", "truncated")),
+    ),
+    (
+        "member.lookup.",
         "[MEMBER LOOKUP]",
-        (
-            f"status: {event.phase}",
-            f"returned candidates: {_pretty_value(payload.get('returned_candidates'))}",
-            f"total candidates: {_pretty_value(payload.get('total_candidates'))}",
-            f"ambiguous: {_pretty_value(payload.get('ambiguous'))}",
-            f"truncated: {_pretty_value(payload.get('truncated'))}",
-            f"error_code: {_pretty_value(payload.get('error_code') or _failure_value(event.failure, 'error_code'))}",
-        ),
-    )
-
-
-def _render_schema_inspection(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """渲染 schema inspection 的表数量和公开边界，不展开内部 schema。"""
-
-    payload = event.payload
-    _section(
-        lines,
+        (),
+        (("returned candidates", "returned_candidates"), ("total candidates", "total_candidates"), ("ambiguous", "ambiguous"), ("truncated", "truncated")),
+    ),
+    (
+        "schema.inspect.",
         "[SCHEMA INSPECTION]",
-        (
-            f"status: {event.phase}",
-            f"returned tables: {_pretty_value(payload.get('returned_tables'))}",
-            f"table names: {_pretty_value(payload.get('table_names'))}",
-            f"partial: {_pretty_value(payload.get('partial'))}",
-            f"truncated: {_pretty_value(payload.get('truncated'))}",
-            f"error_code: {_pretty_value(payload.get('error_code') or _failure_value(event.failure, 'error_code'))}",
-        ),
-    )
-
-
-def _render_sql_execution(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """渲染 SQL rows/bound/scope enforcement 事实，不记录 hidden chain-of-thought。"""
-
-    payload = event.payload
-    _section(
-        lines,
+        (),
+        (("returned tables", "returned_tables"), ("table names", "table_names"), ("partial", "partial"), ("truncated", "truncated")),
+    ),
+    (
+        "sql.execute.",
         "[SQL EXECUTION]",
-        (
-            f"status: {event.phase}",
-            f"returned rows: {_pretty_value(payload.get('returned_rows'))}",
-            f"columns: {_pretty_value(payload.get('columns'))}",
-            f"partial: {_pretty_value(payload.get('partial'))}",
-            f"truncated: {_pretty_value(payload.get('truncated'))}",
-            f"sql rewritten: {_pretty_value(payload.get('sql_rewritten'))}",
-            f"coverage: {_pretty_value(payload.get('coverage'))}",
-            f"error_code: {_pretty_value(payload.get('error_code') or _failure_value(event.failure, 'error_code'))}",
-        ),
-    )
+        (),
+        (("returned rows", "returned_rows"), ("columns", "columns"), ("partial", "partial"), ("truncated", "truncated"), ("sql rewritten", "sql_rewritten"), ("coverage", "coverage")),
+    ),
+)
 
 
-def _render_evidence(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """显示 Evidence 选择数量，不展开内部 source identity。"""
+def _render_capability_section(lines: list[str], event: NormalizedQueryEvent) -> bool:
+    """按表驱动渲染 context/member/schema/sql 能力执行区块。"""
 
-    payload = event.payload
-    _section(
-        lines,
-        "[EVIDENCE]",
-        (
-            f"selected sources: {_pretty_value(payload.get('selected_source_count'))}",
-            f"evidence items: {_pretty_value(payload.get('evidence_count'))}",
-            f"limitations: {_pretty_value(payload.get('limitations'))}",
-        ),
-    )
-
-
-def _render_citation(lines: list[str], event: NormalizedQueryEvent) -> None:
-    """显示 Citation binding 和 unresolved 数量。"""
-
-    payload = event.payload
-    _section(
-        lines,
-        "[CITATION]",
-        (
-            f"citation bindings: {_pretty_value(payload.get('binding_count'))}",
-            f"unresolved: {_pretty_value(payload.get('unresolved_count'))}",
-        ),
-    )
+    for prefix, title, static_rows, field_rows in _CAPABILITY_SECTION_SPECS:
+        if not event.operation.startswith(prefix):
+            continue
+        payload = event.payload
+        rows: list[tuple[str, object]] = [("status", event.phase), *static_rows]
+        rows.extend((label, _pretty_value(payload.get(key))) for label, key in field_rows)
+        rows.append(("error_code", _pretty_value(payload.get("error_code") or _failure_value(event.failure, "error_code"))))
+        _kv_section(lines, title, tuple(rows))
+        return True
+    return False
 
 
 def _render_final_answer(lines: list[str], answer: str, limitations: tuple[str, ...]) -> None:
@@ -942,3 +827,24 @@ def _section(lines: list[str], title: str, body: tuple[str, ...]) -> None:
     lines.append(title)
     lines.extend(body)
     lines.append("")
+
+
+def _kv_section(lines: list[str], title: str, rows: tuple[tuple[str, object], ...]) -> None:
+    _section(lines, title, tuple(f"{label}: {value}" for label, value in rows))
+
+
+def _payload_section(
+    lines: list[str],
+    title: str,
+    payload: Mapping[str, object],
+    fields: tuple[str | tuple[str, str], ...],
+) -> None:
+    _section(
+        lines,
+        title,
+        tuple(
+            f"{(item[0] if isinstance(item, tuple) else item)}: "
+            f"{_pretty_value(payload.get(item[1] if isinstance(item, tuple) else item))}"
+            for item in fields
+        ),
+    )

@@ -1,11 +1,10 @@
-"""Trivae CLI 交互式聊天、TUI 与 Web 服务启动命令。"""
+"""Trivae CLI 交互式聊天与 Web 服务启动命令。"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
-import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -37,6 +36,23 @@ from trivae.observability.sqlite import TraceStoreError
 from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
 from trivae.query.evidence import AnswerArtifact, AnswerSourceSummary, answer_source_summaries
 from trivae.retrieval.structured import RetrievalError
+
+_CLASSIFIED_QUERY_ERRORS = (
+    CapabilityContractError,
+    ConversationError,
+    QueryContractError,
+    RetrievalError,
+    SettingsError,
+    TraceStoreError,
+)
+_CLASSIFIED_CLI_ERRORS = (DotenvError, *_CLASSIFIED_QUERY_ERRORS)
+
+
+def _write_error(message: str, exc: BaseException, output_fn: Callable[[str], None] = print) -> None:
+    output_fn(message)
+    trace_id = getattr(exc, "trace_id", None)
+    if isinstance(trace_id, str) and trace_id:
+        output_fn(f"[trace: {trace_id}]")
 
 
 async def _run_interactive_chat(
@@ -247,29 +263,20 @@ async def _run_interactive_chat(
         try:
             # Application 仍执行唯一 Query 主链路；CLI 只订阅同源实时事件。
             result = await application.query(request, on_event=renderer.handle)
-        except (
-            CapabilityContractError,
-            ConversationError,
-            QueryContractError,
-            RetrievalError,
-            SettingsError,
-            TraceStoreError,
-        ) as exc:
+        except _CLASSIFIED_QUERY_ERRORS as exc:
             renderer.finish()
-            write_output(f"Error: {exc}")
-            trace_id = getattr(exc, "trace_id", None)
-            if isinstance(trace_id, str) and trace_id:
-                write_output(f"[trace: {trace_id}]")
+            _write_error(f"Error: {exc}", exc, write_output)
             last_result = None
             continue
         except Exception as exc:
             # 未知异常写入日志，同时给终端一个可行动的类型诊断，不输出长 traceback。
             renderer.finish()
             logging.getLogger(__name__).exception("TRIVAE_INTERACTIVE_QUERY_FAILED")
-            write_output(f"Error: unexpected query failure ({type(exc).__name__}); inspect the trace log.")
-            trace_id = getattr(exc, "trace_id", None)
-            if isinstance(trace_id, str) and trace_id:
-                write_output(f"[trace: {trace_id}]")
+            _write_error(
+                f"Error: unexpected query failure ({type(exc).__name__}); inspect the trace log.",
+                exc,
+                write_output,
+            )
             last_result = None
             continue
         finally:
@@ -305,35 +312,6 @@ async def _run_interactive_chat(
         )
 
 
-async def _run_tui_chat(application: TrivaeApplication, *, verbose: bool) -> int:
-    """以 Textual TUI 运行交互 chat；Runtime 仍由 Application 唯一执行。"""
-
-    # macOS 中文 IME 需要终端传递完整的组字序列；Kitty 全键盘协议会打断该序列。
-    # Textual 在首次 import 时读取此开关，因此必须在下方局部 import 之前固定协议选择。
-    os.environ["TEXTUAL_DISABLE_KITTY_KEY"] = "1"
-    # 局部 import 保持 plain 路径不加载 Textual。
-    from trivae.interfaces.tui.app import TrivaeChatApp
-
-    sessions = application.list_sessions()
-    if not sessions:
-        print("No chats found in the Canonical Store.")
-        return 1
-    readiness_lines: list[str] = []
-    readiness_reader = getattr(application, "readiness", None)
-    if callable(readiness_reader):
-        _print_readiness(readiness_reader(), output_fn=readiness_lines.append)
-    readiness_summary = " · ".join(readiness_lines) if readiness_lines else "Readiness unavailable"
-    tui_app = TrivaeChatApp(
-        application,
-        sessions=sessions,
-        readiness_summary=readiness_summary,
-        verbose=verbose,
-    )
-    # 标准全屏（alternate screen）模式：渲染路径最成熟；退出后终端恢复原样。
-    await tui_app.run_async()
-    return 0
-
-
 def _run_chat_command(args: argparse.Namespace) -> int:
     """创建正式 Application 并运行 chat；已分类错误可读，未知错误继续暴露。"""
 
@@ -342,15 +320,11 @@ def _run_chat_command(args: argparse.Namespace) -> int:
         _cli.load_environment_file(args.env_file)
         # Application 统一拥有 Store、Provider、Conversation 和 Trace lifecycle。
         with _cli.create_application(args.database) as application:
-            use_plain = args.plain or not sys.stdout.isatty()
-
             async def run_chat() -> int:
-                """在 CLI 查询使用的 event loop 内退出 TUI/关闭 Async Provider。"""
+                """在 CLI 查询使用的 event loop 内关闭 Async Provider。"""
 
                 try:
-                    if use_plain:
-                        return await _run_interactive_chat(application, verbose=args.verbose)
-                    return await _run_tui_chat(application, verbose=args.verbose)
+                    return await _run_interactive_chat(application, verbose=args.verbose)
                 finally:
                     await application.aclose()
 
@@ -359,28 +333,14 @@ def _run_chat_command(args: argparse.Namespace) -> int:
         # Ctrl+D/Ctrl+C 即使发生在 Query 等待期间，也只做短退出提示。
         print("Bye.")
         return 0
-    except (
-        DotenvError,
-        CapabilityContractError,
-        ConversationError,
-        QueryContractError,
-        RetrievalError,
-        SettingsError,
-        TraceStoreError,
-    ) as exc:
+    except _CLASSIFIED_CLI_ERRORS as exc:
         # 这些错误已有稳定业务语义；只展示消息，不把它们伪装成成功答案。
-        print(f"Error: {exc}")
-        trace_id = getattr(exc, "trace_id", None)
-        if isinstance(trace_id, str) and trace_id:
-            print(f"[trace: {trace_id}]")
+        _write_error(f"Error: {exc}", exc)
         return 1
     except Exception as exc:
         # 未知启动错误保留 logger traceback，终端只显示稳定诊断类型。
         logging.getLogger(__name__).exception("TRIVAE_CHAT_FAILED")
-        print(f"Error: unexpected failure ({type(exc).__name__}); inspect diagnostics.")
-        trace_id = getattr(exc, "trace_id", None)
-        if isinstance(trace_id, str) and trace_id:
-            print(f"[trace: {trace_id}]")
+        _write_error(f"Error: unexpected failure ({type(exc).__name__}); inspect diagnostics.", exc)
         return 1
 
 
@@ -402,14 +362,6 @@ def _run_web_command(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("Web server stopped.")
         return 0
-    except (
-        DotenvError,
-        CapabilityContractError,
-        ConversationError,
-        QueryContractError,
-        RetrievalError,
-        SettingsError,
-        TraceStoreError,
-    ) as exc:
+    except _CLASSIFIED_CLI_ERRORS as exc:
         print(f"Error: {exc}")
         return 1
