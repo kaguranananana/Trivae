@@ -173,9 +173,10 @@ class ContextExpander:
         }
         hit_ids = set(messages_by_id)
         reply_messages: tuple[MessageProjection, ...] = ()
+        reply_parent_messages: tuple[MessageProjection, ...] = ()
         reply_source_hits = 0
         if include_direct_replies and (before or after) and len(hits) < limit:
-            # 同一容量内优先恢复结构化回复；普通邻居的20锚点上限不截断这条关系路径。
+            # 同一容量内优先恢复结构化回复（下游回复 + 上游被回复目标）；普通邻居的20锚点上限不截断关系路径。
             reply_anchors = tuple(hit.message for hit in hits if hit.message.source_message_id is not None)
             reply_source_hits = len(reply_anchors)
             reply_messages = self.repository.read_message_replies_for_anchors(
@@ -183,7 +184,15 @@ class ContextExpander:
             )
             # 多取一个容量哨兵，后续合并裁剪会公开确有未返回的回复。
             messages_by_id.update((message.internal_message_id, message) for message in reply_messages)
+            parent_reader = getattr(self.repository, "read_message_reply_targets_for_anchors", None)
+            parent_anchors = tuple(hit.message for hit in hits if hit.message.reply_to_source_message_id is not None)
+            if callable(parent_reader) and parent_anchors:
+                reply_parent_messages = parent_reader(
+                    parent_anchors, scope or ScopeFilters(), limit - len(hits) + 1,
+                )
+                messages_by_id.update((message.internal_message_id, message) for message in reply_parent_messages)
         reply_ids = {message.internal_message_id for message in reply_messages}
+        relation_ids = reply_ids | {message.internal_message_id for message in reply_parent_messages}
 
         # direct hit 已填满容量时，邻居不会进入结果，因此完全跳过无收益读取。
         source_hits = (
@@ -252,10 +261,10 @@ class ContextExpander:
                 expanded_reply_messages=len(reply_ids),
             )
 
-        # 先放入全部真实 hit，再从 context 中填充剩余空间，避免简单切片丢掉后面的命中。
+        # 先放入全部真实 hit，再从 context 中填充剩余空间（优先保留明确上下游回复关系），避免简单切片丢掉命中。
         non_hit_messages = tuple(sorted(
             (message for message in ordered if message.internal_message_id not in hit_ids),
-            key=lambda message: (message.internal_message_id not in reply_ids, message_sort_key(message)),
+            key=lambda message: (message.internal_message_id not in relation_ids, message_sort_key(message)),
         ))
         available_context = limit - len(hit_messages)
         selected = tuple(sorted((*hit_messages, *non_hit_messages[:available_context]), key=message_sort_key))
@@ -343,6 +352,7 @@ class ContextExpander:
                     messages_by_id[message.internal_message_id] = message
 
         reply_ids: set[str] = set()
+        relation_ids: set[str] = set()
         reply_source_hits = 0
         if include_direct_replies and (before or after) and len(core_ids) < limit:
             # 只以真实range核心为锚点，普通邻居不递归触发额外线程展开。
@@ -356,6 +366,18 @@ class ContextExpander:
             # repository负责同会话/时间/转发容器约束，回复始终保留非核心身份。
             messages_by_id.update((message.internal_message_id, message) for message in replies)
             reply_ids = {message.internal_message_id for message in replies}
+            relation_ids = set(reply_ids)
+            parent_reader = getattr(self.repository, "read_message_reply_targets_for_anchors", None)
+            parent_anchors = tuple(
+                message for message in messages_by_id.values()
+                if message.internal_message_id in core_ids and message.reply_to_source_message_id is not None
+            )
+            if callable(parent_reader) and parent_anchors:
+                parents = parent_reader(
+                    parent_anchors, scope or ScopeFilters(), limit - len(core_ids) + 1,
+                )
+                messages_by_id.update((message.internal_message_id, message) for message in parents)
+                relation_ids.update(message.internal_message_id for message in parents)
         ordered = tuple(sorted(messages_by_id.values(), key=message_sort_key))
         if len(ordered) <= limit:
             return ContextExpansionResult(
@@ -385,10 +407,10 @@ class ContextExpander:
                 sorted((*preferred_messages, *other_core_messages)[:limit], key=message_sort_key)
             )
         else:
-            # 核心消息之后优先明确回复，再填普通邻居，展示顺序仍按原始时间排序。
+            # 核心消息之后优先明确上下游回复关系，再填普通邻居，展示顺序仍按原始时间排序。
             context_messages = tuple(sorted(
                 (message for message in ordered if message.internal_message_id not in core_ids),
-                key=lambda message: (message.internal_message_id not in reply_ids, message_sort_key(message)),
+                key=lambda message: (message.internal_message_id not in relation_ids, message_sort_key(message)),
             ))
             selected = tuple(sorted((*core_messages, *context_messages[: limit - len(core_messages)]), key=message_sort_key))
         return ContextExpansionResult(

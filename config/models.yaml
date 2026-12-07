@@ -15,6 +15,14 @@ models:
     auth:
       type: chatgpt_oauth
 
+  gpt-6.2-sol:
+    provider: chatgpt-plan
+    model: gpt-6.2-sol
+    parameters:
+      reasoning_effort: medium
+    auth:
+      type: chatgpt_oauth
+
 defaults:
   query: deepseek-flash
 

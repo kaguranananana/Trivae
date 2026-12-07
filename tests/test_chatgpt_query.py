@@ -91,17 +91,22 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
         assert any("json" in str(item.get("content", "")).lower() for item in payload["input"])
         assert payload["input"][0] == {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION}
         if payload["instructions"] == "Return only the requested JSON.":
-            # Planner 使用同一个 OAuth 模型与同一个 Responses SSE 边界。
-            output = json.dumps(
-                {
-                    "version": 1,
-                    "title": "Evidence",
-                    "intent": "evidence",
-                    "steps": [{"goal": "read messages", "suggested_tools": ["get_recent_messages"]}],
-                    "success_criteria": ["answer with evidence"],
-                }
-            )
-            event = completed([message(output)])
+            user_prompt = str(payload["input"][-1].get("content", ""))
+            if "Evidence Auditor" in user_prompt:
+                # 答案核验校准复用同一个 OAuth Responses SSE 边界，返回校准后的 claims JSON。
+                event = completed([message(claim_payload())])
+            else:
+                # Planner 使用同一个 OAuth 模型与同一个 Responses SSE 边界。
+                output = json.dumps(
+                    {
+                        "version": 1,
+                        "title": "Evidence",
+                        "intent": "evidence",
+                        "steps": [{"goal": "read messages", "suggested_tools": ["get_recent_messages"]}],
+                        "success_criteria": ["answer with evidence"],
+                    }
+                )
+                event = completed([message(output)])
         elif payload.get("tools"):
             tool_turns += 1
             event = completed([function("get_recent_messages", {"limit": 5}, call_id=f"call-{tool_turns}")])
@@ -232,7 +237,8 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
             assert stored.messages[-1].answer_artifact == second.answer_artifact
             assert second.runtime_result.tool_calls[0].name == "get_recent_messages"
             assert len(second.runtime_result.tool_results) == 1
-            assert second.runtime_result.usage["input_tokens"] == 24
+            # 2 个 Agent 回合 + 1 次证据核验校准各 12 input_tokens，总计 36。
+            assert second.runtime_result.usage["input_tokens"] == 36
         finally:
             await runtime.aclose()
             await application.aclose()
@@ -241,11 +247,14 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
     planner = requests[0]
     assert "tools" not in planner
     runtime_requests = requests[1:]
-    assert len(runtime_requests) == 4
+    # 两次查询各经历 tool turn -> synthesis turn -> calibration pass（共 6 次非 Planner 请求）。
+    assert len(runtime_requests) == 6
     assert "Alpha was deployed" in str(runtime_requests[1]["input"])
-    # 第一次合成耗尽产品工具轮预算；下一轮还使用真实历史而不是服务器 conversation ID。
+    # 第一次合成耗尽产品工具轮预算；随后执行无工具校准，下一轮仍使用真实历史而不是服务器 conversation ID。
     assert not runtime_requests[1].get("tools")
-    history = runtime_requests[2]["input"]
+    assert "Evidence Auditor" in str(runtime_requests[2]["input"])
+    assert "Evidence Auditor" in str(runtime_requests[5]["input"])
+    history = runtime_requests[3]["input"]
     assert [item["role"] for item in history] == ["developer", "user", "assistant", "user"]
     assert "Alpha" in history[2]["content"]
     assert all(payload["store"] is False and payload["stream"] is True for payload in requests)

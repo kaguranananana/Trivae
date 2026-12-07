@@ -8,6 +8,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Iterable, Literal
 
 from trivae.observability.contracts import FailureInfo
+from trivae.query.calibration import AnswerCalibrator, execute_orchestrator_calibration
 from trivae.query.contracts import QueryContext, QueryDiagnostic, QueryRequest, QueryResult
 from trivae.query.evidence import MAX_CONTENT_BLOCKS, FinalizationErrorInfo, finalize_answer_gracefully
 from trivae.query.json_repair import repair_unescaped_json_quotes
@@ -29,11 +30,13 @@ class QueryOrchestrator:
         planner: Planner,
         *,
         capability_names: Iterable[str] | None = None,
+        calibrator: AnswerCalibrator | None = None,
     ) -> None:
         self.runtime = runtime
         self.router = router
         self.planner = planner
         self._capability_names = None if capability_names is None else tuple(capability_names)
+        self._calibrator = calibrator
 
     @staticmethod
     def _answer_candidate_observation(output: str | None) -> dict[str, object]:
@@ -109,7 +112,9 @@ class QueryOrchestrator:
         runtime_result = await self._run_runtime(
             request, plan_guidance, trace, runtime_event_observer, abort_event
         )
-        return self._finalize_result(request, decision, plan, diagnostics, runtime_result, trace)
+        return await self._finalize_result(
+            request, decision, plan, diagnostics, runtime_result, trace, abort_event=abort_event
+        )
 
     async def _run_router(
         self,
@@ -375,7 +380,7 @@ class QueryOrchestrator:
         )
         return await runtime.run(runtime_request)
 
-    def _finalize_result(
+    async def _finalize_result(
         self,
         request: QueryRequest,
         decision: RouteDecision,
@@ -383,6 +388,8 @@ class QueryOrchestrator:
         diagnostics: list[QueryDiagnostic],
         runtime_result: RuntimeResult,
         trace: TraceCollector | None,
+        *,
+        abort_event: object | None = None,
     ) -> QueryResult:
         if runtime_result.termination != "completed":
             if trace is not None:
@@ -486,6 +493,23 @@ class QueryOrchestrator:
                 finalization_status="failed",
                 finalization_diagnostics=finalization.diagnostics,
             )
+
+        if self._calibrator is not None and finalization.artifact is not None:
+            finalization, runtime_result, aborted = await execute_orchestrator_calibration(
+                self._calibrator,
+                request=request,
+                draft_finalization=finalization,
+                runtime_result=runtime_result,
+                trace=trace,
+                abort_event=abort_event,
+            )
+            if aborted:
+                return QueryResult(
+                    runtime_result=runtime_result,
+                    route_decision=decision,
+                    plan=plan,
+                    diagnostics=tuple(diagnostics),
+                )
 
         answer_artifact = finalization.artifact
         if answer_artifact is None:

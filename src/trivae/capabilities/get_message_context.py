@@ -86,23 +86,45 @@ class GetMessageContextCapability:
         messages = expansion.messages
         truncated = expansion.truncated
         candidate_count = expansion.candidate_count
+        # 当锚点本身是回复消息且调用方读取了前文或回复关系时，自动补全其上游被回复原消息，避免短回复脱离语境。
+        parent_reader = getattr(self.repository, "read_message_reply_targets_for_anchors", None)
+        if (
+            callable(parent_reader)
+            and anchor.reply_to_source_message_id is not None
+            and (request.context_before > 0 or request.include_replies)
+            and result_limit > 1
+        ):
+            parents = parent_reader((anchor,), scope_filters(scope), 1)
+            existing_ids = {message.internal_message_id for message in messages}
+            missing_parents = tuple(p for p in parents if p.internal_message_id not in existing_ids)
+            if missing_parents:
+                selected_map = {anchor.internal_message_id: anchor}
+                for message in (*missing_parents, *messages):
+                    if len(selected_map) < result_limit:
+                        selected_map[message.internal_message_id] = message
+                messages = tuple(sorted(selected_map.values(), key=message_sort_key))
+                candidate_count += len(missing_parents)
+                truncated = truncated or any(
+                    message.internal_message_id not in selected_map for message in expansion.messages
+                )
         reply_details: dict[str, object] = {"include_replies": request.include_replies}
         if request.include_replies:
             # 额外读取一条相对于可用回复槽位的哨兵，以准确披露未返回的回复。
             replies = self.repository.read_message_replies_scoped(anchor, scope_filters(scope), result_limit)
+            prior_messages = messages
             # 合并计数只报告实际观察到的唯一候选，不把哨兵查询误称为全部回复总数。
-            candidate_count = len({message.internal_message_id for message in (*messages, *replies, anchor)})
+            candidate_count = len({message.internal_message_id for message in (*prior_messages, *replies, anchor)})
             # anchor 与直接回复优先占用原来的总容量，不扩大消息或 Token 预算。
             selected = {anchor.internal_message_id: anchor}
-            for message in (*replies, *messages):
+            for message in (*replies, *prior_messages):
                 if len(selected) < result_limit:
                     selected[message.internal_message_id] = message
             messages = tuple(sorted(selected.values(), key=message_sort_key))
             returned_replies = sum(message.internal_message_id in selected for message in replies)
             has_more_replies = returned_replies < len(replies)
-            # 邻居被关系结果挤出也属于截断，不能只披露回复一侧的容量限制。
+            # 邻居或先前补入的上游被回复目标被下游回复挤出同样属于截断，必须显式披露。
             truncated = truncated or has_more_replies or any(
-                message.internal_message_id not in selected for message in expansion.messages
+                message.internal_message_id not in selected for message in (*expansion.messages, *prior_messages)
             )
             reply_details.update({
                 "reply_relation": "direct_only",

@@ -13,7 +13,10 @@ ContextWindowSource = Literal[
 ]
 ReasoningEffort = Literal["low", "high", "max"]
 # 按当前账号模型目录登记已确认的 effort；context容量单独按目录明确字段登记。
-CHATGPT_REASONING_EFFORTS = {("chatgpt-plan", "gpt-6.1-sol"): frozenset({"medium", "high"})}
+CHATGPT_REASONING_EFFORTS = {
+    ("chatgpt-plan", "gpt-6.1-sol"): frozenset({"medium", "high"}),
+    ("chatgpt-plan", "gpt-6.2-sol"): frozenset({"medium", "high"}),
+}
 
 
 class ModelCapabilityError(ValueError):

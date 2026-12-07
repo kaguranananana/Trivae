@@ -19,6 +19,11 @@ from trivae.capabilities.registry import CapabilityRegistry
 from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
 from trivae.config.model_capabilities import ReasoningEffort, resolve_context_window, resolve_reasoning_effort
 from trivae.config.settings import ModelSettings, load_settings
+from trivae.query.calibration import (
+    CalibrationAborted,
+    extract_provider_error_details,
+    recover_empty_final_output,
+)
 from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
 from trivae.query.evidence import (
     ToolResultProjectionError,
@@ -428,6 +433,39 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
             final_output = getattr(streamed_result, "final_output", None)
             usage = self._project_usage(streamed_result, observed=state.response_usage)
+            if (
+                isinstance(final_output, str)
+                and not final_output.strip()
+                and context is not None
+                and context.tool_results
+                and self.supports_answer_calibration
+                and not state.aborted
+                and not self._abort_is_set(abort_event)
+            ):
+                try:
+                    recovered_text, usage = await recover_empty_final_output(
+                        query=request.query,
+                        prior_context=request.model_context,
+                        tool_results=tuple(context.tool_results),
+                        complete_fn=self.complete_calibration_text_with_observation,
+                        usage=usage,
+                        abort_event=abort_event,
+                        transport_observer=observe_provider_response,
+                    )
+                    if recovered_text is not None:
+                        final_output = recovered_text
+                except CalibrationAborted:
+                    state.aborted = True
+            if state.aborted or self._abort_is_set(abort_event):
+                state.aborted = True
+                result = self._aborted_result(
+                    tuple(context.tool_calls) if context is not None else (),
+                    state.tool_rounds,
+                    context.run_id if context is not None else None,
+                    tuple(context.tool_results) if context is not None else (),
+                )
+                yield self._event(state, "aborted", result=result)
+                return
             if not isinstance(final_output, str) or not final_output.strip():
                 # Provider/compatibility repair 返回空正文时，必须在 Runtime 层标成失败；
                 # 不能把“completed + 空字符串”交给 Finalizer 再伪装成正常完成。
@@ -515,8 +553,13 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 )
                 yield self._event(state, "aborted", result=result)
                 return
-            # ChatGPT 异常已在 HTTP 边界脱敏，必须保留 Provider 的真实错误代码和原因。
-            safe_chatgpt_error = exc if isinstance(exc, ChatGPTResponsesError) else None
+            # ChatGPT 与 CompletionProviderError 已在 HTTP 边界脱敏，保留 Provider 的真实错误代码和原因。
+            safe_provider_error = exc if isinstance(exc, CompletionProviderError) else None
+            provider_error_code = (
+                extract_provider_error_details(safe_provider_error)[0]
+                if safe_provider_error is not None
+                else None
+            )
             # SDK UserError 使用异常链包装 Function Tool 错误；沿链保留最早预算归因。
             budget_cause: BaseException | None = exc
             while budget_cause is not None and not isinstance(
@@ -532,8 +575,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             result = self._failed_result(
                 context,
                 state,
-                budget_code or (safe_chatgpt_error.code if safe_chatgpt_error else "RUNTIME_ERROR"),
-                str(exc) if safe_chatgpt_error else "agent runtime execution failed",
+                budget_code or provider_error_code or "RUNTIME_ERROR",
+                str(exc) if safe_provider_error is not None else "agent runtime execution failed",
                 category="budget" if budget_cause is not None else "terminal",
                 diagnostic_type=type(budget_cause).__name__ if budget_cause is not None else type(exc).__name__,
                 exception_type=type(exc).__name__,
@@ -633,7 +676,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 exhausted_budget = "Tool Result token budget" if context.tool_result_budget_exhausted else "Tool budget"
                 parts.append(
                     f"\n{exhausted_budget} is exhausted. Do not call any tool. Synthesize the final answer "
-                    "from the evidence already returned, and state limitations plainly."
+                    "from the evidence already returned, state limitations plainly, and start your JSON "
+                    "response immediately with `{`."
                 )
             return "".join(parts)
 
@@ -875,19 +919,21 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         self,
         *,
         reasoning_effort_override: ReasoningEffort | Literal["none"] | None = None,
+        max_tokens_override: int | None = None,
     ) -> dict[str, object]:
-        """返回 Router/Planner completion 的 provider-facing 安全请求投影。"""
+        """返回 Router/Planner/Calibration completion 的 provider-facing 安全请求投影。"""
 
         if isinstance(self._model, ChatGPTResponsesModel):
             return self._model.request_projection()
         # 这些字段是实际发送给 Chat Completions 的非敏感参数，不包含 API key/header。
         # override 只用于已验证的 Planner treatment；默认 Router 仍使用模型 registry 档位。
         effort = self._resolved_reasoning_effort() if reasoning_effort_override is None else reasoning_effort_override
+        max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
         return {
             "provider": self._provider_name,
             "model": self._model_name,
             "temperature": 0,
-            "max_tokens": self.completion_max_tokens,
+            "max_tokens": max_tokens,
             "json_mode": True,
             "response_format": dict(_FINAL_SYNTHESIS_RESPONSE_FORMAT),
             "reasoning_effort": effort,
@@ -922,11 +968,29 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             reasoning_effort_override=self._planner_reasoning_effort(),
         )
 
+    @property
+    def supports_answer_calibration(self) -> bool:
+        """真实 Provider Runtime 且未显式关闭校准开关时支持答案核验校准。"""
+
+        if self._closed:
+            return False
+        enabled = True if self._runtime_settings is None else self._runtime_settings.answer_calibration_enabled
+        return enabled and (isinstance(self._model, ChatGPTResponsesModel) or self._provider_client is not None)
+
+    async def complete_calibration_text_with_observation(self, prompt: str) -> CompletionResult:
+        """使用与最终答案一致的输出预算执行无工具证据核验校准。"""
+
+        return await self.complete_text_with_observation(
+            prompt,
+            max_tokens_override=self.max_output_tokens,
+        )
+
     async def complete_text_with_observation(
         self,
         prompt: str,
         *,
         reasoning_effort_override: ReasoningEffort | Literal["none"] | None = None,
+        max_tokens_override: int | None = None,
     ) -> CompletionResult:
         """执行一次 JSON completion，并返回安全的 request/response/usage/finish 投影。"""
 
@@ -938,7 +1002,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             raise RuntimeError("injected runtime model has no provider completion client")
         request_projection = self.completion_request_projection(
             reasoning_effort_override=reasoning_effort_override,
+            max_tokens_override=max_tokens_override,
         )
+        max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
         started = perf_counter()
         try:
             response = await self._provider_client.chat.completions.create(
@@ -950,7 +1016,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 temperature=0,
                 # Router/Planner 都要求 JSON；显式 JSON mode 让 provider 不依赖裸 prompt 约束。
                 response_format=cast(Any, _FINAL_SYNTHESIS_RESPONSE_FORMAT),
-                max_tokens=self.completion_max_tokens,
+                max_tokens=max_tokens,
                 reasoning_effort=cast(ReasoningEffort | Literal["none"] | None, request_projection["reasoning_effort"]),
             )
         except APIStatusError as exc:

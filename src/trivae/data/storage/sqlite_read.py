@@ -36,6 +36,7 @@ from trivae.data.storage.sqlite_readonly_sql import (
 from trivae.data.storage.sqlite_readonly_sql import (
     read_public_schema as _read_public_schema,
 )
+from trivae.data.storage.sqlite_reply_read import read_reply_targets_for_anchors
 from trivae.retrieval.identity import FindMembersResult, MemberQuery
 from trivae.retrieval.sql import SQL_QUERY_TIMEOUT_SECONDS, SchemaResult, SQLQuery, SQLQueryResult
 from trivae.retrieval.structured import (
@@ -629,6 +630,20 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
                 and self._projection_in_scope(message, scope))
         # 普通消息与转发 occurrence 使用统一稳定排序和同一返回容量。
         return tuple(sorted(replies, key=message_sort_key))[:limit]
+
+    def read_message_reply_targets_for_anchors(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
+    ) -> tuple[MessageProjection, ...]:
+        """批量按上游 reply_to_source_message_id 查找原消息，防止短回复脱离原话题被误读。"""
+
+        return read_reply_targets_for_anchors(
+            self._connection,
+            anchors,
+            scope,
+            limit,
+            read_forward_anchor=self._read_forward_anchor,
+            projection_in_scope=self._projection_in_scope,
+        )
 
     def read_member_candidates(self, query: MemberQuery) -> FindMembersResult:
         """读取 UserIdentity 与 scope 内 Membership，并保留每个候选的匹配依据。"""

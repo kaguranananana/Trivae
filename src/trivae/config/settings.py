@@ -50,6 +50,7 @@ class ModelSettings:
     run_tool_evidence_cap: int = DEFAULT_RUN_TOOL_EVIDENCE_CAP
     run_tool_evidence_budget: int | None = None
     chatgpt_reasoning_effort: str | None = None
+    answer_calibration_enabled: bool = True
     model_profile: str | None = None
     auth_mode: str | None = None
     api_key_env: str | None = None
@@ -267,6 +268,7 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
         DEFAULT_RUN_TOOL_EVIDENCE_CAP,
     )
     run_tool_evidence_budget = _optional_positive_integer(values, "TRIVAE_RUN_TOOL_EVIDENCE_BUDGET")
+    answer_calibration_enabled = _boolean_flag(values, "TRIVAE_ANSWER_CALIBRATION_ENABLED", default=True)
 
     return ModelSettings(
         api_key=api_key,
@@ -286,6 +288,7 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
         run_tool_evidence_budget=run_tool_evidence_budget,
         # Preserve the existing provider default when the environment controls identity.
         chatgpt_reasoning_effort=values.get("TRIVAE_CHATGPT_REASONING_EFFORT"),
+        answer_calibration_enabled=answer_calibration_enabled,
     )
 
 
@@ -372,3 +375,16 @@ def _bounded_percentage(values: Mapping[str, str], name: str, default: int) -> i
     if value < 1 or value > 100 or raw != str(value):
         raise SettingsError(f"{name} must be an integer from 1 to 100")
     return value
+
+
+def _boolean_flag(values: Mapping[str, str], name: str, *, default: bool) -> bool:
+    """读取严格的布尔开关，拒绝无法识别的字符串静默降级。"""
+
+    if name not in values:
+        return default
+    raw = values[name].strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise SettingsError(f"{name} must be a boolean value (true/false)")

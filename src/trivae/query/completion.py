@@ -43,8 +43,8 @@ class CompletionProviderError(RuntimeError):
         self.completion_observation = observation
         # 额度或授权失败必须终止 Query；短暂网络错误沿用既有阶段 failure contract。
         self.stops_inference = stops_inference
-        # Router/Planner 在重抛前标记实际阶段，Application 不把 Provider 失败归错到 Query。
-        self.origin_stage: Literal["router", "planner"] | None = None
+        # Router/Planner/Answer 校准在重抛前标记实际阶段，Application 不把 Provider 失败归错到 Query。
+        self.origin_stage: Literal["router", "planner", "answer"] | None = None
 
 
 @dataclass(frozen=True)

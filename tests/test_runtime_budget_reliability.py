@@ -204,6 +204,36 @@ def test_insufficient_whole_batch_fails_before_any_capability():
     assert result.usage["total_tokens"] == 15
 
 
+def test_low_residual_budget_after_evidence_triggers_early_finalizing_within_pool():
+    """已有有效证据且余额不足以支撑安全下一轮时提前切入 finalizing，既避免后续多并发崩溃又严格守住共享池上限。"""
+    tool = SearchFixture()
+    registry = CapabilityRegistry()
+    registry.register(tool)
+    final = json.dumps({"claims": [{"text": "已核实的证据正文", "finding": "证据存在",
+                                   "criterion": "原消息", "sufficiency": "sufficient",
+                                   "sources": ["m1-1"], "limitations": []}], "limitations": []})
+    # 第 1 轮返回有效证据（约消耗 ~430 tokens），在 1_400 总预算下余额 ~970 < 1_200 提前切入 finalizing；
+    # 不会再给模型开放工具去发起下一轮并发调用，且所有工具结果严格入账并 <= 1_400。
+    model = ScriptedModel([
+        ModelStep(output=[function_call("search_messages", {"keyword": "evidence"}, call_id="r1-0")]),
+        ModelStep(output=[assistant_message(final)]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model,
+                                        settings=replace(_dynamic_settings(), run_tool_evidence_budget=1_400))
+    result = asyncio.run(runtime.run(_request()))
+    assert result.termination == "completed", result.error
+    assert tool.executions == ["evidence"]
+    assert len(result.tool_calls) == 1
+    assert not model.calls[-1].tools
+    assert sum(call.model_result_estimated_tokens for call in result.tool_calls) <= 1_400
+    assert result.tool_calls[-1].tool_result_budget.remaining_run_tool_evidence_budget_after_call == (
+        1_400 - result.tool_calls[-1].model_result_estimated_tokens
+    )
+    artifact = finalize_answer(result.final_answer, run_id=result.run_id, tool_results=result.tool_results,
+                               scope=_request().scope)
+    assert artifact.evidence_items[0].sources[0].reference.internal_message_id == _message(1, "").internal_message_id
+
+
 @pytest.mark.parametrize("cause,code", [(ToolResultProjectionError("minimum cannot fit"), "TOOL_RESULT_PROJECTION_ERROR"),
                                       (ToolResultBudgetExhausted("pool empty"), "TOOL_RESULT_BUDGET_EXHAUSTED")])
 def test_sdk_user_error_retains_budget_cause(monkeypatch, cause, code):

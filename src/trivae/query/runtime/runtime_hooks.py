@@ -273,7 +273,7 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
                  for name in runtime_context.available_capabilities), default=0,
             )
             if runtime_context.tool_result_budget_exhausted or (
-                remaining is not None and remaining < 2 * next_minimum
+                remaining is not None and remaining < max(6 * next_minimum, 1_200)
             ):
                 runtime_context.tool_result_budget_exhausted = True
                 self._state.finalizing = True

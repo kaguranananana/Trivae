@@ -163,11 +163,11 @@ def test_reply_and_anchor_survive_neighbor_omission_under_token_budget(reply_app
         GetMessageContextInput("qq:100:anchor", context_before=0, context_after=20, include_replies=True), scope)
     record = build_tool_result_record(run_id="reply-budget", tool_call_id="reply-budget/tool-call/1",
         tool_result_id="reply-budget/tool-call/1/result", tool_name="get_message_context", envelope=envelope, scope=scope)
-    payload = project_tool_result_for_model(envelope, record, token_budget=2_000)
+    payload = project_tool_result_for_model(envelope, record, token_budget=1_500)
     assert payload["model_projection"]["omitted_hit_messages"] > 0
     contents = {message["content"] for message in payload["data"]["messages"]}
     assert {"分享一个技术项目", "实际用过，值得推荐"} <= contents
-    assert payload["model_projection"]["estimated_tokens"] <= 2_000
+    assert payload["model_projection"]["estimated_tokens"] <= 1_500
 
 
 def test_sdk_loop_source_handle_reply_citation_and_trace(reply_application):
@@ -221,3 +221,78 @@ def test_reply_handle_does_not_point_to_omitted_neighbor():
     message = bounded["data"]["hits"][0]["message"]
     assert "reply_to_source_id" not in message
     assert message["reply_to_source_message_id"] == "anchor"
+
+
+def test_search_automatically_delivers_distant_upstream_reply_target(reply_application):
+    """命中一条远距离回复消息时，搜索上下文必须自动带回它所回复的上游原消息并建立 reply_to_source_id。"""
+    reply_application.rebuild_lexical_index()
+    envelope = reply_application.invoke_tool(
+        "lexical_search",
+        SearchMessagesInput(keyword="实际用过，值得推荐", limit=10, context_before=2, context_after=2),
+        ExecutionScope(end_timestamp=2_500),
+    )
+    expanded_ids = {message.internal_message_id for message in envelope.data.expanded_messages}
+    assert "qq:100:anchor" in expanded_ids
+    assert "qq:200:reply" not in expanded_ids
+    record = build_tool_result_record(
+        run_id="upstream-reply",
+        tool_call_id="upstream-reply/tool-call/1",
+        tool_result_id="upstream-reply/tool-call/1/result",
+        tool_name="lexical_search",
+        envelope=envelope,
+        scope=ExecutionScope(end_timestamp=2_500),
+    )
+    projected = project_tool_result_for_model(envelope, record)
+    hit_msg = projected["data"]["hits"][0]["message"]
+    parent_msg = next(
+        m for m in projected["data"]["expanded_messages"] if m["content"] == "分享一个技术项目"
+    )
+    assert hit_msg["reply_to_source_id"] == parent_msg["source_id"]
+
+
+def test_batch_reply_target_reads_respect_session_time_and_forward_boundaries(reply_application):
+    """上游被回复目标批量查询同样严守会话、时间半开边界与转发容器隔离。"""
+    from trivae.retrieval.structured import ScopeFilters
+
+    repository = reply_application.read_repository
+    anchors = tuple(
+        repository.read_message_by_id(identity)
+        for identity in ("qq:100:reply", "qq:100:forward-a#forward:0.1", "qq:100:forward-b#forward:0.1")
+    )
+    targets = repository.read_message_reply_targets_for_anchors(
+        anchors, ScopeFilters(session_ids=("qq:100",), end_timestamp=2_500), 10
+    )
+    assert {message.internal_message_id for message in targets} == {
+        "qq:100:anchor",
+        "qq:100:forward-a#forward:0.0",
+        "qq:100:forward-b#forward:0.0",
+    }
+
+
+def test_get_message_context_marks_truncated_when_upstream_parent_evicted_by_replies(tmp_path):
+    """锚点同时有上游原消息与下游回复且容量为 2 时，上游目标被挤出必须标为 truncated=True。"""
+    raw = tmp_path / "chain"
+    raw.mkdir()
+    messages = [
+        make_message("root", 0, 1_000, "上游原始提问"),
+        make_message("mid", 1, 1_500, "中间回复消息", reply_to="root"),
+        make_message("leaf", 2, 2_000, "下游追问回复", reply_to="mid"),
+    ]
+    write_export(raw, "chain(100).json", messages, chat_name="三层回复链", peer_uid=None, version="5.5.64")
+    app = create_application(tmp_path / "chain.sqlite3")
+    try:
+        app.import_directory(raw)
+        payload = invoke_context(
+            app,
+            scope=ExecutionScope(allowed_session_ids=("qq:100",), max_results=2),
+            message_id="qq:100:mid",
+            context_before=0,
+            context_after=0,
+            include_replies=True,
+        )
+        assert payload["status"] == "ok"
+        assert [m["content"] for m in payload["data"]["messages"]] == ["中间回复消息", "下游追问回复"]
+        assert payload["data"]["metadata"]["details"]["candidate_count"] == 3
+        assert payload["data"]["truncated"] is True
+    finally:
+        app.close()

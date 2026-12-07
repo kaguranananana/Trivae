@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from typing import Any, Callable, Mapping
 
 from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_utc
@@ -100,9 +101,16 @@ def _model_message_projection(
 def _compact_model_message_fields(projected: dict[str, Any], entries: list[dict[str, object]]) -> None:
     """无损编码消息默认字段，排序实现细节继续由Host保留。"""
     if entries:
-        projected["message_defaults"] = dict(MODEL_MESSAGE_DEFAULTS)
+        defaults: dict[str, object] = dict(MODEL_MESSAGE_DEFAULTS)
+        if len(entries) >= 2:
+            counts = Counter(entry["session"] for entry in entries if "session" in entry)
+            if counts:
+                most_common, freq = counts.most_common(1)[0]
+                if freq >= 2:
+                    defaults["session"] = most_common
+        projected["message_defaults"] = defaults
         for entry in entries:
-            for key, default in MODEL_MESSAGE_DEFAULTS.items():
+            for key, default in defaults.items():
                 if entry.get(key) == default:
                     entry.pop(key)
     if projected.get("strategy") == "lexical":
@@ -317,6 +325,11 @@ def project_tool_result_for_model(
         slots.sort(key=lambda slot: source_rank.get(str(slot[1]["source_id"]), len(primary_rank)))
     protected_source_ids = {f"m{scope_id}-{i + 1}" for i, item in enumerate(record.message_items) if item.message.internal_message_id in literal_ids}
     hit_handles = {slot[1]["source_id"] for slot in slots if slot[3]}
+    hit_reply_parent_handles = {
+        slot[1]["reply_to_source_id"]
+        for slot in slots
+        if slot[3] and isinstance(slot[1].get("reply_to_source_id"), str)
+    }
     context_reply_targets = {id(slot[2]): slot[1]["reply_to_source_id"] for slot in slots if not slot[3] and slot[1].get("reply_to_source_id") in hit_handles}
     raw_meta = canonical.get("meta")
     payload: dict[str, object] = {
@@ -345,7 +358,11 @@ def project_tool_result_for_model(
         return _projection_size(payload) <= max_bytes
 
     if not fits():
-        ordinary_context = tuple(slot for slot in slots if not slot[3] and id(slot[2]) not in context_reply_targets)
+        # 被 hit 指向的上游原消息排在普通邻居前面，预算裁剪时先删无关邻居再删上游原消息。
+        ordinary_context = tuple(sorted(
+            (slot for slot in slots if not slot[3] and id(slot[2]) not in context_reply_targets),
+            key=lambda slot: slot[1]["source_id"] not in hit_reply_parent_handles,
+        ))
         context_base = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
 
         def apply_context_omission(count: int) -> set[int]:

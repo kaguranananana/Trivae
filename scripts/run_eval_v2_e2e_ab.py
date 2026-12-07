@@ -489,6 +489,7 @@ async def _run_judge_async(
     output_dir: Path,
     case_filter: list[str] | None,
     rubric_version: str = "eval-rubric-v3",
+    judge_model: str = "gpt-plus",
 ) -> None:
     from trivae.config.dotenv import load_environment_file
     from trivae.config.settings import load_settings
@@ -498,7 +499,7 @@ async def _run_judge_async(
     from trivae.query.runtime.model_completion import complete_json, completion_record
 
     load_environment_file(None)
-    settings = load_settings(model_id="gpt-plus", role="judge", config_path=MODELS_CONFIG)
+    settings = load_settings(model_id=judge_model, role="judge", config_path=MODELS_CONFIG)
     assert settings.provider == "chatgpt-plan", f"unexpected judge provider: {settings.provider}"
     expected_axes = axes_for_rubric(rubric_version)
     system_prompt = judge_prompt_for(rubric_version)
@@ -644,6 +645,7 @@ async def _run_pairwise_async(
     candidate_dir: Path,
     output_dir: Path,
     case_filter: list[str] | None,
+    judge_model: str = "gpt-plus",
 ) -> None:
     """Run position-swapped blind pairwise comparisons (A=baseline,B=candidate and swapped) on paired completed cases."""
     from trivae.config.dotenv import load_environment_file
@@ -659,7 +661,7 @@ async def _run_pairwise_async(
     from trivae.query.runtime.model_completion import complete_json, completion_record
 
     load_environment_file(None)
-    settings = load_settings(model_id="gpt-plus", role="judge", config_path=MODELS_CONFIG)
+    settings = load_settings(model_id=judge_model, role="judge", config_path=MODELS_CONFIG)
     assert settings.provider == "chatgpt-plan", f"unexpected judge provider: {settings.provider}"
 
     suite = EvaluationSuite.from_json(SUITE_PATH)
@@ -1046,12 +1048,14 @@ def main() -> int:
     p_judge.add_argument("--candidate-dir", type=Path, required=True)
     p_judge.add_argument("--output-dir", type=Path, required=True)
     p_judge.add_argument("--rubric-version", choices=RUBRIC_VERSIONS, default=RUBRIC_VERSION_V3)
+    p_judge.add_argument("--judge-model", default="gpt-plus")
     p_judge.add_argument("--cases", nargs="*")
 
     p_pw = sub.add_parser("pairwise")
     p_pw.add_argument("--baseline-dir", type=Path, required=True)
     p_pw.add_argument("--candidate-dir", type=Path, required=True)
     p_pw.add_argument("--output-dir", type=Path, required=True)
+    p_pw.add_argument("--judge-model", default="gpt-plus")
     p_pw.add_argument("--cases", nargs="*")
 
     p_rep = sub.add_parser("report")
@@ -1072,10 +1076,19 @@ def main() -> int:
                 args.output_dir,
                 args.cases,
                 rubric_version=args.rubric_version,
+                judge_model=args.judge_model,
             )
         )
     elif args.cmd == "pairwise":
-        asyncio.run(_run_pairwise_async(args.baseline_dir, args.candidate_dir, args.output_dir, args.cases))
+        asyncio.run(
+            _run_pairwise_async(
+                args.baseline_dir,
+                args.candidate_dir,
+                args.output_dir,
+                args.cases,
+                judge_model=args.judge_model,
+            )
+        )
     elif args.cmd == "report":
         _generate_report(
             args.baseline_dir,

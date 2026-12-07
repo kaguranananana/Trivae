@@ -783,5 +783,967 @@ class CompletionTransportTests(unittest.TestCase):
         self.assertEqual(payload["provider_observation"], observation.transport)
 
 
+class AnswerCalibrationTests(unittest.TestCase):
+    """验证证据核验校准器的证据包组装、采纳、防退化回退与设置开关。"""
+
+    def _tool_result_with_reply_and_neighbor(self) -> tuple[object, object]:
+        from trivae.capabilities.contracts import ExecutionScope, ToolEnvelope
+        from trivae.query.evidence import build_tool_result_record
+        from trivae.retrieval.structured import (
+            Coverage,
+            LexicalQuery,
+            MessageHit,
+            MessageProjection,
+            RetrievalMetadata,
+            RetrievalResult,
+        )
+
+        parent = MessageProjection(
+            internal_message_id="qq:100:parent",
+            source_message_id="parent",
+            session_id="qq:100",
+            session_display="开发群",
+            sender_user_id="user:1",
+            sender_name="Alice",
+            sender_platform_id="p1",
+            sender_uin="1001",
+            timestamp=1_760_000_000_000,
+            seq=1,
+            message_type="text",
+            normalized_content="git bash 总断连接怎么办",
+            reply_to_source_message_id=None,
+            recalled=False,
+            system=False,
+        )
+        reply = MessageProjection(
+            internal_message_id="qq:100:reply",
+            source_message_id="reply",
+            session_id="qq:100",
+            session_display="开发群",
+            sender_user_id="user:2",
+            sender_name="Bob",
+            sender_platform_id="p2",
+            sender_uin="1002",
+            timestamp=1_760_000_010_000,
+            seq=2,
+            message_type="text",
+            normalized_content="你要开 tun",
+            reply_to_source_message_id="parent",
+            recalled=False,
+            system=False,
+        )
+        direct_hit = MessageProjection(
+            internal_message_id="qq:100:hit",
+            source_message_id="hit",
+            session_id="qq:100",
+            session_display="开发群",
+            sender_user_id="user:3",
+            sender_name="Carol",
+            sender_platform_id="p3",
+            sender_uin="1003",
+            timestamp=1_760_000_020_000,
+            seq=3,
+            message_type="text",
+            normalized_content="ChatGPT 重连我开 TUN 模式后就稳定了",
+            reply_to_source_message_id=None,
+            recalled=False,
+            system=False,
+        )
+        adjacent = MessageProjection(
+            internal_message_id="qq:100:adj",
+            source_message_id="adj",
+            session_id="qq:100",
+            session_display="开发群",
+            sender_user_id="user:4",
+            sender_name="Dave",
+            sender_platform_id="p4",
+            sender_uin="1004",
+            timestamp=1_760_000_025_000,
+            seq=4,
+            message_type="text",
+            normalized_content="我也是开 TUN 解决的",
+            reply_to_source_message_id=None,
+            recalled=False,
+            system=False,
+        )
+        data = RetrievalResult(
+            query=LexicalQuery(keyword="tun", limit=10, context_before=2, context_after=2),
+            filters={},
+            strategy="lexical",
+            hits=(MessageHit(reply, ("tun",), 1.0, "test"), MessageHit(direct_hit, ("tun",), 0.9, "test")),
+            expanded_messages=(parent, adjacent),
+            total_hits=2,
+            returned_messages=4,
+            coverage=Coverage("complete", "canonical_plus_lexical_index"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+        )
+        scope = ExecutionScope(allowed_session_ids=("qq:100",))
+        record = build_tool_result_record(
+            run_id="run-cal",
+            tool_call_id="run-cal/tool-call/1",
+            tool_result_id="run-cal/tool-call/1/result",
+            tool_name="lexical_search",
+            envelope=ToolEnvelope("ok", data, {}, None),
+            scope=scope,
+        )
+        return record, scope
+
+    def test_calibration_applies_verified_revision_and_merges_usage(self) -> None:
+        from trivae.query.calibration import EvidenceAnswerCalibrator, build_calibration_evidence_pack
+        from trivae.query.completion import CompletionObservation, CompletionResult
+        from trivae.query.contracts import ExecutionOverride, QueryRequest
+        from trivae.query.evidence import finalize_answer_gracefully
+        from trivae.query.planner import SoftPlanner
+        from trivae.query.router import RuleRouter
+        from trivae.query.runtime.contracts import RuntimeResult
+
+        record, scope = self._tool_result_with_reply_and_neighbor()
+        draft_json = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "群里一致认为开 TUN 能解决重连，Bob 和 Carol 都推荐。",
+                        "finding": "TUN 可解决重连",
+                        "criterion": "群友反馈",
+                        "sufficiency": "sufficient",
+                        "sources": ["m1-1", "m1-2"],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        revised_json = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "Carol 和 Dave 反馈开启 TUN 后 ChatGPT 重连趋于稳定（属于两位群友个人反馈）。",
+                        "finding": "两位群友反馈 TUN 有效",
+                        "criterion": "直接讨论反馈",
+                        "sufficiency": "partial",
+                        "sources": ["m1-2", "m1-4"],
+                        "limitations": ["仅两位群友个人反馈"],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        # 先直接验证证据包同时解析了上游回复目标（m1-3 Alice）与紧邻上下文（m1-4 Dave）。
+        draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
+        pack, _, msg_count, _, cited_complete = build_calibration_evidence_pack(draft_fin.artifact, (record,))
+        self.assertEqual(msg_count, 4)
+        self.assertTrue(cited_complete)
+        self.assertIn("reply_to=m1-3 (Alice:", pack)
+        self.assertIn("我也是开 TUN 解决的", pack)
+
+        captured_prompts: list[str] = []
+
+        async def fake_cal_completion(prompt: str) -> CompletionResult:
+            captured_prompts.append(prompt)
+            return CompletionResult(
+                revised_json,
+                CompletionObservation(
+                    provider="deepseek",
+                    model="deepseek-flash",
+                    request={},
+                    latency_ms=12.0,
+                    finish_reason="stop",
+                    usage={"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+                    response_content=revised_json,
+                ),
+            )
+
+        class StaticRuntime:
+            async def run(self, _request):
+                return RuntimeResult(
+                    final_answer=draft_json,
+                    provider="deepseek",
+                    model="deepseek-flash",
+                    termination="completed",
+                    tool_calls=(),
+                    usage={"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100},
+                    tool_rounds=1,
+                    run_id="run-cal",
+                    tool_results=(record,),
+                )
+
+        orchestrator = QueryOrchestrator(
+            StaticRuntime(),
+            RuleRouter(),
+            SoftPlanner(),
+            calibrator=EvidenceAnswerCalibrator(completion=fake_cal_completion),
+        )
+        result = asyncio.run(
+            orchestrator.run(
+                QueryRequest(
+                    "ChatGPT 老重连怎么解决？",
+                    scope,
+                    execution_override=ExecutionOverride(forced_route="standard_execution"),
+                )
+            )
+        )
+        self.assertTrue(result.is_successful)
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("Carol 和 Dave 反馈开启 TUN", result.answer_artifact.answer_text)
+        self.assertEqual(result.runtime_result.usage["total_tokens"], 1350)
+        cited_ids = {
+            src.reference.internal_message_id
+            for item in result.answer_artifact.evidence_items
+            for src in item.sources
+        }
+        self.assertEqual(cited_ids, {"qq:100:hit", "qq:100:adj"})
+
+    def test_calibration_retains_valid_draft_when_revision_fabricates_handle_or_times_out(self) -> None:
+        from trivae.query.calibration import EvidenceAnswerCalibrator
+        from trivae.query.completion import CompletionObservation, CompletionResult
+        from trivae.query.contracts import QueryRequest
+        from trivae.query.evidence import finalize_answer_gracefully
+
+        record, scope = self._tool_result_with_reply_and_neighbor()
+        draft_json = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "Carol 反馈开 TUN 稳定了。",
+                        "finding": "TUN 反馈",
+                        "criterion": "直接消息",
+                        "sufficiency": "sufficient",
+                        "sources": ["m1-2"],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
+        request = QueryRequest("ChatGPT 重连怎么办", scope)
+
+        bad_revision = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "伪造句柄测试。",
+                        "finding": "伪造",
+                        "criterion": "测试",
+                        "sufficiency": "sufficient",
+                        "sources": ["m99-99"],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            }
+        )
+
+        async def bad_handle_completion(_prompt: str) -> CompletionResult:
+            return CompletionResult(
+                bad_revision,
+                CompletionObservation(provider="test", model="test", request={}, latency_ms=1.0, finish_reason="stop"),
+            )
+
+        outcome = asyncio.run(
+            EvidenceAnswerCalibrator(completion=bad_handle_completion).calibrate(
+                request=request,
+                draft_finalization=draft_fin,
+                run_id="run-cal",
+                tool_results=(record,),
+            )
+        )
+        self.assertEqual(outcome.status, "retained_draft")
+        self.assertEqual(outcome.finalization.artifact.answer_text, draft_fin.artifact.answer_text)
+
+        async def slow_completion(_prompt: str) -> CompletionResult:
+            await asyncio.sleep(0.2)
+            return CompletionResult(bad_revision, None)
+
+        timeout_outcome = asyncio.run(
+            EvidenceAnswerCalibrator(completion=slow_completion, timeout_seconds=0.01).calibrate(
+                request=request,
+                draft_finalization=draft_fin,
+                run_id="run-cal",
+                tool_results=(record,),
+            )
+        )
+        self.assertEqual(timeout_outcome.status, "failed")
+        self.assertEqual(timeout_outcome.reason, "calibration_timeout")
+        self.assertEqual(timeout_outcome.finalization.artifact.answer_text, draft_fin.artifact.answer_text)
+
+    def test_calibration_setting_flag_parsing(self) -> None:
+        from trivae.config.settings import SettingsError, load_settings
+
+        base_env = {
+            "TRIVAE_MODEL_PROVIDER": "deepseek",
+            "TRIVAE_MODEL_NAME": "deepseek-flash",
+            "TRIVAE_MODEL_API_KEY": "sk-test",
+            "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com",
+        }
+        self.assertTrue(load_settings(base_env).answer_calibration_enabled)
+        self.assertFalse(load_settings({**base_env, "TRIVAE_ANSWER_CALIBRATION_ENABLED": "false"}).answer_calibration_enabled)
+        with self.assertRaises(SettingsError):
+            load_settings({**base_env, "TRIVAE_ANSWER_CALIBRATION_ENABLED": "maybe"})
+
+    def test_calibration_evidence_pack_renders_reference_local_date_and_recovery_prompt(self) -> None:
+        from trivae.query.calibration import (
+            build_calibration_evidence_pack,
+            build_empty_output_recovery_prompt,
+        )
+        from trivae.query.contracts import ModelContextMessage
+        from trivae.query.evidence import finalize_answer_gracefully
+
+        record, scope = self._tool_result_with_reply_and_neighbor()
+        draft_json = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "Carol 反馈开 TUN 稳定了。",
+                        "finding": "TUN 反馈",
+                        "criterion": "直接消息",
+                        "sufficiency": "sufficient",
+                        "sources": ["m1-2"],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
+        prior = (ModelContextMessage("user", "本次查询的参考时间为 2026-10-28T12:00:00+08:00。请以此解释问题中的相对时间。"),)
+        pack, _, _, _, _ = build_calibration_evidence_pack(draft_fin.artifact, (record,), prior_context=prior)
+        self.assertIn("+08:00 (UTC ", pack)
+        recovery = build_empty_output_recovery_prompt("ChatGPT 重连怎么办", prior, (record,))
+        self.assertIn("+08:00 (UTC ", recovery)
+        self.assertIn("[m1-2]", recovery)
+
+    def test_calibration_preserves_paginated_tail_slice_handle_and_content(self) -> None:
+        """长消息先后读过长首段和短尾页时，校准必须保留草稿引用的尾页句柄与尾页正文，绝不改绑到首段。"""
+        from dataclasses import replace
+
+        from trivae.capabilities.contracts import ExecutionScope, ToolEnvelope
+        from trivae.query.calibration import build_calibration_evidence_pack
+        from trivae.query.evidence import build_tool_result_record, finalize_answer_gracefully
+        from trivae.retrieval.context import MessageContextResult
+        from trivae.retrieval.structured import Coverage, MessageProjection, RetrievalMetadata
+
+        scope = ExecutionScope(allowed_session_ids=("qq:100",))
+        base = MessageProjection(
+            internal_message_id="qq:100:long1",
+            source_message_id="long1",
+            session_id="qq:100",
+            session_display="开发群",
+            sender_user_id="user:1",
+            sender_name="Alice",
+            sender_platform_id="p1",
+            sender_uin="1001",
+            timestamp=1_760_000_000_000,
+            seq=1,
+            message_type="text",
+            normalized_content="无关前缀" * 200,
+            reply_to_source_message_id=None,
+            recalled=False,
+            system=False,
+        )
+        page1 = MessageContextResult(
+            strategy="context",
+            message_id="qq:100:long1",
+            session_id="qq:100",
+            messages=(base,),
+            requested_before=0,
+            requested_after=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(
+                filters={},
+                ordering="test",
+                latency_ms=0.0,
+                details={"content_page": {"message_id": "qq:100:long1", "offset": 0, "end": 800, "total_chars": 860, "next_offset": 800}},
+            ),
+        )
+        tail = replace(base, normalized_content="唯一核心结论：必须启用 TUN 模式并切换节点。")
+        page2 = MessageContextResult(
+            strategy="context",
+            message_id="qq:100:long1",
+            session_id="qq:100",
+            messages=(tail,),
+            requested_before=0,
+            requested_after=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(
+                filters={},
+                ordering="test",
+                latency_ms=0.0,
+                details={"content_page": {"message_id": "qq:100:long1", "offset": 800, "end": 860, "total_chars": 860, "next_offset": None}},
+            ),
+        )
+        r1 = build_tool_result_record(
+            run_id="run-page", tool_call_id="run-page/tool-call/1", tool_result_id="run-page/tool-call/1/result",
+            tool_name="get_message_context", envelope=ToolEnvelope("ok", page1, {}, None), scope=scope,
+        )
+        r2 = build_tool_result_record(
+            run_id="run-page", tool_call_id="run-page/tool-call/2", tool_result_id="run-page/tool-call/2/result",
+            tool_name="get_message_context", envelope=ToolEnvelope("ok", page2, {}, None), scope=scope,
+        )
+        draft_json = json.dumps(
+            {
+                "claims": [{
+                    "text": "Alice 在尾页给出结论：启用 TUN 模式。",
+                    "finding": "尾页结论",
+                    "criterion": "尾页原文",
+                    "sufficiency": "sufficient",
+                    "sources": ["m2-1"],
+                    "limitations": [],
+                }],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        draft_fin = finalize_answer_gracefully(draft_json, run_id="run-page", tool_results=(r1, r2), scope=scope)
+        pack, draft_payload, _, _, cited_complete = build_calibration_evidence_pack(draft_fin.artifact, (r1, r2))
+        self.assertTrue(cited_complete)
+        self.assertEqual(draft_payload["claims"][0]["sources"], ["m2-1"])
+        self.assertIn("[m2-1]", pack)
+        self.assertIn("PAGE_OFFSET=800", pack)
+        self.assertIn("唯一核心结论：必须启用 TUN 模式", pack)
+
+    def test_calibration_quota_error_retains_valid_draft_and_abort_cancels_calibration_and_recovery(self) -> None:
+        """429 stops_inference 错误不丢弃已验证初版；abort_event 能立即中止阻塞中的校准与空白恢复。"""
+        from trivae.query.calibration import (
+            CalibrationAborted,
+            EvidenceAnswerCalibrator,
+            recover_empty_final_output,
+        )
+        from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
+        from trivae.query.contracts import ExecutionOverride, QueryRequest
+        from trivae.query.evidence import finalize_answer_gracefully
+        from trivae.query.planner import SoftPlanner
+        from trivae.query.router import RuleRouter
+        from trivae.query.runtime.contracts import RuntimeResult
+
+        record, scope = self._tool_result_with_reply_and_neighbor()
+        draft_json = json.dumps(
+            {
+                "claims": [{
+                    "text": "Carol 反馈开 TUN 稳定了。",
+                    "finding": "TUN 反馈",
+                    "criterion": "直接消息",
+                    "sufficiency": "sufficient",
+                    "sources": ["m1-2"],
+                    "limitations": [],
+                }],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
+        request = QueryRequest("ChatGPT 重连怎么办", scope, execution_override=ExecutionOverride(forced_route="standard_execution"))
+
+        async def quota_fail(_prompt: str) -> CompletionResult:
+            raise CompletionProviderError(
+                "HTTP 429 quota_exceeded",
+                CompletionObservation(provider="chatgpt-plan", model="gpt-6.2-sol", request={}, latency_ms=5.0),
+                stops_inference=True,
+            )
+
+        quota_outcome = asyncio.run(
+            EvidenceAnswerCalibrator(completion=quota_fail).calibrate(
+                request=request, draft_finalization=draft_fin, run_id="run-cal", tool_results=(record,),
+            )
+        )
+        self.assertEqual(quota_outcome.status, "failed")
+        self.assertTrue(quota_outcome.stops_inference)
+        self.assertEqual(quota_outcome.finalization.artifact.answer_text, draft_fin.artifact.answer_text)
+
+        async def run_abort_checks() -> None:
+            cal_started = asyncio.Event()
+            abort_cal = asyncio.Event()
+
+            async def blocking_cal(_prompt: str) -> CompletionResult:
+                cal_started.set()
+                await asyncio.sleep(10)
+                return CompletionResult(draft_json, None)
+
+            class StaticRuntime:
+                async def stream(self, _request, _abort=None):
+                    from trivae.query.runtime.contracts import RuntimeEvent
+
+                    res = RuntimeResult(draft_json, "deepseek", "deepseek-flash", "completed", (), run_id="run-cal", tool_results=(record,))
+                    yield RuntimeEvent("completed", "deepseek", "deepseek-flash", 1, result=res, run_id="run-cal")
+
+            orchestrator = QueryOrchestrator(
+                StaticRuntime(), RuleRouter(), SoftPlanner(),
+                calibrator=EvidenceAnswerCalibrator(completion=blocking_cal),
+            )
+            task = asyncio.create_task(orchestrator.run(request, abort_event=abort_cal))
+            await cal_started.wait()
+            abort_cal.set()
+            aborted_result = await task
+            self.assertEqual(aborted_result.termination, "aborted")
+            self.assertIsNone(aborted_result.answer_artifact)
+
+            rec_started = asyncio.Event()
+            abort_rec = asyncio.Event()
+
+            async def blocking_rec(_prompt: str) -> CompletionResult:
+                rec_started.set()
+                await asyncio.sleep(10)
+                return CompletionResult(draft_json, None)
+
+            rec_task = asyncio.create_task(
+                recover_empty_final_output(
+                    query="test", prior_context=(), tool_results=(record,),
+                    complete_fn=blocking_rec, usage=None, abort_event=abort_rec,
+                )
+            )
+            await rec_started.wait()
+            abort_rec.set()
+            with self.assertRaises(CalibrationAborted):
+                await rec_task
+
+        asyncio.run(run_abort_checks())
+
+    def test_empty_output_recovery_prompt_supports_zero_result_and_insufficient_evidence(self) -> None:
+        """空检索场景下，空白恢复提示必须沿用主合成的 no_result 与 insufficient_evidence 合法出口。"""
+        from trivae.capabilities.contracts import ExecutionScope, ToolEnvelope
+        from trivae.query.calibration import build_empty_output_recovery_prompt
+        from trivae.query.evidence import build_tool_result_record
+        from trivae.retrieval.structured import (
+            Coverage,
+            RecentMessagesQuery,
+            RetrievalMetadata,
+            StructuredMessageResult,
+        )
+
+        scope = ExecutionScope(allowed_session_ids=("qq:100",))
+        empty_complete = StructuredMessageResult(
+            query=RecentMessagesQuery(limit=20, session_ids=("qq:100",)),
+            strategy="structured",
+            messages=(),
+            total_hits=0,
+            returned_count=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(
+                filters={},
+                ordering="test",
+                latency_ms=0.0,
+                details={
+                    "resolved_time_range": {
+                        "kind": "relative",
+                        "resolved_start_timestamp": 1_000,
+                        "resolved_end_timestamp": 2_000,
+                        "resolved_start_utc": "1970-01-01T00:00:01.000Z",
+                        "resolved_end_utc": "1970-01-01T00:00:02.000Z",
+                        "resolved_interval_utc": "[1970-01-01T00:00:01.000Z, 1970-01-01T00:00:02.000Z)",
+                    }
+                },
+            ),
+        )
+        zero_rec = build_tool_result_record(
+            run_id="run-zero", tool_call_id="run-zero/tool-call/1", tool_result_id="run-zero/tool-call/1/result",
+            tool_name="get_recent_messages", envelope=ToolEnvelope("ok", empty_complete, {}, None), scope=scope,
+        )
+        zero_prompt = build_empty_output_recovery_prompt("今天有人说话吗", (), (zero_rec,))
+        self.assertIn('"kind":"no_result"', zero_prompt)
+        self.assertIn("Host-verified no_result eligibility: allowed", zero_prompt)
+
+        empty_incomplete = StructuredMessageResult(
+            query=RecentMessagesQuery(limit=20, session_ids=("qq:100",)),
+            strategy="structured",
+            messages=(),
+            total_hits=0,
+            returned_count=0,
+            coverage=Coverage("partial", "canonical_store", known_gaps=("unexpanded_forward_content",)),
+            partial=True,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+        )
+        inc_rec = build_tool_result_record(
+            run_id="run-inc", tool_call_id="run-inc/tool-call/1", tool_result_id="run-inc/tool-call/1/result",
+            tool_name="get_recent_messages", envelope=ToolEnvelope("partial", empty_incomplete, {}, None), scope=scope,
+        )
+        inc_prompt = build_empty_output_recovery_prompt("转发里提到了吗", (), (inc_rec,))
+        self.assertIn('"kind":"insufficient_evidence"', inc_prompt)
+        self.assertIn("Host-verified insufficient_evidence eligibility: allowed", inc_prompt)
+
+    def test_round2_hardening_cancel_long_cited_filtered_zero_and_provider_error_codes(self) -> None:
+        """覆盖外层 task.cancel 取消 Provider 任务、长引用完整保留与混合 SQL 保底、关键词零命中提示、HTTP 401 根因保留。"""
+        from dataclasses import replace
+
+        from trivae.capabilities.contracts import ToolEnvelope
+        from trivae.query.calibration import (
+            EvidenceAnswerCalibrator,
+            await_with_abort_and_timeout,
+            build_calibration_evidence_pack,
+            build_empty_output_recovery_prompt,
+            recover_empty_final_output,
+        )
+        from trivae.query.completion import CompletionObservation, CompletionProviderError
+        from trivae.query.contracts import QueryRequest
+        from trivae.query.evidence import build_tool_result_record, finalize_answer_gracefully
+        from trivae.retrieval.context import MessageContextResult
+        from trivae.retrieval.sql import SQLQuery, SQLQueryResult
+        from trivae.retrieval.structured import Coverage, LexicalQuery, RetrievalMetadata, RetrievalResult
+
+        # 1. 模拟 Web 断连：先 abort_event.set() 再 task.cancel()，必须取消并回收 Provider 协程。
+        async def check_outer_cancel() -> None:
+            started = asyncio.Event()
+            stopped = asyncio.Event()
+            abort = asyncio.Event()
+
+            async def slow_provider() -> str:
+                started.set()
+                try:
+                    await asyncio.sleep(10)
+                    return "late"
+                finally:
+                    stopped.set()
+
+            outer = asyncio.create_task(await_with_abort_and_timeout(slow_provider(), timeout=10.0, abort_event=abort))
+            await started.wait()
+            abort.set()
+            outer.cancel()
+            with self.assertRaises((asyncio.CancelledError, Exception)):
+                await outer
+            self.assertTrue(stopped.is_set())
+
+        asyncio.run(check_outer_cancel())
+
+        # 2. 已引用的超 900 字长消息分页必须完整保留（不被截断），混合结果下已引用 SQL 行优先于普通消息保留。
+        record, scope = self._tool_result_with_reply_and_neighbor()
+        long_text = ("前文铺垫" * 350) + "【末尾关键证据9876】"
+        long_hit = replace(
+            record.message_items[1].message,
+            internal_message_id="qq:100:long2000",
+            normalized_content=long_text,
+        )
+        long_ctx = MessageContextResult(
+            strategy="context",
+            message_id="qq:100:long2000",
+            session_id="qq:100",
+            messages=(long_hit,),
+            requested_before=0,
+            requested_after=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(
+                filters={},
+                ordering="test",
+                latency_ms=0.0,
+                details={
+                    "content_page": {
+                        "message_id": "qq:100:long2000",
+                        "offset": 0,
+                        "end": len(long_text),
+                        "total_chars": len(long_text),
+                        "next_offset": None,
+                    }
+                },
+            ),
+        )
+        r_long = build_tool_result_record(
+            run_id="run-mix", tool_call_id="run-mix/tool-call/1", tool_result_id="run-mix/tool-call/1/result",
+            tool_name="get_message_context", envelope=ToolEnvelope("ok", long_ctx, {}, None), scope=scope,
+        )
+        sql_res = SQLQueryResult(
+            query=SQLQuery(sql="SELECT COUNT(*) AS cnt FROM messages", max_rows=100),
+            strategy="sql",
+            columns=("cnt",),
+            rows=({"cnt": 42},),
+            returned_rows=1,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=1.0),
+        )
+        r_sql = build_tool_result_record(
+            run_id="run-mix", tool_call_id="run-mix/tool-call/2", tool_result_id="run-mix/tool-call/2/result",
+            tool_name="execute_sql", envelope=ToolEnvelope("ok", sql_res, {}, None), scope=scope,
+        )
+        mix_draft = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "末尾关键证据和 SQL 计数 42。",
+                        "finding": "长消息与计数",
+                        "criterion": "原文与 SQL",
+                        "sufficiency": "sufficient",
+                        "sources": ["m1-1", "s2-1"],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        mix_fin = finalize_answer_gracefully(mix_draft, run_id="run-mix", tool_results=(r_long, r_sql), scope=scope)
+        pack, _, _, struct_cnt, cited_complete = build_calibration_evidence_pack(mix_fin.artifact, (r_long, r_sql))
+        self.assertTrue(cited_complete)
+        self.assertIn("【末尾关键证据9876】", pack)
+        self.assertEqual(struct_cnt, 1)
+        self.assertIn("[s2-1]", pack)
+
+        # 3. 带关键词过滤的 lexical_search 零命中恢复提示不得宣称整个时间窗无消息。
+        lex_empty = RetrievalResult(
+            query=LexicalQuery(keyword="不存在的词", limit=10, context_before=0, context_after=0),
+            filters={"keyword": "不存在的词"},
+            strategy="lexical",
+            hits=(),
+            expanded_messages=(),
+            total_hits=0,
+            returned_messages=0,
+            coverage=Coverage("complete", "canonical_plus_lexical_index"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={"keyword": "不存在的词"}, ordering="test", latency_ms=0.0),
+        )
+        r_lex_empty = build_tool_result_record(
+            run_id="run-lex0", tool_call_id="run-lex0/tool-call/1", tool_result_id="run-lex0/tool-call/1/result",
+            tool_name="lexical_search", envelope=ToolEnvelope("ok", lex_empty, {}, None), scope=scope,
+        )
+        lex_prompt = build_empty_output_recovery_prompt("有人提过不存在的词吗", (), (r_lex_empty,))
+        self.assertIn("do NOT claim the entire time window had no messages", lex_prompt)
+
+        # 4. 校准遇 HTTP 401 保留初版并准确记录 AUTH/401 错误码与传输观测；空白恢复遇 HTTP 401 不吞错且上报传输观测。
+        auth_err = CompletionProviderError(
+            "provider completion failed (HTTP 401)",
+            CompletionObservation(
+                provider="deepseek",
+                model="deepseek-flash",
+                request={},
+                latency_ms=3.0,
+                transport={"status_code": 401, "error_code": "invalid_api_key"},
+            ),
+            stops_inference=True,
+        )
+
+        async def fail_401(_prompt: str) -> CompletionResult:
+            raise auth_err
+
+        cal_outcome = asyncio.run(
+            EvidenceAnswerCalibrator(completion=fail_401).calibrate(
+                request=QueryRequest("测试", scope), draft_finalization=mix_fin, run_id="run-mix", tool_results=(r_long, r_sql),
+            )
+        )
+        self.assertEqual(cal_outcome.status, "failed")
+        self.assertEqual(cal_outcome.provider_error_code, "INVALID_API_KEY")
+        self.assertEqual(cal_outcome.provider_transport, {"status_code": 401, "error_code": "invalid_api_key"})
+
+        observed_transports: list[dict[str, object]] = []
+        with self.assertRaises(CompletionProviderError):
+            asyncio.run(
+                recover_empty_final_output(
+                    query="测试", prior_context=(), tool_results=(r_long,),
+                    complete_fn=fail_401, usage=None, abort_event=None,
+                    transport_observer=lambda t: observed_transports.append(dict(t)),
+                )
+            )
+        self.assertEqual(observed_transports, [{"status_code": 401, "error_code": "invalid_api_key"}])
+
+    def test_round3_runtime_recovery_http_error_oversized_sql_and_zero_result_prompt(self) -> None:
+        from trivae.capabilities.contracts import ToolEnvelope
+        from trivae.query.calibration import (
+            build_calibration_evidence_pack,
+            build_empty_output_recovery_prompt,
+        )
+        from trivae.query.completion import CompletionProviderError
+        from trivae.query.evidence import build_tool_result_record, finalize_answer_gracefully
+        from trivae.retrieval.sql import SQLQuery, SQLQueryResult
+        from trivae.retrieval.structured import (
+            Coverage,
+            RecentMessagesQuery,
+            RetrievalMetadata,
+            StructuredMessageResult,
+        )
+
+        scope = ExecutionScope(allowed_session_ids=("chat-r3",))
+
+        # 1. Runtime 空白恢复遇 HTTP 401 时，终态 error.code 必须保留脱敏 Provider 错误码，不能归并为 RUNTIME_ERROR。
+        registry = CapabilityRegistry()
+        registry.register(_RecordingSearchTool())
+        model = ScriptedModel(
+            [
+                ModelStep(output=[function_call("search_messages", {"keyword": "alpha"}, call_id="c1")]),
+                ModelStep(output=[assistant_message("   \n\t  ")]),
+            ]
+        )
+
+        class _RecoveryAuthFailRuntime(OpenAIAgentsRuntimeAdapter):
+            @property
+            def supports_answer_calibration(self) -> bool:
+                return True
+
+            async def complete_calibration_text_with_observation(self, _prompt: str) -> CompletionResult:
+                raise CompletionProviderError(
+                    "provider completion failed (HTTP 401)",
+                    CompletionObservation(
+                        provider="deepseek",
+                        model="deepseek-flash",
+                        request={},
+                        latency_ms=2.0,
+                        transport={"status_code": 401, "error_code": "invalid_api_key"},
+                    ),
+                    stops_inference=True,
+                )
+
+        runtime = _RecoveryAuthFailRuntime(registry, model=model, max_turns=4)
+
+        async def _collect_events() -> list[Any]:
+            return [ev async for ev in runtime.stream(AgentRunRequest("查 alpha", scope))]
+
+        events = asyncio.run(_collect_events())
+        failed_event = events[-1]
+        self.assertEqual(failed_event.type, "failed")
+        rt_result = failed_event.result
+        assert rt_result is not None and rt_result.error is not None
+        self.assertEqual(rt_result.termination, "failed")
+        self.assertEqual(rt_result.error.code, "INVALID_API_KEY")
+        self.assertEqual(rt_result.error.message, "provider completion failed (HTTP 401)")
+        assert failed_event.provider_observation is not None
+        attempts = failed_event.provider_observation.get("transport_attempts")
+        assert isinstance(attempts, list) and attempts
+        self.assertEqual(attempts[-1].get("error_code"), "invalid_api_key")
+
+        # 2. 单条超过 28KB 的 SQL 结构化行不得借首条豁免突破预算：校准标 cited_complete=False，空白恢复亦不放行超限行。
+        big_sql = SQLQueryResult(
+            query=SQLQuery(sql="SELECT a, b, c FROM messages LIMIT 1", max_rows=10),
+            strategy="sql",
+            columns=("a", "b", "c"),
+            rows=({"a": "甲" * 3_500, "b": "乙" * 3_500, "c": "丙" * 3_500},),
+            returned_rows=1,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=1.0),
+        )
+        r_big_sql = build_tool_result_record(
+            run_id="run-bigsql",
+            tool_call_id="run-bigsql/tool-call/1",
+            tool_result_id="run-bigsql/tool-call/1/result",
+            tool_name="execute_sql",
+            envelope=ToolEnvelope("ok", big_sql, {}, None),
+            scope=scope,
+        )
+        big_draft = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "该条超长 SQL 结果已返回。",
+                        "finding": "超长行",
+                        "criterion": "SQL",
+                        "sufficiency": "sufficient",
+                        "sources": ["s1-1"],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        big_fin = finalize_answer_gracefully(big_draft, run_id="run-bigsql", tool_results=(r_big_sql,), scope=scope)
+        big_pack, _, _, big_struct_cnt, big_cited_complete = build_calibration_evidence_pack(
+            big_fin.artifact, (r_big_sql,)
+        )
+        self.assertFalse(big_cited_complete)
+        self.assertEqual(big_struct_cnt, 0)
+        self.assertLessEqual(len(big_pack.encode("utf-8")), 28_000)
+
+        rec_big_prompt = build_empty_output_recovery_prompt("查超长行", (), (r_big_sql,))
+        self.assertNotIn("甲" * 1000, rec_big_prompt)
+
+        # 3. 空归档相对时间查询 & 无过滤空时间窗 + 辅助 COUNT(*)=0 恢复提示均不捏造 UTC 区间或过滤词。
+        empty_recent = StructuredMessageResult(
+            query=RecentMessagesQuery(limit=20, session_ids=("chat-r3",)),
+            strategy="structured",
+            messages=(),
+            total_hits=0,
+            returned_count=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={"relative_time": "last_7_days"}, ordering="chronological", latency_ms=0.0),
+        )
+        r_empty_recent = build_tool_result_record(
+            run_id="run-empty-arch",
+            tool_call_id="run-empty-arch/tool-call/1",
+            tool_result_id="run-empty-arch/tool-call/1/result",
+            tool_name="get_recent_messages",
+            envelope=ToolEnvelope("ok", empty_recent, {}, None),
+            scope=scope,
+        )
+        empty_arch_prompt = build_empty_output_recovery_prompt("最近一周聊了啥", (), (r_empty_recent,))
+        self.assertIn("never invent timestamps", empty_arch_prompt)
+        self.assertNotIn("including the exact UTC effective range", empty_arch_prompt)
+
+        r_bounded_recent = build_tool_result_record(
+            run_id="run-empty-arch",
+            tool_call_id="run-empty-arch/tool-call/1b",
+            tool_result_id="run-empty-arch/tool-call/1b/result",
+            tool_name="get_recent_messages",
+            envelope=ToolEnvelope(
+                "ok",
+                StructuredMessageResult(
+                    query=RecentMessagesQuery(
+                        limit=20,
+                        session_ids=("chat-r3",),
+                        start_timestamp=1_700_000_000,
+                        end_timestamp=1_700_086_400,
+                    ),
+                    strategy="structured",
+                    messages=(),
+                    total_hits=0,
+                    returned_count=0,
+                    coverage=Coverage("complete", "canonical_store"),
+                    partial=False,
+                    truncated=False,
+                    metadata=RetrievalMetadata(
+                        filters={},
+                        ordering="chronological",
+                        latency_ms=0.0,
+                        details={
+                            "resolved_time_range": {
+                                "kind": "absolute",
+                                "resolved_start_timestamp": 1_700_000_000,
+                                "resolved_end_timestamp": 1_700_086_400,
+                            }
+                        },
+                    ),
+                ),
+                {},
+                None,
+            ),
+            scope=scope,
+        )
+        zero_sql = SQLQueryResult(
+            query=SQLQuery(sql="SELECT COUNT(*) AS cnt FROM messages", max_rows=10),
+            strategy="sql",
+            columns=("cnt",),
+            rows=({"cnt": 0},),
+            returned_rows=1,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+        )
+        r_zero_sql = build_tool_result_record(
+            run_id="run-empty-arch",
+            tool_call_id="run-empty-arch/tool-call/2",
+            tool_result_id="run-empty-arch/tool-call/2/result",
+            tool_name="execute_sql",
+            envelope=ToolEnvelope("ok", zero_sql, {}, None),
+            scope=scope,
+        )
+        combo_prompt = build_empty_output_recovery_prompt("最近一周聊了啥", (), (r_bounded_recent, r_zero_sql))
+        self.assertIn("do NOT invent non-existent keywords or filters", combo_prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

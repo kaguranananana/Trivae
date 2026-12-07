@@ -82,6 +82,7 @@ from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import SQLiteImportDiagnosticsReader, SQLiteTraceStore, TraceStoreError
 from trivae.observability.text import TraceTextLogError, TraceTextLogWriter, TraceTextView
 from trivae.observability.transcript import TranscriptContextMode
+from trivae.query.calibration import EvidenceAnswerCalibrator
 from trivae.query.completion import CompletionProviderError
 from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
 from trivae.query.evidence import MessageSource, SourceInspectionError, scope_snapshot
@@ -695,11 +696,22 @@ class TrivaeApplication:
             completion_request=planner_request,
             capability_metadata=self.capability_registry.metadata(),
         )
+        calibration_completion = (
+            getattr(runtime, "complete_calibration_text_with_observation", None)
+            if getattr(runtime, "supports_answer_calibration", False)
+            else None
+        )
+        calibrator = (
+            EvidenceAnswerCalibrator(completion=calibration_completion)
+            if callable(calibration_completion)
+            else None
+        )
         self._query_orchestrator = QueryOrchestrator(
             runtime,
             self._router,
             self._planner,
             capability_names=self.capability_registry.names(),
+            calibrator=calibrator,
         )
         return self._query_orchestrator
 
