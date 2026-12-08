@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 
 from agents import Agent, MaxTurnsExceeded, RunConfig, Runner, set_tracing_disabled
 from agents.model_settings import ModelSettings as SDKModelSettings
+from agents.run_config import CallModelData, ModelInputData
 from agents.tool import tool_namespace
 from openai import APIStatusError, AsyncOpenAI
 
@@ -63,7 +64,7 @@ from trivae.query.runtime.openai_tools import (
     protect_tool_result_budget,
     reserve_budget_stop_results,
 )
-from trivae.query.runtime.prompt import SYSTEM_PROMPT
+from trivae.query.runtime.prompt import SYSTEM_PROMPT, build_runtime_dynamic_instructions
 from trivae.query.runtime.provider_models import (
     _DEFAULT_COMPLETION_MAX_TOKENS,
     _DEFAULT_MAX_OUTPUT_TOKENS,
@@ -327,38 +328,40 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
             # ContextVar 避免 Application 复用同一个 Runtime 时，不同 Query 之间串联 observer。
             provider_observer_token = _PROVIDER_RESPONSE_OBSERVER.set(observe_provider_response)
+            def filter_model_input(call_data: CallModelData[RuntimeContext]) -> ModelInputData:
+                """将每轮动态预算与终态资格附在末尾，避免破坏前置系统提示和历史工具前缀缓存。"""
+
+                note = self._build_dynamic_instructions(context, state)
+                return ModelInputData(
+                    instructions=call_data.model_data.instructions,
+                    input=[*call_data.model_data.input, {"role": "system", "content": note}],
+                )
+
+            run_config = (
+                RunConfig(tracing_disabled=True)
+                if self._provider_name == "chatgpt-plan"
+                else RunConfig(tracing_disabled=True, call_model_input_filter=filter_model_input)
+            )
             streamed_result = Runner.run_streamed(
                 agent,
-                cast(Any, self._build_input(request)),
+                cast(
+                    Any,
+                    self._build_input(
+                        request,
+                        plan_guidance=None if self._provider_name == "chatgpt-plan" else request.plan_guidance,
+                    ),
+                ),
                 context=context,
                 max_turns=self.max_turns,
                 hooks=_RuntimeHooks(state, self.max_tool_rounds),
-                run_config=RunConfig(tracing_disabled=True),
+                run_config=run_config,
             )
             abort_task = self._start_abort_watcher(abort_event, streamed_result, state)
 
             async for sdk_event in streamed_result.stream_events():
                 # hook 事件先进入稳定队列，按 SDK 观察到的顺序投影出去。
-                for pending in self._drain_pending(state):
-                    # Tool/model lifecycle 到达时，先关闭仍开放的 reasoning 段，避免跨阶段粘连。
-                    if state.thinking_active and pending.type != "usage_update":
-                        yield self._event(state, "thinking_completed")
-                        state.thinking_active = False
-                    yield self._event(
-                        state,
-                        pending.type,
-                        text=pending.text,
-                        tool_call=pending.tool_call,
-                        tool_name=pending.tool_name,
-                        tool_call_id=pending.tool_call_id,
-                        tool_result=pending.tool_result,
-                        tool_round=pending.tool_round,
-                        usage=pending.usage,
-                        budget_kind=pending.budget_kind,
-                        model_visible_context=pending.model_visible_context,
-                        observable_output=pending.observable_output,
-                        provider_observation=pending.provider_observation,
-                    )
+                for event in self._flush_pending_events(state):
+                    yield event
                 if state.aborted:
                     continue
                 stream_delta = self._stream_delta(sdk_event)
@@ -394,27 +397,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                     state.thinking_active = False
 
             # SDK stream iterator 完整结束后，再清空最后一批 hook 事件。
-            for pending in self._drain_pending(state):
-                if state.aborted and pending.type in {"finalizing", "turn_completed"}:
-                    continue
-                if state.thinking_active and pending.type != "usage_update":
-                    yield self._event(state, "thinking_completed")
-                    state.thinking_active = False
-                yield self._event(
-                    state,
-                    pending.type,
-                    text=pending.text,
-                    tool_call=pending.tool_call,
-                    tool_name=pending.tool_name,
-                    tool_call_id=pending.tool_call_id,
-                    tool_result=pending.tool_result,
-                    tool_round=pending.tool_round,
-                    usage=pending.usage,
-                    budget_kind=pending.budget_kind,
-                    model_visible_context=pending.model_visible_context,
-                    observable_output=pending.observable_output,
-                    provider_observation=pending.provider_observation,
-                )
+            for event in self._flush_pending_events(state, skip_aborted_terminal=True):
+                yield event
 
             # reasoning 后若没有正文或 hook 事件，SDK stream 结束本身就是最后的真实边界。
             if state.thinking_active:
@@ -518,6 +502,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             )
             yield self._event(state, "failed", result=result)
         except ToolResultBudgetExhausted as exc:
+            for event in self._flush_pending_events(state, skip_aborted_terminal=True):
+                yield event
             # dynamic pool 耗尽是预算契约错误，使用稳定 code 暴露根因，不把异常正文送给 provider。
             result = self._failed_result(
                 context,
@@ -531,6 +517,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             )
             yield self._event(state, "failed", result=result)
         except ToolResultBudgetError as exc:
+            for event in self._flush_pending_events(state, skip_aborted_terminal=True):
+                yield event
             # 配置/结算契约错误必须与普通 provider runtime failure 区分，便于 Trace 定位。
             result = self._failed_result(
                 context,
@@ -553,6 +541,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 )
                 yield self._event(state, "aborted", result=result)
                 return
+            for event in self._flush_pending_events(state, skip_aborted_terminal=True):
+                yield event
             # ChatGPT 与 CompletionProviderError 已在 HTTP 边界脱敏，保留 Provider 的真实错误代码和原因。
             safe_provider_error = exc if isinstance(exc, CompletionProviderError) else None
             provider_error_code = (
@@ -637,49 +627,13 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             if name in context.available_capabilities
         ]
 
-        def instructions(_wrapper: Any, _agent: Any) -> str:
-            # 计划只作为模型提示；预算事实直接读取当前 run state，避免模型误判并行调用的消耗。
-            parts = [SYSTEM_PROMPT]
-            # 当前 state 只在真实 Tool Result 完成后递增，因此多个并行调用仍只记一轮。
-            consumed_tool_rounds = state.tool_rounds
-            # finalizing 不再开放工具，剩余轮数应明确显示为零而不是产生额外调用暗示。
-            remaining_tool_rounds = max(0, self.max_tool_rounds - consumed_tool_rounds)
-            # 将本轮预算事实附加到每次动态 instructions，确保下一轮读取最新 state。
-            parts.append(
-                "\nTool-round budget: "
-                f"{consumed_tool_rounds} consumed, {remaining_tool_rounds} remaining, "
-                f"of {self.max_tool_rounds} total. Multiple tool calls from one model turn "
-                "consume one round. The finalizing synthesis turn uses no tools and consumes "
-                "no additional round."
+        def chatgpt_instructions(_wrapper: Any, _agent: Any) -> str:
+            dynamic = self._build_dynamic_instructions(
+                context,
+                state,
+                plan_guidance=request.plan_guidance,
             )
-            if context.tool_results:
-                # 复用Finalizer的同一判定，避免让模型自行猜测统计行是否允许no_result。
-                zero_allowed = has_verified_zero_result_evidence(tuple(context.tool_results))
-                # 每次工具返回后重新计算，随后新增的事实或失败都可能改变格式资格。
-                eligibility = "allowed" if zero_allowed else "unavailable"
-                # 只传递资格事实；最终输出仍必须通过原Finalizer，不替模型改写或兜底。
-                parts.append(f"\nHost-verified no_result eligibility: {eligibility}. ")
-                if has_incomplete_empty_result_evidence(tuple(context.tool_results)):
-                    # 明确提供正式出口；不要求模型为检索观察编造消息来源。
-                    parts.append("Host-verified insufficient_evidence eligibility: allowed. "
-                                 "Use kind=insufficient_evidence to report no matches in the recoverable material "
-                                 "and explain incomplete coverage; do not claim the full scope is empty. ")
-                elif not zero_allowed:
-                    # 有可引用事实时采用正常claims；缺少证据时保持不确定，不能声称完整为空。
-                    parts.append("Do not return kind=no_result for the current tool history. "
-                                 "Use normal claims with returned source handles for available facts; "
-                                 "state evidence limitations without inventing facts.")
-            if request.plan_guidance:
-                parts.append("\n" + request.plan_guidance)
-            if state.finalizing:
-                # 动态预算提示区分 Token 与轮次；SYSTEM_PROMPT 主体和检索策略保持原样。
-                exhausted_budget = "Tool Result token budget" if context.tool_result_budget_exhausted else "Tool budget"
-                parts.append(
-                    f"\n{exhausted_budget} is exhausted. Do not call any tool. Synthesize the final answer "
-                    "from the evidence already returned, state limitations plainly, and start your JSON "
-                    "response immediately with `{`."
-                )
-            return "".join(parts)
+            return f"{SYSTEM_PROMPT}\n{dynamic}"
 
         # 从精确 provider/model registry 读取已验证请求档位；未知组合不猜测 reasoning。
         reasoning_effort = self._resolved_reasoning_effort()
@@ -701,18 +655,47 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         )
         return Agent(
             name="Trivae Agent",
-            instructions=instructions,
+            instructions=chatgpt_instructions if self._provider_name == "chatgpt-plan" else SYSTEM_PROMPT,
             model=self._model,
             # 让兼容 Provider 透传已验证的 JSON mode；最终文本仍由 M5 finalizer 解析和验证。
             model_settings=sdk_settings,
             tools=tools,
         )
 
+    def _build_dynamic_instructions(
+        self,
+        context: RuntimeContext,
+        state: _RunState,
+        *,
+        plan_guidance: str | None = None,
+    ) -> str:
+        """统一生成当前轮次的动态预算与终态资格提示。"""
+
+        tool_results = tuple(context.tool_results)
+        zero_allowed = bool(tool_results) and has_verified_zero_result_evidence(tool_results)
+        incomplete_allowed = bool(tool_results) and has_incomplete_empty_result_evidence(tool_results)
+        return build_runtime_dynamic_instructions(
+            consumed_tool_rounds=state.tool_rounds,
+            max_tool_rounds=self.max_tool_rounds,
+            tool_results=tool_results,
+            zero_result_allowed=zero_allowed,
+            incomplete_empty_allowed=incomplete_allowed,
+            finalizing=state.finalizing,
+            tool_result_budget_exhausted=context.tool_result_budget_exhausted,
+            plan_guidance=plan_guidance,
+        )
+
     @staticmethod
-    def _build_input(request: AgentRunRequest) -> list[dict[str, str]]:
+    def _build_input(
+        request: AgentRunRequest,
+        *,
+        plan_guidance: str | None = None,
+    ) -> list[dict[str, str]]:
         """把有限历史和 query 编译成普通消息；scope 永远不在该列表中。"""
 
         items = [{"role": message.role, "content": message.content} for message in request.model_context]
+        if plan_guidance:
+            items.append({"role": "system", "content": plan_guidance})
         items.append({"role": "user", "content": request.query})
         return items
 
@@ -758,6 +741,40 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         state.pending = []
         return pending
 
+    def _flush_pending_events(
+        self,
+        state: _RunState,
+        *,
+        skip_aborted_terminal: bool = False,
+    ) -> list[RuntimeEvent]:
+        """将队列中的 hook 事件统一投影为 RuntimeEvent，避免正常路径与异常路径重复。"""
+
+        events: list[RuntimeEvent] = []
+        for pending in self._drain_pending(state):
+            if skip_aborted_terminal and state.aborted and pending.type in {"finalizing", "turn_completed"}:
+                continue
+            if state.thinking_active and pending.type != "usage_update":
+                events.append(self._event(state, "thinking_completed"))
+                state.thinking_active = False
+            events.append(
+                self._event(
+                    state,
+                    pending.type,
+                    text=pending.text,
+                    tool_call=pending.tool_call,
+                    tool_name=pending.tool_name,
+                    tool_call_id=pending.tool_call_id,
+                    tool_result=pending.tool_result,
+                    tool_round=pending.tool_round,
+                    usage=pending.usage,
+                    budget_kind=pending.budget_kind,
+                    model_visible_context=pending.model_visible_context,
+                    observable_output=pending.observable_output,
+                    provider_observation=pending.provider_observation,
+                )
+            )
+        return events
+
     def _event(
         self,
         state: _RunState,
@@ -780,7 +797,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         """为每个事件分配进程内 sequence，不暴露 provider 原始 sequence。"""
 
         if (provider_observation is None and state.provider_transport_observations
-                and (self._provider_name != "chatgpt-plan" or event_type in {"failed", "aborted", "completed"})):
+                and event_type in {"failed", "aborted", "completed"}):
             # provider 在 on_llm_end 之前断流时没有 model_output 事件；失败终态仍必须带上
             # 已经观察到的 status/chunk/finish facts，避免把 provider failure 变成不可诊断黑洞。
             provider_observation = {

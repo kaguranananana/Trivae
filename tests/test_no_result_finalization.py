@@ -319,7 +319,7 @@ def test_next_model_input_receives_actual_finalizer_eligibility(tmp_path) -> Non
             assert all(call.error_code is None for call in result.tool_calls)
             assert has_verified_zero_result_evidence(result.tool_results) is allowed
             expected = "allowed" if allowed else "unavailable"
-            assert f"Host-verified no_result eligibility: {expected}." in model.calls[-1].system_instructions
+            assert f"Host-verified no_result eligibility: {expected}." in model.calls[-1].input[-1]["content"]
             if allowed:
                 assert finalize_answer(
                     result.final_answer,

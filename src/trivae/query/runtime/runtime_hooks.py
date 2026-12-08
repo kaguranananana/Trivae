@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from agents import RunHooks
+from agents.exceptions import ModelBehaviorError
 
 from trivae.query.evidence import ToolResultRecord
 from trivae.query.runtime.chatgpt_responses import json_mode_input
@@ -113,9 +114,9 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
             runtime_context.current_tool_round = self._state.tool_rounds + 1
             # 新模型轮次开始时清掉缺少 provider call ID 的旧 local mapping。
             runtime_context.current_tool_call_id = None
-        # 达到产品预算后，下一次模型调用必须保持无工具状态。
+        # 达到产品预算后，下一次模型调用必须禁止再调工具；Chat Completions 保留 tools 定义以维持前缀缓存。
         if self._state.finalizing:
-            agent.tools.clear()
+            self._disable_tools(agent)
         # ChatGPT HTTP 边界会加入 JSON 协议前缀，Trace 必须投影同一实际 model-visible input。
         visible_input_items = json_mode_input(input_items) if self._state.provider == "chatgpt-plan" else input_items
         self._state.pending.append(
@@ -146,18 +147,10 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
         """捕获可观察模型输出，并根据 function call 数量推进回合状态。"""
 
         output = getattr(response, "output", ())
-        # 先记录模型完成事实，再做工具准入；准入失败不能抹掉本次已消耗的 Token。
-        self._state.response_usage[-1] = self._project_model_usage(response)
-        runtime_context = getattr(context, "context", None)
-        if isinstance(runtime_context, RuntimeContext):
-            # 模型已声明本轮全部调用，在任何 Capability 执行前完成整轮控制结果准入。
-            calls = [
-                (str(_public_value(item, "name")), str(_public_value(item, "call_id")))
-                for item in output if _item_type(item) == "function_call"
-            ]
-            self._reserve_budget_stop_results(runtime_context, calls)
+        # 先记录模型完成事实与观测事件，再做 finalizing/预算准入；拦截不能抹掉本次输出或用量。
+        usage = self._project_model_usage(response)
+        self._state.response_usage[-1] = usage
         function_call_count = sum(1 for item in output if _item_type(item) in _MODEL_ACTION_ITEM_TYPES)
-        self._state.expected_tool_results = function_call_count
         observable_output = _project_model_output(output)
         provider_observation = _provider_response_observation(response)
         if self._state.provider_transport_observations:
@@ -175,9 +168,19 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
                     provider_observation=provider_observation,
                 )
             )
-        usage = self._project_model_usage(response)
         if usage is not None:
             self._state.pending.append(_PendingEvent("usage_update", usage=usage))
+        if self._state.finalizing and function_call_count > 0:
+            raise ModelBehaviorError("tool calls are forbidden during finalizing")
+        runtime_context = getattr(context, "context", None)
+        if isinstance(runtime_context, RuntimeContext):
+            # 模型已声明本轮全部调用，在任何 Capability 执行前完成整轮控制结果准入。
+            calls = [
+                (str(_public_value(item, "name")), str(_public_value(item, "call_id")))
+                for item in output if _item_type(item) == "function_call"
+            ]
+            self._reserve_budget_stop_results(runtime_context, calls)
+        self._state.expected_tool_results = function_call_count
         if function_call_count == 0:
             self._state.pending.append(
                 _PendingEvent("turn_completed", tool_round=self._state.tool_rounds)
@@ -197,6 +200,8 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
         runtime_context = getattr(context, "context", None)
         if not isinstance(runtime_context, RuntimeContext):
             raise RuntimeError("SDK tool start did not contain Trivae RuntimeContext")
+        if self._state.finalizing:
+            raise ModelBehaviorError("tool calls are forbidden during finalizing")
         tool_name = getattr(context, "tool_name", None) or getattr(tool, "name", None)
         provider_tool_call_id = getattr(context, "tool_call_id", None)
         if not isinstance(tool_name, str) or not tool_name:
@@ -262,8 +267,8 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
             and not self._state.aborted
         ):
             self._state.finalizing = True
-            # 当前 response 中已经产生的 calls 会完成；后续模型回合不再暴露工具。
-            agent.tools.clear()
+            # 当前 response 中已经产生的 calls 会完成；后续模型回合不再允许调用工具。
+            self._disable_tools(agent)
 
         if self._state.completed_tool_results >= self._state.expected_tool_results:
             # 所有已声明的 Tool Call 都有响应后才切换综合，保持 SDK 协议完整。
@@ -277,7 +282,7 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
             ):
                 runtime_context.tool_result_budget_exhausted = True
                 self._state.finalizing = True
-                agent.tools.clear()
+                self._disable_tools(agent)
             if self._state.finalizing:
                 # 等同一模型回合的所有 tool calls 都完成后再广播 finalizing，事件顺序更准确。
                 self._state.pending.append(
@@ -289,6 +294,12 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
             self._state.pending.append(
                 _PendingEvent("turn_completed", tool_round=self._state.tool_rounds)
             )
+
+    def _disable_tools(self, agent: Any) -> None:
+        """进入 finalizing 后：chatgpt-plan 清空工具，Chat Completions 保留 tools 与 tool_choice 以维持前缀缓存。"""
+
+        if self._state.provider == "chatgpt-plan":
+            agent.tools.clear()
 
     @staticmethod
     def _find_tool_call(

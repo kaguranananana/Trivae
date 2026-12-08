@@ -164,10 +164,11 @@ def test_same_round_budget_stop_closes_all_calls_and_preserves_citations(tmp_pat
                                                              "TOOL_RESULT_BUDGET_EXHAUSTED"]
     assert [event.type for event in events].count("finalizing") == 1
     assert next(event for event in events if event.type == "finalizing").budget_kind == "tool_result_tokens"
-    # SDK 下一轮真实输入必须包含全部三个调用结果，并且不再提供工具。
+    # SDK 下一轮真实输入必须包含全部三个调用结果，并保持 tools/tool_choice 不变以维持前缀缓存。
     assert len(model.calls) == 2
-    assert not model.calls[-1].tools
-    assert "Tool Result token budget is exhausted" in model.calls[-1].system_instructions
+    assert len(model.calls[-1].tools) == len(model.calls[0].tools)
+    assert model.calls[-1].model_settings.tool_choice is None
+    assert "Tool Result token budget is exhausted" in model.calls[-1].input[-1]["content"]
     outputs = [item for item in model.calls[-1].input if item.get("type") == "function_call_output"]
     assert len(outputs) == 3
     failure = ast.literal_eval(outputs[1]["output"])
@@ -224,7 +225,8 @@ def test_low_residual_budget_after_evidence_triggers_early_finalizing_within_poo
     assert result.termination == "completed", result.error
     assert tool.executions == ["evidence"]
     assert len(result.tool_calls) == 1
-    assert not model.calls[-1].tools
+    assert model.calls[-1].model_settings.tool_choice is None
+    assert len(model.calls[-1].tools) == len(model.calls[0].tools)
     assert sum(call.model_result_estimated_tokens for call in result.tool_calls) <= 1_400
     assert result.tool_calls[-1].tool_result_budget.remaining_run_tool_evidence_budget_after_call == (
         1_400 - result.tool_calls[-1].model_result_estimated_tokens

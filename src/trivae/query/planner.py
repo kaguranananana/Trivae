@@ -365,10 +365,10 @@ class SoftPlanner:
             "get_recent_messages before SQL: a complete empty window settles both questions. A SQL count "
             "alone is not verified zero-result evidence; do not add schema or SQL solely to reconfirm "
             "a complete empty retrieval.\n"
-            f"locale: {context.locale}\nquery: {context.query}\n"
-            f"prior model context:\n{history or '<none>'}\n"
             f"available capabilities: {list(context.available_capabilities)!r}\n"
             f"capability summaries: {json.dumps(summaries, ensure_ascii=False)}\n"
+            f"locale: {context.locale}\nquery: {context.query}\n"
+            f"prior model context:\n{history or '<none>'}\n"
             f"data snapshot: {snapshot}"
         )
 

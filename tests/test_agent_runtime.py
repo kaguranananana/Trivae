@@ -851,3 +851,123 @@ def test_http_rejection_before_stream_keeps_router_and_runtime_transport(tmp_pat
         assert len(application.read_conversation(result.conversation_id).messages) == 0
     finally:
         application.close()
+
+
+def test_prompt_cache_prefix_remains_byte_identical_across_turns_and_finalizing() -> None:
+    """多轮工具调用与 finalizing 必须保持 system、tools 和历史前缀完全一致，动态提示仅出现在末尾。"""
+    from trivae.query.contracts import ModelContextMessage
+    from trivae.query.runtime.prompt import SYSTEM_PROMPT
+
+    registry = CapabilityRegistry()
+    registry.register(_RecordingSearchTool())
+    prior = (
+        ModelContextMessage(role="user", content="第一轮问题"),
+        ModelContextMessage(role="assistant", content="第一轮回答"),
+    )
+    planned_model = ScriptedModel(
+        [
+            ModelStep(output=[function_call("search_messages", {"keyword": "alpha"}, call_id="c1")]),
+            ModelStep(output=[function_call("search_messages", {"keyword": "beta"}, call_id="c2")]),
+            ModelStep(output=[assistant_message('{"claims":[],"limitations":[]}')]),
+        ]
+    )
+    planned_runtime = OpenAIAgentsRuntimeAdapter(
+        registry, model=planned_model, max_turns=6, max_tool_rounds=2,
+    )
+    planned_result = asyncio.run(
+        planned_runtime.run(
+            AgentRunRequest(
+                "第二轮追问",
+                ExecutionScope(),
+                model_context=prior,
+                plan_guidance="Soft plan guidance: inspect alpha then beta.",
+            )
+        )
+    )
+    assert planned_result.termination == "completed"
+    assert len(planned_model.calls) == 3
+
+    standard_model = ScriptedModel([ModelStep(output=[assistant_message('{"claims":[],"limitations":[]}')])])
+    standard_runtime = OpenAIAgentsRuntimeAdapter(registry, model=standard_model, max_turns=4, max_tool_rounds=2)
+    asyncio.run(standard_runtime.run(AgentRunRequest("标准问题", ExecutionScope())))
+
+    # 所有轮次及 standard/planned 两条路径共用字节级相同的 SYSTEM_PROMPT、tools 与 tool_choice。
+    for call in (*planned_model.calls, *standard_model.calls):
+        assert call.system_instructions == SYSTEM_PROMPT
+        assert [tool.name for tool in call.tools] == ["search_messages"]
+        assert call.model_settings.tool_choice is None
+
+    # 历史输入必须保持严格只增前缀：前一轮的尾部动态提示不得残留到下一轮，且 prior_context 位于规划提示之前。
+    c0, c1, c2 = planned_model.calls
+    assert c0.input[:2] == [
+        {"role": "user", "content": "第一轮问题"},
+        {"role": "assistant", "content": "第一轮回答"},
+    ]
+    assert c0.input[2] == {"role": "system", "content": "Soft plan guidance: inspect alpha then beta."}
+    assert c0.input[3] == {"role": "user", "content": "第二轮追问"}
+    assert c1.input[: len(c0.input) - 1] == c0.input[:-1]
+    assert c2.input[: len(c1.input) - 1] == c1.input[:-1]
+    assert "0 consumed, 2 remaining" in c0.input[-1]["content"]
+    assert "1 consumed, 1 remaining" in c1.input[-1]["content"]
+    assert "Tool budget is exhausted" in c2.input[-1]["content"]
+    assert all("Tool-round budget:" not in str(item) for item in c2.input[:-1])
+
+
+def test_finalizing_rejects_spurious_tool_call_without_executing_capability() -> None:
+    """即使模型在 finalizing 忽略尾部禁用工具指令，Runtime 也必须记录输出与用量并拦截工具执行。"""
+    from agents.usage import Usage
+
+    tool = _RecordingSearchTool()
+    registry = CapabilityRegistry()
+    registry.register(tool)
+    model = ScriptedModel(
+        [
+            ModelStep(
+                output=[function_call("search_messages", {"keyword": "alpha"}, call_id="c1")],
+                usage=Usage(requests=1, input_tokens=100, output_tokens=10, total_tokens=110),
+            ),
+            ModelStep(
+                output=[function_call("search_messages", {"keyword": "forbidden"}, call_id="c2")],
+                usage=Usage(requests=1, input_tokens=200, output_tokens=20, total_tokens=220),
+            ),
+        ]
+    )
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, max_turns=4, max_tool_rounds=1)
+    events = asyncio.run(_collect_runtime_events(runtime, AgentRunRequest("问题", ExecutionScope())))
+    result = events[-1].result
+    assert result is not None
+    assert result.termination == "failed"
+    assert result.usage is not None and result.usage["input_tokens"] == 300
+    assert len(tool.requests) == 1
+    assert tool.requests[0][0].keyword == "alpha"
+    model_outputs = [event for event in events if event.type == "model_output"]
+    usage_updates = [event for event in events if event.type == "usage_update"]
+    assert len(model_outputs) == 2
+    assert model_outputs[-1].observable_output is not None
+    assert "forbidden" in str(model_outputs[-1].observable_output)
+    assert len(usage_updates) == 2
+    assert usage_updates[-1].usage is not None and usage_updates[-1].usage["input_tokens"] == 200
+
+
+def test_calibration_and_planner_prompts_place_static_instructions_before_dynamic_inputs() -> None:
+    """Calibration 与 Planner 提示词必须把静态规则与能力摘要放在动态问题/快照之前以命中前缀缓存。"""
+    from trivae.capabilities.contracts import CapabilityMetadata
+    from trivae.query.calibration_evidence import build_calibration_prompt
+    from trivae.query.contracts import QueryContext
+    from trivae.query.planner import SoftPlanner
+
+    cal_prompt = build_calibration_prompt(
+        QueryRequest("UNIQUE_USER_QUERY", ExecutionScope()),
+        "UNIQUE_EVIDENCE_PACK",
+        {"claims": []},
+    )
+    assert cal_prompt.index("## Audit & Calibration Checklist") < cal_prompt.index("UNIQUE_USER_QUERY")
+    assert cal_prompt.index("UNIQUE_USER_QUERY") < cal_prompt.index("UNIQUE_EVIDENCE_PACK")
+
+    metadata = (CapabilityMetadata("lexical_search", "Exact search", True, ("keyword",)),)
+    plan_prompt = SoftPlanner._build_prompt(
+        QueryContext("UNIQUE_PLAN_QUERY", "zh-CN", (), {"total": 10}, ("lexical_search",)),
+        SoftPlanner(None, capability_metadata=metadata)._capability_summaries,
+    )
+    assert plan_prompt.index("capability summaries:") < plan_prompt.index("locale:")
+    assert plan_prompt.index("locale:") < plan_prompt.index("UNIQUE_PLAN_QUERY")

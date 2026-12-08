@@ -4,6 +4,16 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-08 · Prompt Cache 前缀稳定性优化
+
+- 定位到 DeepSeek Chat Completions 主查询与后续阶段缓存命中率偏低（12.5%–29%）的三处根因：[openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 每轮向 `instructions` 末尾追加动态 `Tool-round budget`、`Host-verified` 资格、`plan_guidance` 与 `finalizing` 提示；[runtime_hooks.py](../src/trivae/query/runtime/runtime_hooks.py) 在进入 `finalizing` 时执行 `agent.tools.clear()` 清空约 4.7K token 工具定义；[prompt.py](../src/trivae/query/runtime/prompt.py) 的 `CALIBRATION_AUDIT_PROMPT` 与 [planner.py](../src/trivae/query/planner.py) 将动态 `{query}`/`prior_context` 置于静态审计清单或能力摘要之前。
+- 按前缀缓存最佳工程实践完成四项等价改造（保持检索、预算、引用校验与 `chatgpt-plan` OAuth 协议不变）：
+  - **冻结主 Agent `system` 前缀与 `plan_guidance` 后置**：在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 对 Chat Completions 链路令 `Agent.instructions` 恒定为纯静态 `SYSTEM_PROMPT`，将 `plan_guidance` 移入 `_build_input`（位于 `prior_context` 之后、`query` 之前），使跨轮、跨路由及多轮对话复用同一 `SYSTEM_PROMPT + tools + prior_context` 前缀。
+  - **每轮动态提示尾部临时注入**：在 [prompt.py](../src/trivae/query/runtime/prompt.py) 新增 `build_runtime_dynamic_instructions` 统一生成预算与终态资格提示，由 `RunConfig.call_model_input_filter` 仅在当次模型请求的 `input` 末尾追加临时 `system` 消息，不污染 `Runner` 累积历史。
+  - **收尾轮保留 `tools` 与 `tool_choice` 前缀并由运行时强拦截**：核对 DeepSeek V4.1 编码器（`renders_tool_prompt = tool_choice != None && !tools.is_empty()`）后，[runtime_hooks.py](../src/trivae/query/runtime/runtime_hooks.py) 对非 `chatgpt-plan` 链路在 `finalizing` 时保持 `tools` 与 `tool_choice` 不变，避免服务端在收尾轮剥离工具定义或丢弃 `reasoning_content` 导致整段前缀失效；禁调工具由尾部临时 `system` 指令配合 `on_llm_end` / `on_tool_start` 硬拦截保证（`chatgpt-plan` 仍沿用 `agent.tools.clear()`）。
+  - **重排 Calibration 与 Planner 静态前缀**：在 `CALIBRATION_AUDIT_PROMPT` 将 6 项审计清单移至 `{query}`/`{prior_context}` 之前；在 [planner.py](../src/trivae/query/planner.py) 将 `available capabilities` 与 `capability summaries` 移至 `locale`/`query`/`prior_context` 之前。
+- 验证：更新 4 处旧位置断言并新增 3 项前缀字节级一致性与强拦截回归（[test_agent_runtime.py](../tests/test_agent_runtime.py)），`uv run ruff check src tests`、`uv run mypy src`（139 文件）与 `uv run pytest -q`（**881 passed, 1 skipped**）均退出 `0`；回滚可通过 `git revert` 一键恢复。
+
 ## 2026-12-07 · `feat/answer-quality-upgrade`：双向回复链、提前预算收尾与投影压缩、独立证据核验校准阶段
 
 - 基于 `eval@v2` 83 条 `eval-rubric-v3` 真实诊断与源码根因定位，在基于 `main` (`0f8416a8`) 新开的隔离分支 `feat/answer-quality-upgrade` 落地 4 项答案生成质量联动升级：

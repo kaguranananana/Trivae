@@ -91,7 +91,7 @@ def test_sdk_incomplete_empty_outcome_is_saved_without_degradation(tmp_path):
         result = asyncio.run(application.query(QueryRequest("查找这个不存在词", ExecutionScope(),
                                   execution_override=ExecutionOverride(forced_route="standard_execution"))))
         assert result.is_successful and result.finalization_status == "valid"
-        assert "Host-verified insufficient_evidence eligibility: allowed." in model.calls[-1].system_instructions
+        assert "Host-verified insufficient_evidence eligibility: allowed." in model.calls[-1].input[-1]["content"]
         saved = application.read_conversation(result.conversation_id).messages[-1].answer_artifact
         assert saved == result.answer_artifact
         assert saved.content_blocks[0].block_id == "insufficient-evidence"

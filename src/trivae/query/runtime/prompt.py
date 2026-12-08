@@ -92,12 +92,6 @@ Return **exactly one valid JSON object** starting immediately with `{` (no leadi
 CALIBRATION_AUDIT_PROMPT = """You are a strict Evidence Auditor and Senior Editor for Trivae.
 Audit and revise the Draft Answer below against the Retrieved Evidence Pack so that every factual statement, speaker attribution, citation handle, and claim strength is 100% grounded in the raw messages.
 
-## User Question
-{query}
-
-## Reference / Prior Context
-{prior_context}
-
 ## Audit & Calibration Checklist (apply all 6 checks carefully)
 1. **Eliminate cross-topic / reply-target mismatches (`citation_mismatch`)**:
    - Inspect every cited message's `reply_to=...` target and surrounding `[CTX]` messages.
@@ -124,10 +118,65 @@ Audit and revise the Draft Answer below against the Retrieved Evidence Pack so t
    - NEVER write internal source handles (such as `m1-12` or `s1-1`) inside user-facing `claims[*].text`; put handles ONLY in `claims[*].sources`.
    - Keep `claims[*].text` well-written user-facing prose in the same language as the user's question, and keep `finding`, `criterion`, `limitations` concise. Escape all double quotes inside JSON strings (`\\"`).
 
+## User Question
+{query}
+
+## Reference / Prior Context
+{prior_context}
+
 ## Draft Answer (to audit and revise)
 {draft_json}
 
 ## Retrieved Evidence Pack (ONLY valid source of truth)
 {evidence_pack}
 """
+
+
+def build_runtime_dynamic_instructions(
+    *,
+    consumed_tool_rounds: int,
+    max_tool_rounds: int,
+    tool_results: tuple[object, ...],
+    zero_result_allowed: bool,
+    incomplete_empty_allowed: bool,
+    finalizing: bool,
+    tool_result_budget_exhausted: bool,
+    plan_guidance: str | None = None,
+) -> str:
+    """构造每轮动态预算、终态资格与收尾约束，供尾部注入以保持前置前缀静态可缓存。"""
+
+    remaining_tool_rounds = max(0, max_tool_rounds - consumed_tool_rounds)
+    lines = [
+        "Tool-round budget: "
+        f"{consumed_tool_rounds} consumed, {remaining_tool_rounds} remaining, "
+        f"of {max_tool_rounds} total. Multiple tool calls from one model turn "
+        "consume one round. The finalizing synthesis turn uses no tools and consumes "
+        "no additional round."
+    ]
+    if tool_results:
+        eligibility = "allowed" if zero_result_allowed else "unavailable"
+        status_line = f"Host-verified no_result eligibility: {eligibility}. "
+        if incomplete_empty_allowed:
+            status_line += (
+                "Host-verified insufficient_evidence eligibility: allowed. "
+                "Use kind=insufficient_evidence to report no matches in the recoverable material "
+                "and explain incomplete coverage; do not claim the full scope is empty. "
+            )
+        elif not zero_result_allowed:
+            status_line += (
+                "Do not return kind=no_result for the current tool history. "
+                "Use normal claims with returned source handles for available facts; "
+                "state evidence limitations without inventing facts."
+            )
+        lines.append(status_line)
+    if plan_guidance:
+        lines.append(plan_guidance)
+    if finalizing:
+        exhausted_budget = "Tool Result token budget" if tool_result_budget_exhausted else "Tool budget"
+        lines.append(
+            f"{exhausted_budget} is exhausted. Do not call any tool. Synthesize the final answer "
+            "from the evidence already returned, state limitations plainly, and start your JSON "
+            "response immediately with `{`."
+        )
+    return "\n".join(lines)
 

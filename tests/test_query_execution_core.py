@@ -188,7 +188,7 @@ class PlannerTests(unittest.TestCase):
         full_context = QueryContext("investigate", "zh-CN", (), {}, tuple(item.name for item in metadata))
         asyncio.run(planner.plan(full_context))
         full_prompt = captured[1]
-        summaries = json.loads(full_prompt.split("capability summaries: ", 1)[1].split("\ndata snapshot:", 1)[0])
+        summaries = json.loads(full_prompt.split("capability summaries: ", 1)[1].split("\nlocale:", 1)[0])
         for item, source in zip(summaries, metadata, strict=True):
             self.assertEqual(item["purpose"], source.description)
             self.assertNotIn(item["purpose"], item["planning_guidance"])
@@ -497,7 +497,9 @@ class RuntimeExecutionTests(unittest.TestCase):
         self.assertEqual(result.tool_rounds, 1)
         self.assertEqual(result.tool_count, 2)
         self.assertEqual({call.tool_round for call in result.tool_calls}, {1})
-        self.assertEqual([len(call.tools) for call in model.calls], [1, 0])
+        self.assertEqual([len(call.tools) for call in model.calls], [1, 1])
+        self.assertIsNone(model.calls[0].model_settings.tool_choice)
+        self.assertIsNone(model.calls[-1].model_settings.tool_choice)
         self.assertLess(
             [event.type for event in events].index("tool_completed"),
             [event.type for event in events].index("finalizing"),
@@ -505,12 +507,13 @@ class RuntimeExecutionTests(unittest.TestCase):
         turn_started = [event for event in events if event.type == "turn_started"]
         assert turn_started[0].model_visible_context is not None
         assert turn_started[1].model_visible_context is not None
-        first_system = turn_started[0].model_visible_context[0]["content"]
-        finalizing_system = turn_started[1].model_visible_context[0]["content"]
-        self.assertIn("Soft plan guidance only; inspect the named resource.", first_system)
-        self.assertIn("0 consumed, 1 remaining", first_system)
-        self.assertIn("1 consumed, 0 remaining", finalizing_system)
-        self.assertIn("finalizing synthesis turn uses no tools and consumes no additional round", finalizing_system)
+        self.assertEqual(turn_started[0].model_visible_context[0]["content"], turn_started[1].model_visible_context[0]["content"])
+        first_tail = turn_started[0].model_visible_context[-1]["content"]
+        finalizing_tail = turn_started[1].model_visible_context[-1]["content"]
+        self.assertTrue(any(item.get("content") == "Soft plan guidance only; inspect the named resource." for item in turn_started[0].model_visible_context))
+        self.assertIn("0 consumed, 1 remaining", first_tail)
+        self.assertIn("1 consumed, 0 remaining", finalizing_tail)
+        self.assertIn("finalizing synthesis turn uses no tools and consumes no additional round", finalizing_tail)
 
     def test_default_six_tool_rounds_leave_a_final_synthesis_turn(self) -> None:
         """真实SDK循环必须允许六轮工具，再在默认八回合内完成无工具综合。"""
@@ -534,11 +537,12 @@ class RuntimeExecutionTests(unittest.TestCase):
                 self.assertEqual(result.tool_rounds, 6)
                 self.assertEqual(result.tool_count, 6)
                 self.assertEqual(result.final_answer, "six-round final")
-                # 前六次请求有工具，第七次关闭工具；每轮剩余预算来自真实Runtime状态。
-                self.assertEqual([len(call.tools) for call in model.calls], [1] * 6 + [0])
+                # 所有轮次保持 identical tools 与 tool_choice，避免服务端编码器剥离工具定义破坏前缀缓存。
+                self.assertEqual([len(call.tools) for call in model.calls], [1] * 7)
+                self.assertTrue(all(call.model_settings.tool_choice is None for call in model.calls))
                 turns = [event for event in events if event.type == "turn_started"]
-                self.assertIn("0 consumed, 6 remaining", turns[0].model_visible_context[0]["content"])
-                self.assertIn("6 consumed, 0 remaining", turns[-1].model_visible_context[0]["content"])
+                self.assertIn("0 consumed, 6 remaining", turns[0].model_visible_context[-1]["content"])
+                self.assertIn("6 consumed, 0 remaining", turns[-1].model_visible_context[-1]["content"])
                 self.assertEqual([event.type for event in events].count("finalizing"), 1)
 
     def test_sdk_absolute_backstop_is_not_normal_budget_completion(self) -> None:
