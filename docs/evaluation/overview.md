@@ -37,7 +37,7 @@ Finalizer 可能保留正文并移除局部无效引用，形成可交付的 `de
 | `overclaim_unsupported_inference` | 是否把提及升级为推荐、意愿升级为实际使用等 |
 | `user_facing_readability` | 最终回答是否清楚、可用 |
 
-这些维度不会被自动压成一个“准确率”。默认尚未评审的质量轴保留 `not_reviewed`；LLM Judge 是可注入的离线辅助评审端口，不能凭空生成已验证结论。离线能力评审现行标准为三正交维度 + 分级复核 + 换位盲比的 [Eval rubric v3](rubric-v3.md)（历史双维标准见 [Eval rubric v2](../archive/eval-rubric-v2.md)）。
+这些维度不会被自动压成一个“准确率”。默认尚未评审的质量轴保留 `not_reviewed`；LLM Judge 是可注入的离线辅助评审端口，不能凭空生成已验证结论。离线能力评审现行标准为三正交维度 + 分级复核 + 换位盲比的 [Eval rubric v3](rubric-v3.md)（历史双维标准 `eval-rubric-v2` 已归档于 Git 历史）。
 
 ## Reference 的完整度决定结论强度
 
@@ -63,7 +63,7 @@ Planner Utility 使用 forced standard / forced planned 路径：绕过 Router �
 
 当前可确认的质量边界是：缺少广泛人工裁决的代表性 Benchmark 与穷尽 Reference；检索和工具结果受范围及预算限制，不能保证全库覆盖；模型辅助 Review 仍是 provisional。预算耗尽会以明确的预算停止结果记录，可能使模型看不到更多证据；当前 Runtime 不把它当作“已完整检索”。网络、协议、额度错误与答案质量问题应分别归因，不能混入同一个“准确率”分母。本文不发布跨模型排名、总体回答准确率或稳定提速数字。
 
-历史基线与废弃候选（如 2026-10-28 [Eval v1](../archive/eval-v1.md)、2026-10-20 回答质量候选实验〔归档于 Git 提交 `f40839c5`〕及 2026-10-29 [Prompt 取舍记录](../archive/devlog-2026-10.md#2026-10-29--人工比较后采纳四行证据约束)）仅反映各自实验条件，不代表当前默认模型表现；当前 Prompt 以 [prompt.py](../../src/trivae/query/runtime/prompt.py) 为准。
+历史基线与废弃候选（如 2026-10-28 `eval-v1`、2026-10-20 回答质量候选实验及 2026-10-29 Prompt 取舍记录，均已归档于 Git 历史）仅反映各自实验条件，不代表当前默认模型表现；当前 Prompt 以 [prompt.py](../../src/trivae/query/runtime/prompt.py) 为准。
 
 ## 本地验证入口
 

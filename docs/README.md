@@ -1,6 +1,6 @@
 # Trivae 文档索引
 
-> **真相源原则**：现行代码与测试高于文档；文档仅分为**现行文档**与**历史归档**两类。`archive/` 中的内容只用于溯源，不代表当前默认配置、现行实现或待办事项。
+> **真相源原则**：现行代码与测试高于文档；本目录仅保留现行文档。早期归档记录与 Trellis 历史保存在 Git 历史及标签 `archive/pre-trellis-cleanup`。
 
 ## 状态与日志（跨会话入口）
 
@@ -22,7 +22,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [系统架构总览](architecture/overview.md) | Canonical Store、检索工具矩阵、Router / Planner / Runtime、Evidence 与 Trace |
+| [系统架构总览](architecture/overview.md) | Canonical Store、检索工具矩阵、Router / Planner / Runtime、Calibration、Evidence 与 Trace |
 | [Semantic 增量索引](architecture/semantic-incremental-index.md) | 位置变更追踪、安全重切段、精确向量复用与事务发布机制 |
 
 ## 评测体系（`evaluation/`）
@@ -38,15 +38,3 @@
 | --- | --- |
 | [产品预览的运行条件](reference/product-preview.md) | 根目录 README 截图的真实运行输入与隐私边界 |
 | [第三方来源与许可证](reference/third-party-notices.md) | 参考来源与第三方许可声明 |
-
-## 历史归档（`archive/`，默认不作为现行依据）
-
-- [2026-10 开发增量日志归档](archive/devlog-2026-10.md)
-- [Eval v1 基线冻结记录（2026-10-28）](archive/eval-v1.md)
-- [Eval rubric v2 / v2.1（历史冻结标准）](archive/eval-rubric-v2.md)
-- [2026-10-23 修复清单快照](archive/2026-10-23-repair-plan.md)
-- [2026-10-23 Failure Case 审计快照](archive/2026-10-23-failure-audit.md)
-- [2026-10-23 Failure Case 修复验收](archive/2026-10-23-failure-repair.md)
-- [2026-10-23 前端体验审查与修复记录](archive/2026-10-23-frontend-review.md)
-- [2026-10-29 Eval v1 运行失败排查](archive/2026-10-29-eval-runtime-failures.md)
-- 更早期的 Trellis 规范与任务归档保存在 Git 标签 `archive/pre-trellis-cleanup`。

@@ -23,7 +23,9 @@ flowchart TB
     Tools --> Canonical
     Tools --> Index
     Query -->|校验 Runtime 最终候选| Evidence[Evidence / Citation Finalizer]
-    Evidence --> Artifact[AnswerArtifact]
+    Evidence -->|关闭校准或无需校准| Artifact[AnswerArtifact]
+    Evidence -->|默认开启且满足条件| Calibration[Evidence Calibration Pass]
+    Calibration -->|重走 Finalizer 严格校验，失败则保留初版| Artifact
     Artifact -->|Application 原子提交| Conversation[(Conversation Store)]
     App -->|回答与过程事件| Client[客户端展示]
     App -.-> Trace[Trace：阶段、工具、来源与失败事实]
@@ -43,8 +45,9 @@ flowchart TB
 1. Application 读取持久化会话历史，构造本轮 QueryRequest 和 ExecutionScope。
 2. QueryOrchestrator 调用 Router；需要规划时额外调用一次 Planner。
 3. 同一个 Runtime 消费上下文和可选计划，通过注册工具调查问题。
-4. Finalizer 解析最终候选，验证来源与引用，生成 AnswerArtifact。
-5. Application 将用户消息、助手 Artifact 和过程投影一并提交到 Conversation Store。
+4. Finalizer 解析最终候选，验证来源与引用，生成初版 `AnswerArtifact`。
+5. 当 `TRIVAE_ANSWER_CALIBRATION_ENABLED` 开启且命中校准条件时，独立校准阶段基于本轮真实证据时间线（含被引用消息原文、上游回复目标、±3 紧邻上下文与 SQL 结构化行）执行一次无工具审计，并严格重走 Finalizer；超时、鉴权/额度受限、超预算或校验退化均安全回退保留已验证初版。
+6. Application 将用户消息、助手 Artifact 和过程投影一并提交到 Conversation Store。
 
 会话历史由 Trivae 持有。事务失败会回滚用户与助手消息；Runtime 失败或取消不会提交一个“已完成”的助手答案。相关边界见 [conversation.py 测试](../../tests/test_conversation.py) 和 [查询执行测试](../../tests/test_query_execution_core.py)。
 
@@ -67,7 +70,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 | `lexical_search` | 精确名称、链接、术语和原话 | FTS5 词法检索，命中可携带有界上下文 |
 | `semantic_search` | 用词不同但含义相近的讨论 | 基于对话块向量召回，再恢复 Canonical 消息 |
 | `get_recent_messages` | 指定时间段浏览、近期主题发现 | 有界分页，显式返回时间锚点与覆盖情况 |
-| `get_message_context` | 回看回复、后续反馈、讨论来龙去脉 | 围绕消息锚点读取有界上下文 |
+| `get_message_context` | 回看回复、后续反馈、讨论来龙去脉 | 围绕消息锚点读取有界上下文，自动补全命中指向的上游被回复原消息 |
 | `find_members` | 人物身份与同名消歧 | 从规范化成员记录查找身份 |
 | `get_schema` | 了解可查询的结构化字段 | 返回公开的 SQLite Schema |
 | `execute_sql` | 计数、排名、聚合和结构化筛选 | 范围内的有界只读 SQL |
@@ -82,11 +85,11 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 编排器只在 Planned 路径调用一次 `SoftPlanner.plan`，将返回的计划渲染为软指导，连同原有查询范围传入共享 Runtime。Planner 校验结构、过滤不可用工具，不直接调用工具或重规划。返回结构化规划失败时，编排器记录诊断并以无计划继续；编排器收到未处理的 Planner 异常时会向上传播。
 
-Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上下文、工具适配、结果预算、取消、事件和最终合成边界。同一模型回合的多个工具调用计一轮；达到工具轮预算后，已发出的调用仍完成，之后进入无工具的最终合成。SDK 的绝对回合上限是独立失败边界。默认值和覆盖方式见 [配置指南](../guides/configuration.md#配置加载与模型profile)。流式客户端看到的是项目事件投影。
+Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上下文、工具适配、结果预算、取消、事件和最终合成边界。同一模型回合的多个工具调用计一轮；达到工具轮预算或共享证据池剩余空间低于安全阈值时，已发出的调用仍完成，之后切入无工具的最终合成。为维持 Chat Completions 前缀缓存命中，Runtime 冻结静态 `SYSTEM_PROMPT`、将 `plan_guidance` 后置至对话输入、通过 `call_model_input_filter` 在当次请求尾部临时注入预算与收尾提示，并在收尾轮保留 `tools`/`tool_choice` 定义而由运行时钩子硬拦截违规工具调用（`chatgpt-plan` 仍沿用清空工具列表）。SDK 的绝对回合上限是独立失败边界。默认值和覆盖方式见 [配置指南](../guides/configuration.md#配置加载与模型profile)。流式客户端看到的是项目事件投影。
 
-预算同时约束单次工具结果和本轮累计证据内容。截断与省略会作为事实记录；共享预算接近耗尽时，Runtime 返回显式的预算停止结果并阻止超预算投影。模型可能因此看不到更多命中，有界输出也不能保证全量检索或充分回答。
+预算同时约束单次工具结果和本轮累计证据内容。投影层会将高频重复 `session` 字段动态提取至 `message_defaults` 进行无损压缩，并在预算裁剪时优先保留被命中消息指向的上游被回复原消息；截断与省略会作为事实记录；共享预算接近耗尽时，Runtime 返回显式的预算停止结果并阻止超预算投影。模型可能因此看不到更多命中，有界输出也不能保证全量检索或充分回答。
 
-实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[router.py](../../src/trivae/query/router.py)、[planner.py](../../src/trivae/query/planner.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
+实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[router.py](../../src/trivae/query/router.py)、[planner.py](../../src/trivae/query/planner.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[calibration.py](../../src/trivae/query/calibration.py)、[sqlite_reply_read.py](../../src/trivae/data/storage/sqlite_reply_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
 
 ## 证据、引用与提交
 

@@ -31,7 +31,7 @@ description: "Trivae 真实功能验收：需要用户视角、浏览器操作�
 
 脚本自动：创建临时 QQ 导出与独立 SQLite → 用 **真实 Trivae Application、SDK Tool、Finalizer、Trace** 启动本机 FastAPI → 构建 Vue 静态前端 → Chrome 访问真实 HTTP 服务 → 选择「回复实验」群聊、提问 → 验证带来源的回答、弹窗、源消息原文回读与持久化 Trace → 截图、记录 HTTP 及 JS 错误 → 停服务、删除临时数据库。
 
-只替换不可控的**模型决策边界**：`ScriptedModel` 固定词法检索、补读远距离回复和带引用答案，`FixedRouter` 不调用 Router Provider。**不 mock 前端 fetch，不替换后端 API，完全不读取用户真实群聊数据。** 这是浏览器/服务/检索/引用的真实 E2E，不证明真实 LLM 自主使用工具、语义排名质量或浏览器之外的 TUI 行为。
+只替换不可控的**模型决策边界**：`ScriptedModel` 固定词法检索、补读远距离回复和带引用答案，`FixedRouter` 不调用 Router Provider。**不 mock 前端 fetch，不替换后端 API，完全不读取用户真实群聊数据。** 这是浏览器/服务/检索/引用的真实 E2E，不证明真实 LLM 自主使用工具或语义排名质量。
 
 验证断言本身的负例（预期非零退出码）：
 

@@ -13,6 +13,7 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 | 普通查询 | `defaults.query` → `deepseek-flash` | DeepSeek API key，`deepseek-flash` |
 | Evaluation Agent | `evaluation.agent` → `deepseek-flash` | DeepSeek API key，`deepseek-flash` |
 | 离线 Judge | `evaluation.judge` → `gpt-plus` | ChatGPT OAuth，`gpt-6.1-sol`，medium |
+| 可选离线 Judge / OAuth | `gpt-6.2-sol`（显式指定） | ChatGPT OAuth，`gpt-6.2-sol`，medium |
 
 配置解析顺序如下：
 
@@ -44,6 +45,7 @@ DEEPSEEK_API_KEY=<你的DeepSeek_API_key>
 | `TRIVAE_RUN_TOOL_EVIDENCE_PERCENT` | `25` | 单次 Run 证据池占 context 的百分比 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_CAP` | `256000` | 单次 Run 证据池预算上限 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_BUDGET` | 未配置 | 显式覆盖单次 Run 的证据池预算 |
+| `TRIVAE_ANSWER_CALIBRATION_ENABLED` | `true` | 开启独立证据核验校准阶段与 DeepSeek 纯空白终态确定性恢复；设为 `false` 可关闭 |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。
 
@@ -71,7 +73,7 @@ uv run trivae auth models --provider chatgpt
 
 身份凭证的 `iat` / `nbf` / `exp` 校验固定允许 10 秒时钟偏差；这是针对已实测约 3.5 秒的服务端/本机时间差，签名、issuer、audience、nonce 和时间校验仍保留。若仍提示 `not yet valid (iat)`，应检查系统自动校时；超过容差的凭证仍会被拒绝。浏览器的 “Authorization received” 只表示收到授权回调，最终是否登录成功以终端结果为准。
 
-仓库已登记的 ChatGPT OAuth profile 为 `gpt-plus`。登录后可用 `auth models` 查看该账号可用的服务端模型，再编辑 `.env` 选择 profile：
+仓库已登记的 ChatGPT OAuth profile 为 `gpt-plus` 与 `gpt-6.2-sol`。登录后可用 `auth models` 查看该账号可用的服务端模型，再编辑 `.env` 选择对应 profile（例如 `gpt-plus`）：
 
 ```dotenv
 # 选择已配置的 ChatGPT OAuth profile；OAuth token 保留在本机 Auth Store。
