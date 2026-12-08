@@ -23,8 +23,6 @@ from trivae.query.evidence import (
     ToolResultRecord,
 )
 from trivae.query.orchestrator import QueryOrchestrator
-from trivae.query.planner import SoftPlanner
-from trivae.query.router import RuleRouter
 from trivae.query.runtime.contracts import AgentRunRequest, RuntimeEvent, RuntimeResult
 from trivae.query.streaming import (
     WEB_TOOL_RESULT_MAX_ITEMS,
@@ -286,7 +284,7 @@ class GracefulAbortChainTests(unittest.TestCase):
 
     def test_orchestrator_without_trace_still_honors_abort(self) -> None:
         runtime = _AbortedStreamRuntime()
-        orchestrator = QueryOrchestrator(runtime, RuleRouter(), SoftPlanner())
+        orchestrator = QueryOrchestrator(runtime)
         request = QueryRequest(query="测试问题", scope=ExecutionScope())
         abort_event = asyncio.Event()
         abort_event.set()

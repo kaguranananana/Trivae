@@ -13,13 +13,11 @@ from agents.testing import ModelStep, ScriptedModel, assistant_message, function
 
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import CapabilityRegistry, ExecutionScope
-from trivae.capabilities.contracts import CapabilityMetadata, ToolEnvelope
+from trivae.capabilities.contracts import ToolEnvelope
 from trivae.config.settings import load_settings
-from trivae.query.completion import CompletionObservation, CompletionResult
+from trivae.query.completion import CompletionResult
 from trivae.query.contracts import QueryRequest
 from trivae.query.orchestrator import QueryOrchestrator
-from trivae.query.planner import SoftPlanner, render_plan_guidance
-from trivae.query.router import RuleRouter
 from trivae.query.runtime.contracts import AgentRunRequest, RuntimeResult
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
@@ -54,253 +52,8 @@ class _RecordingRuntime:
         )
 
 
-class RouterTests(unittest.TestCase):
-    """Router 只判断 planning value，不把单个业务词当成 route。"""
-
-    def _context(self, query: str) -> Any:
-        from trivae.query.contracts import QueryContext
-
-        return QueryContext(query, "zh-CN", (), {}, ("search_messages",))
-
-    def test_obvious_standard_and_single_keyword_regression(self) -> None:
-        router = RuleRouter()
-        decision = asyncio.run(router.route(self._context("分析谁发言最多")))
-        self.assertEqual(decision.route, "standard_execution")
-        self.assertEqual(decision.source, "rule")
-
-    def test_obvious_planned_uses_multiple_structural_signals(self) -> None:
-        router = RuleRouter()
-        decision = asyncio.run(
-            router.route(self._context("找出故障的完整证据链，并比较前后观点变化"))
-        )
-        self.assertEqual(decision.route, "planned_execution")
-        self.assertGreater(decision.confidence, 0.8)
-
-    def test_ambiguous_query_uses_injected_llm_json(self) -> None:
-        calls: list[str] = []
-
-        def completion(prompt: str) -> str:
-            calls.append(prompt)
-            return '{"route":"planned_execution","confidence":0.81,"reason":"dependent investigation"}'
-
-        decision = asyncio.run(RuleRouter(completion).route(self._context("请总结 alpha 的讨论")))
-        self.assertEqual(decision.route, "planned_execution")
-        self.assertEqual(decision.source, "llm")
-        self.assertFalse(decision.degraded)
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("scope", calls[0].lower())
-
-    def test_invalid_llm_output_keeps_rule_and_marks_degraded(self) -> None:
-        decision = asyncio.run(RuleRouter(lambda _: "not json").route(self._context("请总结 alpha 的讨论")))
-        self.assertEqual(decision.route, "standard_execution")
-        self.assertTrue(decision.degraded)
-        self.assertEqual(decision.degradation_code, "ROUTER_COMPLETION_INVALID")
-
-    def test_llm_unknown_route_and_exception_are_not_query_failures(self) -> None:
-        unknown = asyncio.run(
-            RuleRouter(lambda _: '{"route":"other","confidence":0.9,"reason":"bad"}').route(
-                self._context("请总结 alpha 的讨论")
-            )
-        )
-        self.assertTrue(unknown.degraded)
-
-        def raise_error(_: str) -> str:
-            raise RuntimeError("provider body contains secret")
-
-        failed = asyncio.run(RuleRouter(raise_error).route(self._context("请总结 alpha 的讨论")))
-        self.assertEqual(failed.route, "standard_execution")
-        self.assertEqual(failed.degradation_code, "ROUTER_COMPLETION_PROVIDER_ERROR")
-
-
-class PlannerTests(unittest.TestCase):
-    """Planner 输出只是一份 bounded soft guidance。"""
-
-    def _context(self) -> Any:
-        from trivae.query.contracts import QueryContext
-
-        return QueryContext("investigate", "zh-CN", (), {}, ("search_messages",))
-
-    def test_valid_plan_filters_unknown_tools_dedupes_and_bounds_size(self) -> None:
-        payload = {
-            "version": 1,
-            "title": "Investigate",
-            "intent": "evidence",
-            "steps": [
-                {
-                    "goal": f"goal-{index}",
-                    "suggested_tools": ["search_messages", "unknown", "search_messages"],
-                    "evidence_needed": ["message evidence", "message evidence"],
-                }
-                for index in range(8)
-            ],
-            "success_criteria": [f"criterion-{index}" for index in range(8)],
-        }
-        planner = SoftPlanner(lambda _: json.dumps(payload))
-        result = asyncio.run(planner.plan(self._context()))
-        self.assertIsNotNone(result.plan)
-        assert result.plan is not None
-        self.assertEqual(len(result.plan.steps), 5)
-        self.assertEqual(len(result.plan.success_criteria), 5)
-        self.assertEqual(result.plan.steps[0].suggested_tools, ("search_messages",))
-        self.assertEqual(result.plan.steps[0].evidence_needed, ("message evidence",))
-        guidance = render_plan_guidance(result.plan)
-        self.assertIn("soft plan guidance", guidance.lower())
-        self.assertNotIn("execute(...)" , guidance)
-
-    def test_prompt_receives_registered_purpose_and_planning_constraints(self) -> None:
-        """锁定 Planner 能力 allowlist 过滤与 Registry purpose 逐字透传。"""
-
-        metadata = (
-            CapabilityMetadata("lexical_search", "Canonical exact-word purpose", True, ("keyword",)),
-            CapabilityMetadata("semantic_search", "Canonical conceptual purpose", True, ("query",)),
-            CapabilityMetadata("get_message_context", "Canonical context purpose", True, ("message_id",)),
-            CapabilityMetadata("get_recent_messages", "Canonical temporal purpose", True, ("time_range",)),
-            CapabilityMetadata("find_members", "Canonical identity purpose", True, ("query",)),
-            CapabilityMetadata("get_schema", "Canonical schema purpose", True, ()),
-            CapabilityMetadata("execute_sql", "Canonical SQL purpose", True, ("sql",)),
-        )
-        captured: list[str] = []
-
-        def completion(prompt: str) -> str:
-            captured.append(prompt)
-            return json.dumps({
-                "version": 1,
-                "title": "Probe",
-                "intent": "evidence",
-                "steps": [{
-                    "goal": "Trace the relevant discussion",
-                    "suggested_tools": ["lexical_search", "unknown_tool"],
-                    "evidence_needed": ["direct and follow-up messages"],
-                }],
-                "success_criteria": ["Bounded conclusion"],
-            })
-
-        from trivae.query.contracts import QueryContext
-
-        context = QueryContext("named entity feedback", "zh-CN", (), {}, ("lexical_search",))
-        planner = SoftPlanner(completion, capability_metadata=metadata)
-        result = asyncio.run(planner.plan(context))
-        prompt = captured[0]
-        self.assertIn("Canonical exact-word purpose", prompt)
-        self.assertNotIn("Canonical conceptual purpose", prompt)
-        self.assertEqual(result.plan.steps[0].suggested_tools, ("lexical_search",))
-
-        full_context = QueryContext("investigate", "zh-CN", (), {}, tuple(item.name for item in metadata))
-        asyncio.run(planner.plan(full_context))
-        full_prompt = captured[1]
-        summaries = json.loads(full_prompt.split("capability summaries: ", 1)[1].split("\nlocale:", 1)[0])
-        for item, source in zip(summaries, metadata, strict=True):
-            self.assertEqual(item["purpose"], source.description)
-            self.assertNotIn(item["purpose"], item["planning_guidance"])
-
-    def test_malformed_and_structurally_invalid_plan_fail_explicitly(self) -> None:
-        malformed = asyncio.run(SoftPlanner(lambda _: "{bad").plan(self._context()))
-        self.assertIsNone(malformed.plan)
-        self.assertEqual(malformed.failure.code, "invalid_output")
-        self.assertEqual(malformed.failure.detail_code, "json_decode_error")
-        self.assertEqual(malformed.failure.parse_stage, "json_decode")
-
-        invalid = asyncio.run(
-            SoftPlanner(lambda _: '{"version":1,"title":"x","intent":"evidence","steps":[],"success_criteria":[]}').plan(
-                self._context()
-            )
-        )
-        self.assertIsNone(invalid.plan)
-        self.assertEqual(invalid.failure.code, "invalid_output")
-        self.assertEqual(invalid.failure.detail_code, "empty_steps")
-        self.assertEqual(invalid.failure.parse_stage, "steps_validation")
-
-    def test_plan_contract_failures_are_classified_by_field(self) -> None:
-        cases = (
-            (
-                "invalid_intent",
-                '{"version":1,"title":"x","intent":"other","steps":[{"goal":"g"}],"success_criteria":["c"]}',
-                "intent_validation",
-            ),
-            (
-                "missing_steps",
-                '{"version":1,"title":"x","intent":"evidence","success_criteria":["c"]}',
-                "steps_validation",
-            ),
-            (
-                "invalid_steps",
-                '{"version":1,"title":"x","intent":"evidence","steps":null,"success_criteria":["c"]}',
-                "steps_validation",
-            ),
-            (
-                "empty_success_criteria",
-                '{"version":1,"title":"x","intent":"evidence","steps":[{"goal":"g"}],"success_criteria":[]}',
-                "success_criteria_validation",
-            ),
-        )
-        for detail_code, raw, parse_stage in cases:
-            with self.subTest(detail_code=detail_code):
-                result = asyncio.run(SoftPlanner(lambda _: raw).plan(self._context()))
-                self.assertIsNone(result.plan)
-                self.assertEqual(result.failure.code, "invalid_output")
-                self.assertEqual(result.failure.detail_code, detail_code)
-                self.assertEqual(result.failure.parse_stage, parse_stage)
-
-    def test_empty_provider_content_is_not_reported_as_json_decode_error(self) -> None:
-        observation = CompletionObservation(
-            provider="deepseek",
-            model="deepseek-v4-flash",
-            request={"max_tokens": 2048, "json_mode": True},
-            finish_reason="stop",
-            response_content=None,
-        )
-        result = asyncio.run(
-            SoftPlanner(lambda _: CompletionResult(None, observation)).plan(self._context())
-        )
-        self.assertIsNone(result.plan)
-        self.assertEqual(result.failure.code, "generation_error")
-        self.assertEqual(result.failure.detail_code, "empty_response")
-        self.assertEqual(result.failure.parse_stage, "provider_response")
-        self.assertEqual(result.observation.provider, "deepseek")
-
-    def test_provider_length_is_classified_before_json_parsing(self) -> None:
-        observation = CompletionObservation(
-            provider="deepseek",
-            model="deepseek-v4-flash",
-            request={"max_tokens": 2048, "json_mode": True},
-            finish_reason="length",
-            usage={"output_tokens": 2048},
-            response_content='{"version":1',
-        )
-        result = asyncio.run(
-            SoftPlanner(lambda _: CompletionResult('{"version":1', observation)).plan(self._context())
-        )
-        self.assertIsNone(result.plan)
-        self.assertEqual(result.failure.code, "invalid_output")
-        self.assertEqual(result.failure.detail_code, "provider_length")
-        self.assertEqual(result.failure.parse_stage, "provider_response")
-        self.assertEqual(result.observation.finish_reason, "length")
-
-    def test_provider_timeout_keeps_request_projection_and_timeout_stage(self) -> None:
-        async def slow_completion(_: str) -> str:
-            await asyncio.sleep(0.05)
-            return "{}"
-
-        planner = SoftPlanner(
-            slow_completion,
-            completion_timeout_seconds=0.001,
-            completion_request={
-                "provider": "deepseek",
-                "model": "deepseek-v4-flash",
-                "max_tokens": 2048,
-                "json_mode": True,
-            },
-        )
-        result = asyncio.run(planner.plan(self._context()))
-        self.assertIsNone(result.plan)
-        self.assertEqual(result.failure.code, "timeout")
-        self.assertEqual(result.failure.detail_code, "completion_timeout")
-        self.assertEqual(result.failure.parse_stage, "provider_request")
-        self.assertEqual(result.observation.request["max_tokens"], 2048)
-
-
 class OrchestratorTests(unittest.TestCase):
-    """两路 route 只改变 soft guidance，runtime 和 capability boundary 不变。"""
+    """QueryOrchestrator 直接编译请求进入统一 Runtime，并保持 capability 与 scope 边界。"""
 
     def test_answer_candidate_observation_keeps_only_shape_metrics(self) -> None:
         """答案深度诊断只记录 claim 数和正文长度，不泄露模型正文。"""
@@ -325,116 +78,23 @@ class OrchestratorTests(unittest.TestCase):
         )
         self.assertEqual(QueryOrchestrator._answer_candidate_observation("not-json"), {})
 
-    def test_standard_and_planned_use_same_runtime_and_preserve_scope(self) -> None:
+    def test_orchestrator_runs_runtime_and_preserves_scope(self) -> None:
         runtime = _RecordingRuntime()
         scope = ExecutionScope(allowed_session_ids=("qq:100",))
-        planner_payload = json.dumps(
-            {
-                "version": 1,
-                "title": "Evidence",
-                "intent": "evidence",
-                "steps": [{"goal": "find evidence", "suggested_tools": ["search_messages"]}],
-                "success_criteria": ["answer with evidence"],
-            }
-        )
         orchestrator = QueryOrchestrator(
             runtime,
-            RuleRouter(),
-            SoftPlanner(lambda _: planner_payload),
             capability_names=("search_messages",),
         )
 
-        standard = asyncio.run(
+        result = asyncio.run(
             orchestrator.run(
                 QueryRequest("分析谁发言最多", scope, available_capabilities=("search_messages",))
             )
         )
-        planned = asyncio.run(
-            orchestrator.run(
-                QueryRequest(
-                    "找出完整证据链，并比较前后观点变化",
-                    scope,
-                    available_capabilities=("search_messages",),
-                )
-            )
-        )
 
-        self.assertIsNone(standard.plan)
-        self.assertIsNotNone(planned.plan)
-        self.assertEqual(len(runtime.requests), 2)
-        self.assertIs(runtime.requests[0].scope, scope)
-        self.assertIs(runtime.requests[1].scope, scope)
-        self.assertIsNotNone(runtime.requests[1].plan_guidance)
-        self.assertNotIn("qq:100", runtime.requests[1].plan_guidance or "")
-
-    def test_planner_degradation_still_executes_same_runtime(self) -> None:
-        runtime = _RecordingRuntime()
-        orchestrator = QueryOrchestrator(
-            runtime,
-            RuleRouter(),
-            SoftPlanner(),
-            capability_names=("search_messages",),
-        )
-        result = asyncio.run(
-            orchestrator.run(
-                QueryRequest(
-                    "找出完整证据链，并比较前后观点变化",
-                    ExecutionScope(),
-                    available_capabilities=("search_messages",),
-                )
-            )
-        )
         self.assertEqual(result.runtime_result.final_answer, "recorded")
-        self.assertEqual(result.diagnostics[0].code, "PLANNER_UNAVAILABLE")
         self.assertEqual(len(runtime.requests), 1)
-
-    def test_planner_failure_trace_keeps_debug_provider_and_parse_facts(self) -> None:
-        from trivae.observability.collector import TraceCollector
-        from trivae.observability.sqlite import SQLiteTraceStore
-
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteTraceStore(Path(directory) / "trace.sqlite3")
-            trace = TraceCollector(
-                store,
-                trace_id="trace-planner-debug",
-                request_id="request-planner-debug",
-                profile="debug",
-            )
-            observation = CompletionObservation(
-                provider="deepseek",
-                model="deepseek-v4-flash",
-                request={"max_tokens": 2048, "json_mode": True},
-                finish_reason="stop",
-                usage={"output_tokens": 12},
-                response_content='{"version":1,"title":"x","intent":"bad"}',
-            )
-            runtime = _RecordingRuntime()
-            orchestrator = QueryOrchestrator(
-                runtime,
-                RuleRouter(),
-                SoftPlanner(lambda _: CompletionResult(observation.response_content, observation)),
-                capability_names=("search_messages",),
-            )
-            result = asyncio.run(
-                orchestrator.run(
-                    QueryRequest(
-                        "找出完整证据链，并比较前后观点变化",
-                        ExecutionScope(),
-                        trace_profile="debug",
-                        available_capabilities=("search_messages",),
-                    ),
-                    trace=trace,
-                )
-            )
-            self.assertEqual(result.diagnostics[0].code, "PLANNER_INVALID_OUTPUT")
-            events = store.read_trace("trace-planner-debug").events
-            failure_event = next(event for event in events if event.operation == "planner.failed")
-            self.assertEqual(failure_event.payload["parse_stage"], "intent_validation")
-            self.assertEqual(failure_event.payload["failure_detail_code"], "invalid_intent")
-            self.assertEqual(failure_event.payload["finish_reason"], "stop")
-            self.assertIn("response_content", failure_event.payload)
-            self.assertEqual(len(runtime.requests), 1)
-            store.close()
+        self.assertIs(runtime.requests[0].scope, scope)
 
 
 class RuntimeExecutionTests(unittest.TestCase):
@@ -483,13 +143,7 @@ class RuntimeExecutionTests(unittest.TestCase):
         )
         events = asyncio.run(
             self._collect(
-                runtime.stream(
-                    AgentRunRequest(
-                        "q",
-                        self.scope,
-                        plan_guidance="Soft plan guidance only; inspect the named resource.",
-                    )
-                )
+                runtime.stream(AgentRunRequest("q", self.scope))
             )
         )
         result = events[-1].result
@@ -510,7 +164,6 @@ class RuntimeExecutionTests(unittest.TestCase):
         self.assertEqual(turn_started[0].model_visible_context[0]["content"], turn_started[1].model_visible_context[0]["content"])
         first_tail = turn_started[0].model_visible_context[-1]["content"]
         finalizing_tail = turn_started[1].model_visible_context[-1]["content"]
-        self.assertTrue(any(item.get("content") == "Soft plan guidance only; inspect the named resource." for item in turn_started[0].model_visible_context))
         self.assertIn("0 consumed, 1 remaining", first_tail)
         self.assertIn("1 consumed, 0 remaining", finalizing_tail)
         self.assertIn("finalizing synthesis turn uses no tools and consumes no additional round", finalizing_tail)
@@ -697,96 +350,6 @@ class ApplicationLifecycleTests(unittest.TestCase):
             self.assertEqual(runtime.closed, 1)
 
 
-class CompletionTransportTests(unittest.TestCase):
-    """Provider 终态观测贯穿 Router/Planner；不将传输失败当作成功。"""
-
-    def _context(self):
-        from trivae.query.contracts import QueryContext
-
-        return QueryContext("查找架构讨论", "zh-CN", (), {}, ("lexical_search",))
-
-    def test_invalid_router_text_keeps_actual_usage_and_completed_transport(self) -> None:
-        from trivae.query.completion import CompletionObservation, CompletionResult
-
-        observation = CompletionObservation(
-            provider="chatgpt-plan",
-            model="account-model",
-            usage={"input_tokens": 10, "output_tokens": 2},
-            transport={"stream_completed": True, "request_id": "request-test"},
-        )
-        decision = asyncio.run(
-            RuleRouter(completion=lambda _: CompletionResult("{invalid", observation)).route(self._context())
-        )
-        self.assertTrue(decision.degraded)
-        self.assertEqual(decision.degradation_code, "ROUTER_COMPLETION_INVALID")
-        self.assertEqual(decision.usage, observation.usage)
-        self.assertEqual(decision.provider_transport, observation.transport)
-
-    def test_classified_provider_failure_keeps_safe_diagnostics_in_both_stages(self) -> None:
-        from trivae.query.completion import CompletionObservation, CompletionProviderError
-
-        observation = CompletionObservation(
-            provider="chatgpt-plan",
-            model="account-model",
-            transport={
-                "status_code": 429,
-                "request_id": "quota-request",
-                "error_code": "subscription_sharing_usage_limit_exceeded",
-                "stream_completed": False,
-            },
-        )
-
-        def fail(_prompt: str) -> CompletionResult:
-            raise CompletionProviderError("subscription_sharing_usage_limit_exceeded", observation)
-
-        decision = asyncio.run(RuleRouter(completion=fail).route(self._context()))
-        result = asyncio.run(SoftPlanner(fail).plan(self._context()))
-        self.assertTrue(decision.degraded)
-        self.assertEqual(decision.provider, "chatgpt-plan")
-        self.assertEqual(decision.provider_transport, observation.transport)
-        self.assertIsNone(result.plan)
-        self.assertIsNotNone(result.failure)
-        assert result.failure is not None
-        self.assertIn("subscription_sharing_usage_limit_exceeded", result.failure.message)
-        payload = QueryOrchestrator._planner_observation_payload(result, None)
-        self.assertEqual(payload["provider_observation"], observation.transport)
-
-    def test_unknown_callback_error_does_not_copy_secret_text(self) -> None:
-
-        def fail(_prompt: str) -> CompletionResult:
-            raise RuntimeError("untrusted-secret-value")
-
-        decision = asyncio.run(RuleRouter(completion=fail).route(self._context()))
-        result = asyncio.run(SoftPlanner(fail).plan(self._context()))
-        self.assertNotIn("untrusted-secret-value", repr(decision))
-        self.assertNotIn("untrusted-secret-value", repr(result))
-
-    def test_successful_planner_keeps_completed_response_transport(self) -> None:
-        from trivae.query.completion import CompletionObservation, CompletionResult
-
-        raw = json.dumps(
-            {
-                "version": 1,
-                "title": "查找来源",
-                "intent": "evidence",
-                "steps": [{"goal": "取回消息", "suggested_tools": ["lexical_search"], "evidence_needed": ["原始消息"]}],
-                "success_criteria": ["结论有来源"],
-            }
-        )
-        observation = CompletionObservation(
-            provider="chatgpt-plan",
-            model="account-model",
-            usage={"input_tokens": 20, "output_tokens": 8},
-            transport={"stream_completed": True, "response_id": "response-test"},
-        )
-        result = asyncio.run(SoftPlanner(lambda _: CompletionResult(raw, observation)).plan(self._context()))
-        self.assertIsNotNone(result.plan)
-        self.assertIsNone(result.failure)
-        payload = QueryOrchestrator._planner_observation_payload(result, None)
-        self.assertEqual(payload["usage"], observation.usage)
-        self.assertEqual(payload["provider_observation"], observation.transport)
-
-
 class AnswerCalibrationTests(unittest.TestCase):
     """验证证据核验校准器的证据包组装、采纳、防退化回退与设置开关。"""
 
@@ -897,10 +460,8 @@ class AnswerCalibrationTests(unittest.TestCase):
     def test_calibration_applies_verified_revision_and_merges_usage(self) -> None:
         from trivae.query.calibration import EvidenceAnswerCalibrator, build_calibration_evidence_pack
         from trivae.query.completion import CompletionObservation, CompletionResult
-        from trivae.query.contracts import ExecutionOverride, QueryRequest
+        from trivae.query.contracts import QueryRequest
         from trivae.query.evidence import finalize_answer_gracefully
-        from trivae.query.planner import SoftPlanner
-        from trivae.query.router import RuleRouter
         from trivae.query.runtime.contracts import RuntimeResult
 
         record, scope = self._tool_result_with_reply_and_neighbor()
@@ -977,17 +538,11 @@ class AnswerCalibrationTests(unittest.TestCase):
 
         orchestrator = QueryOrchestrator(
             StaticRuntime(),
-            RuleRouter(),
-            SoftPlanner(),
             calibrator=EvidenceAnswerCalibrator(completion=fake_cal_completion),
         )
         result = asyncio.run(
             orchestrator.run(
-                QueryRequest(
-                    "ChatGPT 老重连怎么解决？",
-                    scope,
-                    execution_override=ExecutionOverride(forced_route="standard_execution"),
-                )
+                QueryRequest("ChatGPT 老重连怎么解决？", scope)
             )
         )
         self.assertTrue(result.is_successful)
@@ -1224,10 +779,8 @@ class AnswerCalibrationTests(unittest.TestCase):
             recover_empty_final_output,
         )
         from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
-        from trivae.query.contracts import ExecutionOverride, QueryRequest
+        from trivae.query.contracts import QueryRequest
         from trivae.query.evidence import finalize_answer_gracefully
-        from trivae.query.planner import SoftPlanner
-        from trivae.query.router import RuleRouter
         from trivae.query.runtime.contracts import RuntimeResult
 
         record, scope = self._tool_result_with_reply_and_neighbor()
@@ -1246,7 +799,7 @@ class AnswerCalibrationTests(unittest.TestCase):
             ensure_ascii=False,
         )
         draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
-        request = QueryRequest("ChatGPT 重连怎么办", scope, execution_override=ExecutionOverride(forced_route="standard_execution"))
+        request = QueryRequest("ChatGPT 重连怎么办", scope)
 
         async def quota_fail(_prompt: str) -> CompletionResult:
             raise CompletionProviderError(
@@ -1281,7 +834,7 @@ class AnswerCalibrationTests(unittest.TestCase):
                     yield RuntimeEvent("completed", "deepseek", "deepseek-flash", 1, result=res, run_id="run-cal")
 
             orchestrator = QueryOrchestrator(
-                StaticRuntime(), RuleRouter(), SoftPlanner(),
+                StaticRuntime(),
                 calibrator=EvidenceAnswerCalibrator(completion=blocking_cal),
             )
             task = asyncio.create_task(orchestrator.run(request, abort_event=abort_cal))
@@ -1558,7 +1111,7 @@ class AnswerCalibrationTests(unittest.TestCase):
             build_calibration_evidence_pack,
             build_empty_output_recovery_prompt,
         )
-        from trivae.query.completion import CompletionProviderError
+        from trivae.query.completion import CompletionObservation, CompletionProviderError
         from trivae.query.evidence import build_tool_result_record, finalize_answer_gracefully
         from trivae.retrieval.sql import SQLQuery, SQLQueryResult
         from trivae.retrieval.structured import (

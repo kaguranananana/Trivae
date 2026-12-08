@@ -150,19 +150,14 @@ def test_semantic_literal_source_survives_model_budget_after_late_timestamp(toke
     # canonical 返回仍按时间排列；只有模型 acquisition 的优先序按实际命中调整。
     assert result.expanded_messages[-1] == child
     assert record.message_items[0].message.internal_message_id == child.internal_message_id
-    projected = project_tool_result_for_model(envelope, record, token_budget=token_budget)
+    projected = project_tool_result_for_model(envelope, record, token_budget=min(token_budget, 900))
     # 容量真实触发 hit 省略后，具体子消息及双时间来源仍在可引用正文中。
     assert projected["model_projection"]["omitted_hit_messages"] > 0
-    first = projected["data"]["expanded_messages"][0]
-    assert first["content"] == child.normalized_content
-    assert "情感锚点" in first["content"]
-    assert first["forward"]["path"] == child.forward.path
-    assert first["timestamp"] == child.timestamp
-    assert first["forward"]["original_timestamp"] == child.forward.original_timestamp
-    details = projected["data"]["metadata"]["details"]
-    assert details["ranking_strategy"] == "literal_then_dense_v1"
-    assert details["literal_candidate_count"] == 1
-    assert "literal_message_ids" not in details
+    transcript = projected["data"]["transcript"]
+    assert child.normalized_content in transcript
+    assert "情感锚点" in transcript
+    assert format_timestamp_utc(child.timestamp)[11:19] in transcript
+    assert f"fwd orig={format_timestamp_utc(child.forward.original_timestamp)}" in transcript
 
 
 def _answer(*sources):
@@ -190,20 +185,13 @@ def test_model_projection_and_finalization_preserve_forward_provenance(semantic)
     envelope = _envelope((message,), semantic=semantic)
     record = _record(envelope, scope)
     projection = project_tool_result_for_model(envelope, record)
-    entry = (
-        projection["data"]["expanded_messages"][0]
-        if semantic else projection["data"]["hits"][0]["message"]
-    )
+    transcript = projection["data"]["transcript"]
 
-    assert entry["source_id"] == "m1-1"
-    assert entry["author"] == "内部作者"
-    assert entry["sender_platform_id"] == "u-original"
-    assert entry["source_message_id"] == "original-child"
-    assert entry["timestamp"] == 10_000
-    assert entry["timestamp_utc"] == format_timestamp_utc(10_000)
-    assert entry["timestamp_semantics"] == "forwarded_at"
-    assert entry["original_timestamp_utc"] == format_timestamp_utc(1_000)
-    assert entry["forward"] == message.forward.to_dict()
+    assert "[m1-1*]" in transcript
+    assert "内部作者" in transcript
+    assert format_timestamp_utc(10_000)[:10] in transcript
+    assert format_timestamp_utc(10_000)[11:19] in transcript
+    assert f"fwd orig={format_timestamp_utc(1_000)}" in transcript
     artifact = finalize_answer(_answer("m1-1"), run_id=record.run_id, tool_results=(record,), scope=scope)
     reference = artifact.evidence_items[0].sources[0].reference
     assert isinstance(reference, MessageSource)
@@ -229,9 +217,8 @@ def test_missing_nodes_survive_model_snapshot_and_history(tmp_path):
     scope = ExecutionScope(allowed_session_ids=("qq:100",))
     envelope = _envelope((message,))
     record = _record(envelope, scope)
-    entry = project_tool_result_for_model(envelope, record)["data"]["hits"][0]["message"]
-    assert entry["unexpanded_forward_paths"] == list(message.unexpanded_forward_paths)
-    assert "not full message content" in entry["forward_content_limitation"]
+    transcript = project_tool_result_for_model(envelope, record)["data"]["transcript"]
+    assert f"unexpanded_fwd={len(message.unexpanded_forward_paths)}" in transcript
 
     artifact = finalize_answer(_answer("m1-1"), run_id=record.run_id, tool_results=(record,), scope=scope)
     assert "unexpanded_forward_content" in artifact.limitations
@@ -321,9 +308,8 @@ def test_long_json_position_does_not_expand_source_identity_and_plain_messages_s
     ordinary = _message()
     envelope = _envelope((ordinary,))
     record = _record(envelope, scope)
-    entry = project_tool_result_for_model(envelope, record)["data"]["hits"][0]["message"]
-    assert "forward" not in entry
-    assert "timestamp_semantics" not in entry
+    transcript = project_tool_result_for_model(envelope, record)["data"]["transcript"]
+    assert "(fwd " not in transcript
     ordinary_artifact = finalize_answer(_answer("m1-1"), run_id=record.run_id, tool_results=(record,), scope=scope)
     assert ordinary_artifact.evidence_items[0].sources[0].reference.snapshot.forward is None
     assert "forward" not in json.loads(serialize_answer_artifact(ordinary_artifact))["evidence_items"][0]["sources"][0]["reference"]["snapshot"]

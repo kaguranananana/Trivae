@@ -15,7 +15,7 @@ from tests.test_forward_retrieval import make_forward_message
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope, GetMessageContextInput, SearchMessagesInput, ToolEnvelope
-from trivae.query.contracts import ExecutionOverride, QueryRequest
+from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import build_tool_result_record, project_tool_result_for_model
 from trivae.query.runtime.contracts import RuntimeContext
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
@@ -65,18 +65,18 @@ def test_explicit_reply_context_delivers_distant_reply_to_model(reply_applicatio
     """关系补查必须找回窗口之外的真实回复，且不带回中间 143 条噪声。"""
     payload = invoke_context(reply_application, context_before=0, context_after=0, include_replies=True)
     assert payload["status"] == "ok"
-    contents = [message["content"] for message in payload["data"]["messages"]]
-    assert contents == ["分享一个技术项目", "实际用过，值得推荐"]
-    assert payload["data"]["messages"][1]["reply_to_source_id"] == payload["data"]["messages"][0]["source_id"]
-    assert payload["data"]["messages"][1]["reply_to_source_message_id"] == "anchor"
-    assert payload["data"]["metadata"]["details"]["returned_replies"] == 1
-    assert payload["data"]["metadata"]["details"]["has_more_replies"] is False
+    transcript = payload["data"]["transcript"]
+    assert "分享一个技术项目" in transcript and "实际用过，值得推荐" in transcript
+    assert "->m1-1" in transcript
+    assert payload["data"]["returned_replies"] == 1
+    assert payload["data"]["has_more_replies"] is False
 
 
 def test_default_context_remains_local(reply_application):
     """默认窗口不暗中追加关系查询，显式开关区分两种读取意图。"""
     payload = invoke_context(reply_application, context_before=0, context_after=0)
-    assert [message["content"] for message in payload["data"]["messages"]] == ["分享一个技术项目"]
+    assert payload["data"]["shown_messages"] == 1
+    assert "分享一个技术项目" in payload["data"]["transcript"]
 
 
 def test_search_automatically_delivers_distant_direct_reply(reply_application):
@@ -122,28 +122,28 @@ def test_reply_overflow_is_disclosed_and_anchor_retained(reply_application, capa
     """总容量同时约束 anchor 和回复，未返回的回复必须显式披露。"""
     payload = invoke_context(reply_application, scope=ExecutionScope(max_results=capacity),
         context_before=0, context_after=0, include_replies=True)
-    messages = payload["data"]["messages"]
-    assert len(messages) == capacity
-    assert messages[0]["content"] == "分享一个技术项目"
+    assert payload["data"]["shown_messages"] == capacity
+    assert "分享一个技术项目" in payload["data"]["transcript"]
     assert payload["data"]["truncated"] is True
-    assert payload["data"]["metadata"]["details"]["has_more_replies"] is True
+    assert payload["data"]["has_more_replies"] is True
 
 
 def test_reply_lookup_obeys_half_open_time_scope(reply_application):
     """回复恰好位于结束边界时不能返回；其他群同名回复也不能混入。"""
     payload = invoke_context(reply_application, scope=ExecutionScope(end_timestamp=2_000, max_results=10),
         context_before=0, context_after=0, include_replies=True)
-    assert [message["content"] for message in payload["data"]["messages"]] == ["分享一个技术项目"]
-    assert payload["data"]["metadata"]["details"]["returned_replies"] == 0
+    assert payload["data"]["shown_messages"] == 1
+    assert "分享一个技术项目" in payload["data"]["transcript"]
+    assert payload["data"]["returned_replies"] == 0
 
 
 def test_reply_lookup_does_not_cross_forward_container(reply_application):
     """同群、跨转发和嵌套容器中重复的原始 ID 都不构成当前回复边。"""
     payload = invoke_context(reply_application, message_id="qq:100:forward-a#forward:0.0",
         context_before=0, context_after=0, include_replies=True)
-    assert [message["content"] for message in payload["data"]["messages"]] == ["转发分享", "转发内部评价"]
-    assert all(message["forward"]["root_message_id"] == "qq:100:forward-a"
-        for message in payload["data"]["messages"])
+    assert payload["data"]["shown_messages"] == 2
+    assert "转发分享" in payload["data"]["transcript"] and "转发内部评价" in payload["data"]["transcript"]
+    assert payload["data"]["transcript"].count("(fwd ") == 2
 
 
 def test_missing_source_identity_is_an_explicit_error(reply_application):
@@ -163,11 +163,13 @@ def test_reply_and_anchor_survive_neighbor_omission_under_token_budget(reply_app
         GetMessageContextInput("qq:100:anchor", context_before=0, context_after=20, include_replies=True), scope)
     record = build_tool_result_record(run_id="reply-budget", tool_call_id="reply-budget/tool-call/1",
         tool_result_id="reply-budget/tool-call/1/result", tool_name="get_message_context", envelope=envelope, scope=scope)
-    payload = project_tool_result_for_model(envelope, record, token_budget=1_500)
+    full = project_tool_result_for_model(envelope, record, token_budget=16_000)
+    budget = full["model_projection"]["estimated_tokens"] - 100
+    payload = project_tool_result_for_model(envelope, record, token_budget=budget)
     assert payload["model_projection"]["omitted_hit_messages"] > 0
-    contents = {message["content"] for message in payload["data"]["messages"]}
-    assert {"分享一个技术项目", "实际用过，值得推荐"} <= contents
-    assert payload["model_projection"]["estimated_tokens"] <= 1_500
+    transcript = payload["data"]["transcript"]
+    assert "分享一个技术项目" in transcript and "实际用过，值得推荐" in transcript
+    assert payload["model_projection"]["estimated_tokens"] <= budget
 
 
 def test_sdk_loop_source_handle_reply_citation_and_trace(reply_application):
@@ -187,8 +189,7 @@ def test_sdk_loop_source_handle_reply_citation_and_trace(reply_application):
         model=model, max_turns=4)
     result = asyncio.run(reply_application.query(QueryRequest("这个项目有没有实际使用反馈？",
         ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=2_500, max_results=10),
-        available_capabilities=("lexical_search", "get_message_context"),
-        execution_override=ExecutionOverride(forced_route="standard_execution"))))
+        available_capabilities=("lexical_search", "get_message_context"))))
     assert result.is_successful, result.finalization_error
     assert len(result.runtime_result.tool_results) == 2
     reference = result.answer_artifact.evidence_items[0].sources[0].reference
@@ -215,12 +216,10 @@ def test_reply_handle_does_not_point_to_omitted_neighbor():
     record = build_tool_result_record(run_id="reply-budget", tool_call_id="reply-budget/tool-call/1",
         tool_result_id="reply-budget/tool-call/1/result", tool_name="lexical_search", envelope=envelope, scope=scope)
     full = project_tool_result_for_model(envelope, record, token_budget=16_000)
-    assert full["data"]["hits"][0]["message"]["reply_to_source_id"] == "m1-2"
-    bounded = project_tool_result_for_model(envelope, record, token_budget=1_100)
+    assert "->m1-2" in full["data"]["transcript"]
+    bounded = project_tool_result_for_model(envelope, record, token_budget=300)
     assert bounded["model_projection"]["omitted_context_messages"] == 1
-    message = bounded["data"]["hits"][0]["message"]
-    assert "reply_to_source_id" not in message
-    assert message["reply_to_source_message_id"] == "anchor"
+    assert "->m1-2" not in bounded["data"]["transcript"]
 
 
 def test_search_automatically_delivers_distant_upstream_reply_target(reply_application):
@@ -243,11 +242,10 @@ def test_search_automatically_delivers_distant_upstream_reply_target(reply_appli
         scope=ExecutionScope(end_timestamp=2_500),
     )
     projected = project_tool_result_for_model(envelope, record)
-    hit_msg = projected["data"]["hits"][0]["message"]
-    parent_msg = next(
-        m for m in projected["data"]["expanded_messages"] if m["content"] == "分享一个技术项目"
-    )
-    assert hit_msg["reply_to_source_id"] == parent_msg["source_id"]
+    transcript = projected["data"]["transcript"]
+    assert "分享一个技术项目" in transcript
+    assert "实际用过，值得推荐" in transcript
+    assert "->m1-2" in transcript
 
 
 def test_batch_reply_target_reads_respect_session_time_and_forward_boundaries(reply_application):
@@ -291,8 +289,8 @@ def test_get_message_context_marks_truncated_when_upstream_parent_evicted_by_rep
             include_replies=True,
         )
         assert payload["status"] == "ok"
-        assert [m["content"] for m in payload["data"]["messages"]] == ["中间回复消息", "下游追问回复"]
-        assert payload["data"]["metadata"]["details"]["candidate_count"] == 3
+        assert payload["data"]["shown_messages"] == 2
+        assert "中间回复消息" in payload["data"]["transcript"] and "下游追问回复" in payload["data"]["transcript"]
         assert payload["data"]["truncated"] is True
     finally:
         app.close()

@@ -17,15 +17,18 @@ from trivae.capabilities.contracts import (
     GetMessageContextInput,
     GetRecentMessagesInput,
     GetSchemaInput,
+    HybridSearchInput,
     RelativeTimeRange,
     SearchMessagesInput,
     SemanticSearchInput,
     ToolEnvelope,
     ToolError,
 )
+from trivae.capabilities.hybrid_search import HybridSearchCapability
 from trivae.capabilities.semantic_search import SemanticSearchCapability
 from trivae.observability.contracts import FailureInfo
 from trivae.retrieval.context import MessageContextResult
+from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.identity import FindMembersResult
 from trivae.retrieval.semantic.contracts import SemanticError, SemanticQueryError, SemanticRetrievalResult
 from trivae.retrieval.sql import SchemaResult, SQLQueryResult
@@ -38,10 +41,11 @@ from trivae.retrieval.structured import (
     StructuredMessageResult,
 )
 
-RetrievalToolData = RetrievalResult | SemanticRetrievalResult
+RetrievalToolData = RetrievalResult | SemanticRetrievalResult | HybridRetrievalResult
 ToolInput = (
     SearchMessagesInput
     | SemanticSearchInput
+    | HybridSearchInput
     | GetRecentMessagesInput
     | GetMessageContextInput
     | FindMembersInput
@@ -320,6 +324,17 @@ class _CapabilityTool:
                 "dense_top_k": request.dense_top_k,
                 "time_range": None if request.time_range is None else request.time_range.to_dict(),
             }
+        if isinstance(request, HybridSearchInput):
+            if request.time_range is not None and not isinstance(request.time_range, RelativeTimeRange):
+                raise RuntimeError("HybridSearchInput time_range was not normalized")
+            return {
+                "query": request.query, "keyword": request.keyword, "session_ids": request.session_ids,
+                "start_timestamp": request.start_timestamp, "end_timestamp": request.end_timestamp,
+                "sender_user_ids": request.sender_user_ids, "message_types": request.message_types,
+                "limit": request.limit, "context_before": request.context_before,
+                "context_after": request.context_after, "dense_top_k": request.dense_top_k,
+                "time_range": None if request.time_range is None else request.time_range.to_dict(),
+            }
         if isinstance(request, GetMessageContextInput):
             return {
                 "message_id": request.message_id,
@@ -350,7 +365,7 @@ class _CapabilityTool:
         return {}
 
     def _result_payload(self, result: object) -> dict[str, object]:
-        if isinstance(result, (RetrievalResult, SemanticRetrievalResult)):
+        if isinstance(result, (RetrievalResult, SemanticRetrievalResult, HybridRetrievalResult)):
             payload: dict[str, object] = {
                 "strategy": result.strategy,
                 "query": result.query.to_dict(),
@@ -368,7 +383,7 @@ class _CapabilityTool:
                 },
                 "latency_ms": result.metadata.latency_ms,
             }
-            if isinstance(result, RetrievalResult):
+            if isinstance(result, (RetrievalResult, HybridRetrievalResult)):
                 payload["candidate_ids"] = [hit.message.internal_message_id for hit in result.hits]
             else:
                 payload["candidate_ids"] = [hit.chunk_id for hit in result.hits]
@@ -441,7 +456,7 @@ class _CapabilityTool:
 
     @staticmethod
     def _result_meta(result: Any) -> dict[str, object]:
-        if isinstance(result, (RetrievalResult, SemanticRetrievalResult)):
+        if isinstance(result, (RetrievalResult, SemanticRetrievalResult, HybridRetrievalResult)):
             return {
                 "truncated": result.truncated,
                 "total_hits": result.total_hits,
@@ -495,7 +510,7 @@ class SearchMessagesTool(_CapabilityTool):
     _failure_categories = {"retrieval": "retrieval", "tool": "tool"}
 
     def __init__(self, capability: Any) -> None:
-        expected = SemanticSearchInput if self.strategy == "semantic" else SearchMessagesInput
+        expected = {"semantic": SemanticSearchInput, "hybrid": HybridSearchInput}.get(self.strategy, SearchMessagesInput)
         super().__init__(capability, expected)
 
     def _trace_type_error_subject(self) -> str:
@@ -551,6 +566,16 @@ class SemanticSearchTool(SearchMessagesTool):
     strategy = "semantic"
 
     def __init__(self, capability: SemanticSearchCapability) -> None:
+        super().__init__(capability)
+
+
+class HybridSearchTool(SearchMessagesTool):
+    """hybrid_search 的 Tool envelope/Trace wrapper。"""
+
+    name = "hybrid_search"
+    strategy = "hybrid"
+
+    def __init__(self, capability: HybridSearchCapability) -> None:
         super().__init__(capability)
 
 

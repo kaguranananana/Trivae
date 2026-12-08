@@ -31,7 +31,7 @@ description: "Trivae 真实功能验收：需要用户视角、浏览器操作�
 
 脚本自动：创建临时 QQ 导出与独立 SQLite → 用 **真实 Trivae Application、SDK Tool、Finalizer、Trace** 启动本机 FastAPI → 构建 Vue 静态前端 → Chrome 访问真实 HTTP 服务 → 选择「回复实验」群聊、提问 → 验证带来源的回答、弹窗、源消息原文回读与持久化 Trace → 截图、记录 HTTP 及 JS 错误 → 停服务、删除临时数据库。
 
-只替换不可控的**模型决策边界**：`ScriptedModel` 固定词法检索、补读远距离回复和带引用答案，`FixedRouter` 不调用 Router Provider。**不 mock 前端 fetch，不替换后端 API，完全不读取用户真实群聊数据。** 这是浏览器/服务/检索/引用的真实 E2E，不证明真实 LLM 自主使用工具或语义排名质量。
+只替换不可控的**模型决策边界**：`ScriptedModel` 固定词法检索、补读远距离回复和带引用答案。**不 mock 前端 fetch，不替换后端 API，完全不读取用户真实群聊数据。** 这是浏览器/服务/检索/引用的真实 E2E，不证明真实 LLM 自主使用工具或语义排名质量。
 
 验证断言本身的负例（预期非零退出码）：
 
@@ -49,7 +49,7 @@ description: "Trivae 真实功能验收：需要用户视角、浏览器操作�
 TRIVAE_VERIFY_ALLOW_SPEND=YES TRIVAE_VERIFY_API_KEY=... TRIVAE_VERIFY_BASE_URL=https://provider.example/v1 TRIVAE_VERIFY_PROVIDER=deepseek TRIVAE_VERIFY_MODEL=example-model .agents/skills/verify-trivae/verify-agent.sh --run
 ```
 
-该入口只使用本脚本创建的合成群聊，强制 Standard Route，真实模型自行选择检索/补读工具，验证是否引用实际使用反馈原消息；限制 4 个模型轮次、2 个工具轮次、单轮最多 1200 输出 token，Provider SDK 重试禁用。120 秒超时。**这些只是调用量上限，不是金额上限**；输入 Token、Provider 价格按实际产生。结果只记录工具名称、引用的消息 ID、Trace ID 和状态，不记录密钥或私人语料。该 smoke 未在没有许可的情况下实跑，不得声称已验证真实 Provider。
+该入口只使用本脚本创建的合成群聊，真实模型自行选择检索/补读工具，验证是否引用实际使用反馈原消息；限制 4 个模型轮次、2 个工具轮次、单轮最多 1200 输出 token，Provider SDK 重试禁用。120 秒超时。**这些只是调用量上限，不是金额上限**；输入 Token、Provider 价格按实际产生。结果只记录工具名称、引用的消息 ID、Trace ID 和状态，不记录密钥或私人语料。该 smoke 未在没有许可的情况下实跑，不得声称已验证真实 Provider。
 
 ## C. 旧有确定性回归（保留但不作为 Skill 的主要价值）
 

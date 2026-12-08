@@ -9,6 +9,7 @@ from trivae.capabilities.contracts import (
     FindMembersInput,
     GetMessageContextInput,
     GetSchemaInput,
+    HybridSearchInput,
     RelativeTimeRange,
     ResolvedTimeRange,
     SearchMessagesInput,
@@ -20,6 +21,7 @@ from trivae.capabilities.execute_sql import ExecuteSQLCapability, SQLCapabilityE
 from trivae.capabilities.find_members import FindMembersCapability
 from trivae.capabilities.get_message_context import GetMessageContextCapability, MessageContextNotFound
 from trivae.capabilities.get_schema import GetSchemaCapability
+from trivae.capabilities.hybrid_search import HybridSearchCapability
 from trivae.capabilities.registry import CapabilityRegistry, ToolRequest
 from trivae.capabilities.search_messages import LexicalSearchCapability, SearchMessagesCapability
 from trivae.capabilities.semantic_search import SemanticSearchCapability
@@ -28,6 +30,7 @@ from trivae.capabilities.tools import (
     FindMembersTool,
     GetMessageContextTool,
     GetSchemaTool,
+    HybridSearchTool,
     LexicalSearchTool,
     SearchMessagesTool,
     SemanticSearchTool,
@@ -53,6 +56,9 @@ __all__ = [
     "GetSchemaCapability",
     "GetSchemaInput",
     "GetSchemaTool",
+    "HybridSearchCapability",
+    "HybridSearchInput",
+    "HybridSearchTool",
     "MessageContextNotFound",
     "LexicalSearchCapability",
     "LexicalSearchTool",

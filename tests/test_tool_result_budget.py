@@ -23,7 +23,6 @@ from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import SQLiteTraceStore
 from trivae.query.contracts import QueryResult
 from trivae.query.evidence import build_tool_result_record, project_tool_result_for_model
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.budget import (
     ToolResultBudgetConfig,
     ToolResultBudgetError,
@@ -330,16 +329,17 @@ class ToolResultBudgetProjectionTests(unittest.TestCase):
             scope=ExecutionScope(max_results=500),
         )
 
-        projected = project_tool_result_for_model(envelope, record, token_budget=32_000)
+        projected = project_tool_result_for_model(envelope, record, token_budget=4_000)
         metrics = projected["model_projection"]
         self.assertTrue(metrics["truncated"])
         self.assertGreater(metrics["omitted_hit_messages"], 0)
-        self.assertLessEqual(metrics["estimated_tokens"], 32_000)
+        self.assertLessEqual(metrics["estimated_tokens"], 4_000)
         self.assertEqual(len(record.message_items), 500)
         self.assertEqual(
-            len(projected["provenance"]["message_sources"]),
-            len(projected["data"]["hits"]),
+            metrics["projected_messages"],
+            projected["data"]["shown_messages"],
         )
+        self.assertNotIn("message_sources", projected["provenance"])
         default_projected = project_tool_result_for_model(envelope, record)
         self.assertTrue(default_projected["model_projection"]["truncated"])
         self.assertLessEqual(default_projected["model_projection"]["estimated_tokens"], 16_000)
@@ -379,12 +379,11 @@ class ToolResultBudgetProjectionTests(unittest.TestCase):
         reply = replace(_message(20, "实际使用后觉得好用"), reply_to_source_message_id=hits[0].source_message_id)
         neighbors = [reply, *(_message(index, "无关讨论 " * 80) for index in range(21, 33))]
         envelope, record = self._search_record_with_neighbors(hits, neighbors)
-        payload = project_tool_result_for_model(envelope, record, token_budget=4_000)
-        visible = payload["data"]["expanded_messages"]
-        returned_reply = next(message for message in visible if message["content"] == "实际使用后觉得好用")
-        self.assertFalse(returned_reply["hit"])
-        self.assertEqual(returned_reply["reply_to_source_id"], "m1-1")
-        self.assertLessEqual(payload["model_projection"]["estimated_tokens"], 4_000)
+        payload = project_tool_result_for_model(envelope, record, token_budget=2_000)
+        transcript = payload["data"]["transcript"]
+        self.assertIn("实际使用后觉得好用", transcript)
+        self.assertIn("->m1-1", transcript)
+        self.assertLessEqual(payload["model_projection"]["estimated_tokens"], 2_000)
 
     def test_search_only_omits_as_much_ordinary_context_as_needed(self) -> None:
         hits = [_message(0, "project 分享")]
@@ -393,8 +392,8 @@ class ToolResultBudgetProjectionTests(unittest.TestCase):
         full = project_tool_result_for_model(envelope, record, token_budget=16_000)
         budget = full["model_projection"]["estimated_tokens"] - 100
         payload = project_tool_result_for_model(envelope, record, token_budget=budget)
-        self.assertGreater(len(payload["data"]["expanded_messages"]), 0)
-        self.assertLess(len(payload["data"]["expanded_messages"]), len(neighbors))
+        self.assertGreater(payload["data"]["shown_messages"], 1)
+        self.assertLess(payload["data"]["shown_messages"], len(neighbors) + 1)
         self.assertLessEqual(payload["model_projection"]["estimated_tokens"], budget)
 
 
@@ -586,10 +585,7 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         runtime_result = asyncio.run(
             runtime.run(AgentRunRequest("find alpha", self.scope, available_capabilities=("search_messages",)))
         )
-        query_result = QueryResult(
-            runtime_result=runtime_result,
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
-        )
+        query_result = QueryResult(runtime_result=runtime_result)
 
         measurements = operational_measurements(query_result, None)
         budget_facts = measurements["tool_result_budget"]

@@ -31,7 +31,7 @@ MAX_VALUE_NESTING = 6
 MAX_SOURCE_URLS = 12
 MAX_SOURCE_URL_CHARS = 2_000
 MAX_MODEL_MESSAGE_CHARS = 600
-MODEL_MESSAGE_DEFAULTS: dict[str, object] = {"message_type": "text", "urls": (), "content_truncated": False}
+MODEL_MESSAGE_DEFAULTS: dict[str, object] = {"message_type": "text", "content_truncated": False, "hit": False}
 MODEL_TOKEN_CHAR_RATIO = 3
 
 _URL_PATTERN = re.compile(

@@ -623,9 +623,10 @@ class SemanticRetrievalTests(unittest.TestCase):
                     scope=scope,
                 )
                 payload = project_tool_result_for_model(envelope, record)
-                visible = {m["source_id"]: m for m in payload["data"]["expanded_messages"]}
-                reply = next(m for m in visible.values() if "实际用过" in m["content"])
-                self.assertIn("budget", visible[reply["reply_to_source_id"]]["content"])
+                transcript = payload["data"]["transcript"]
+                self.assertIn("budget", transcript)
+                self.assertIn("实际用过", transcript)
+                self.assertIn("->m1-1", transcript)
 
 
 if __name__ == "__main__":

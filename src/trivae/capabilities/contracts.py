@@ -18,6 +18,7 @@ from trivae.config.limits import (
     RECENT_MESSAGES_DEFAULT_AMOUNT,
 )
 from trivae.retrieval.context import MAX_CONTEXT_EXPANSION_MESSAGES, MessageContextResult
+from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.identity import FindMembersResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
 from trivae.retrieval.sql import SchemaResult, SQLQueryResult
@@ -33,6 +34,7 @@ from trivae.retrieval.structured import (
 ToolData = (
     RetrievalResult
     | SemanticRetrievalResult
+    | HybridRetrievalResult
     | StructuredMessageResult
     | StructuredAggregateResult
     | MessageContextResult
@@ -387,6 +389,45 @@ class SemanticSearchInput:
 
 
 @dataclass(frozen=True)
+class HybridSearchInput:
+    """hybrid_search 的输入：自然语言 query（语义）+ 可选精确 keyword（词法）。"""
+
+    query: str
+    keyword: str | None = None
+    session_ids: tuple[str, ...] | None = None
+    start_timestamp: int | None = None
+    end_timestamp: int | None = None
+    sender_user_ids: tuple[str, ...] | None = None
+    message_types: tuple[str, ...] | None = None
+    limit: int = DEFAULT_LEXICAL_RESULT_LIMIT
+    context_before: int = 0
+    context_after: int = 0
+    dense_top_k: int = 40
+    time_range: RelativeTimeRange | Mapping[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
+        if self.keyword is not None:
+            object.__setattr__(self, "keyword", _normalize_required_identifier("keyword", self.keyword))
+        object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
+        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
+        object.__setattr__(self, "message_types", _normalize_non_empty_strings("message_types", self.message_types))
+        _validate_optional_timestamp("start_timestamp", self.start_timestamp)
+        _validate_optional_timestamp("end_timestamp", self.end_timestamp)
+        normalized_time_range = RelativeTimeRange.from_value(self.time_range)
+        object.__setattr__(self, "time_range", normalized_time_range)
+        _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
+        _require_positive_int(self.limit, "limit must be positive")
+        _require_non_negative_ints(
+            ("context_before", self.context_before),
+            ("context_after", self.context_after),
+            ("dense_top_k", self.dense_top_k),
+        )
+        if self.dense_top_k == 0:
+            raise CapabilityContractError("dense_top_k must be positive")
+
+
+@dataclass(frozen=True)
 class GetMessageContextInput:
     """get_message_context 的稳定 message locator 与 bounded 窗口字段。"""
 
@@ -479,7 +520,7 @@ class ToolEnvelope:
         data: object | None
         if self.data is None:
             data = None
-        elif isinstance(self.data, (RetrievalResult, SemanticRetrievalResult)):
+        elif isinstance(self.data, (RetrievalResult, SemanticRetrievalResult, HybridRetrievalResult)):
             hits = (
                 [
                     {
@@ -490,7 +531,7 @@ class ToolEnvelope:
                     }
                     for hit in self.data.hits
                 ]
-                if isinstance(self.data, RetrievalResult)
+                if isinstance(self.data, (RetrievalResult, HybridRetrievalResult))
                 else [asdict(hit) for hit in self.data.hits]
             )
             data = {

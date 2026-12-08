@@ -208,9 +208,21 @@ def _recovery_candidate_artifact(
         blocks.append(AnswerContentBlock(block_id, text))
         claim_lims = _recovery_limitations(raw_claim.get("limitations", []), f"{path}.limitations", state)
         model_sources, had_invalid = _recovery_model_sources(raw_claim.get("sources", []), f"{path}.sources", state)
-        finding = _recovery_text(raw_claim.get("finding"), f"{path}.finding", state)
-        criterion = _recovery_text(raw_claim.get("criterion"), f"{path}.criterion", state)
-        sufficiency = _recovery_sufficiency(raw_claim.get("sufficiency"), f"{path}.sufficiency", state)
+        finding = (
+            _recovery_text(raw_claim.get("finding"), f"{path}.finding", state)
+            if "finding" in raw_claim
+            else text[:120]
+        )
+        criterion = (
+            _recovery_text(raw_claim.get("criterion"), f"{path}.criterion", state)
+            if "criterion" in raw_claim
+            else "cited_sources"
+        )
+        sufficiency: EvidenceSufficiency | None = (
+            _recovery_sufficiency(raw_claim.get("sufficiency"), f"{path}.sufficiency", state)
+            if "sufficiency" in raw_claim
+            else "partial"
+        )
         if not has_tool_results:
             answer_limitations = tuple((*answer_limitations, *claim_lims))[:MAX_LIMITATIONS]
             continue

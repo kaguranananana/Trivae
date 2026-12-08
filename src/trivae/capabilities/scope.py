@@ -8,6 +8,7 @@ from trivae.capabilities.contracts import (
     ExecutionScope,
     FindMembersInput,
     GetRecentMessagesInput,
+    HybridSearchInput,
     RelativeTimeRange,
     ResolvedTimeRange,
     SearchMessagesInput,
@@ -15,7 +16,7 @@ from trivae.capabilities.contracts import (
 )
 from trivae.retrieval.structured import ScopeFilters
 
-CapabilitySearchInput = SearchMessagesInput | SemanticSearchInput | GetRecentMessagesInput
+CapabilitySearchInput = SearchMessagesInput | SemanticSearchInput | HybridSearchInput | GetRecentMessagesInput
 
 
 def scope_filters(scope: ExecutionScope) -> ScopeFilters:

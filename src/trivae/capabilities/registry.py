@@ -12,6 +12,7 @@ from trivae.capabilities.contracts import (
     GetMessageContextInput,
     GetRecentMessagesInput,
     GetSchemaInput,
+    HybridSearchInput,
     SearchMessagesInput,
     SemanticSearchInput,
     ToolEnvelope,
@@ -20,6 +21,7 @@ from trivae.capabilities.contracts import (
 ToolRequest = (
     SearchMessagesInput
     | SemanticSearchInput
+    | HybridSearchInput
     | GetRecentMessagesInput
     | GetMessageContextInput
     | FindMembersInput
@@ -68,6 +70,11 @@ class CapabilityRegistry:
             # 只有实现明确 hook 的 Trivae-owned tool 才接收 trace context，旧 handler 继续使用两参契约。
             return traced_invoke(request, scope, trace_context)
         return tool.invoke(request, scope)
+
+    def get(self, name: str) -> ToolHandler | None:
+        """按名称读取已注册 Tool（只读）。"""
+
+        return self._tools.get(name)
 
     def names(self) -> tuple[str, ...]:
         """返回确定性 registry 名称列表。"""

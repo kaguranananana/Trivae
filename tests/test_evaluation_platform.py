@@ -23,7 +23,6 @@ from trivae.evaluation.reporting import run_report
 from trivae.evaluation.runner import EvaluationRunner
 from trivae.evaluation.store import SQLiteEvaluationStore
 from trivae.query.contracts import QueryResult
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.contracts import RuntimeErrorInfo, RuntimeResult
 
 
@@ -153,7 +152,7 @@ def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monke
     assert manifest["suite"]["suite_id"] == "eval"
     assert manifest["effective_model_treatment"]["tool_transport"] == "direct"
     assert manifest["effective_model_treatment"]["agent_reasoning_effort"] == "low"
-    assert manifest["effective_model_treatment"]["planner_reasoning_effort"] == "none"
+    assert manifest["effective_model_treatment"]["calibration_reasoning_effort"] == "low"
 
     prompt_candidate = replace(variant, prompt_identity="evidence-strength-claims-v1")
     with pytest.raises(EvaluationContractError, match="variant conditions differ"):
@@ -166,8 +165,6 @@ def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monke
         )
     with pytest.raises(EvaluationContractError, match="tool surface"):
         validate_formal_conditions(replace(variant, available_tools=("lexical_search",)), FORMAL_RUNTIME, {"enabled": False})
-    with pytest.raises(EvaluationContractError, match="router"):
-        validate_formal_conditions(variant, FORMAL_RUNTIME, {"enabled": True})
 
     subscription = replace(
         settings, api_key="", base_url=CHATGPT_PLAN_BASE_URL, provider="chatgpt-plan",
@@ -319,7 +316,6 @@ def test_suite_stops_after_terminal_runtime_provider_failure(tmp_path):
                     exception_type="RateLimitError",
                 ),
             ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "fixture"),
         )
 
     store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")

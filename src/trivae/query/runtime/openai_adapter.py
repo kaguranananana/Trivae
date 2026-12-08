@@ -58,6 +58,7 @@ from trivae.query.runtime.openai_tools import (
     GetMessageContextSDKToolAdapter,
     GetRecentMessagesSDKToolAdapter,
     GetSchemaSDKToolAdapter,
+    HybridSearchSDKToolAdapter,
     LexicalSearchSDKToolAdapter,
     SearchMessagesSDKToolAdapter,
     SemanticSearchSDKToolAdapter,
@@ -344,13 +345,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             )
             streamed_result = Runner.run_streamed(
                 agent,
-                cast(
-                    Any,
-                    self._build_input(
-                        request,
-                        plan_guidance=None if self._provider_name == "chatgpt-plan" else request.plan_guidance,
-                    ),
-                ),
+                cast(Any, self._build_input(request)),
                 context=context,
                 max_turns=self.max_turns,
                 hooks=_RuntimeHooks(state, self.max_tool_rounds),
@@ -613,6 +608,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             ("search_messages", SearchMessagesSDKToolAdapter, True),
             ("lexical_search", LexicalSearchSDKToolAdapter, True),
             ("semantic_search", SemanticSearchSDKToolAdapter, True),
+            ("hybrid_search", HybridSearchSDKToolAdapter, True),
             ("get_recent_messages", GetRecentMessagesSDKToolAdapter, True),
             ("get_message_context", GetMessageContextSDKToolAdapter, False),
             ("find_members", FindMembersSDKToolAdapter, True),
@@ -628,11 +624,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         ]
 
         def chatgpt_instructions(_wrapper: Any, _agent: Any) -> str:
-            dynamic = self._build_dynamic_instructions(
-                context,
-                state,
-                plan_guidance=request.plan_guidance,
-            )
+            dynamic = self._build_dynamic_instructions(context, state)
             return f"{SYSTEM_PROMPT}\n{dynamic}"
 
         # 从精确 provider/model registry 读取已验证请求档位；未知组合不猜测 reasoning。
@@ -666,8 +658,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         self,
         context: RuntimeContext,
         state: _RunState,
-        *,
-        plan_guidance: str | None = None,
     ) -> str:
         """统一生成当前轮次的动态预算与终态资格提示。"""
 
@@ -682,20 +672,13 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             incomplete_empty_allowed=incomplete_allowed,
             finalizing=state.finalizing,
             tool_result_budget_exhausted=context.tool_result_budget_exhausted,
-            plan_guidance=plan_guidance,
         )
 
     @staticmethod
-    def _build_input(
-        request: AgentRunRequest,
-        *,
-        plan_guidance: str | None = None,
-    ) -> list[dict[str, str]]:
+    def _build_input(request: AgentRunRequest) -> list[dict[str, str]]:
         """把有限历史和 query 编译成普通消息；scope 永远不在该列表中。"""
 
         items = [{"role": message.role, "content": message.content} for message in request.model_context]
-        if plan_guidance:
-            items.append({"role": "system", "content": plan_guidance})
         items.append({"role": "user", "content": request.query})
         return items
 
@@ -956,33 +939,19 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             "reasoning_effort": effort,
         }
 
-    def planner_completion_request_projection(self) -> dict[str, object]:
-        """投影 Planner 专属完成请求，保证 Trace 与实际请求一致。"""
+    def _calibration_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
+        """校准阶段使用轻量思考（low）以保持证据核验精度，避免关闭思考导致引用错配。"""
 
-        return self.completion_request_projection(reasoning_effort_override=self._planner_reasoning_effort())
-
-    def _planner_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
-        """仅对已实测的官方 DeepSeek Flash 关闭 Planner thinking。"""
-
-        # 当前 Planner-only 实验只验证了这一精确身份；其它 Provider 保留原有档位。
         if self._provider_name == "deepseek" and self._model_name == "deepseek-flash":
-            return "none"
+            return "low"
         return self._resolved_reasoning_effort()
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:
-        """复用同一精确能力 registry，保证 Agent、Planner 和 Router 请求一致。"""
+        """复用同一精确能力 registry，保证 Agent 与辅助 completion 请求一致。"""
 
         return resolve_reasoning_effort(
             provider=self._provider_name,
             model_name=self._model_name,
-        )
-
-    async def complete_planner_text_with_observation(self, prompt: str) -> CompletionResult:
-        """用与投影一致的 Planner treatment 进行一次 JSON completion。"""
-
-        return await self.complete_text_with_observation(
-            prompt,
-            reasoning_effort_override=self._planner_reasoning_effort(),
         )
 
     @property
@@ -999,6 +968,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
         return await self.complete_text_with_observation(
             prompt,
+            reasoning_effort_override=self._calibration_reasoning_effort(),
             max_tokens_override=self.max_output_tokens,
         )
 

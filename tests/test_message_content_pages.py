@@ -46,10 +46,9 @@ def test_explicit_read_recovers_useful_tail_after_1000_characters(tmp_path):
         context = RuntimeContext(scope=ExecutionScope(max_results=10), capability_registry=app.capability_registry,
                                  available_capabilities=("get_message_context",), run_id="full-anchor")
         payload = asyncio.run(read_page(app, context))
-        message = payload["data"]["messages"][0]
-        assert message["content"] == text
-        assert not message.get("content_truncated", False)
-        assert message["next_content_offset"] is None
+        transcript = payload["data"]["transcript"]
+        assert text.replace("\n", "\n  ") in transcript
+        assert "next_offset=" not in transcript
     finally:
         app.close()
 
@@ -63,18 +62,26 @@ def test_content_pages_reassemble_exact_text_and_persist_tail_citation(tmp_path)
                                  available_capabilities=("get_message_context",), run_id="pages")
 
         async def check():
+            import re
+
             offset = 0
             parts = []
             while True:
                 payload = await read_page(app, context, content_offset=offset, content_limit=8000)
-                message = payload["data"]["messages"][0]
-                assert message["content_offset"] == offset
-                assert message["content_total_chars"] == len(text)
-                parts.append(message["content"])
-                next_offset = message["next_content_offset"]
-                if next_offset is None:
+                transcript = payload["data"]["transcript"]
+                body = transcript.split("\n", 1)[1]
+                content = body.split(": ", 1)[1]
+                tag_match = re.search(r" \[(?:len|offset)=[^\]]+\]$", content)
+                if tag_match:
+                    content = content[: tag_match.start()]
+                parts.append(content.replace("\n  ", "\n"))
+                next_match = re.search(r"next_offset=(\d+)", transcript)
+                sid_match = re.match(r"^\[(m[^\s\]*]+)", body)
+                assert sid_match is not None
+                if next_match is None:
                     assert "".join(parts) == text
-                    return message
+                    return {"source_id": sid_match.group(1), "content_offset": offset}
+                next_offset = int(next_match.group(1))
                 assert next_offset > offset
                 offset = next_offset
 
@@ -105,16 +112,20 @@ def test_budget_shortening_continues_at_actual_visible_end(tmp_path):
             GetMessageContextInput("qq:100:long", 0, 0), scope)
         record = build_tool_result_record(run_id="trimmed", tool_call_id="trimmed/tool-call/1",
             tool_result_id="trimmed/tool-call/1/result", tool_name="get_message_context", envelope=envelope, scope=scope)
+        import re
+
         projected = project_tool_result_for_model(envelope, record, token_budget=1_000)
-        first = projected["data"]["messages"][0]
-        offset = first["next_content_offset"]
+        transcript1 = projected["data"]["transcript"]
+        next_match = re.search(r"next_offset=(\d+)", transcript1)
+        assert next_match is not None
+        offset = int(next_match.group(1))
         assert 0 < offset < len(text)
-        assert first["content"] == text[:offset] + "…"
+        assert text[:offset] + "…" in transcript1
         assert projected["model_projection"]["estimated_tokens"] <= 1_000
         context = RuntimeContext(scope=scope, capability_registry=app.capability_registry,
                                  available_capabilities=("get_message_context",), run_id="continue")
-        second = asyncio.run(read_page(app, context, content_offset=offset))["data"]["messages"][0]
-        assert first["content"][:-1] + second["content"] == text
-        assert second["next_content_offset"] is None
+        transcript2 = asyncio.run(read_page(app, context, content_offset=offset))["data"]["transcript"]
+        assert text[offset:] in transcript2
+        assert "next_offset=" not in transcript2
     finally:
         app.close()

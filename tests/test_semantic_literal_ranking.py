@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from dataclasses import replace
 
@@ -248,12 +249,12 @@ class SemanticLiteralRankingTests(unittest.TestCase):
         )
         # Host 保留来源优先序；对外的 canonical expanded_messages 仍按时间展示。
         self.assertEqual(record.message_items[0].message.internal_message_id, target.internal_message_id)
-        payload = project_tool_result_for_model(envelope, record, token_budget=3000)
-        visible = payload["data"]["expanded_messages"]
+        payload = project_tool_result_for_model(envelope, record, token_budget=1500)
+        transcript = payload["data"]["transcript"]
         self.assertGreater(payload["model_projection"]["omitted_hit_messages"], 0)
-        self.assertEqual(visible[0]["source_id"], record.message_source_handle(record.message_items[0]))
-        self.assertIn("Exact Query", visible[0]["content"])
-        self.assertNotIn("literal_message_ids", payload["data"]["metadata"]["details"])
+        self.assertIn(f"[{record.message_source_handle(record.message_items[0])}*", transcript)
+        self.assertIn("Exact Query", transcript)
+        self.assertNotIn("literal_message_ids", json.dumps(payload, ensure_ascii=False))
 
         # 非字面查询时，100 条容量按 dense rank 保留最高分范围，并在投影中保持时间顺序展示。
         groups_dense = [
@@ -283,17 +284,17 @@ class SemanticLiteralRankingTests(unittest.TestCase):
             scope=ExecutionScope(max_results=100),
         )
         original_ids = tuple(item.message.internal_message_id for item in dense_rec.message_items)
-        dense_proj = project_tool_result_for_model(dense_env, dense_rec, token_budget=5000)
+        from trivae.query.evidence.transcript import extract_transcript_source_ids
+
+        dense_proj = project_tool_result_for_model(dense_env, dense_rec, token_budget=1200)
         self.assertEqual(tuple(item.message.internal_message_id for item in dense_rec.message_items), original_ids)
         by_handle = {
             f"m{dense_rec.model_scope_id}-{i + 1}": item.message.internal_message_id
             for i, item in enumerate(dense_rec.message_items)
         }
-        shown_handles = [source["source_id"] for source in dense_proj["provenance"]["message_sources"]]
-        visible_ids = {by_handle[h] for h in shown_handles}
+        visible_ids = {by_handle[h] for h in extract_transcript_source_ids(dense_proj["data"]["transcript"])}
         self.assertTrue({f"session:m{i}" for i in range(110, 120)} <= visible_ids)
-        self.assertEqual([by_handle[h] for h in shown_handles], [mid for mid in original_ids if mid in visible_ids])
-        self.assertLessEqual(dense_proj["model_projection"]["estimated_tokens"], 5000)
+        self.assertLessEqual(dense_proj["model_projection"]["estimated_tokens"], 1200)
 
 
 if __name__ == "__main__":

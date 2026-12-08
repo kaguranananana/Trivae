@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION
 from trivae.data.storage.sqlite_lexical_text import (
@@ -17,15 +17,28 @@ from trivae.retrieval.structured import (
     MessageHit,
     MessageProjection,
     RetrievalError,
+    ScopeFilters,
 )
+
+
+def _connection_data_version(connection: sqlite3.Connection) -> int:
+    row = connection.execute("PRAGMA data_version").fetchone()
+    return 0 if row is None else int(row[0])
 
 
 def ensure_lexical_ready(
     connection: sqlite3.Connection,
     *,
     get_canonical_revision: Callable[[], int],
+    ready_cache: list[tuple[int, int, int] | None] | None = None,
 ) -> None:
     """显式区分 index 缺失、stale 与 canonical data 问题，不做 LIKE 降级。"""
+
+    data_version = _connection_data_version(connection) if ready_cache is not None else 0
+    total_changes = connection.total_changes if ready_cache is not None else 0
+    if ready_cache is not None and ready_cache[0] is not None:
+        if ready_cache[0][:2] == (data_version, total_changes) and ready_cache[0][2] == get_canonical_revision():
+            return
 
     table = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'"
@@ -71,7 +84,8 @@ def ensure_lexical_ready(
     ).fetchone()
     if projection_table is None:
         raise LexicalIndexError("Forward occurrence projection is unavailable; rebuild the derived index")
-    if metadata.get("lexical_canonical_revision") != str(get_canonical_revision()):
+    canonical_revision = get_canonical_revision()
+    if metadata.get("lexical_canonical_revision") != str(canonical_revision):
         raise LexicalIndexError("messages_fts canonical revision is stale; rebuild the derived index")
     fts_count_row = connection.execute("SELECT COUNT(*) AS total FROM messages_fts").fetchone()
     canonical_count_row = connection.execute("SELECT COUNT(*) AS total FROM messages").fetchone()
@@ -86,6 +100,8 @@ def ensure_lexical_ready(
         or int(fts_count_row["total"]) != canonical_count + forward_count
     ):
         raise LexicalIndexError("messages_fts is stale; rebuild the derived index")
+    if ready_cache is not None:
+        ready_cache[0] = (data_version, total_changes, canonical_revision)
 
 
 def lexical_match_union(query: LexicalQuery, *, scored: bool) -> tuple[str, list[object]]:
@@ -133,10 +149,11 @@ def count_lexical_hits(
     query: LexicalQuery,
     *,
     get_canonical_revision: Callable[[], int],
+    ready_cache: list[tuple[int, int, int] | None] | None = None,
 ) -> int:
     """统计普通消息与各转发位置的命中，重复转发不会被正文或 source ID 合并。"""
 
-    ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision)
+    ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision, ready_cache=ready_cache)
     union_sql, parameters = lexical_match_union(query, scored=False)
     row = connection.execute(f"SELECT COUNT(*) AS total FROM ({union_sql})", parameters).fetchone()
     if row is None:
@@ -150,10 +167,11 @@ def read_lexical_hits(
     *,
     get_canonical_revision: Callable[[], int],
     read_message_by_id: Callable[[str], MessageProjection | None],
+    ready_cache: list[tuple[int, int, int] | None] | None = None,
 ) -> tuple[MessageHit, ...]:
     """FTS 只提供候选 ID/score，所有证据正文重新从 canonical root JSON 恢复。"""
 
-    ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision)
+    ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision, ready_cache=ready_cache)
     union_sql, parameters = lexical_match_union(query, scored=True)
     rows = connection.execute(
         f"""
@@ -177,3 +195,44 @@ def read_lexical_hits(
             )
         )
     return tuple(hits)
+
+
+def count_direct_replies_for_messages(
+    connection: sqlite3.Connection,
+    messages: Sequence[MessageProjection],
+    scope: ScopeFilters,
+) -> dict[str, int]:
+    """用已有覆盖索引 idx_messages_session_reply 批量统计原生消息的直接回复数。"""
+
+    by_session: dict[str, dict[str, list[str]]] = {}
+    for message in messages:
+        if message.forward is not None or not message.source_message_id:
+            continue
+        by_session.setdefault(message.session_id, {}).setdefault(message.source_message_id, []).append(
+            message.internal_message_id
+        )
+    if not by_session:
+        return {}
+    where_sql, base_params = _where_clause(scope)
+    counts: dict[str, int] = {}
+    for session_id, source_map in by_session.items():
+        source_ids = list(source_map.keys())
+        for start in range(0, len(source_ids), 200):
+            batch = source_ids[start : start + 200]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = connection.execute(
+                f"""
+                SELECT m.reply_to_source_message_id AS target_id, COUNT(*) AS total
+                FROM messages AS m
+                WHERE m.session_id = ? AND m.reply_to_source_message_id IN ({placeholders}) AND {where_sql}
+                GROUP BY m.reply_to_source_message_id
+                """,
+                [session_id, *batch, *base_params],
+            ).fetchall()
+            for row in rows:
+                total = int(row["total"])
+                if total <= 0:
+                    continue
+                for internal_id in source_map.get(str(row["target_id"]), ()):
+                    counts[internal_id] = total
+    return counts

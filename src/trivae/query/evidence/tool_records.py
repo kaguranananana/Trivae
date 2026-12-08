@@ -32,6 +32,7 @@ from trivae.query.evidence.types import (
     scope_snapshot,
 )
 from trivae.retrieval.context import MessageContextResult
+from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.identity import FindMembersResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
 from trivae.retrieval.sql import SchemaResult, SQLQueryResult
@@ -148,21 +149,16 @@ class ToolResultRecord:
 
     def to_model_provenance(self, *, source_ids: set[str] | None = None) -> dict[str, object]:
         scope_id = self.model_scope_id
-        return {
-            "tool_result_scope": scope_id,
-            "message_sources": [
-                {"type": "message", "source_id": sid}
-                for index in range(1, len(self.message_items) + 1)
-                for sid in (f"m{scope_id}-{index}",)
-                if source_ids is None or sid in source_ids
-            ],
-            "structured_sources": [
-                {"type": "structured", "source_id": sid, "locator_kind": item.locator_kind, "locator": item.locator}
-                for index, item in enumerate(self.structured_items, start=1)
-                for sid in (f"s{scope_id}-{index}",)
-                if source_ids is None or sid in source_ids
-            ],
-        }
+        provenance: dict[str, object] = {"tool_result_scope": scope_id}
+        structured_sources = [
+            {"type": "structured", "source_id": sid, "locator_kind": item.locator_kind, "locator": item.locator}
+            for index, item in enumerate(self.structured_items, start=1)
+            for sid in (f"s{scope_id}-{index}",)
+            if source_ids is None or sid in source_ids
+        ]
+        if structured_sources:
+            provenance["structured_sources"] = structured_sources
+        return provenance
 
 
 def _message_items(
@@ -368,7 +364,7 @@ def build_tool_result_record(
     structured_items: tuple[ToolStructuredItem, ...] = ()
     query_snapshot: Mapping[str, object] = {}
 
-    if isinstance(data, RetrievalResult):
+    if isinstance(data, (RetrievalResult, HybridRetrievalResult)):
         message_items = _message_items(
             tuple(hit.message for hit in data.hits) + data.expanded_messages,
             hit_ids={hit.message.internal_message_id for hit in data.hits},

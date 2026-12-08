@@ -10,7 +10,7 @@ from .contracts import EvaluationContractError
 from .variant import ControlledVariant
 
 FORMAL_TOOLS = (
-    "lexical_search", "semantic_search", "get_recent_messages", "get_message_context",
+    "lexical_search", "semantic_search", "hybrid_search", "get_recent_messages", "get_message_context",
     "find_members", "get_schema", "execute_sql",
 )
 FORMAL_RUNTIME = {
@@ -26,8 +26,8 @@ def effective_model_treatment(settings: ModelSettings) -> dict[str, object]:
     adapter = OpenAIAgentsRuntimeAdapter(model=object(), settings=settings)
     subscription = settings.provider == "chatgpt-plan"
     agent_effort = settings.chatgpt_reasoning_effort if subscription else adapter._resolved_reasoning_effort()
-    planner_effort = settings.chatgpt_reasoning_effort if subscription else adapter._planner_reasoning_effort()
-    return {"agent_reasoning_effort": agent_effort, "planner_reasoning_effort": planner_effort,
+    calibration_effort = settings.chatgpt_reasoning_effort if subscription else adapter._calibration_reasoning_effort()
+    return {"agent_reasoning_effort": agent_effort, "calibration_reasoning_effort": calibration_effort,
             "tool_transport": "namespace" if subscription else "direct",
             "agent_max_tokens_sent": not subscription}
 
@@ -35,11 +35,10 @@ def effective_model_treatment(settings: ModelSettings) -> dict[str, object]:
 def validate_formal_conditions(variant: ControlledVariant, runtime: Mapping[str, object],
                                router: Mapping[str, object], *, allow_prompt_variant: bool = False) -> None:
     """Reject drift; only model/provider and an explicitly allowed prompt may vary."""
+    del router
     mismatches = [name for name, expected in FORMAL_RUNTIME.items() if runtime.get(name) != expected]
     if mismatches:
         raise EvaluationContractError("eval v1 runtime conditions differ: " + ", ".join(mismatches))
-    if router.get("enabled") is not False:
-        raise EvaluationContractError("eval v1 requires the Jev router to be disabled")
     if variant.available_tools != FORMAL_TOOLS:
         raise EvaluationContractError("eval v1 tool surface differs")
     if ((variant.prompt_identity != "production-default" and not allow_prompt_variant)
@@ -48,6 +47,5 @@ def validate_formal_conditions(variant: ControlledVariant, runtime: Mapping[str,
             or variant.retrieval_configuration != {"surface": "agent-facing"}
             or variant.context_expansion_configuration != {"context_window_limit": None}
             or variant.model_parameters or variant.budget != FORMAL_RUNTIME
-            or variant.execution_override.forced_route is not None
             or variant.execution_override.context_window_limit is not None):
         raise EvaluationContractError("eval v1 variant conditions differ")

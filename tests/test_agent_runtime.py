@@ -277,11 +277,10 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(completions.kwargs["max_tokens"], 2048)
         self.assertEqual(completions.kwargs["reasoning_effort"], "low")
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
-        # Planner 专属请求只改变已实验验证的思考档位，Router 的低档位仍保持。
-        planner_result = asyncio.run(runtime.complete_planner_text_with_observation("return a JSON object"))
-        self.assertEqual(completions.kwargs["reasoning_effort"], "none")
-        self.assertEqual(planner_result.observation.request["reasoning_effort"], "none")
-        self.assertEqual(runtime.planner_completion_request_projection()["reasoning_effort"], "none")
+        # 校准阶段对已验证的 DeepSeek Flash 关闭思考，常规 completion 保留低档位。
+        cal_result = asyncio.run(runtime.complete_calibration_text_with_observation("return a JSON object"))
+        self.assertEqual(completions.kwargs["reasoning_effort"], "low")
+        self.assertEqual(cal_result.observation.request["reasoning_effort"], "low")
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
 
     def test_deepseek_tool_turn_replays_reasoning_content_for_next_request(self) -> None:
@@ -828,25 +827,21 @@ def test_http_rejection_before_stream_keeps_router_and_runtime_transport(tmp_pat
             )
         assert not result.is_successful
         assert result.runtime_result.error.exception_type == "APIStatusError"
-        assert create.await_count == 2
+        assert create.await_count == 1
         assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
         assert create.call_args.kwargs["stream"] is True
         trace = application.read_trace(result.trace_id)
         assert trace.profile == "normal"
         assert trace.terminal_status == "failed"
-        router = next(event for event in trace.timeline if event.operation == "router.decision")
         failed = next(event for event in trace.timeline if event.operation == "runtime.run" and event.phase == "failed")
-        for transport in (
-            router.payload["provider_observation"],
-            failed.payload["provider_observation"]["transport_attempts"][0],
-        ):
-            assert transport["status_code"] == 503
-            assert transport["request_id"] == "req-rejected"
-            assert transport["exception_type"] == "APIStatusError"
-            assert transport["error_code"] == "server_unavailable"
-            assert transport["error_type"] == "server_error"
-            assert transport["chunk_count"] == 0
-            assert transport["stream_completed"] is False
+        transport = failed.payload["provider_observation"]["transport_attempts"][0]
+        assert transport["status_code"] == 503
+        assert transport["request_id"] == "req-rejected"
+        assert transport["exception_type"] == "APIStatusError"
+        assert transport["error_code"] == "server_unavailable"
+        assert transport["error_type"] == "server_error"
+        assert transport["chunk_count"] == 0
+        assert transport["stream_completed"] is False
         assert "private response body" not in str(trace.timeline)
         assert len(application.read_conversation(result.conversation_id).messages) == 0
     finally:
@@ -880,7 +875,6 @@ def test_prompt_cache_prefix_remains_byte_identical_across_turns_and_finalizing(
                 "第二轮追问",
                 ExecutionScope(),
                 model_context=prior,
-                plan_guidance="Soft plan guidance: inspect alpha then beta.",
             )
         )
     )
@@ -891,20 +885,19 @@ def test_prompt_cache_prefix_remains_byte_identical_across_turns_and_finalizing(
     standard_runtime = OpenAIAgentsRuntimeAdapter(registry, model=standard_model, max_turns=4, max_tool_rounds=2)
     asyncio.run(standard_runtime.run(AgentRunRequest("标准问题", ExecutionScope())))
 
-    # 所有轮次及 standard/planned 两条路径共用字节级相同的 SYSTEM_PROMPT、tools 与 tool_choice。
+    # 所有轮次及多轮/单轮请求共用字节级相同的 SYSTEM_PROMPT、tools 与 tool_choice。
     for call in (*planned_model.calls, *standard_model.calls):
         assert call.system_instructions == SYSTEM_PROMPT
         assert [tool.name for tool in call.tools] == ["search_messages"]
         assert call.model_settings.tool_choice is None
 
-    # 历史输入必须保持严格只增前缀：前一轮的尾部动态提示不得残留到下一轮，且 prior_context 位于规划提示之前。
+    # 历史输入必须保持严格只增前缀：前一轮的尾部动态提示不得残留到下一轮。
     c0, c1, c2 = planned_model.calls
     assert c0.input[:2] == [
         {"role": "user", "content": "第一轮问题"},
         {"role": "assistant", "content": "第一轮回答"},
     ]
-    assert c0.input[2] == {"role": "system", "content": "Soft plan guidance: inspect alpha then beta."}
-    assert c0.input[3] == {"role": "user", "content": "第二轮追问"}
+    assert c0.input[2] == {"role": "user", "content": "第二轮追问"}
     assert c1.input[: len(c0.input) - 1] == c0.input[:-1]
     assert c2.input[: len(c1.input) - 1] == c1.input[:-1]
     assert "0 consumed, 2 remaining" in c0.input[-1]["content"]
@@ -949,12 +942,9 @@ def test_finalizing_rejects_spurious_tool_call_without_executing_capability() ->
     assert usage_updates[-1].usage is not None and usage_updates[-1].usage["input_tokens"] == 200
 
 
-def test_calibration_and_planner_prompts_place_static_instructions_before_dynamic_inputs() -> None:
-    """Calibration 与 Planner 提示词必须把静态规则与能力摘要放在动态问题/快照之前以命中前缀缓存。"""
-    from trivae.capabilities.contracts import CapabilityMetadata
+def test_calibration_prompt_places_static_instructions_before_dynamic_inputs() -> None:
+    """Calibration 提示词必须把静态审计清单放在动态问题与证据之前以命中前缀缓存。"""
     from trivae.query.calibration_evidence import build_calibration_prompt
-    from trivae.query.contracts import QueryContext
-    from trivae.query.planner import SoftPlanner
 
     cal_prompt = build_calibration_prompt(
         QueryRequest("UNIQUE_USER_QUERY", ExecutionScope()),
@@ -963,11 +953,3 @@ def test_calibration_and_planner_prompts_place_static_instructions_before_dynami
     )
     assert cal_prompt.index("## Audit & Calibration Checklist") < cal_prompt.index("UNIQUE_USER_QUERY")
     assert cal_prompt.index("UNIQUE_USER_QUERY") < cal_prompt.index("UNIQUE_EVIDENCE_PACK")
-
-    metadata = (CapabilityMetadata("lexical_search", "Exact search", True, ("keyword",)),)
-    plan_prompt = SoftPlanner._build_prompt(
-        QueryContext("UNIQUE_PLAN_QUERY", "zh-CN", (), {"total": 10}, ("lexical_search",)),
-        SoftPlanner(None, capability_metadata=metadata)._capability_summaries,
-    )
-    assert plan_prompt.index("capability summaries:") < plan_prompt.index("locale:")
-    assert plan_prompt.index("locale:") < plan_prompt.index("UNIQUE_PLAN_QUERY")

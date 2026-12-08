@@ -20,7 +20,7 @@ from trivae.data.ingestion.importer import SharedImporter
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
-from trivae.query.contracts import ExecutionOverride, QueryRequest
+from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import build_tool_result_record, finalize_answer_gracefully
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from trivae.retrieval.lexical import LexicalRetrieval
@@ -88,8 +88,7 @@ def test_sdk_incomplete_empty_outcome_is_saved_without_degradation(tmp_path):
         application.import_directory(raw)
         with closing(SQLiteLexicalIndex(tmp_path / "messages.sqlite3")) as index:
             index.rebuild()
-        result = asyncio.run(application.query(QueryRequest("查找这个不存在词", ExecutionScope(),
-                                  execution_override=ExecutionOverride(forced_route="standard_execution"))))
+        result = asyncio.run(application.query(QueryRequest("查找这个不存在词", ExecutionScope())))
         assert result.is_successful and result.finalization_status == "valid"
         assert "Host-verified insufficient_evidence eligibility: allowed." in model.calls[-1].input[-1]["content"]
         saved = application.read_conversation(result.conversation_id).messages[-1].answer_artifact

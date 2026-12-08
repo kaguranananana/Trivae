@@ -19,6 +19,7 @@ from trivae.capabilities.contracts import (
     FindMembersInput,
     GetMessageContextInput,
     GetSchemaInput,
+    HybridSearchInput,
     SearchMessagesInput,
     SemanticSearchInput,
     ToolEnvelope,
@@ -27,6 +28,7 @@ from trivae.capabilities.execute_sql import ExecuteSQLCapability
 from trivae.capabilities.find_members import FindMembersCapability
 from trivae.capabilities.get_message_context import GetMessageContextCapability
 from trivae.capabilities.get_schema import GetSchemaCapability
+from trivae.capabilities.hybrid_search import HybridSearchCapability
 from trivae.capabilities.recent_messages import RecentMessagesCapability
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.capabilities.scope import scope_filters
@@ -37,6 +39,7 @@ from trivae.capabilities.tools import (
     FindMembersTool,
     GetMessageContextTool,
     GetSchemaTool,
+    HybridSearchTool,
     LexicalSearchTool,
     RecentMessagesTool,
     SearchMessagesTool,
@@ -87,8 +90,6 @@ from trivae.query.completion import CompletionProviderError
 from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
 from trivae.query.evidence import MessageSource, SourceInspectionError, scope_snapshot
 from trivae.query.orchestrator import QueryOrchestrator
-from trivae.query.planner import Planner, SoftPlanner
-from trivae.query.router import Router, RuleRouter
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntime, RuntimeResult
 from trivae.query.streaming import (
     DEFAULT_THINKING_VISIBILITY_POLICY,
@@ -97,6 +98,7 @@ from trivae.query.streaming import (
     QueryStreamEventHandler,
     ThinkingVisibilityPolicy,
 )
+from trivae.retrieval.hybrid import HybridRetrieval
 from trivae.retrieval.lexical import LexicalRetrieval
 from trivae.retrieval.semantic.builder import SemanticIndexBuilder
 from trivae.retrieval.semantic.contracts import (
@@ -135,8 +137,6 @@ class TrivaeApplication:
         semantic_retrieval: SemanticRetrieval | None = None,
         semantic_builder: SemanticIndexBuilder | None = None,
         agent_runtime: AgentRuntime | None = None,
-        router: Router | None = None,
-        planner: Planner | None = None,
         conversation_store: ConversationStore | None = None,
         trace_store: TraceStore | None = None,
         import_diagnostics_reader: SQLiteImportDiagnosticsReader | None = None,
@@ -168,8 +168,6 @@ class TrivaeApplication:
         self._semantic_index = semantic_index
         # Runtime 是可注入且惰性创建的，检索-only caller 不需要 provider 配置。
         self._agent_runtime = agent_runtime
-        self._router = router
-        self._planner = planner
         self._query_orchestrator: QueryOrchestrator | None = None
         self._evaluation_runner = evaluation_runner or EvaluationRunner(
             query_executor=self.query,
@@ -323,6 +321,7 @@ class TrivaeApplication:
         request: (
             SearchMessagesInput
             | SemanticSearchInput
+            | HybridSearchInput
             | GetMessageContextInput
             | FindMembersInput
             | GetSchemaInput
@@ -669,33 +668,6 @@ class TrivaeApplication:
     def _ensure_query_orchestrator(self, runtime: AgentRuntime) -> QueryOrchestrator:
         if self._query_orchestrator is not None:
             return self._query_orchestrator
-        # Router 仍只需要文本；Planner 优先使用同一 runtime 提供的 metadata-aware boundary。
-        completion = getattr(runtime, "complete_text", None)
-        if not callable(completion):
-            completion = None
-        router_completion = getattr(runtime, "complete_text_with_observation", None)
-        if not callable(router_completion):
-            router_completion = completion
-        completion_request = getattr(runtime, "completion_request_projection", None)
-        # Planner 在已实测 Provider 上使用独立的非思考请求；Router 继续原档位。
-        planner_completion = getattr(runtime, "complete_planner_text_with_observation", None)
-        if not callable(planner_completion):
-            planner_completion = router_completion
-        planner_request_projection = getattr(runtime, "planner_completion_request_projection", None)
-        if callable(planner_request_projection):
-            planner_request = planner_request_projection()
-        elif callable(completion_request):
-            planner_request = completion_request()
-        else:
-            planner_request = None
-        # 两者复用同一 Provider client；只有 Planner completion 的 mode 不同。
-        if self._router is None:
-            self._router = RuleRouter(completion=router_completion)
-        self._planner = self._planner or SoftPlanner(
-            completion=planner_completion,
-            completion_request=planner_request,
-            capability_metadata=self.capability_registry.metadata(),
-        )
         calibration_completion = (
             getattr(runtime, "complete_calibration_text_with_observation", None)
             if getattr(runtime, "supports_answer_calibration", False)
@@ -708,8 +680,6 @@ class TrivaeApplication:
         )
         self._query_orchestrator = QueryOrchestrator(
             runtime,
-            self._router,
-            self._planner,
             capability_names=self.capability_registry.names(),
             calibrator=calibrator,
         )
@@ -950,7 +920,7 @@ class TrivaeApplication:
         self._closed = True
         closers: list[Callable[[], object]] = [
             fn
-            for target in (self._agent_runtime, self._router)
+            for target in (self._agent_runtime,)
             if callable(fn := getattr(target, "aclose", None))
         ] + [
             fn
@@ -981,7 +951,6 @@ class TrivaeApplication:
             await _close_in_order(0)
         finally:
             self._agent_runtime = None
-            self._router = None
             self._query_orchestrator = None
 
     def close(self) -> None:
@@ -1036,8 +1005,6 @@ def create_application(
     agent_runtime: AgentRuntime | None = None,
     *,
     agent_settings: ModelSettings | None = None,
-    router: Router | None = None,
-    planner: Planner | None = None,
     trace_store: TraceStore | None = None,
     conversation_store: ConversationStore | None = None,
     evaluation_database_path: Path | None = None,
@@ -1095,6 +1062,9 @@ def create_application(
     capability_registry.register(SearchMessagesTool(search_capability))
     capability_registry.register(LexicalSearchTool(lexical_capability))
     capability_registry.register(SemanticSearchTool(SemanticSearchCapability(semantic_retrieval)))
+    capability_registry.register(
+        HybridSearchTool(HybridSearchCapability(HybridRetrieval(lexical_retrieval, semantic_retrieval)))
+    )
     capability_registry.register(RecentMessagesTool(RecentMessagesCapability(structured_retrieval)))
     capability_registry.register(GetMessageContextTool(GetMessageContextCapability(read_repository)))
     capability_registry.register(FindMembersTool(FindMembersCapability(read_repository)))
@@ -1129,8 +1099,6 @@ def create_application(
         semantic_builder=semantic_builder,
         conversation_store=owned_conversation_store,
         agent_runtime=resolved_agent_runtime,
-        router=router,
-        planner=planner,
         trace_store=trace_store,
         evaluation_store=owned_evaluation_store,
     )

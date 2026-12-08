@@ -19,7 +19,6 @@ from trivae.data.storage import sqlite_read
 from trivae.interfaces.web.server import create_web_app
 from trivae.observability.collector import TraceCollector
 from trivae.observability.projection import project_trace
-from trivae.query.router import RuleRouter
 from trivae.query.runtime.contracts import RuntimeContext
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from trivae.query.runtime.openai_tools import ExecuteSQLSDKToolAdapter
@@ -111,7 +110,7 @@ def test_web_stop_and_readiness_work_during_real_sdk_sql(tmp_path, monkeypatch):
     runtime = OpenAIAgentsRuntimeAdapter(model=model, settings=_dynamic_settings())
 
     async def exercise():
-        application = create_application(tmp_path / "messages.sqlite3", agent_runtime=runtime, router=RuleRouter())
+        application = create_application(tmp_path / "messages.sqlite3", agent_runtime=runtime)
         runtime.capability_registry = application.capability_registry
         application.import_directory(raw)
         entered = asyncio.Event()

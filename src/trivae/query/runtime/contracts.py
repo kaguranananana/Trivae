@@ -50,7 +50,6 @@ class AgentRunRequest:
     # Application 的 QueryRequest 会显式编译 canonical surface；低层直接 caller 默认保留 legacy contract。
     available_capabilities: tuple[str, ...] = ("search_messages",)
     model_context: tuple[ModelContextMessage, ...] = ()
-    plan_guidance: str | None = None
     request_id: str | None = None
     # Query 只通过本地对象传递 Trace operation，不把 collector 序列化到 provider input。
     trace_context: object | None = None
@@ -83,10 +82,6 @@ class AgentRunRequest:
             raise AgentRuntimeContractError("model_context must be a tuple")
         if any(not isinstance(message, ModelContextMessage) for message in self.model_context):
             raise AgentRuntimeContractError("model_context must contain ModelContextMessage values")
-        if self.plan_guidance is not None:
-            if not isinstance(self.plan_guidance, str) or not self.plan_guidance.strip():
-                raise AgentRuntimeContractError("plan_guidance must be a non-empty string when provided")
-            object.__setattr__(self, "plan_guidance", self.plan_guidance.strip())
         if self.request_id is not None:
             if not isinstance(self.request_id, str) or not self.request_id.strip():
                 raise AgentRuntimeContractError("request_id must be a non-empty string when provided")
@@ -157,6 +152,8 @@ class RuntimeContext:
     # 同轮时间窗批量读取共享数据额度，避免前几个窗口吃完全部余额。
     temporal_result_budget_limits: dict[str, int] = field(default_factory=dict, repr=False)
     tool_result_budget_exhausted: bool = False
+    # 同一次 Run 内已发给模型的消息去重表：(internal_message_id, content_offset) -> (首次 source_id, 字符长度, 是否为 full 视图)。
+    seen_projected_messages: dict[tuple[str, int], tuple[str, int, bool]] = field(default_factory=dict, repr=False)
 
     def resolve_tool_call_id(self, provider_tool_call_id: str | None) -> str:
         """为一次 SDK tool call 分配稳定的 Trivae-owned identity。"""

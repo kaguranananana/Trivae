@@ -44,8 +44,6 @@ from trivae.query.evidence import (
     validate_answer_artifact,
 )
 from trivae.query.orchestrator import QueryOrchestrator
-from trivae.query.planner import SoftPlanner
-from trivae.query.router import RuleRouter
 from trivae.query.runtime.contracts import RuntimeResult
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from trivae.retrieval.semantic.contracts import SemanticHit, SemanticQuery, SemanticRetrievalResult
@@ -151,14 +149,13 @@ class EvidenceContractTests(unittest.TestCase):
     """验证 Evidence/Citation domain contract 的 good/base/bad cases。"""
 
     def test_model_provenance_entries_use_short_handles(self) -> None:
-        """模型只拿到短 handle；full current-run locator 继续留在 Host record。"""
+        """模型只拿到 scope 与 structured handles；冗余 message_sources 不再发给模型。"""
 
         record = _record()
         provenance = record.to_model_provenance()
 
-        message_source = provenance["message_sources"][0]
         self.assertEqual(provenance["tool_result_scope"], "1")
-        self.assertEqual(message_source, {"type": "message", "source_id": "m1-1"})
+        self.assertNotIn("message_sources", provenance)
 
         structured_source = provenance["structured_sources"][0]
         self.assertEqual(
@@ -171,7 +168,6 @@ class EvidenceContractTests(unittest.TestCase):
             },
         )
         self.assertNotIn("run_id", provenance)
-        self.assertNotIn("internal_message_id", message_source)
 
     def test_identity_only_structured_source_hydrates_exact_tool_value(self) -> None:
         """模型只引用 source identity 时，Finalizer 仍从 current Tool Result 取可信值。"""
@@ -345,33 +341,27 @@ class EvidenceContractTests(unittest.TestCase):
             scope=ExecutionScope(),
         )
 
-        source_ids = {source["source_id"] for source in record.to_model_provenance()["message_sources"]}
-        self.assertEqual(source_ids, {"m1-1", "m1-2"})
-
         projected = project_tool_result_for_model(ToolEnvelope("ok", retrieval, {}, None), record)
         serialized = json.dumps(projected, ensure_ascii=False)
-        hit_message = projected["data"]["hits"][0]["message"]
-        context_message = projected["data"]["expanded_messages"][0]
-        self.assertEqual(hit_message["source_id"], "m1-1")
-        self.assertEqual(hit_message["timestamp"], hit.timestamp)
-        self.assertEqual(hit_message["timestamp_utc"], format_timestamp_utc(hit.timestamp))
-        self.assertEqual(hit_message["author"], hit.sender_name)
-        self.assertEqual(context_message["source_id"], "m1-2")
-        self.assertEqual(context_message["timestamp_utc"], format_timestamp_utc(expanded.timestamp))
+        transcript = projected["data"]["transcript"]
+        self.assertIn("[m1-1*]", transcript)
+        self.assertIn(format_timestamp_utc(hit.timestamp)[11:19], transcript)
+        self.assertIn(hit.sender_name, transcript)
+        self.assertIn("[m1-2]", transcript)
+        self.assertIn(format_timestamp_utc(expanded.timestamp)[11:19], transcript)
         self.assertNotIn("internal_message_id", serialized)
         self.assertNotIn("run-expanded/tool-call/1", serialized)
+        self.assertNotIn("message_sources", projected["provenance"])
 
         trimmed = project_tool_result_for_model(
             ToolEnvelope("ok", retrieval, {}, None),
             record,
-            token_budget=500,
+            token_budget=300,
         )
-        trimmed_hit = trimmed["data"]["hits"][0]["message"]
-        self.assertTrue(trimmed_hit["content_truncated"])
-        self.assertEqual(trimmed_hit["source_id"], "m1-1")
-        self.assertEqual(trimmed_hit["timestamp"], hit.timestamp)
-        self.assertEqual(trimmed_hit["timestamp_utc"], format_timestamp_utc(hit.timestamp))
-        self.assertEqual(trimmed_hit["author"], hit.sender_name)
+        trimmed_transcript = trimmed["data"]["transcript"]
+        self.assertIn("[m1-1*]", trimmed_transcript)
+        self.assertIn("len=", trimmed_transcript)
+        self.assertIn(hit.sender_name, trimmed_transcript)
 
     def test_semantic_projection_preserves_core_and_omits_context(self) -> None:
         """semantic range 核心是命中，邻近消息只能作为可省略 context。"""
@@ -432,22 +422,22 @@ class EvidenceContractTests(unittest.TestCase):
             scope=ExecutionScope(),
         )
 
-        projected = project_tool_result_for_model(envelope, record, token_budget=8_000)
+        projected = project_tool_result_for_model(envelope, record, token_budget=3_000)
         serialized = json.dumps(projected, ensure_ascii=False)
-        projected_messages = projected["data"]["expanded_messages"]
+        transcript = projected["data"]["transcript"]
+        shown = projected["data"]["shown_messages"]
 
         # 新规则仅省略超额邻居；核心必须全保留，仍装得下的普通上下文无需整批删除。
-        self.assertEqual([item["source_id"] for item in projected_messages if item["hit"]], ["m1-1", "m1-2"])
-        self.assertGreater(len(projected_messages), 2)
-        self.assertLess(len(projected_messages), len(messages))
-        # context 被裁剪后，命中消息的 source、作者和两种时间事实仍可供模型核对。
-        self.assertEqual(projected_messages[0]["timestamp"], messages[0].timestamp)
-        self.assertEqual(projected_messages[0]["timestamp_utc"], format_timestamp_utc(messages[0].timestamp))
-        self.assertEqual(projected_messages[0]["author"], messages[0].sender_name)
-        self.assertEqual(projected["model_projection"]["omitted_context_messages"], len(messages) - len(projected_messages))
+        self.assertIn("[m1-1*]", transcript)
+        self.assertIn("[m1-2*]", transcript)
+        self.assertGreater(shown, 2)
+        self.assertLess(shown, len(messages))
+        self.assertIn(format_timestamp_utc(messages[0].timestamp)[11:19], transcript)
+        self.assertIn(messages[0].sender_name, transcript)
+        self.assertEqual(projected["model_projection"]["omitted_context_messages"], len(messages) - shown)
         self.assertTrue(projected["model_projection"]["truncated"])
-        self.assertEqual(len(projected["provenance"]["message_sources"]), len(projected_messages))
-        self.assertNotIn("m1-40", {item["source_id"] for item in projected["provenance"]["message_sources"]})
+        self.assertEqual(projected["model_projection"]["projected_messages"], shown)
+        self.assertNotIn("[m1-40]", transcript)
         self.assertNotIn("internal_message_id", serialized)
         self.assertNotIn("chunk-id-1", serialized)
         self.assertNotIn("index-identity-must-stay-host-side", serialized)
@@ -951,6 +941,146 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(result.evidence_items[0].sufficiency, "sufficient")
         self.assertIn("tool_result_partial", partial_record.limitations)
 
+    def test_slim_model_claim_omits_finding_criterion_sufficiency_and_rejects_explicit_empty(self) -> None:
+        """精简后的最终输出允许省略 finding/criterion/sufficiency，但显式传空串仍被拒绝。"""
+
+        raw = json.dumps(
+            {
+                "claims": [
+                    {"text": "群里讨论了 MCP 重连问题。", "sources": ["m1-1"], "limitations": []},
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        candidate = parse_model_answer_candidate(raw)
+        self.assertEqual(candidate.claims[0].finding, "群里讨论了 MCP 重连问题。")
+        self.assertEqual(candidate.claims[0].criterion, "cited_sources")
+        self.assertEqual(candidate.claims[0].sufficiency, "partial")
+
+        artifact = finalize_answer(
+            raw,
+            run_id=self.record.run_id,
+            tool_results=(self.record,),
+            scope=self.scope,
+        )
+        self.assertEqual(artifact.evidence_items[0].finding, "群里讨论了 MCP 重连问题。")
+        self.assertEqual(artifact.evidence_items[0].criterion, "cited_sources")
+        self.assertEqual(artifact.evidence_items[0].sufficiency, "partial")
+
+        explicit_empty = json.dumps(
+            {
+                "claims": [
+                    {"text": "结论。", "finding": "", "sources": ["m1-1"], "limitations": []},
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        with self.assertRaises(AnswerContractError):
+            parse_model_answer_candidate(explicit_empty)
+
+    def test_cross_call_seen_messages_dedup_handles_same_as_expansion_and_budget_omission(self) -> None:
+        """跨工具调用消息去重：重复消息返回 same_as，更长全文展开不折叠，被预算裁掉的不标记已见。"""
+
+        msg_a = _message(internal_message_id="qq:100:a", content="甲" * 600)
+        msg_b = _message(internal_message_id="qq:100:b", content="乙" * 600)
+
+        def _make_structured(messages: tuple[MessageProjection, ...], call_index: int):
+            result = StructuredMessageResult(
+                query=MessageQuery(session_ids=("qq:100",), limit=len(messages)),
+                strategy="structured",
+                messages=messages,
+                total_hits=len(messages),
+                returned_count=len(messages),
+                coverage=Coverage("complete", "canonical_store"),
+                partial=False,
+                truncated=False,
+                metadata=RetrievalMetadata(filters={}, ordering="timestamp ASC", latency_ms=0.0),
+            )
+            env = ToolEnvelope("ok", result, {}, None)
+            rec = build_tool_result_record(
+                run_id="run-dedup",
+                tool_call_id=f"run-dedup/tool-call/{call_index}",
+                tool_result_id=f"run-dedup/tool-call/{call_index}/result",
+                tool_name="retrieve_messages",
+                envelope=env,
+                scope=self.scope,
+            )
+            return env, rec
+
+        seen: dict[tuple[str, int], tuple[str, int, bool]] = {}
+        # First call: msg_a is a hit, msg_b is an expanded neighbor omitted by budget → msg_b must NOT be marked seen.
+        search1 = RetrievalResult(
+            query=LexicalQuery(keyword="甲"),
+            filters={},
+            strategy="lexical",
+            hits=(MessageHit(msg_a, ("甲",), 1.0, "test"),),
+            expanded_messages=(msg_b,),
+            total_hits=1,
+            returned_messages=2,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+        )
+        env1 = ToolEnvelope("ok", search1, {}, None)
+        rec1 = build_tool_result_record(
+            run_id="run-dedup",
+            tool_call_id="run-dedup/tool-call/1",
+            tool_result_id="run-dedup/tool-call/1/result",
+            tool_name="lexical_search",
+            envelope=env1,
+            scope=self.scope,
+        )
+        full1 = project_tool_result_for_model(env1, rec1, token_budget=16_000)
+        proj1 = project_tool_result_for_model(
+            env1,
+            rec1,
+            token_budget=full1["model_projection"]["estimated_tokens"] - 100,
+            seen_messages=seen,
+        )
+        self.assertEqual(proj1["model_projection"]["omitted_context_messages"], 1)
+        self.assertIn("甲" * 600, proj1["data"]["transcript"])
+        self.assertIn(("qq:100:a", 0), seen)
+        self.assertNotIn(("qq:100:b", 0), seen)
+
+        # Second call returns both msg_a and msg_b: msg_a collapses to same_as, msg_b renders in full!
+        env2, rec2 = _make_structured((msg_a, msg_b), 2)
+        proj2 = project_tool_result_for_model(env2, rec2, token_budget=16_000, seen_messages=seen)
+        self.assertIn("same_as=m1-1", proj2["data"]["transcript"])
+        self.assertNotIn("甲" * 600, proj2["data"]["transcript"])
+        self.assertIn("乙" * 600, proj2["data"]["transcript"])
+
+        # Third call is get_message_context anchor with longer 900-char page: must NOT collapse!
+        from trivae.retrieval.context import MessageContextResult
+
+        msg_a_long = _message(internal_message_id="qq:100:a", content="甲" * 900)
+        ctx3 = MessageContextResult(
+            strategy="context",
+            message_id="qq:100:a",
+            session_id="qq:100",
+            messages=(msg_a_long,),
+            requested_before=0,
+            requested_after=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(filters={}, ordering="timestamp ASC", latency_ms=0.0),
+        )
+        env3 = ToolEnvelope("ok", ctx3, {}, None)
+        rec3 = build_tool_result_record(
+            run_id="run-dedup",
+            tool_call_id="run-dedup/tool-call/3",
+            tool_result_id="run-dedup/tool-call/3/result",
+            tool_name="get_message_context",
+            envelope=env3,
+            scope=self.scope,
+        )
+        proj3 = project_tool_result_for_model(env3, rec3, token_budget=16_000, seen_messages=seen)
+        self.assertIn("甲" * 900, proj3["data"]["transcript"])
+        self.assertNotIn("same_as=", proj3["data"]["transcript"])
+
 
 class RuntimeEvidenceIntegrationTests(unittest.TestCase):
     """验证 SQLite search_messages 到 Validated Answer Artifact 的完整 M5 主链。"""
@@ -1165,8 +1295,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         result = asyncio.run(
             QueryOrchestrator(
                 InvalidCitationRuntime(),  # type: ignore[arg-type]
-                RuleRouter(),
-                SoftPlanner(),
                 capability_names=("search_messages",),
             ).run(
                 QueryRequest(
@@ -1204,8 +1332,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         result = asyncio.run(
             QueryOrchestrator(
                 MalformedJsonRuntime(),  # type: ignore[arg-type]
-                RuleRouter(),
-                SoftPlanner(),
                 capability_names=("search_messages",),
             ).run(
                 QueryRequest(
@@ -1345,40 +1471,23 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             envelope=envelope,
             scope=ExecutionScope(),
         )
-        from unittest.mock import patch
-
-        from trivae.query import evidence as evidence_pkg
-
-        with patch.object(evidence_pkg, "_compact_model_message_fields", lambda _data, _entries: None):
-            uncompacted = project_tool_result_for_model(envelope, record)
         projected = project_tool_result_for_model(envelope, record)
-        defaults = projected["data"]["message_defaults"]
-        self.assertEqual(defaults["message_type"], "text")
-        self.assertEqual(defaults["content_truncated"], False)
-        first = projected["data"]["hits"][0]["message"]
-        self.assertIs(first["content_truncated"], True)
-        self.assertNotIn("message_type", first)
-        normal = projected["data"]["hits"][1]["message"]
-        self.assertNotIn("message_type", normal)
-        self.assertNotIn("content_truncated", normal)
-        self.assertNotIn("urls", normal)
-        last = projected["data"]["hits"][-1]["message"]
-        self.assertEqual(last["message_type"], "image")
-        self.assertEqual(last["urls"], ("https://example.test/figure",))
+        index_projected = project_tool_result_for_model(envelope, record, detail="index")
+        transcript = projected["data"]["transcript"]
+        self.assertIn("[m1-1*]", transcript)
+        self.assertIn("len=", transcript)
+        self.assertIn("(image)", transcript)
+        self.assertNotIn("message_defaults", projected["data"])
         self.assertEqual(record.message_items[-1].message.message_type, "image")
-        # 压缩后逐条恢复与未压缩一致、provenance handle 身份完整等价，且估算 Token 严格下降。
-        restored = [{**defaults, **hit["message"]} for hit in projected["data"]["hits"]]
-        uncompacted_msgs = [hit["message"] for hit in uncompacted["data"]["hits"]]
-        self.assertEqual(restored, uncompacted_msgs)
-        self.assertEqual(projected["provenance"], uncompacted["provenance"])
+        self.assertEqual(record.message_items[-1].urls, ("https://example.test/figure",))
+        self.assertEqual(projected["provenance"], index_projected["provenance"])
         self.assertLess(
+            index_projected["model_projection"]["estimated_tokens"],
             projected["model_projection"]["estimated_tokens"],
-            uncompacted["model_projection"]["estimated_tokens"],
         )
 
     def test_traced_fatal_finalization_failure_records_citation_error_events(self) -> None:
         """有消息证据时声称 no_result 会触发致命 finalization_error，并在 debug trace 中落盘失败事件。"""
-        from trivae.query.contracts import ExecutionOverride
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1424,7 +1533,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
                             ExecutionScope(max_results=10),
                             available_capabilities=("lexical_search",),
                             trace_profile="debug",
-                            execution_override=ExecutionOverride(forced_route="standard_execution"),
                         )
                     )
                 )

@@ -212,7 +212,7 @@ def test_scalar_schemas_and_legal_arguments_preserve_defaults():
         assert tool.params_json_schema["properties"]["keyword"]["type"] == "string"
         for field in ("context_before", "context_after"):
             schema = tool.params_json_schema["properties"][field]
-            assert schema["minimum"] == 0 and schema["default"] == 2 and "maximum" not in schema
+            assert schema["minimum"] == 0 and schema["default"] == 0 and "maximum" not in schema
         response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
         assert response["status"] == "ok"
         assert (handler.calls[0].keyword, handler.calls[0].context_before, handler.calls[0].context_after) == (
@@ -229,15 +229,15 @@ def test_scalar_schemas_and_legal_arguments_preserve_defaults():
         assert "maximum" not in props["dense_top_k"]
         assert props["limit"]["minimum"] == 1
         for field in ("context_before", "context_after"):
-            assert props[field]["minimum"] == 0 and props[field]["default"] == 2
+            assert props[field]["minimum"] == 0 and props[field]["default"] == 0
         response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
         request = handler.calls[0]
         assert response["status"] == "ok"
         assert (request.query, request.dense_top_k, request.limit, request.context_before, request.context_after) == (
-            "Agent后训练", expected_dense, 10, 2, 2
+            "Agent后训练", expected_dense, 10, 0, 0
         )
 
-    for ctx_args, expected_ctx in (({}, (2, 2)), ({"context_before": 0, "context_after": 40}, (0, 40))):
+    for ctx_args, expected_ctx in (({}, (0, 0)), ({"context_before": 0, "context_after": 40}, (0, 40))):
         tool, wrapper, handler = sdk_boundary(
             SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", **ctx_args}
         )
@@ -411,7 +411,7 @@ def test_context_total_at_transport_bound_remains_legal():
 )
 def test_context_identity_cardinality_rejects_zero_or_both(arguments):
     tool, wrapper, handler = sdk_boundary(GetMessageContextSDKToolAdapter, "get_message_context", arguments)
-    assert "Provide exactly one identity parameter" in tool.description
+    assert "exactly one" in tool.description
     for field in ("source_id", "message_id"):
         assert "never both" in tool.params_json_schema["properties"][field]["description"]
     response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
@@ -442,7 +442,8 @@ def test_context_real_projection_supports_single_identity_forms_and_null():
             projection = await search.on_invoke_tool(
                 wrapper, json.dumps({"keyword": "anchor context", "limit": 10, "context_before": 0, "context_after": 0})
             )
-            source_id = projection["provenance"]["message_sources"][0]["source_id"]
+            source_id = "m1-1"
+            assert "[m1-1*]" in projection["data"]["transcript"]
             canonical = context.resolve_message_source_handle(source_id)
             assert canonical == "qq:100:a2"
             for index, identity in enumerate(
@@ -508,6 +509,6 @@ def test_real_scoped_lexical_omission_executes_without_contract_error(adapter, n
         wrapper = ToolContext(context=context, tool_name=name, tool_call_id="default", tool_arguments="{}")
         tool = adapter(app.capability_registry).as_sdk_tool(trusted_max_results=5)
         response = asyncio.run(tool.on_invoke_tool(wrapper, json.dumps({"keyword": "first"})))
-        assert response["status"] == "ok" and len(response["data"]["hits"]) == 1
+        assert response["status"] == "ok" and response["data"]["shown_messages"] == 1
     finally:
         fixture.tearDown()

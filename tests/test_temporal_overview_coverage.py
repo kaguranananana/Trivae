@@ -23,7 +23,6 @@ from trivae.capabilities.tools import RecentMessagesTool
 from trivae.config.limits import (
     DEFAULT_RECENT_MESSAGES_LIMIT,
     DEFAULT_STRUCTURED_RESULT_LIMIT,
-    DEFAULT_TOOL_RESULT_TOKEN_BUDGET,
     MAX_RECENT_MESSAGES_LIMIT,
 )
 from trivae.conversation.serialization import deserialize_answer_artifact, serialize_answer_artifact
@@ -687,21 +686,21 @@ class TemporalOverviewContractTests(unittest.TestCase):
         projected = project_tool_result_for_model(
             envelope,
             record,
-            token_budget=DEFAULT_TOOL_RESULT_TOKEN_BUDGET,
+            token_budget=8_000,
         )
         metrics = projected["model_projection"]
         data = projected["data"]
         self.assertEqual(data["total_hits"], 500)
         self.assertEqual(data["returned_count"], 500)
-        self.assertEqual(data["metadata"]["details"]["retrieved_count"], 500)
+        self.assertEqual(data["retrieved_count"], 500)
         self.assertTrue(metrics["truncated"])
         self.assertGreater(metrics["omitted_messages"], 0)
         self.assertEqual(
             metrics["projected_count"] + metrics["omitted_messages"],
             500,
         )
-        self.assertEqual(len(data["messages"]), metrics["projected_count"])
-        self.assertLessEqual(metrics["estimated_tokens"], DEFAULT_TOOL_RESULT_TOKEN_BUDGET)
+        self.assertEqual(data["shown_messages"], metrics["projected_count"])
+        self.assertLessEqual(metrics["estimated_tokens"], 8_000)
 
     def test_recent_messages_ui_projection_preserves_window_facts(self) -> None:
         envelope = self.tool.invoke(self._first_request(limit=3), self.scope)

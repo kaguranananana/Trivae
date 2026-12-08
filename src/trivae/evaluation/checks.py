@@ -27,6 +27,7 @@ _RETRIEVAL_STRATEGY_BY_TOOL = {
     "lexical_search": "lexical",
     "search_messages": "lexical",
     "semantic_search": "semantic",
+    "hybrid_search": "hybrid",
     "get_recent_messages": "recent",
     "get_message_context": "context",
 }
@@ -154,26 +155,12 @@ def query_result_snapshot(result: QueryResult | None) -> dict[str, object] | Non
 
     if result is None:
         return None
-    plan, rt, err, artifact = result.plan, result.runtime_result, result.runtime_result.error, _artifact_of(result)
-    rd = result.route_decision
+    rt, err, artifact = result.runtime_result, result.runtime_result.error, _artifact_of(result)
     return {
         "termination": result.termination,
         "execution_status": result.execution_status,
         "is_successful": result.is_successful,
         "finalization_status": result.finalization_status if rt.termination == "completed" else "skipped",
-        "route": rd.route,
-        "route_source": rd.source,
-        "route_confidence": rd.confidence,
-        "route_provider": rd.provider,
-        "route_model": rd.model,
-        "route_provider_error_type": rd.provider_error_type,
-        "router_primary_latency_ms": rd.primary_latency_ms,
-        "route_degraded": rd.degraded,
-        "route_degradation_code": rd.degradation_code,
-        "plan": None if plan is None else {
-            "version": plan.version, "title": plan.title, "intent": plan.intent,
-            "step_count": len(plan.steps), "criterion_count": len(plan.success_criteria),
-        },
         "runtime": {
             "provider": rt.provider,
             "model": rt.model,
@@ -218,7 +205,7 @@ def agent_tool_behavior_projection(result: QueryResult | None) -> dict[str, obje
     return {
         "first_selected_tool": None if not names else names[0],
         "tool_sequence": names,
-        "retrieval_tool_sequence": [n for n in names if n in {"lexical_search", "semantic_search", "search_messages"}],
+        "retrieval_tool_sequence": [n for n in names if n in {"lexical_search", "semantic_search", "hybrid_search", "search_messages"}],
         "context_tool_sequence": [n for n in names if n == "get_message_context"],
         "member_tool_sequence": [n for n in names if n == "find_members"],
         "schema_tool_sequence": [n for n in names if n == "get_schema"],
@@ -254,7 +241,6 @@ def operational_measurements(result: QueryResult | None, trace: TraceProjection 
         "tool_result_facts": tool_result_facts,
         "tool_result_budget": _tool_result_budget_measurements(result, trace),
         "agent_tool_behavior": agent_tool_behavior_projection(result),
-        "planner": _planner_measurements(trace),
     }
     if trace is not None:
         limitations: list[str] = []
@@ -285,39 +271,6 @@ def operational_measurements(result: QueryResult | None, trace: TraceProjection 
         )
     measurements.update(_finalization_measurements(result, trace))
     return measurements
-
-
-def _planner_measurements(trace: TraceProjection | None) -> dict[str, object]:
-    if trace is None:
-        return {"called": None, "status": "trace_unavailable"}
-    if not any(item.operation == "planner.started" for item in trace.timeline):
-        return {"called": False, "status": "not_called"}
-    terminal = next((item for item in trace.timeline if item.operation in {"planner.completed", "planner.failed"}), None)
-    if terminal is None:
-        return {"called": True, "status": "missing_terminal"}
-    payload = terminal.payload
-    steps = payload.get("steps")
-    suggested_tools: list[str] = []
-    if isinstance(steps, (tuple, list)):
-        for step in steps[:MAX_EVALUATION_ITEMS]:
-            if isinstance(step, Mapping) and isinstance(step.get("suggested_tools"), (tuple, list)):
-                for tool in step["suggested_tools"]:
-                    if isinstance(tool, str) and tool not in suggested_tools:
-                        suggested_tools.append(tool)
-    usage = payload.get("usage")
-    completed = terminal.operation == "planner.completed"
-    return {
-        "called": True,
-        "status": "completed" if completed else "failed",
-        "latency_ms": terminal.duration_ms,
-        "provider": payload.get("provider"),
-        "model": payload.get("model"),
-        "usage": dict(usage) if isinstance(usage, Mapping) else None,
-        "step_count": payload.get("step_count") if completed else None,
-        "suggested_tools": suggested_tools[:MAX_EVALUATION_ITEMS],
-        "failure_category": payload.get("failure_category"),
-        "failure_detail_code": payload.get("failure_detail_code"),
-    }
 
 
 def _tool_result_facts(trace: TraceProjection) -> tuple[dict[str, object], ...]:
@@ -527,25 +480,6 @@ def run_deterministic_checks(
         expected = "completed" if result.is_successful else "aborted" if result.termination == "aborted" else "failed"
         matched = trace.terminal_status == expected
         add("trace_terminal_consistency", "passed" if matched else "failed", "hard", f"Trace terminal matches {expected}" if matched else f"Trace terminal {trace.terminal_status} does not match QueryResult {expected}")
-
-    forced_route = request.execution_override.forced_route
-    if trace is None:
-        add("execution_override", "unknown", "hard", "Trace is unavailable for override validation")
-    elif forced_route is None:
-        ops = {item.operation for item in trace.timeline}
-        ok = "router.started" in ops and "router.bypassed" not in ops
-        add("execution_override", "passed" if ok else "failed", "hard", "Normal execution retained Router decision" if ok else "Normal execution did not retain Router evidence")
-    else:
-        override_decision = any(
-            item.operation == "router.decision"
-            and item.payload.get("source") == "evaluation_override"
-            and isinstance(ov := item.payload.get("execution_override"), Mapping)
-            and ov.get("forced_route") == forced_route
-            for item in trace.timeline
-        )
-        bypassed = any(item.operation == "router.bypassed" and item.payload.get("route") == forced_route for item in trace.timeline)
-        ok = override_decision and bypassed
-        add("execution_override", "passed" if ok else "failed", "hard", f"Forced route {forced_route} is explicit in Trace" if ok else f"Forced route {forced_route} is not explicit in Trace")
 
     ctx_limit = request.execution_override.context_window_limit
     if ctx_limit is None:

@@ -21,15 +21,7 @@ from agents.testing import ModelStep, ScriptedModel, assistant_message, function
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.interfaces.web.server import create_web_app
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
-
-
-class FixedRouter:
-    async def route(self, context: object) -> RouteDecision:
-        return RouteDecision(
-            route="standard_execution", confidence=1.0, source="rule", reason="isolated browser verification"
-        )
 
 
 def populate_fixture(root: Path) -> Path:
@@ -92,7 +84,7 @@ def scripted_model(invalid_citation: bool) -> ScriptedModel:
 async def serve(root: Path, port: int, invalid_citation: bool) -> None:
     raw = populate_fixture(root)
     database = root / "canonical.sqlite3"
-    application = create_application(database, router=FixedRouter())
+    application = create_application(database)
     try:
         application.import_directory(raw)
         application.rebuild_lexical_index()

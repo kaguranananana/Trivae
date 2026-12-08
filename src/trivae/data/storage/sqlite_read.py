@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from heapq import merge
 from pathlib import Path
 from time import perf_counter
@@ -12,6 +12,12 @@ from time import perf_counter
 from trivae.data.ingestion.qq_forward import ForwardMessageTree, split_forward_message_id
 from trivae.data.model import ChatSession
 from trivae.data.storage.sqlite_forward import FORWARD_CONTENT_PREDICATE
+from trivae.data.storage.sqlite_lexical_read import (
+    _connection_data_version,
+)
+from trivae.data.storage.sqlite_lexical_read import (
+    count_direct_replies_for_messages as _count_direct_replies_for_messages,
+)
 from trivae.data.storage.sqlite_lexical_read import (
     count_lexical_hits as _count_lexical_hits,
 )
@@ -66,8 +72,10 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA query_only = ON")
         self._connection.execute("PRAGMA foreign_keys = ON")
-        # 只缓存缺失路径与计数，不缓存消息正文；canonical revision 改变即整批失效。
+        # 只缓存缺失路径与计数，不缓存消息正文；data_version 或 canonical revision 改变即失效。
         self._forward_inventory: tuple[int, int, tuple[tuple[str, int, str], ...]] | None = None
+        self._lexical_ready_cache: list[tuple[int, int, int] | None] = [None]
+        self._unfiltered_count_cache: tuple[int, int, int] | None = None
 
     def close(self) -> None:
         """释放独立 read connection；Application 负责调用此生命周期方法。"""
@@ -117,15 +125,19 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
     def count_messages(self, query: MessageQuery) -> int:
         """统计同一 scope 的所有 canonical message。"""
-
         where_sql, parameters = _where_clause(query)
-        row = self._connection.execute(
-            f"SELECT COUNT(*) AS total FROM messages AS m WHERE {where_sql}",
-            parameters,
-        ).fetchone()
+        unfiltered = where_sql == "1 = 1" and not parameters
+        if unfiltered:
+            key = (_connection_data_version(self._connection), self._connection.total_changes)
+            if self._unfiltered_count_cache is not None and self._unfiltered_count_cache[:2] == key:
+                return self._unfiltered_count_cache[2]
+        row = self._connection.execute(f"SELECT COUNT(*) AS total FROM messages AS m WHERE {where_sql}", parameters).fetchone()
         if row is None:
             raise RetrievalError("Structured count returned no scalar row")
-        return int(row["total"])
+        total = int(row["total"])
+        if unfiltered:
+            self._unfiltered_count_cache = (key[0], key[1], total)
+        return total
 
     def latest_message_timestamp(self, scope: ScopeFilters) -> int | None:
         """只在 trusted scope 内求 archive latest，不使用 machine current time。"""
@@ -443,6 +455,7 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             self._connection,
             query,
             get_canonical_revision=self.canonical_revision,
+            ready_cache=self._lexical_ready_cache,
         )
 
     def read_lexical_hits(self, query: LexicalQuery) -> tuple[MessageHit, ...]:
@@ -453,7 +466,17 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             query,
             get_canonical_revision=self.canonical_revision,
             read_message_by_id=self.read_message_by_id,
+            ready_cache=self._lexical_ready_cache,
         )
+
+    def count_direct_replies_for_messages(
+        self,
+        messages: Sequence[MessageProjection],
+        scope: ScopeFilters,
+    ) -> dict[str, int]:
+        """用覆盖索引批量统计消息的直接回复数，供索引视图提示展开价值。"""
+
+        return _count_direct_replies_for_messages(self._connection, messages, scope)
 
     def read_message_context(
         self,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from agents import RunContextWrapper, function_tool
 from agents.exceptions import ModelBehaviorError
@@ -18,6 +18,7 @@ from trivae.capabilities.contracts import (
     GetMessageContextInput,
     GetRecentMessagesInput,
     GetSchemaInput,
+    HybridSearchInput,
     RelativeTimeRange,
     SearchMessagesInput,
     SemanticSearchInput,
@@ -38,9 +39,11 @@ from trivae.config.limits import (
 )
 from trivae.observability.contracts import FailureInfo
 from trivae.query.evidence import ToolResultProjectionError, build_tool_result_record, project_tool_result_for_model
+from trivae.query.evidence.transcript import DetailLevel
 from trivae.query.runtime.budget import ToolResultBudgetCall, ToolResultBudgetExhausted
 from trivae.query.runtime.contracts import RuntimeContext, RuntimeToolCall
 from trivae.retrieval.sql import MAX_SQL_RESULT_ROWS, SQL_QUERY_TIMEOUT_SECONDS
+from trivae.retrieval.structured import ScopeFilters
 
 if TYPE_CHECKING:
     from trivae.observability.collector import TraceOperationContext
@@ -268,12 +271,36 @@ def _tool_runtime_context(
     return runtime_context, tool_call_id, trace_context, budget_call
 
 
+def _lookup_reply_counts(
+    runtime_context: RuntimeContext,
+    tool_name: str,
+    record: Any,
+    detail: DetailLevel,
+) -> dict[str, int] | None:
+    if detail != "index" or not record.message_items:
+        return None
+    tool = runtime_context.capability_registry.get(tool_name)
+    retrieval = getattr(getattr(tool, "capability", None), "retrieval", None)
+    repo = getattr(retrieval, "repository", None)
+    counter = getattr(repo, "count_direct_replies_for_messages", None)
+    if not callable(counter):
+        return None
+    scope = ScopeFilters(
+        session_ids=runtime_context.scope.allowed_session_ids,
+        start_timestamp=runtime_context.scope.start_timestamp,
+        end_timestamp=runtime_context.scope.end_timestamp,
+    )
+    return cast(dict[str, int], counter([item.message for item in record.message_items], scope))
+
+
 def _append_runtime_tool_result(
     runtime_context: RuntimeContext,
     tool_name: str,
     tool_call_id: str,
     envelope: ToolEnvelope,
     budget_call: ToolResultBudgetCall,
+    *,
+    detail: DetailLevel = "full",
 ) -> dict[str, object]:
     """把同一 Tool Result 同时写入 Evidence provenance 和 Runtime action projection。"""
 
@@ -287,11 +314,15 @@ def _append_runtime_tool_result(
         envelope=envelope,
         scope=runtime_context.scope,
     )
+    reply_counts = _lookup_reply_counts(runtime_context, tool_name, record, detail)
     try:
         result_payload = project_tool_result_for_model(
             envelope,
             record,
             token_budget=budget_call.effective_per_call_budget,
+            detail=detail,
+            seen_messages=runtime_context.seen_projected_messages,
+            reply_counts=reply_counts,
         )
     except ToolResultProjectionError:
         runtime_context.tool_result_budget_policy.cancel_call(budget_call)
@@ -352,6 +383,7 @@ async def _execute_sdk_tool(
     tool_name: str,
     build_request: Callable[[RuntimeContext], ToolRequest],
     invoke_async: bool = False,
+    detail: DetailLevel = "full",
 ) -> dict[str, object]:
     """统一执行参数构造、contract 错误投影、Capability 调用、异常记录与结果投影。"""
 
@@ -406,7 +438,9 @@ async def _execute_sdk_tool(
                 )
             )
             raise
-    return _append_runtime_tool_result(runtime_context, tool_name, tool_call_id, envelope, budget_call)
+    return _append_runtime_tool_result(
+        runtime_context, tool_name, tool_call_id, envelope, budget_call, detail=detail
+    )
 
 
 class SearchMessagesSDKToolAdapter:
@@ -426,43 +460,16 @@ class SearchMessagesSDKToolAdapter:
         )
         if self.tool_name == "lexical_search":
             description = (
-                "Search Trivae messages with exact lexical matching and a bounded local context window. "
-                "Normally call this first for repository names, URLs, code, error messages, nicknames, "
-                "exact phrases, or other precise terms. For a paraphrase or conceptual description "
-                "without a precise term, normally call semantic_search first instead. Do not call both "
-                "just to hedge; do not repeat this tool with the same or nearly identical arguments "
-                "after no hits, and do not use translation, synonym, punctuation, or near-duplicate "
-                "queries as multi-query expansion. Use the other tool only when the first result is "
-                "weak or insufficient. "
-                "When filtering by a person, sender_user_ids must contain the canonical user_id from "
-                "find_members, never a QQ number/UIN, nickname, group card, or display name. "
-                "keyword must be exactly one non-empty string. "
-                "Omit optional filters, or use null; do not send empty arrays. "
-                "limit must be a positive integer within the current trusted result limit. "
-                "For an explicit broad inventory or resource-list question, set limit to the current trusted maximum, not a smaller convenience value. "
-                "For an explicit resource inventory, a non-empty github.com result is sufficient for URL-bearing recall: do not call get_recent_messages or execute_sql to enumerate or recount the same resources. "
-                "A generic learning-material inventory may add one semantic_search for non-URL materials, but must not prefetch a broad recent window; a discussion question about one recommendation should keep its named anchor and use context instead of this inventory rule. "
-                "Do not apply the github.com-first inventory rule merely because a discussion message contains a link. "
-                "context_before and context_after must be non-negative integers. "
-                "Use the short source_id handle from the current Tool Result for each citation; do not copy full provenance."
+                "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
+                "Defaults to detail='index' (1-line previews + [len/replies] hints, context=0) so you can scan leads cheaply, "
+                "then expand chosen anchors with get_message_context. Pass canonical user_id in sender_user_ids."
             )
         else:
             description = (
-                "Legacy compatibility entry point for exact lexical search in Trivae messages, "
-                "with a bounded local context window. Prefer lexical_search for the normal Agent surface. "
-                "When filtering by a person, sender_user_ids must contain the canonical user_id from "
-                "find_members, never a QQ number/UIN, nickname, group card, or display name. "
-                "keyword must be exactly one non-empty string. "
-                "Omit optional filters, or use null; do not send empty arrays. "
-                "limit must be a positive integer within the current trusted result limit. "
-                "context_before and context_after must be non-negative integers. "
-                "Use the short source_id handle from the current Tool Result for each citation; do not copy full provenance."
+                "Legacy exact lexical search; prefer lexical_search. Defaults to detail='index' with context=0."
             )
         if trusted_max_results is not None:
-            description += (
-                f" The current lexical result limit is {effective_maximum}. For broad inventory or resource-list"
-                f" recall, pass limit={effective_maximum} exactly; do not use a smaller limit such as 20 or 30."
-            )
+            description += f" Max limit={effective_maximum}."
 
         @function_tool(
             name_override=self.tool_name,
@@ -480,22 +487,24 @@ class SearchMessagesSDKToolAdapter:
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
-            context_before: Annotated[int, Field(strict=True, ge=0)] = 2,
-            context_after: Annotated[int, Field(strict=True, ge=0)] = 2,
+            context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
+            context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
+            detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
             """只接受 typed 字段；scope、registry 和 call identity 都来自 local context。
 
             Args:
-                keyword: Exactly one non-empty search string, not an array. Whitespace-separated terms use AND matching and need not be adjacent.
-                session_ids: Optional non-empty session ID array; use null when unused.
-                start_timestamp: Optional integer inclusive lower bound in milliseconds.
-                end_timestamp: Optional integer exclusive upper bound in milliseconds.
-                time_range: Optional relative range object anchored to archive_latest; Host resolves absolute timestamps.
-                sender_user_ids: Optional non-empty canonical user_id array from find_members; use null when unused. Never pass a QQ number/UIN, nickname, group card, or display name.
-                message_types: Optional non-empty message type array; use null when unused.
-                limit: Positive result count not greater than the trusted result limit.
-                context_before: Non-negative number of messages before each hit.
-                context_after: Non-negative number of messages after each hit.
+                keyword: One non-empty search string; whitespace-separated terms use AND matching.
+                session_ids: Optional non-empty session ID array.
+                start_timestamp: Optional inclusive lower bound in ms.
+                end_timestamp: Optional exclusive upper bound in ms.
+                time_range: Optional relative range object anchored to archive_latest.
+                sender_user_ids: Optional canonical user_id array from find_members (never UIN/nickname).
+                message_types: Optional non-empty message type array.
+                limit: Positive result count <= trusted maximum.
+                context_before: Messages before each hit (default 0).
+                context_after: Messages after each hit (default 0).
+                detail: 'index' (default, 1-line previews + reply counts) or 'full' (fuller message text).
             """
 
             def _build(runtime_context: RuntimeContext) -> SearchMessagesInput:
@@ -514,7 +523,7 @@ class SearchMessagesSDKToolAdapter:
                 )
 
             return await _execute_sdk_tool(
-                context, registry=self.registry, tool_name=self.tool_name, build_request=_build
+                context, registry=self.registry, tool_name=self.tool_name, build_request=_build, detail=detail
             )
 
         if trusted_max_results is not None:
@@ -546,25 +555,12 @@ class SemanticSearchSDKToolAdapter:
             max_limit=MAX_SEMANTIC_RESULT_LIMIT,
         )
         description = (
-            "Search Trivae conversation meaning with the local semantic embedding index. "
-            "Normally call this first when the user's wording differs from the wording in the chat, "
-            "including paraphrases, conceptual descriptions, or vague memories without a precise term. "
-            "For exact names, codes, or phrases, normally call lexical_search first instead. Do not call "
-            "both just to hedge; do not repeat this tool with the same or nearly identical arguments "
-            "after no hits, and do not use translation, synonym, punctuation, or near-duplicate "
-            "queries as multi-query expansion. Use the other tool only when the first result is weak "
-            "or insufficient. "
-            "When filtering by a person, sender_user_ids must contain the canonical user_id from "
-            "find_members, never a QQ number/UIN, nickname, group card, or display name. "
-            "Omit optional filters, or use null; do not send empty arrays. "
-            "The semantic index must be explicitly built and may report partial coverage."
-            " For a broad inventory or resource-list question, set limit to the current trusted maximum, not a smaller convenience value."
+            "Semantic embedding search over conversation chunks with canonical message recovery. "
+            "Best for paraphrases or vague memories without exact wording. "
+            "Defaults to detail='index' with context=0; expand key anchors with get_message_context."
         )
         if trusted_max_results is not None:
-            description += (
-                f" The current semantic result limit is {effective_maximum}. For broad inventory or resource-list"
-                f" recall, pass limit={effective_maximum} exactly; do not use a smaller limit such as 20 or 30."
-            )
+            description += f" Max limit={effective_maximum}."
 
         @function_tool(
             name_override="semantic_search",
@@ -586,11 +582,12 @@ class SemanticSearchSDKToolAdapter:
             source_message_id: str | None = None,
             reply_to_source_message_id: str | None = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
-            context_before: Annotated[int, Field(strict=True, ge=0)] = 2,
-            context_after: Annotated[int, Field(strict=True, ge=0)] = 2,
+            context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
+            context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
             dense_top_k: Annotated[int, Field(
                 strict=True, ge=1, description="Positive integer count of dense candidates before reranking."
             )] = 40,
+            detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
             """将模型字段投影为 SemanticSearchInput，scope 仍由 RuntimeContext 注入。"""
 
@@ -613,7 +610,7 @@ class SemanticSearchSDKToolAdapter:
                 )
 
             return await _execute_sdk_tool(
-                context, registry=self.registry, tool_name="semantic_search", build_request=_build
+                context, registry=self.registry, tool_name="semantic_search", build_request=_build, detail=detail
             )
 
         if trusted_max_results is not None:
@@ -621,6 +618,76 @@ class SemanticSearchSDKToolAdapter:
                 semantic_search, "semantic_search", "limit", maximum=effective_maximum, default=default_limit
             )
         return semantic_search
+
+
+class HybridSearchSDKToolAdapter:
+    """将 hybrid_search (FTS5 + Dense RRF) 接入统一 RuntimeContext/Trace/Evidence 主链路。"""
+
+    def __init__(self, registry: CapabilityRegistry) -> None:
+        self.registry = registry
+
+    def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
+        effective_maximum, default_limit = _bounded_limit(
+            trusted_max_results,
+            default_limit=DEFAULT_LEXICAL_RESULT_LIMIT,
+            max_limit=MAX_LEXICAL_RESULT_LIMIT,
+        )
+        description = (
+            "Combined FTS5 lexical + semantic embedding search fused with RRF in one call. "
+            "Use when a topic mixes exact terms (optional keyword) with paraphrased discussion (query). "
+            "Defaults to detail='index' with context=0; expand key anchors with get_message_context."
+        )
+        if trusted_max_results is not None:
+            description += f" Max limit={effective_maximum}."
+
+        @function_tool(
+            name_override="hybrid_search",
+            description_override=description,
+            failure_error_function=None,
+            strict_mode=False,
+        )
+        async def hybrid_search(
+            context: RunContextWrapper[RuntimeContext],
+            query: Annotated[str, Field(strict=True, min_length=1, description="Natural-language query for semantic matching.")],
+            keyword: Annotated[str | None, Field(description="Optional short exact keyword for FTS5 lexical matching; defaults to query.")] = None,
+            session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
+            start_timestamp: int | None = None,
+            end_timestamp: int | None = None,
+            time_range: dict[str, object] | None = None,
+            sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
+            message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
+            limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
+            context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
+            context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
+            dense_top_k: Annotated[int, Field(strict=True, ge=1)] = 40,
+            detail: Literal["index", "full"] = "index",
+        ) -> dict[str, object]:
+            def _build(runtime_context: RuntimeContext) -> HybridSearchInput:
+                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
+                return HybridSearchInput(
+                    query=query,
+                    keyword=keyword,
+                    session_ids=None if session_ids is None else tuple(session_ids),
+                    start_timestamp=start_timestamp,
+                    end_timestamp=end_timestamp,
+                    time_range=time_range,
+                    sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
+                    message_types=None if message_types is None else tuple(message_types),
+                    limit=limit,
+                    context_before=clamped_before,
+                    context_after=clamped_after,
+                    dense_top_k=dense_top_k,
+                )
+
+            return await _execute_sdk_tool(
+                context, registry=self.registry, tool_name="hybrid_search", build_request=_build, detail=detail
+            )
+
+        if trusted_max_results is not None:
+            _patch_schema_bound(
+                hybrid_search, "hybrid_search", "limit", maximum=effective_maximum, default=default_limit
+            )
+        return hybrid_search
 
 
 class GetMessageContextSDKToolAdapter:
@@ -633,23 +700,9 @@ class GetMessageContextSDKToolAdapter:
         """创建接受 legacy message_id 或当前 Tool Result source_id 的 bounded context tool。"""
 
         description = (
-            "Recover a larger but still bounded same-conversation context around one returned message. "
-            "Prefer source_id for a run-local mN-K handle (for example m1-1) from a ToolResult. "
-            "Use message_id only for a canonical internal message ID, never for a source handle. "
-            "Provide exactly one identity parameter. Call only when the search result's local "
-            "context is insufficient, especially when a hit is a question and the user asks about a "
-            "reply, later reaction, recommendation, or material that followed. The context_before and "
-            "context_after parameters are message counts, not minutes or seconds; a small window cannot "
-            "prove that nobody replied. It never crosses the trusted session/time scope and may return "
-            "truncated=true."
-            " For content_truncated search previews, context_before=0 and context_after=0 recover "
-            "the anchor's text page without ordinary neighbors. content_offset is a zero-based character "
-            "offset in the original message; use the returned next_content_offset to continue. "
-            "content_limit bounds each page, not the whole message. The shared token budget still applies."
-            " Set include_replies=true to retrieve explicit direct replies even when they are far outside "
-            "the neighbor window; replies take priority within the same total result bound. "
-            "With context_before=0 and context_after=0, return only the anchor and its direct replies. "
-            "This follows exported reply links, not all possible reactions or recursive reply threads."
+            "Read bounded same-conversation neighbors, direct replies (include_replies=true), "
+            "or next text page (content_offset, context_before=0, context_after=0) around one message. "
+            "Pass exactly one of source_id (mN-K handle) or canonical message_id."
         )
 
         @function_tool(
@@ -734,14 +787,11 @@ class FindMembersSDKToolAdapter:
             max_limit=MAX_MEMBER_RESULT_LIMIT,
         )
         description = (
-            "Find candidate members by nickname, group card, username/display name, alias-like "
-            "remark, platform user ID, or UIN. Use before filtering retrieval by a person when the "
-            "identity is unclear. Return candidates and matching reasons; multiple candidates are "
-            "normal, so do not claim a unique person without resolving the ambiguity. Use the "
-            "returned candidate's canonical user_id for sender_user_ids; never pass its UIN or display name."
+            "Resolve candidate members by nickname, group card, remark, or UIN to obtain canonical user_id "
+            "for sender_user_ids. Multiple candidates may match; do not silently pick one."
         )
         if trusted_max_results is not None:
-            description += f" The current member candidate limit is {effective_maximum}."
+            description += f" Max limit={effective_maximum}."
 
         @function_tool(
             name_override="find_members",
@@ -788,12 +838,7 @@ class GetSchemaSDKToolAdapter:
     def as_sdk_tool(self) -> Any:
         """创建无模型参数的 schema inspection Function Tool。"""
 
-        description = (
-            "Inspect the exposed physical canonical SQLite schema before writing SQL. "
-            "Returns public tables, columns, and relationships only; it does not return message rows, "
-            "does not change the trusted scope, and does not expose internal ingestion or derived tables. "
-            "Call this when the available table or column names are not already known. Accepts no arguments."
-        )
+        description = "Inspect exposed read-only canonical SQLite tables and columns before writing SQL. Accepts no arguments."
 
         @function_tool(
             name_override="get_schema",
@@ -834,19 +879,12 @@ class ExecuteSQLSDKToolAdapter:
 
         validated = _validate_trusted_max_results(trusted_max_results)
         description = (
-            "Execute one read-only SQL statement against the exposed canonical SQLite tables for exact "
-            "counts, GROUP BY, time-range totals, sender/session aggregation, and other deterministic "
-            "structured questions. Call get_schema first when table or column names are uncertain. "
-            "The trusted session/time scope is enforced by the tool and cannot be expanded by SQL WHERE. "
-            "Do not add a LIMIT just for safety; max_rows is bounded by the tool. Writes, DDL, ATTACH, "
-            "PRAGMA, internal tables, and scope escape are rejected. For sender statistics, filter "
-            "messages.sender_user_id by canonical users.user_id; a QQ UIN belongs to users.platform_uin "
-            "and must be resolved through users rather than compared directly to messages.sender_user_id. "
-            "No query rewrite or retrieval fallback is performed. Never use this tool to recount URL/resource retrieval results. If a statement reports an error, do not repeat the same or a near-identical statement; use existing evidence or state the limitation. Respect returned_rows and truncated in the result when citing rows."
+            "Execute one read-only, scope-enforced SQL statement for exact counts, rankings, GROUP BY, "
+            "or structured comparisons. Call get_schema first if unsure; filter messages.sender_user_id by canonical users.user_id."
         )
         if validated is not None:
-            description += f" The current SQL result row limit is {min(validated, MAX_SQL_RESULT_ROWS)}."
-        description += f" SQL execution has a {SQL_QUERY_TIMEOUT_SECONDS:g}-second time limit; timeout is an explicit error."
+            description += f" Max rows={min(validated, MAX_SQL_RESULT_ROWS)}."
+        description += f" Timeout={SQL_QUERY_TIMEOUT_SECONDS:g}s."
 
         @function_tool(
             name_override="execute_sql",
@@ -891,39 +929,9 @@ class GetRecentMessagesSDKToolAdapter:
             max_limit=MAX_RECENT_MESSAGES_LIMIT,
         )
         description = (
-            "Read the most recent messages inside a time range for temporal browsing: use it as the "
-            "first call when the candidate set is determined mainly by time and the user asks for an "
-            "overview, summary, topic discovery, or what people talked about recently (for example "
-            "'最近两天聊了什么', '昨天发生了什么'). For a repository, GitHub-link, Skill, or URL-bearing "
-            "resource inventory explicitly requested as a list, even when it says '最近', use lexical_search with keyword 'github.com' as the "
-            "first retrieval call instead of prefetching this broad recent window. For a generic learning-material "
-            "inventory, use lexical_search for links and semantic_search for non-URL materials; do not use this "
-            "tool merely to broaden an inventory after retrieval. For a discussion question about a reply, "
-            "recommendation, or material, follow its returned source_id with get_message_context instead of "
-            "prefetching a broad recent window. Do NOT guess topics and search "
-            "them with lexical_search or semantic_search for this kind of question; read the real "
-            "recent window first, then analyze and cite. Calling it without any time argument defaults "
-            "to the most recent 2 days anchored at archive_latest (never machine current time). The "
-            "tool returns the latest `limit` canonical messages of the resolved window in natural "
-            "chronological reading order, plus returned/total counts and truncated. Zero results is a "
-            "normal outcome when the window truly has no messages. For time-window overviews, start "
-            "with limit=20 to resolve the window and total count. If the remaining messages fit the "
-            "evidence budget, continue with the host cursor; otherwise inspect a few disjoint "
-            "subwindows across the resolved range with modest limits, reserving room for context. "
-            "Decide from the returned count and message sizes, not the duration alone: even one day "
-            "can exceed the budget. Distinguish sampling from complete coverage. If has_more is true "
-            "and you continue the same window, call this tool with the exact next_cursor returned "
-            "by the host; the cursor keeps the original absolute window and session scope, and must not "
-            "be edited or combined with a new time range. Do not repeat a cursor already used. The "
-            "trusted session/time scope is enforced by the host and cannot be expanded by arguments. "
-            "For a question about what one person recently discussed, first use find_members when the "
-            "identity is ambiguous, then pass the returned canonical user_id in sender_user_ids; for "
-            "a topic-wide recent overview, omit sender_user_ids. Never pass a display name, nickname, "
-            "group card, or platform UIN as sender_user_ids. "
-            "When the question contains a "
-            "precise lexical target such as a URL, repository name, code identifier, error message, "
-            "nickname, or exact phrase, use lexical_search instead; for concept paraphrases without "
-            "precise wording use semantic_search."
+            "Read chronological messages in a time window for time-determined overviews or topic discovery. "
+            "Defaults to last 2 days anchored at archive_latest. Start with limit=20; continue with exact host next_cursor "
+            "or sample disjoint subwindows. Pass canonical user_id in sender_user_ids when filtering by a person."
         )
 
         @function_tool(

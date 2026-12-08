@@ -216,11 +216,19 @@ def parse_model_answer_candidate(output: str) -> ModelAnswerCandidate:
         sources = tuple(_parse_model_source(s, f"{path}.sources[{si}]") for si, s in enumerate(raw_sources))
         raw_lims = _payload_list(raw_claim, "limitations", code="INVALID_MODEL_CANDIDATE", path=f"{path}.limitations")
         try:
-            claims.append(ModelAnswerClaim(
-                text=raw_claim["text"], finding=raw_claim["finding"],
-                criterion=raw_claim["criterion"], sufficiency=raw_claim["sufficiency"],
-                sources=sources, limitations=tuple(raw_lims),
-            ))
+            text_val = raw_claim["text"]
+            kwargs: dict[str, Any] = {"text": text_val, "sources": sources, "limitations": tuple(raw_lims)}
+            if "finding" in raw_claim:
+                if raw_claim["finding"] is None:
+                    raise AnswerContractError("claim finding must be a non-empty string")
+                kwargs["finding"] = raw_claim["finding"]
+            if "criterion" in raw_claim:
+                if raw_claim["criterion"] is None:
+                    raise AnswerContractError("claim criterion must be a non-empty string")
+                kwargs["criterion"] = raw_claim["criterion"]
+            if "sufficiency" in raw_claim:
+                kwargs["sufficiency"] = raw_claim["sufficiency"]
+            claims.append(ModelAnswerClaim(**kwargs))
         except KeyError as exc:
             raise _model_error("INVALID_MODEL_CANDIDATE", "claim is missing a required field", f"{path}.{exc.args[0]}") from exc
         except (AnswerContractError, TypeError) as exc:
@@ -242,7 +250,10 @@ def compile_model_answer_candidate(candidate: ModelAnswerCandidate, *, has_tool_
         return AnswerArtifact(content_blocks=blocks, limitations=(*candidate.limitations, *claim_lims))
     evidence_items = tuple(
         EvidenceItem(
-            evidence_id=f"e{i + 1}", finding=c.finding, criterion=c.criterion, sufficiency=c.sufficiency,
+            evidence_id=f"e{i + 1}",
+            finding=c.finding if c.finding is not None else c.text[:120],
+            criterion=c.criterion if c.criterion is not None else "cited_sources",
+            sufficiency=c.sufficiency,
             sources=tuple(EvidenceSource(rel, SourceHandleReference(sid)) for sid, rel in c.sources),
             limitations=c.limitations,
         )

@@ -1,0 +1,235 @@
+"""FTS5 词法检索 + Dense 语义检索的 Reciprocal Rank Fusion (RRF) 混合检索。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from time import perf_counter
+from typing import Literal
+
+from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT, MAX_LEXICAL_RESULT_LIMIT, MAX_SEMANTIC_RESULT_LIMIT
+from trivae.retrieval.context import ContextExpander
+from trivae.retrieval.lexical import LexicalRetrieval
+from trivae.retrieval.semantic.contracts import SemanticQuery
+from trivae.retrieval.semantic.retrieval import SemanticRetrieval
+from trivae.retrieval.structured import (
+    Coverage,
+    InvalidRetrievalQuery,
+    LexicalQuery,
+    MessageHit,
+    MessageProjection,
+    RetrievalMetadata,
+    ScopeFilters,
+    message_sort_key,
+)
+
+RRF_K = 60
+
+
+@dataclass(frozen=True)
+class HybridQuery(ScopeFilters):
+    """混合检索输入：同时接收自然语言 query（语义）与可选精确 keyword（词法）。"""
+
+    query: str = ""
+    keyword: str | None = None
+    limit: int = DEFAULT_LEXICAL_RESULT_LIMIT
+    context_before: int = 0
+    context_after: int = 0
+    dense_top_k: int = 40
+    resolved_time_range: Mapping[str, object] | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.query, str) or not self.query.strip():
+            raise InvalidRetrievalQuery("hybrid query must be a non-empty string")
+        object.__setattr__(self, "query", self.query.strip())
+        if self.keyword is not None:
+            if not isinstance(self.keyword, str) or not self.keyword.strip():
+                raise InvalidRetrievalQuery("hybrid keyword must be a non-empty string when provided")
+            object.__setattr__(self, "keyword", self.keyword.strip())
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit <= 0:
+            raise InvalidRetrievalQuery("hybrid limit must be a positive integer")
+        if self.limit > MAX_LEXICAL_RESULT_LIMIT:
+            raise InvalidRetrievalQuery(f"hybrid limit must not exceed {MAX_LEXICAL_RESULT_LIMIT}")
+        if isinstance(self.context_before, bool) or not isinstance(self.context_before, int) or self.context_before < 0:
+            raise InvalidRetrievalQuery("context_before must be non-negative")
+        if isinstance(self.context_after, bool) or not isinstance(self.context_after, int) or self.context_after < 0:
+            raise InvalidRetrievalQuery("context_after must be non-negative")
+        if isinstance(self.dense_top_k, bool) or not isinstance(self.dense_top_k, int) or self.dense_top_k <= 0:
+            raise InvalidRetrievalQuery("dense_top_k must be a positive integer")
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            **self.scope_dict(),
+            "query": self.query,
+            "keyword": self.keyword,
+            "limit": self.limit,
+            "context_before": self.context_before,
+            "context_after": self.context_after,
+            "dense_top_k": self.dense_top_k,
+        }
+        if self.resolved_time_range is not None:
+            payload["resolved_time_range"] = dict(self.resolved_time_range)
+        return payload
+
+
+@dataclass(frozen=True)
+class HybridRetrievalResult:
+    """FTS5 + Dense RRF 融合结果，保留两路独立覆盖事实与可追踪元数据。"""
+
+    query: HybridQuery
+    filters: Mapping[str, object]
+    strategy: Literal["hybrid"]
+    hits: tuple[MessageHit, ...]
+    expanded_messages: tuple[MessageProjection, ...]
+    primary_message_ids: tuple[str, ...]
+    total_hits: int
+    returned_messages: int
+    lexical_hit_count: int
+    semantic_hit_count: int
+    coverage: Coverage
+    partial: bool
+    truncated: bool
+    metadata: RetrievalMetadata
+
+
+class HybridRetrieval:
+    """在单次工具调用内并行聚合 FTS5 词法命中与 Dense 语义命中，并用 RRF 融合排序。"""
+
+    def __init__(
+        self,
+        lexical_retrieval: LexicalRetrieval,
+        semantic_retrieval: SemanticRetrieval,
+        context_expander: ContextExpander | None = None,
+    ) -> None:
+        self.lexical_retrieval = lexical_retrieval
+        self.semantic_retrieval = semantic_retrieval
+        self.repository = lexical_retrieval.repository
+        self.context_expander = context_expander or ContextExpander(self.repository)
+
+    def search(self, query: HybridQuery) -> HybridRetrievalResult:
+        started = perf_counter()
+        scope_kwargs = {
+            "session_ids": query.session_ids,
+            "start_timestamp": query.start_timestamp,
+            "end_timestamp": query.end_timestamp,
+            "sender_user_ids": query.sender_user_ids,
+            "message_types": query.message_types,
+            "source_message_id": query.source_message_id,
+            "reply_to_source_message_id": query.reply_to_source_message_id,
+            "resolved_time_range": query.resolved_time_range,
+        }
+        lex_keyword = query.keyword or query.query
+        lex_limit = min(max(query.limit * 2, 40), MAX_LEXICAL_RESULT_LIMIT)
+        lex_result = self.lexical_retrieval.search(
+            LexicalQuery(
+                keyword=lex_keyword,
+                limit=lex_limit,
+                context_before=0,
+                context_after=0,
+                **scope_kwargs,  # type: ignore[arg-type]
+            )
+        )
+        sem_limit = min(max(query.limit, 10), MAX_SEMANTIC_RESULT_LIMIT)
+        sem_result = self.semantic_retrieval.search(
+            SemanticQuery(
+                query=query.query,
+                limit=sem_limit,
+                context_before=0,
+                context_after=0,
+                dense_top_k=query.dense_top_k,
+                **scope_kwargs,  # type: ignore[arg-type]
+            )
+        )
+
+        messages_by_id: dict[str, MessageProjection] = {}
+        lex_ranks: dict[str, int] = {}
+        for rank, hit in enumerate(lex_result.hits, start=1):
+            mid = hit.message.internal_message_id
+            messages_by_id.setdefault(mid, hit.message)
+            lex_ranks.setdefault(mid, rank)
+
+        sem_by_id = {m.internal_message_id: m for m in sem_result.expanded_messages}
+        sem_ranks: dict[str, int] = {}
+        for rank, mid in enumerate(sem_result.primary_message_ids, start=1):
+            if mid in sem_by_id:
+                messages_by_id.setdefault(mid, sem_by_id[mid])
+                sem_ranks.setdefault(mid, rank)
+
+        fused: list[tuple[float, tuple[object, ...], str]] = []
+        for mid, message in messages_by_id.items():
+            score = 0.0
+            if mid in lex_ranks:
+                score += 1.0 / (RRF_K + lex_ranks[mid])
+            if mid in sem_ranks:
+                score += 1.0 / (RRF_K + sem_ranks[mid])
+            fused.append((-score, message_sort_key(message), mid))
+        fused.sort(key=lambda item: (item[0], item[1]))
+
+        selected = fused[: query.limit]
+        hits = tuple(
+            MessageHit(
+                message=messages_by_id[mid],
+                matched_terms=lex_result.query.terms if mid in lex_ranks else (),
+                score=round(-neg_score, 6),
+                score_type="rrf",
+            )
+            for neg_score, _, mid in selected
+        )
+        primary_ids = tuple(hit.message.internal_message_id for hit in hits)
+
+        if (query.context_before > 0 or query.context_after > 0) and hits:
+            expansion = self.context_expander.expand(
+                hits,
+                before=query.context_before,
+                after=query.context_after,
+                limit=query.limit,
+                scope=query,
+                include_direct_replies=True,
+            )
+            expanded_messages = expansion.messages
+            exp_partial, exp_truncated = expansion.partial, expansion.truncated
+        else:
+            expanded_messages = tuple(hit.message for hit in hits)
+            exp_partial, exp_truncated = False, False
+
+        total_fused = len(fused)
+        truncated = total_fused > len(hits) or lex_result.truncated or sem_result.truncated or exp_truncated
+        partial = truncated or lex_result.partial or sem_result.partial or exp_partial
+        known_gaps = tuple(dict.fromkeys((*lex_result.coverage.known_gaps, *sem_result.coverage.known_gaps)))
+        coverage_status: Literal["complete", "partial"] = "partial" if partial else "complete"
+        details: dict[str, object] = {
+            "lexical_total_hits": lex_result.total_hits,
+            "lexical_candidates": len(lex_ranks),
+            "semantic_candidates": len(sem_ranks),
+            "rrf_k": RRF_K,
+            "fused_unique_candidates": total_fused,
+        }
+        if query.resolved_time_range is not None:
+            details["resolved_time_range"] = dict(query.resolved_time_range)
+
+        return HybridRetrievalResult(
+            query=query,
+            filters=query.to_dict(),
+            strategy="hybrid",
+            hits=hits,
+            expanded_messages=expanded_messages,
+            primary_message_ids=primary_ids,
+            total_hits=total_fused,
+            returned_messages=len(expanded_messages),
+            lexical_hit_count=len(lex_ranks),
+            semantic_hit_count=len(sem_ranks),
+            coverage=Coverage(
+                status=coverage_status,
+                basis="canonical_plus_lexical_and_semantic_index",
+                known_gaps=known_gaps,
+            ),
+            partial=partial,
+            truncated=truncated,
+            metadata=RetrievalMetadata(
+                filters=query.to_dict(),
+                ordering="rrf(fts5_bm25, cosine_similarity) DESC",
+                latency_ms=(perf_counter() - started) * 1000,
+                details=details,
+            ),
+        )

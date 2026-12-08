@@ -51,7 +51,7 @@ run_logged pytest.log "${uv_run[@]}" pytest -v -p no:cacheprovider \
     tests/test_evaluation.py::EvaluationRunnerTests::test_invalid_citation_is_a_hard_deterministic_failure \
     tests/test_evaluation.py::EvaluationRunnerTests::test_degraded_artifact_is_deliverable_but_not_grounded_pass \
     tests/test_evaluation.py::EvaluationRunnerTests::test_runner_exception_is_persisted_and_re_raised \
-    tests/test_evaluation.py::ApplicationEvaluationTests::test_forced_routes_bypass_router_and_keep_evaluation_tables_isolated \
+    tests/test_evaluation.py::ApplicationEvaluationTests::test_application_evaluation_runs_runtime_and_keeps_evaluation_tables_isolated \
     tests/test_web_server.py::WebApiTests::test_readiness_and_source_sessions \
     tests/test_web_server.py::WebApiTests::test_stream_query_completes_with_sources_and_end \
     tests/test_web_server.py::WebApiTests::test_stream_follow_up_reuses_conversation_and_rejects_scope_change

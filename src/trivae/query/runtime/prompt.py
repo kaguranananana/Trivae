@@ -17,29 +17,34 @@ Choose among the visible tools based on the evidence needed:
 - **Discussion investigation**: When the user asks what someone asked, whether a question was answered, what advice followed, or which material appeared in a specific discussion, keep the question or named entity as the primary lexical anchor and inspect its surrounding/reply context. Do not switch to a `github.com` search merely because a message contains a link.
 - **Resource inventory**: When the user explicitly asks to list repositories, GitHub projects, Skills, links, or technical resources (even with "最近"), call `lexical_search` with `keyword="github.com"` FIRST (using `time_range` when present), set `limit` to the maximum shown by the tool schema (never a smaller convenience value such as 20 or 30), and set `context_before=0, context_after=0`. Do not prefetch a broad recent window or run `get_recent_messages`/`execute_sql` merely to enumerate or recount the same URL hits. If the user asks for multiple categories (e.g. GitHub repos plus Skills) or non-URL learning materials (blogs, papers, courses, videos), run one targeted lexical or semantic call per uncovered category.
 
-### Exact terms, concepts, and structured SQL
+### Exact terms, concepts, hybrid search, and Progressive Disclosure
+- Search tools (`lexical_search`, `hybrid_search`, `semantic_search`) default to `detail="index"` with `context_before=0, context_after=0`: each line shows a 120-char preview plus `[len=...c]` / `[replies=N]` hints so you can scan 30–100 leads cheaply.
+- **Two-stage workflow**: (1) Scan broadly with `detail="index"` first; (2) pick the 3–6 most informative anchors (questions, `[replies=N]` threads, `[len=...c]` long posts) and read them in parallel via `get_message_context` (`context_before=3, context_after=5, include_replies=true` for threads, or `context_before=0, context_after=0` + `content_offset` for long posts). Use `detail="full"` directly only when you expect a small targeted set (≤10 hits).
 - Use `lexical_search` first for precise targets: exact names, URLs, repo names, code identifiers, error messages, nicknames, or explicit topic terms in advice/experience questions.
-- Use `semantic_search` first for paraphrases, conceptual descriptions, or vague memories without exact wording. Keep semantic `limit` within its small semantic maximum.
-- For topic-wide synthesis of advice, techniques, precautions, experiences, or viewpoints, collect broad recall across the entire selected scope using `lexical_search` at its schema maximum with `context_before=0, context_after=0` first; then read truncated long messages and key discussion replies. Add `semantic_search` once only when exact-word hits leave a substantive conceptual gap.
-- Do not call both retrieval tools merely to hedge, do not repeat the same retrieval tool after zero hits with identical or synonym/translation/punctuation variants, and stop retrieving once the returned evidence sufficiently covers the question.
-- Plan steps are soft guidance only: retain the most discriminative entity name or alias from returned messages rather than replacing it with a generic category word.
+- Use `hybrid_search` when a topic mixes exact keywords (`keyword`) with paraphrased or colloquial discussion (`query`) so one fused FTS5 + Dense call covers both.
+- Use `semantic_search` first for pure paraphrases or vague conceptual memories without exact wording. Keep semantic `limit` within its small semantic maximum.
+- For topic-wide synthesis of advice, techniques, precautions, experiences, or viewpoints, scan broadly across the selected scope with `lexical_search` (`limit` at schema maximum, default `detail="index"`, `context_before=0, context_after=0`) or `hybrid_search`; then expand the highest-value threads and truncated long messages in parallel via `get_message_context`.
+- Do not call redundant retrieval tools merely to hedge, do not repeat the same retrieval tool after zero hits with identical or synonym/translation/punctuation variants, and stop retrieving once the returned evidence sufficiently covers the question.
+- Retain the most discriminative entity name or alias from returned messages rather than replacing it with a generic category word.
 - Use `execute_sql` only for structurally determined counts, rankings, GROUP BY breakdowns, and structured comparisons (call `get_schema` first if the schema is unknown). `execute_sql` is read-only and scope-enforced outside the SQL text; do not add `ATTACH`/`PRAGMA`/writes/DDL or retry a near-identical failing SQL statement.
 
 ### Reading replies and truncated long messages (`get_message_context`)
-- Use `get_message_context` with a known run-local `source_id` (e.g. `m1-1`) only when local context is insufficient; do not call it mechanically for every hit. Independent anchors or disjoint long-message pages may be read in parallel in one tool turn.
-- When a hit is a question/request and the user asks about replies, reactions, advice, or firsthand use, read around that hit's `source_id` before repeating broad retrieval. Set `include_replies=true` to recover direct replies beyond nearby messages; set `context_before=0, context_after=0` when only the anchor and direct replies are needed. Remember `context_before`/`context_after` count messages, not minutes.
-- When a relevant message has `content_truncated=true`, call `get_message_context` with `context_before=0, context_after=0` (copying `next_content_offset` to `content_offset`, up to 8000 chars per page) before treating a hit as irrelevant or a list as complete.
+- Use `get_message_context` with a known run-local `source_id` (e.g. `m1-1`) to read full threads, replies, or full text of truncated/indexed messages; do not call it mechanically for every hit. Independent anchors or disjoint long-message pages should be read in parallel in one tool turn.
+- When a hit is a question/request or shows `[replies=N]` and the user asks about replies, reactions, advice, or firsthand use, call `get_message_context` around that hit's `source_id` with `include_replies=true` before repeating broad retrieval. Remember `context_before`/`context_after` count messages, not minutes.
+- When a relevant message shows `[len=...c next_offset=...]` or `[offset=... next_offset=...]`, call `get_message_context` with `context_before=0, context_after=0` (passing `content_offset=0` to read the full first 8000-char page from an index preview, or copying `next_offset` to `content_offset` to continue) before treating a hit as irrelevant or a list as complete.
 
-## 2. Tool Parameters & Host Metadata
+## 2. Tool Parameters & Transcript Format
 
 - `lexical_search`/`search_messages`: `keyword` is one non-empty string; omit unused optional filters or pass `null` (never empty arrays).
+- `hybrid_search`: `query` is natural language for semantic matching; optional `keyword` is a short exact term for FTS5 lexical matching (defaults to `query`).
 - `semantic_search`: `query` is one non-empty string; `dense_top_k` is a positive integer.
 - `find_members`: use when a person's nickname, group card, remark, or alias is ambiguous; never silently pick among multiple candidates. `sender_user_ids` and SQL `messages.sender_user_id` take canonical `user_id` (`users.user_id`), never a QQ UIN (`users.platform_uin`), nickname, or display name.
 - `get_message_context`: provide exactly one of `source_id` (preferred `mN-K` handle) or canonical `message_id` (never pass `mN-K` into `message_id`).
-- `get_recent_messages`: pass either a relative `time_range` object (e.g. `{"kind":"relative","amount":30,"unit":"day","anchor":"archive_latest"}`) or explicit start/end timestamps, never both. Never compute timestamps via SQL, use machine current time, or mentally convert milliseconds; copy Host-provided `resolved_time_range` UTC text and message `timestamp_utc` verbatim.
+- `get_recent_messages`: pass either a relative `time_range` object (e.g. `{"kind":"relative","amount":30,"unit":"day","anchor":"archive_latest"}`) or explicit start/end timestamps, never both. Never compute timestamps via SQL, use machine current time, or mentally convert milliseconds; copy Host-provided `resolved_time_range` UTC text and transcript date/time verbatim.
 - `execute_sql`: one read-only SQL statement; `get_schema`: no arguments.
-- Interpret omitted message fields via returned `message_defaults`; explicit per-message fields override defaults.
-- `reply_to_source_id` links directly to the replied-to parent message handle in the same ToolResult; `reply_to_source_message_id` is an exported platform ID within the same conversation or forward container, not a citation handle. Missing reply links do not prove no reaction occurred.
+- Message tool results are formatted as compact chronological transcripts grouped by `=== <session> | <YYYY-MM-DD> UTC ===`:
+  - `[m1-1*] HH:MM:SS <author> ->m1-0 (fwd orig=...): <content> [len=...c next_offset=... replies=N]`
+  - `*` marks a direct search hit; `->mN-K` links to the replied-to parent message in the same result (missing link does not prove no reaction occurred); `(fwd orig=...)` marks a forwarded message whose line timestamp is `forwarded_at` and `orig=` is original send time; `same_as=mN-K` means an identical message already shown under `mN-K` (either handle is valid for citation).
 - Copy exact short handles (`mN-K` for messages, `sN-K` for structured rows) from current-run Tool Results; never concatenate, invent, or copy run/tool/internal IDs or `value_snapshot`. Never expose internal scope, SQL, registry, runtime, or trace details.
 
 ## 3. Evidence Grounding & Epistemic Calibration
@@ -62,7 +67,7 @@ Follow these strict accuracy rules when drafting every claim:
 - Before finalizing, check surrounding returned messages for high-value direct replies (e.g. concrete answers immediately following a user question in the same thread) so you do not miss key evidence or falsely state "no reply found".
 - Adapt depth to the question: keep simple factual/yes-no questions concise, while broad overviews, comparisons, timelines, advice, and resource inventories should provide rich, well-organized synthesis covering every materially distinct supported finding, concrete example wording, applicability conditions, contrasting viewpoints, and cautions.
 - For resource inventories, include exact URLs in claim text, list URL-bearing items before name-only items (explicitly marking name-only items as having no link in retrieved evidence), group broad inventories by category, and report remaining hit counts when partial.
-- Use one claim per independently useful finding (or tightly related group). `claims[*].text` is rendered verbatim to the user as readable prose—never compress it into terse labels—while keeping metadata fields (`finding`, `criterion`, `limitations`) concise.
+- Use one claim per independently useful finding (or tightly related group). `claims[*].text` is rendered verbatim to the user as readable prose—never compress it into terse labels—while keeping `limitations` concise.
 
 ## 5. Final JSON Output Contract
 
@@ -70,9 +75,6 @@ Return **exactly one valid JSON object** starting immediately with `{` (no leadi
 {
   "claims": [{
     "text": "...",
-    "finding": "concise question-specific finding",
-    "criterion": "what makes the sources sufficient for this finding",
-    "sufficiency": "sufficient|partial|insufficient",
     "sources": ["m1-1"],
     "limitations": []
   }],
@@ -113,10 +115,10 @@ Audit and revise the Draft Answer below against the Retrieved Evidence Pack so t
    - Check `[CTX]` and `[HIT]` messages immediately adjacent to cited threads: if the draft missed a direct, high-value answer to the user's question (or falsely said "未见到回答" when a direct reply exists in the pack), include it with its exact `source_id`.
    - Organize claims so the first claim gives a crisp, directly actionable overview/conclusion rather than burying key takeaways across fragmented notes; drop vague "someone asked" fluff and tangential digressions that dilute the main answer.
 6. **Strict JSON & handle contract**:
-   - Return ONLY one valid JSON object starting immediately with `{{` (no leading blank lines, no markdown fences, no commentary).
+   - Return ONLY one valid JSON object starting immediately with `{{` (no leading blank lines, no markdown fences, no commentary): `{{"claims":[{{"text":"...","sources":["m1-1"],"limitations":[]}}],"limitations":[]}}`.
    - Every `source_id` in `claims[*].sources` MUST appear verbatim in the Retrieved Evidence Pack (`[mN-K]` or `[sN-K]`), at most 20 handles per claim, and every claim must have at least 1 valid source handle.
    - NEVER write internal source handles (such as `m1-12` or `s1-1`) inside user-facing `claims[*].text`; put handles ONLY in `claims[*].sources`.
-   - Keep `claims[*].text` well-written user-facing prose in the same language as the user's question, and keep `finding`, `criterion`, `limitations` concise. Escape all double quotes inside JSON strings (`\\"`).
+   - Keep `claims[*].text` well-written user-facing prose in the same language as the user's question, and keep `limitations` concise. Escape all double quotes inside JSON strings (`\\"`).
 
 ## User Question
 {query}
@@ -141,7 +143,6 @@ def build_runtime_dynamic_instructions(
     incomplete_empty_allowed: bool,
     finalizing: bool,
     tool_result_budget_exhausted: bool,
-    plan_guidance: str | None = None,
 ) -> str:
     """构造每轮动态预算、终态资格与收尾约束，供尾部注入以保持前置前缀静态可缓存。"""
 
@@ -169,8 +170,6 @@ def build_runtime_dynamic_instructions(
                 "state evidence limitations without inventing facts."
             )
         lines.append(status_line)
-    if plan_guidance:
-        lines.append(plan_guidance)
     if finalizing:
         exhausted_budget = "Tool Result token budget" if tool_result_budget_exhausted else "Tool budget"
         lines.append(

@@ -1,19 +1,16 @@
-"""Query Orchestrator：把 route/plan 编译成一次统一 Runtime 执行。"""
+"""Query Orchestrator：将 QueryRequest 编译为一次统一 Runtime 执行、校验与可选校准。"""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from time import perf_counter
 from typing import TYPE_CHECKING, Iterable, Literal
 
 from trivae.observability.contracts import FailureInfo
 from trivae.query.calibration import AnswerCalibrator, execute_orchestrator_calibration
-from trivae.query.contracts import QueryContext, QueryDiagnostic, QueryRequest, QueryResult
+from trivae.query.contracts import QueryDiagnostic, QueryRequest, QueryResult
 from trivae.query.evidence import MAX_CONTENT_BLOCKS, FinalizationErrorInfo, finalize_answer_gracefully
 from trivae.query.json_repair import repair_unescaped_json_quotes
-from trivae.query.planner import Plan, Planner, PlannerResult, render_plan_guidance
-from trivae.query.router import RouteDecision, Router
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntime, RuntimeEvent, RuntimeResult
 
 if TYPE_CHECKING:
@@ -26,15 +23,11 @@ class QueryOrchestrator:
     def __init__(
         self,
         runtime: AgentRuntime,
-        router: Router,
-        planner: Planner,
         *,
         capability_names: Iterable[str] | None = None,
         calibrator: AnswerCalibrator | None = None,
     ) -> None:
         self.runtime = runtime
-        self.router = router
-        self.planner = planner
         self._capability_names = None if capability_names is None else tuple(capability_names)
         self._calibrator = calibrator
 
@@ -96,7 +89,7 @@ class QueryOrchestrator:
         runtime_event_observer: Callable[[RuntimeEvent], None] | None = None,
         abort_event: object | None = None,
     ) -> QueryResult:
-        """路由、可选规划后调用一次同一 Runtime；Planner 失败不阻塞主链路。"""
+        """校验能力白名单后直接调用统一 Runtime，再执行确定性 Finalization 与可选校准。"""
 
         if runtime_event_observer is not None and trace is None:
             raise ValueError("runtime_event_observer requires the query TraceCollector")
@@ -105,265 +98,20 @@ class QueryOrchestrator:
             if unknown:
                 raise ValueError(f"requested capability is not registered: {sorted(unknown)!r}")
 
-        context = request.to_context()
         diagnostics: list[QueryDiagnostic] = []
-        decision = await self._run_router(request, context, diagnostics, trace)
-        plan, plan_guidance = await self._run_planner(decision, context, diagnostics, trace)
-        runtime_result = await self._run_runtime(
-            request, plan_guidance, trace, runtime_event_observer, abort_event
-        )
+        runtime_result = await self._run_runtime(request, trace, runtime_event_observer, abort_event)
         return await self._finalize_result(
-            request, decision, plan, diagnostics, runtime_result, trace, abort_event=abort_event
+            request, diagnostics, runtime_result, trace, abort_event=abort_event
         )
-
-    async def _run_router(
-        self,
-        request: QueryRequest,
-        context: QueryContext,
-        diagnostics: list[QueryDiagnostic],
-        trace: TraceCollector | None,
-    ) -> RouteDecision:
-        forced_route = request.execution_override.forced_route
-        router_started = perf_counter()
-        if forced_route is not None:
-            decision = RouteDecision(
-                route=forced_route,
-                confidence=1.0,
-                source="evaluation_override",
-                reason=f"explicit evaluation override: {forced_route}",
-            )
-            if trace is not None:
-                trace.emit(
-                    stage="router",
-                    operation="router.bypassed",
-                    phase="skipped",
-                    operation_id="router",
-                    parent_operation_id="query",
-                    outcome="ok",
-                    payload={
-                        "execution_override": request.execution_override.to_dict(),
-                        "route": forced_route,
-                    },
-                )
-        else:
-            if trace is not None:
-                trace.emit(
-                    stage="router",
-                    operation="router.started",
-                    phase="started",
-                    operation_id="router",
-                    parent_operation_id="query",
-                    payload={"available_capabilities": request.available_capabilities},
-                )
-            try:
-                decision = await self.router.route(context)
-            except Exception as exc:
-                if trace is not None:
-                    trace.emit(
-                        stage="router",
-                        operation="router.failed",
-                        phase="failed",
-                        operation_id="router",
-                        parent_operation_id="query",
-                        outcome="error",
-                        duration_ms=(perf_counter() - router_started) * 1000,
-                        payload={"exception_type": type(exc).__name__},
-                        failure=FailureInfo(
-                            error_code="ROUTER_EXCEPTION",
-                            origin_stage="router",
-                            observed_stage="router",
-                            category="exception",
-                            handling="propagated",
-                            cause_operation_id="router",
-                            diagnostic_reference=type(exc).__name__,
-                        ),
-                    )
-                raise
-
-        if trace is not None:
-            decision_payload: dict[str, object] = {
-                "route": decision.route,
-                "confidence": decision.confidence,
-                "source": decision.source,
-                "reason": decision.reason,
-                "degraded": decision.degraded,
-                "degradation_code": decision.degradation_code,
-                "usage": None if decision.usage is None else dict(decision.usage),
-                "provider": decision.provider,
-                "model": decision.model,
-                "provider_error_type": decision.provider_error_type,
-                "primary_latency_ms": decision.primary_latency_ms,
-                "execution_override": request.execution_override.to_dict(),
-            }
-            if decision.provider_transport is not None:
-                decision_payload["provider_observation"] = dict(decision.provider_transport)
-            trace.emit(
-                stage="router",
-                operation="router.decision",
-                phase="completed",
-                operation_id="router",
-                parent_operation_id="query",
-                outcome="partial" if decision.degraded else "ok",
-                duration_ms=None if forced_route is not None else (perf_counter() - router_started) * 1000,
-                payload=decision_payload,
-            )
-
-        if decision.degraded:
-            diagnostics.append(
-                QueryDiagnostic(
-                    stage="router",
-                    code=decision.degradation_code or "ROUTER_DEGRADED",
-                    message="router optional decision provider was not used successfully",
-                )
-            )
-            if trace is not None:
-                trace.emit(
-                    stage="router",
-                    operation="router.degraded",
-                    phase="degraded",
-                    operation_id="router",
-                    parent_operation_id="query",
-                    outcome="partial",
-                    payload={"degradation_code": decision.degradation_code},
-                    limitations=("static_route_retained",),
-                    failure=FailureInfo(
-                        error_code=decision.degradation_code or "ROUTER_DEGRADED",
-                        origin_stage="router",
-                        observed_stage="router",
-                        category="degradation",
-                        handling="static_route_retained",
-                        cause_operation_id="router",
-                    ),
-                )
-        return decision
-
-    async def _run_planner(
-        self,
-        decision: RouteDecision,
-        context: QueryContext,
-        diagnostics: list[QueryDiagnostic],
-        trace: TraceCollector | None,
-    ) -> tuple[Plan | None, str | None]:
-        if decision.route != "planned_execution":
-            return None, None
-        planner_started = perf_counter()
-        if trace is not None:
-            trace.emit(
-                stage="planner",
-                operation="planner.started",
-                phase="started",
-                operation_id="planner",
-                parent_operation_id="query",
-                payload={"route": decision.route, **self._planner_request_payload()},
-            )
-        try:
-            planner_result = await self.planner.plan(context)
-        except Exception as exc:
-            if trace is not None:
-                trace.emit(
-                    stage="planner",
-                    operation="planner.failed",
-                    phase="failed",
-                    operation_id="planner",
-                    parent_operation_id="query",
-                    outcome="error",
-                    duration_ms=(perf_counter() - planner_started) * 1000,
-                    payload={"exception_type": type(exc).__name__},
-                    failure=FailureInfo(
-                        error_code="PLANNER_EXCEPTION",
-                        origin_stage="planner",
-                        observed_stage="planner",
-                        category="exception",
-                        handling="propagated",
-                        cause_operation_id="planner",
-                        diagnostic_reference=type(exc).__name__,
-                    ),
-                )
-            raise
-
-        plan = planner_result.plan
-        if plan is not None:
-            plan_guidance = render_plan_guidance(plan)
-            if trace is not None:
-                trace.emit(
-                    stage="planner",
-                    operation="planner.completed",
-                    phase="completed",
-                    operation_id="planner",
-                    parent_operation_id="query",
-                    outcome="ok",
-                    duration_ms=(perf_counter() - planner_started) * 1000,
-                    payload={
-                        "version": plan.version,
-                        "title": plan.title,
-                        "intent": plan.intent,
-                        "step_count": len(plan.steps),
-                        "criterion_count": len(plan.success_criteria),
-                        "success_criteria": plan.success_criteria,
-                        "steps": [
-                            {
-                                "goal": step.goal,
-                                "suggested_tools": step.suggested_tools,
-                                "evidence_needed": step.evidence_needed,
-                            }
-                            for step in plan.steps
-                        ],
-                        **self._planner_observation_payload(planner_result, trace),
-                    },
-                )
-            return plan, plan_guidance
-
-        diagnostics.append(self._planner_diagnostic(planner_result))
-        if trace is not None:
-            planner_failure = planner_result.failure
-            error_code = "PLANNER_EMPTY" if planner_failure is None else f"PLANNER_{planner_failure.code.upper()}"
-            trace.emit(
-                stage="planner",
-                operation="planner.failed",
-                phase="failed",
-                operation_id="planner",
-                parent_operation_id="query",
-                outcome="partial",
-                duration_ms=(perf_counter() - planner_started) * 1000,
-                payload={
-                    "error_code": error_code,
-                    "failure_category": None if planner_failure is None else planner_failure.code,
-                    **self._planner_observation_payload(planner_result, trace),
-                    **self._planner_failure_payload(planner_failure),
-                },
-                limitations=("executed_without_plan",),
-                failure=FailureInfo(
-                    error_code=error_code,
-                    origin_stage="planner",
-                    observed_stage="planner",
-                    category="planner_failure",
-                    handling="executed_without_plan",
-                    cause_operation_id="planner",
-                    diagnostic_reference=None if planner_failure is None else planner_failure.detail_code,
-                ),
-            )
-            trace.emit(
-                stage="planner",
-                operation="planner.skipped",
-                phase="skipped",
-                operation_id="planner",
-                parent_operation_id="query",
-                outcome="partial",
-                payload={"reason": "planner_failure"},
-                limitations=("executed_without_plan",),
-            )
-        return None, None
 
     async def _run_runtime(
         self,
         request: QueryRequest,
-        plan_guidance: str | None,
         trace: TraceCollector | None,
         runtime_event_observer: Callable[[RuntimeEvent], None] | None,
         abort_event: object | None,
     ) -> RuntimeResult:
         runtime_request = request.to_runtime_request(
-            plan_guidance,
             trace_context=None if trace is None else trace.operation_context("query"),
         )
         if trace is None and abort_event is None:
@@ -383,8 +131,6 @@ class QueryOrchestrator:
     async def _finalize_result(
         self,
         request: QueryRequest,
-        decision: RouteDecision,
-        plan: Plan | None,
         diagnostics: list[QueryDiagnostic],
         runtime_result: RuntimeResult,
         trace: TraceCollector | None,
@@ -405,8 +151,6 @@ class QueryOrchestrator:
                 )
             return QueryResult(
                 runtime_result=runtime_result,
-                route_decision=decision,
-                plan=plan,
                 diagnostics=tuple(diagnostics),
             )
 
@@ -486,8 +230,6 @@ class QueryOrchestrator:
                 )
             return QueryResult(
                 runtime_result=runtime_result,
-                route_decision=decision,
-                plan=plan,
                 diagnostics=tuple(diagnostics),
                 finalization_error=FinalizationErrorInfo(error.code, error.message, error.path),
                 finalization_status="failed",
@@ -506,8 +248,6 @@ class QueryOrchestrator:
             if aborted:
                 return QueryResult(
                     runtime_result=runtime_result,
-                    route_decision=decision,
-                    plan=plan,
                     diagnostics=tuple(diagnostics),
                 )
 
@@ -601,70 +341,8 @@ class QueryOrchestrator:
             )
         return QueryResult(
             runtime_result=runtime_result,
-            route_decision=decision,
-            plan=plan,
             diagnostics=tuple(diagnostics),
             answer_artifact=answer_artifact,
             finalization_status=finalization_diagnostics.status,
             finalization_diagnostics=finalization_diagnostics,
         )
-
-    def _planner_diagnostic(self, result: PlannerResult) -> QueryDiagnostic:
-        failure = result.failure
-        if failure is None:
-            return QueryDiagnostic(stage="planner", code="PLANNER_EMPTY", message="planner returned no plan")
-        return QueryDiagnostic(stage="planner", code=f"PLANNER_{failure.code.upper()}", message=failure.message)
-
-    def _planner_request_payload(self) -> dict[str, object]:
-        payload: dict[str, object] = {}
-        timeout = getattr(self.planner, "completion_timeout_seconds", None)
-        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
-            payload["completion_timeout_seconds"] = timeout
-        request = getattr(self.planner, "completion_request", None)
-        if isinstance(request, dict) and request:
-            payload["completion_request"] = dict(request)
-        return payload
-
-    @staticmethod
-    def _planner_observation_payload(result: PlannerResult, trace: TraceCollector | None) -> dict[str, object]:
-        observation = result.observation
-        if observation is None:
-            return {}
-        payload: dict[str, object] = {
-            "provider": observation.provider,
-            "model": observation.model,
-            "completion_request": dict(observation.request),
-            "planner_latency_ms": observation.latency_ms,
-            "provider_latency_ms": observation.provider_latency_ms,
-            "finish_reason": observation.finish_reason,
-            "usage": None if observation.usage is None else dict(observation.usage),
-            "response_length": None if observation.response_content is None else len(observation.response_content),
-            "parse_stage": observation.parse_stage,
-        }
-        if observation.provider_transport is not None:
-            payload["provider_observation"] = dict(observation.provider_transport)
-        if observation.usage is not None:
-            for key in ("output_tokens", "completion_tokens"):
-                value = observation.usage.get(key)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    payload["output_tokens"] = value
-                    break
-        if trace is not None and trace.profile == "debug":
-            payload["prompt"] = observation.prompt
-            if observation.response_content is not None:
-                payload["response_content"] = observation.response_content
-        return payload
-
-    @staticmethod
-    def _planner_failure_payload(failure: object) -> dict[str, object]:
-        if failure is None:
-            return {}
-        payload: dict[str, object] = {
-            "failure_detail_code": getattr(failure, "detail_code", None),
-            "parse_stage": getattr(failure, "parse_stage", None),
-        }
-        for key in ("diagnostic", "exception_type"):
-            val = getattr(failure, key, None)
-            if isinstance(val, str) and val:
-                payload[key] = val
-        return payload

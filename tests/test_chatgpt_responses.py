@@ -762,12 +762,11 @@ def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
             await runtime._model.get_response(**sdk_args())
             await runtime.complete_text_with_observation("Return JSON.")
             with pytest.raises(ChatGPTResponsesError, match="test_failure"):
-                await runtime.complete_planner_text_with_observation("Return JSON.")
+                await runtime.complete_calibration_text_with_observation("Return JSON.")
             assert len(sent) == len(budget.requests) == 3
             assert all(body["reasoning"] == {"effort": effort, "summary": "auto"} for body in sent)
             assert runtime.safe_configuration()["protocol"]["reasoning_effort"] == effort
             assert runtime.completion_request_projection()["reasoning"] == sent[0]["reasoning"]
-            assert runtime.planner_completion_request_projection()["reasoning"] == sent[0]["reasoning"]
         finally:
             await runtime.aclose()
     asyncio.run(run())

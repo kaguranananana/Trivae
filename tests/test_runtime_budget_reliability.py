@@ -30,7 +30,6 @@ from trivae.query.evidence import (
     has_verified_zero_result_evidence,
     project_tool_result_for_model,
 )
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.budget import ToolResultBudgetConfig, ToolResultBudgetExhausted
 from trivae.query.runtime.contracts import (
     AgentRunRequest,
@@ -314,7 +313,7 @@ def test_collector_counts_completed_tools_and_aggregates_usage(tmp_path, interru
     assert result.usage == usage
     trace = project_trace(store.read_trace("trace"))
     assert trace.metrics.usage == usage
-    query = QueryResult(runtime_result=result, route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"))
+    query = QueryResult(runtime_result=result)
     measurements = operational_measurements(query, trace)
     assert measurements["usage"] == result.usage
     assert measurements["tool_rounds"] == 2

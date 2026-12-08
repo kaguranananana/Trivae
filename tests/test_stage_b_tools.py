@@ -442,19 +442,20 @@ class StageBToolsTests(unittest.TestCase):
                 found = await search.on_invoke_tool(
                     wrapper, json.dumps({"keyword": "具体提问", "limit": 10, "context_before": 0, "context_after": 0})
                 )
-                preview = found["data"]["hits"][0]["message"]
-                self.assertTrue(preview["content_truncated"])
-                self.assertNotIn("三个月", preview["content"])
+                preview_transcript = found["data"]["transcript"]
+                self.assertIn("[m1-1*]", preview_transcript)
+                self.assertIn("len=", preview_transcript)
+                self.assertNotIn("三个月", preview_transcript)
                 context.allocate_tool_call_id("read")
                 wrapper.tool_name, wrapper.tool_call_id = "get_message_context", "read"
                 read = GetMessageContextSDKToolAdapter(app.capability_registry).as_sdk_tool()
                 payload = await read.on_invoke_tool(
-                    wrapper, json.dumps({"source_id": preview["source_id"], "context_before": 0, "context_after": 0})
+                    wrapper, json.dumps({"source_id": "m1-1", "context_before": 0, "context_after": 0})
                 )
-                message = payload["data"]["messages"][0]
-                self.assertEqual(message["content"], text)
-                self.assertFalse(message.get("content_truncated", False))
-                self.assertEqual(context.resolve_message_source_handle(message["source_id"]), "qq:100:long")
+                read_transcript = payload["data"]["transcript"]
+                self.assertIn(text.replace("\n", "\n  "), read_transcript)
+                self.assertNotIn("next_offset=", read_transcript)
+                self.assertEqual(context.resolve_message_source_handle("m2-1"), "qq:100:long")
                 self.assertLessEqual(
                     payload["model_projection"]["estimated_tokens"], payload["model_projection"]["token_budget"]
                 )
@@ -492,7 +493,8 @@ class StageBToolsTests(unittest.TestCase):
             projection = await search.on_invoke_tool(
                 wrapper, json.dumps({"keyword": "anchor context", "limit": 10, "context_before": 0, "context_after": 0})
             )
-            self.assertEqual(projection["provenance"]["message_sources"][0]["source_id"], "m1-1")
+            self.assertIn("[m1-1*]", projection["data"]["transcript"])
+            self.assertNotIn("message_sources", projection["provenance"])
             self.assertEqual(context.resolve_message_source_handle("m1-1"), "qq:100:a2")
             provider_arguments = [{"source_id": "m1-1"}, {"message_id": "qq:100:a2"}, {"message_id": "m1-1"}]
             results = []

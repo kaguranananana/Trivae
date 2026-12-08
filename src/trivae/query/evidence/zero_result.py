@@ -33,6 +33,7 @@ _RETRIEVAL_TOOL_NAMES = frozenset(
     {
         "lexical_search",
         "semantic_search",
+        "hybrid_search",
         "search_messages",
         "get_recent_messages",
         "get_message_context",

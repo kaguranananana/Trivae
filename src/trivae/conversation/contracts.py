@@ -184,16 +184,6 @@ class ConversationMessage:
             "[Historical assistant answer; its evidence is context only and is not fresh evidence for this run.]",
             artifact.answer_text,
         ]
-        if artifact.evidence_items:
-            lines.append("Historical evidence findings:")
-            for item in artifact.evidence_items:
-                relation_names = ", ".join(source.relation for source in item.sources) or "none"
-                lines.append(
-                    f"- finding={item.finding}; criterion={item.criterion}; "
-                    f"sufficiency={item.sufficiency}; relations={relation_names}"
-                )
-                if item.limitations:
-                    lines.append(f"  limitations={'; '.join(item.limitations)}")
         if artifact.limitations:
             lines.append(f"Historical answer limitations: {'; '.join(artifact.limitations)}")
         if artifact.resolved_time_range:

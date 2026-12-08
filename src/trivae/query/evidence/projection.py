@@ -9,6 +9,13 @@ from typing import Any, Callable, Mapping
 from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_utc
 from trivae.config.limits import DEFAULT_TOOL_RESULT_TOKEN_BUDGET, MAX_MESSAGE_CONTENT_PAGE_CHARS
 from trivae.query.evidence.tool_records import ToolMessageItem, ToolResultRecord, _semantic_literal_ids
+from trivae.query.evidence.transcript import (
+    INDEX_PREVIEW_CHARS,
+    MIN_DEDUP_CONTENT_CHARS,
+    DetailLevel,
+    build_compact_message_data,
+    render_compact_transcript,
+)
 from trivae.query.evidence.types import (
     MAX_MODEL_MESSAGE_CHARS,
     MODEL_MESSAGE_DEFAULTS,
@@ -17,16 +24,10 @@ from trivae.query.evidence.types import (
     _is_int,
 )
 from trivae.retrieval.context import MessageContextResult
+from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
 from trivae.retrieval.structured import MessageProjection
 
-_SEMANTIC_VISIBLE_DETAIL_NAMES = frozenset({
-    "index_status", "canonical_message_count", "indexed_message_count", "indexed_chunk_count",
-    "dense_candidate_pool", "dense_candidates_returned", "accepted_candidates", "ranking_strategy",
-    "literal_candidate_count", "candidate_scores", "score_type", "context_before", "context_after",
-    "expanded_candidate_messages", "reply_source_hits", "expanded_reply_messages", "known_gaps",
-    "unexpanded_forward_node_count", "unexpanded_forward_nodes",
-})
 _STRUCTURED_LIST_FIELDS = (("candidates", "candidate"), ("tables", "table"), ("rows", "SQL row"))
 
 
@@ -63,16 +64,38 @@ def _model_message_projection(
     *,
     maximum_chars: int = MAX_MODEL_MESSAGE_CHARS,
     include_content_range: bool = False,
-) -> tuple[dict[str, object], tuple[dict[str, object], bool, str, bool]]:
+    detail: DetailLevel = "full",
+    seen_messages: Mapping[tuple[str, int], tuple[str, int, bool]] | None = None,
+) -> tuple[dict[str, object], tuple[dict[str, object], bool, str, bool, tuple[str, int]]]:
     message = item.message
-    entry: dict[str, object] = {
+    dedup_key = (message.internal_message_id, item.content_offset)
+    raw_len = len(message.normalized_content)
+    target_len = raw_len if raw_len <= maximum_chars else maximum_chars - 1
+    is_full = detail == "full"
+    if (
+        seen_messages is not None
+        and not include_content_range
+        and target_len >= MIN_DEDUP_CONTENT_CHARS
+        and (prev := seen_messages.get(dedup_key)) is not None
+        and prev[1] >= target_len
+        and (prev[2] or not is_full)
+    ):
+        entry: dict[str, object] = {
+            "source_id": source_id,
+            "same_as": prev[0],
+            "hit": item.is_hit,
+        }
+        if message.reply_to_source_message_id is not None:
+            if (target := reply_handles.get(_reply_identity(message, message.reply_to_source_message_id))) is not None:
+                entry["reply_to_source_id"] = target
+        return entry, (entry, item.is_hit, message.normalized_content, item.content_truncated, dedup_key)
+
+    entry = {
         "source_id": source_id,
-        "timestamp": message.timestamp,
         "timestamp_utc": format_timestamp_utc(message.timestamp),
         "author": message.sender_name or message.sender_user_id,
         "session": message.session_display or message.session_id,
         "message_type": message.message_type,
-        "urls": item.urls,
         "hit": item.is_hit,
     }
     if include_content_range or item.content_truncated or len(message.normalized_content) > maximum_chars:
@@ -80,7 +103,6 @@ def _model_message_projection(
         entry["content_total_chars"] = item.content_total_chars if item.content_total_chars is not None else len(message.normalized_content)
     _set_model_message_content(entry, message.normalized_content, maximum_chars, item.content_truncated)
     if message.reply_to_source_message_id is not None:
-        entry["reply_to_source_message_id"] = message.reply_to_source_message_id
         if (target := reply_handles.get(_reply_identity(message, message.reply_to_source_message_id))) is not None:
             entry["reply_to_source_id"] = target
     if message.forward is not None:
@@ -88,14 +110,11 @@ def _model_message_projection(
             "forward": message.forward.to_dict(),
             "timestamp_semantics": "forwarded_at",
             "original_timestamp_utc": None if message.forward.original_timestamp is None else format_timestamp_utc(message.forward.original_timestamp),
-            "source_message_id": message.source_message_id,
-            "sender_platform_id": message.sender_platform_id,
-            "sender_uin": message.sender_uin,
         })
     if message.unexpanded_forward_paths:
         entry["unexpanded_forward_paths"] = list(message.unexpanded_forward_paths)
         entry["forward_content_limitation"] = "Exported forward messages are empty; previews are not full message content."
-    return entry, (entry, item.is_hit, message.normalized_content, item.content_truncated)
+    return entry, (entry, item.is_hit, message.normalized_content, item.content_truncated, dedup_key)
 
 
 def _compact_model_message_fields(projected: dict[str, Any], entries: list[dict[str, object]]) -> None:
@@ -124,10 +143,15 @@ def _compact_model_message_fields(projected: dict[str, Any], entries: list[dict[
 
 
 def _project_model_data(
-    data: object, record: ToolResultRecord
-) -> tuple[object, list[tuple[list[dict[str, object]], dict[str, object], dict[str, object], bool, str, bool]]]:
+    data: object,
+    record: ToolResultRecord,
+    *,
+    detail: DetailLevel = "full",
+    seen_messages: Mapping[tuple[str, int], tuple[str, int, bool]] | None = None,
+) -> tuple[object, list[tuple[list[dict[str, object]], dict[str, object], dict[str, object], bool, str, bool, tuple[str, int]]]]:
     if not isinstance(data, Mapping):
         return data, []
+    default_max_chars = INDEX_PREVIEW_CHARS if detail == "index" else MAX_MODEL_MESSAGE_CHARS
     projected = dict(data)
     scope_id = record.model_scope_id
     by_internal_id = {item.message.internal_message_id: (idx, item) for idx, item in enumerate(record.message_items)}
@@ -137,19 +161,7 @@ def _project_model_data(
             key = _reply_identity(item.message, item.message.source_message_id)
             reply_handles[key] = None if key in reply_handles else f"m{scope_id}-{idx + 1}"
     by_locator = {(item.locator_kind, item.locator): (idx, item) for idx, item in enumerate(record.structured_items)}
-    slots: list[tuple[list[dict[str, object]], dict[str, object], dict[str, object], bool, str, bool]] = []
-
-    if projected.get("strategy") == "semantic":
-        if isinstance(raw_hits := projected.get("hits"), list):
-            projected["hits"] = [
-                {"score": h.get("score"), "score_type": h.get("score_type"), "dense_rank": h.get("dense_rank")}
-                for h in raw_hits if isinstance(h, Mapping)
-            ]
-        if isinstance(raw_meta := projected.get("metadata"), Mapping):
-            meta = dict(raw_meta)
-            if isinstance(raw_details := meta.get("details"), Mapping):
-                meta["details"] = {k: v for k, v in raw_details.items() if k in _SEMANTIC_VISIBLE_DETAIL_NAMES}
-            projected["metadata"] = meta
+    slots: list[tuple[list[dict[str, object]], dict[str, object], dict[str, object], bool, str, bool, tuple[str, int]]] = []
 
     hit_message_ids: set[str] = set()
     if isinstance(raw_hits := projected.get("hits"), list):
@@ -165,7 +177,14 @@ def _project_model_data(
                 indexed = by_internal_id.get(internal_id)
                 if indexed is None:
                     raise ToolResultProjectionError("message projection is missing from the canonical tool record")
-                entry, slot = _model_message_projection(indexed[1], f"m{scope_id}-{indexed[0] + 1}", reply_handles)
+                entry, slot = _model_message_projection(
+                    indexed[1],
+                    f"m{scope_id}-{indexed[0] + 1}",
+                    reply_handles,
+                    maximum_chars=default_max_chars,
+                    detail=detail,
+                    seen_messages=seen_messages,
+                )
                 hit["message"] = entry
                 hit_message_ids.add(internal_id)
                 projected_hits.append(hit)
@@ -199,8 +218,10 @@ def _project_model_data(
                 item,
                 f"m{scope_id}-{msg_idx + 1}",
                 reply_handles,
-                maximum_chars=MAX_MESSAGE_CONTENT_PAGE_CHARS if is_anchor else MAX_MODEL_MESSAGE_CHARS,
+                maximum_chars=MAX_MESSAGE_CONTENT_PAGE_CHARS if is_anchor else default_max_chars,
                 include_content_range=is_anchor,
+                detail="full" if is_anchor else detail,
+                seen_messages=seen_messages,
             )
             projected_messages.append(entry)
             slots.append((projected_messages, entry, entry, *slot[1:]))
@@ -252,12 +273,12 @@ def _set_projection_metrics(
     payload: dict[str, object],
     record: ToolResultRecord,
     *,
+    visible_ids: set[str],
     token_budget: int,
     truncated: bool,
     omitted_context_messages: int,
     omitted_hit_messages: int,
 ) -> None:
-    visible_ids = _projected_source_ids(payload.get("data"))
     projected_messages = sum(1 for sid in visible_ids if sid.startswith("m"))
     omitted_messages = max(0, len(record.message_items) - projected_messages)
     metrics: dict[str, object] = {
@@ -296,26 +317,40 @@ def project_tool_result_for_model(
     record: ToolResultRecord,
     *,
     token_budget: int = DEFAULT_TOOL_RESULT_TOKEN_BUDGET,
+    detail: DetailLevel = "full",
+    seen_messages: dict[tuple[str, int], tuple[str, int, bool]] | None = None,
+    reply_counts: Mapping[str, int] | None = None,
 ) -> dict[str, object]:
     """保留 canonical host record，同时向模型返回独立、有界且可审计的 slim projection。"""
 
     if not _is_int(token_budget) or token_budget <= 0:
         raise ToolResultProjectionError("tool result token budget must be positive")
     canonical = envelope.to_dict()
-    projected_data, slots = _project_model_data(canonical.get("data"), record)
+    canonical_data = canonical.get("data")
+    working_data, slots = _project_model_data(canonical_data, record, detail=detail, seen_messages=seen_messages)
     scope_id = record.model_scope_id
+    item_by_handle = {f"m{scope_id}-{i + 1}": item for i, item in enumerate(record.message_items)}
+    use_transcript = (
+        isinstance(canonical_data, Mapping)
+        and canonical_data.get("strategy") in {"lexical", "semantic", "hybrid", "context", "structured"}
+        and "buckets" not in canonical_data
+    )
     reply_target_entries = tuple((slot[1], slot[1]["reply_to_source_id"]) for slot in slots if "reply_to_source_id" in slot[1])
+    anchor_source_id: str | None = (
+        next(
+            (f"m{scope_id}-{i + 1}" for i, item in enumerate(record.message_items) if item.message.internal_message_id == envelope.data.message_id),
+            None,
+        )
+        if isinstance(envelope.data, MessageContextResult)
+        else None
+    )
     if isinstance(envelope.data, MessageContextResult) and envelope.data.metadata.details.get("include_replies"):
         anchor_id = envelope.data.message_id
         anchor = next(item.message for item in record.message_items if item.message.internal_message_id == anchor_id)
-        keep_handles = {
-            f"m{scope_id}-{i + 1}"
-            for i, item in enumerate(record.message_items)
-            if item.message.internal_message_id == anchor_id or item.message.reply_to_source_message_id == anchor.source_message_id
-        }
+        keep_handles = {f"m{scope_id}-{i + 1}" for i, item in enumerate(record.message_items) if item.message.internal_message_id == anchor_id or item.message.reply_to_source_message_id == anchor.source_message_id}
         slots.sort(key=lambda slot: slot[1]["source_id"] not in keep_handles)
     literal_ids = _semantic_literal_ids(envelope.data) if isinstance(envelope.data, SemanticRetrievalResult) else set()
-    if isinstance(envelope.data, SemanticRetrievalResult):
+    if isinstance(envelope.data, (SemanticRetrievalResult, HybridRetrievalResult)):
         primary_rank = {mid: rank for rank, mid in enumerate(envelope.data.primary_message_ids)}
         source_rank = {
             f"m{scope_id}-{i + 1}": primary_rank[item.message.internal_message_id]
@@ -331,10 +366,11 @@ def project_tool_result_for_model(
         if slot[3] and isinstance(slot[1].get("reply_to_source_id"), str)
     }
     context_reply_targets = {id(slot[2]): slot[1]["reply_to_source_id"] for slot in slots if not slot[3] and slot[1].get("reply_to_source_id") in hit_handles}
+    all_slots = tuple(slots)
     raw_meta = canonical.get("meta")
     payload: dict[str, object] = {
         "status": canonical["status"],
-        "data": projected_data,
+        "data": working_data,
         "meta": dict(raw_meta) if isinstance(raw_meta, Mapping) else raw_meta,
         "error": canonical["error"],
         "provenance": record.to_model_provenance(),
@@ -343,16 +379,32 @@ def project_tool_result_for_model(
     truncated, omitted_context_messages, omitted_hit_messages = False, 0, 0
 
     def fits() -> bool:
-        visible_ids = _projected_source_ids(payload["data"])
+        visible_ids = _projected_source_ids(working_data)
         for entry, target_handle in reply_target_entries:
             if target_handle in visible_ids:
                 entry["reply_to_source_id"] = target_handle
             else:
                 entry.pop("reply_to_source_id", None)
+        if use_transcript and isinstance(canonical_data, Mapping):
+            surviving = [
+                (slot[1], item_by_handle[str(slot[1]["source_id"])])
+                for slot in all_slots
+                if slot[1]["source_id"] in visible_ids
+            ]
+            transcript = render_compact_transcript(surviving, detail=detail, reply_counts=reply_counts)
+            payload["data"] = build_compact_message_data(
+                canonical_data,
+                transcript=transcript,
+                detail=detail,
+                visible_count=len(surviving),
+                anchor_source_id=anchor_source_id if anchor_source_id in visible_ids else None,
+            )
+        else:
+            payload["data"] = working_data
         payload["provenance"] = record.to_model_provenance(source_ids=visible_ids)
         payload.pop("model_projection", None)
         _set_projection_metrics(
-            payload, record, token_budget=token_budget, truncated=truncated,
+            payload, record, visible_ids=visible_ids, token_budget=token_budget, truncated=truncated,
             omitted_context_messages=omitted_context_messages, omitted_hit_messages=omitted_hit_messages,
         )
         return _projection_size(payload) <= max_bytes
@@ -383,9 +435,10 @@ def project_tool_result_for_model(
         slots = [slot for slot in slots if id(slot[2]) not in removed]
 
     if not fits():
-        for maximum in (512, 384, 256, 192, 128, 96, 64, 32):
-            for _c, entry, _r, _h, full_content, canonical_truncated in slots:
-                if entry["source_id"] not in protected_source_ids:
+        maxima = (96, 64, 32) if detail == "index" else (512, 384, 256, 192, 128, 96, 64, 32)
+        for maximum in maxima:
+            for _c, entry, _r, _h, full_content, canonical_truncated, _dk in slots:
+                if "content" in entry and entry["source_id"] not in protected_source_ids:
                     _set_model_message_content(entry, full_content, maximum, canonical_truncated)
             truncated = True
             if fits():
@@ -420,4 +473,16 @@ def project_tool_result_for_model(
 
     if _projection_size(payload) > max_bytes:
         raise ToolResultProjectionError("model tool result projection exceeds its token budget")
+    if seen_messages is not None:
+        final_visible = _projected_source_ids(working_data)
+        is_full_view = detail == "full"
+        for _c, entry, _r, _h, _fc, _ct, dedup_key in slots:
+            sid = entry.get("source_id")
+            content_val = entry.get("content")
+            if isinstance(sid, str) and sid in final_visible and isinstance(content_val, str):
+                end_v, off_v = entry.get("content_end"), entry.get("content_offset")
+                shown_chars = end_v - off_v if isinstance(end_v, int) and isinstance(off_v, int) else len(content_val)
+                prev = seen_messages.get(dedup_key)
+                if prev is None or (is_full_view and not prev[2]) or (is_full_view == prev[2] and shown_chars > prev[1]):
+                    seen_messages[dedup_key] = (sid, shown_chars, is_full_view)
     return payload

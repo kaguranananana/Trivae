@@ -16,8 +16,6 @@ from trivae.observability.contracts import NormalizedQueryEvent, TraceContractEr
 from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import SQLiteTraceStore, TraceStoreError
 from trivae.query.contracts import QueryRequest
-from trivae.query.planner import PlannerFailure, PlannerResult
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.contracts import AgentRunRequest, RuntimeErrorInfo, RuntimeEvent, RuntimeResult
 
 
@@ -161,31 +159,6 @@ class _ClosableRuntime:
                 self.closed = True
 
         return generate()
-
-
-class _DegradedRouter:
-    """返回保留 static route 的 degraded decision。"""
-
-    async def route(self, context):
-        """模拟可恢复的 Router optional completion failure。"""
-
-        return RouteDecision(
-            route="planned_execution",
-            confidence=0.4,
-            source="rule",
-            reason="test degraded route",
-            degraded=True,
-            degradation_code="ROUTER_TEST_DEGRADED",
-        )
-
-
-class _FailedPlanner:
-    """返回 Planner failure，让 Orchestrator 继续执行 Runtime。"""
-
-    async def plan(self, context):
-        """模拟 Planner timeout。"""
-
-        return PlannerResult(None, PlannerFailure("timeout", "test planner timeout"))
 
 
 class _BrokenTraceStore:
@@ -488,26 +461,6 @@ class ObservabilityTests(unittest.TestCase):
             self.assertEqual(parse_failure.payload["run_id"], "malformed-run")
             self.assertTrue(any(item.failure.error_code == "RUNTIME_ERROR" for item in projection.failures))
             self.assertEqual(len(application.read_conversation(result.conversation_id).messages), 0)
-            application.close()
-
-    def test_router_degradation_and_planner_failure_keep_ownership(self) -> None:
-        """Router degraded 与 Planner fallback 可观测，但不阻断标准 Runtime。"""
-
-        with tempfile.TemporaryDirectory() as directory:
-            application = create_application(
-                Path(directory) / "degraded-query.sqlite3",
-                agent_runtime=_CompletedRuntime(),
-                router=_DegradedRouter(),
-                planner=_FailedPlanner(),
-            )
-            result = asyncio.run(application.query(QueryRequest("planned", ExecutionScope())))
-            projection = application.read_trace(result.trace_id)
-            failures = {failure.failure.error_code: failure.failure for failure in projection.failures}
-            self.assertIn("ROUTER_TEST_DEGRADED", failures)
-            self.assertIn("PLANNER_TIMEOUT", failures)
-            self.assertEqual(failures["PLANNER_TIMEOUT"].handling, "executed_without_plan")
-            self.assertEqual(projection.terminal_status, "completed")
-            self.assertTrue(result.is_successful)
             application.close()
 
     def test_trace_store_failure_does_not_control_business(self) -> None:

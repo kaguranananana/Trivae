@@ -380,15 +380,19 @@ class ModelAnswerClaim:
     """模型只提交一条语义 claim 及其 source handle，不生成 Artifact bookkeeping。"""
 
     text: str
-    finding: str
-    criterion: str
-    sufficiency: EvidenceSufficiency
+    finding: str | None = None
+    criterion: str | None = None
+    sufficiency: EvidenceSufficiency = "partial"
     sources: tuple[tuple[str, SourceRelation], ...] = ()
     limitations: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        for attr in ("text", "finding", "criterion"):
-            object.__setattr__(self, attr, _text(f"claim {attr}", getattr(self, attr)))
+        normalized_text = _text("claim text", self.text)
+        object.__setattr__(self, "text", normalized_text)
+        finding_value = normalized_text[:120] if self.finding is None else self.finding
+        criterion_value = "cited_sources" if self.criterion is None else self.criterion
+        object.__setattr__(self, "finding", _text("claim finding", finding_value))
+        object.__setattr__(self, "criterion", _text("claim criterion", criterion_value))
         _require(self.sufficiency in ("sufficient", "partial", "insufficient"), "claim sufficiency is invalid")
         _require(isinstance(self.sources, tuple), "claim sources must be a tuple")
         _require(len(self.sources) <= MAX_SOURCES_PER_EVIDENCE, f"claim sources exceeds {MAX_SOURCES_PER_EVIDENCE} items")

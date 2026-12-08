@@ -40,8 +40,6 @@ from trivae.query.evidence import (
     FinalizationErrorInfo,
     ToolResultRecord,
 )
-from trivae.query.planner import Plan, PlannerResult, PlanStep
-from trivae.query.router import RouteDecision
 from trivae.query.runtime.contracts import RuntimeResult, RuntimeToolCall
 
 
@@ -107,7 +105,7 @@ def _case(snapshot: DatasetSnapshot | None = None, case_id: str = "case-test") -
 
 
 def _variant(route: str | None = None, variant_id: str = "variant-test") -> ControlledVariant:
-    """构造不含 secret 的 Variant；forced route 只作为实验条件。"""
+    """构造不含 secret 的 Variant。"""
 
     return ControlledVariant(
         variant_id=variant_id,
@@ -116,14 +114,12 @@ def _variant(route: str | None = None, variant_id: str = "variant-test") -> Cont
         model="test-model",
         role="forced_standard" if route == "standard_execution" else "candidate",
         prompt_identity="prompt:test-v1",
-        router_configuration={"implementation": "rule-router"},
-        planner_configuration={"implementation": "soft-planner"},
         runtime_configuration={"trace_profile": "normal"},
         retrieval_configuration={"strategy": "lexical"},
         index_identity="index:test",
         evidence_citation_version="m5:test",
         budget={"max_turns": 4},
-        execution_override=ExecutionOverride(route),
+        execution_override=ExecutionOverride(),
     )
 
 
@@ -160,12 +156,6 @@ class _FailedExecutor:
                 termination="failed",
                 tool_calls=(),
             ),
-            route_decision=RouteDecision(
-                route="standard_execution",
-                confidence=1.0,
-                source="evaluation_override",
-                reason="forced test route",
-            ),
             trace_id="trace:test",
         )
 
@@ -185,17 +175,6 @@ class _RecordingRuntime:
             termination="failed",
             tool_calls=(),
         )
-
-
-class _RejectingRouter:
-    """forced route 测试中若 Router 被调用就显式失败。"""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    async def route(self, context):
-        self.calls += 1
-        raise AssertionError("forced Evaluation route must bypass Router")
 
 
 class EvaluationContractTests(unittest.TestCase):
@@ -306,7 +285,6 @@ class EvaluationContractTests(unittest.TestCase):
                 ),
                 tool_rounds=4,
             ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
         )
 
         snapshot = query_result_snapshot(result)
@@ -429,7 +407,6 @@ class EvaluationRunnerTests(unittest.TestCase):
             runs = asyncio.run(runner.run_case(_case(), _variant("standard_execution"), repetitions=2))
             self.assertEqual(len(runs), 2)
             self.assertEqual(len(executor.requests), 2)
-            self.assertEqual(executor.requests[0].execution_override.forced_route, "standard_execution")
             self.assertTrue(all(run.terminal_status == "failed" for run in runs))
             first_id = runs[0].run_id
             store.close()
@@ -517,7 +494,6 @@ class EvaluationRunnerTests(unittest.TestCase):
                 tool_calls=(),
                 tool_results=(tool_record,),
             ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
         )
         trace = TraceProjection(
             trace_id="trace:limitation",
@@ -565,7 +541,6 @@ class EvaluationRunnerTests(unittest.TestCase):
                 termination="completed",
                 tool_calls=(),
             ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
             finalization_error=FinalizationErrorInfo("UNRESOLVED_MESSAGE_SOURCE", "invalid source"),
         )
         checks = run_deterministic_checks(
@@ -592,7 +567,6 @@ class EvaluationRunnerTests(unittest.TestCase):
                 termination="completed",
                 tool_calls=(),
             ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
             answer_artifact=AnswerArtifact((AnswerContentBlock("answer", "可读答案"),)),
             finalization_status="degraded",
             finalization_diagnostics=FinalizationDiagnostics(
@@ -627,44 +601,21 @@ class EvaluationRunnerTests(unittest.TestCase):
 class ApplicationEvaluationTests(unittest.TestCase):
     """验证 Evaluation facade 进入生产 QueryOrchestrator，而非第二套 Runtime。"""
 
-    def test_forced_routes_bypass_router_and_keep_evaluation_tables_isolated(self) -> None:
-        class RecordingPlanner:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            async def plan(self, context):
-                self.calls += 1
-                return PlannerResult(
-                    Plan(1, "test", "evidence", (PlanStep("inspect"),), ("answer",)),
-                )
-
+    def test_application_evaluation_runs_runtime_and_keeps_evaluation_tables_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "canonical.sqlite3"
             runtime = _RecordingRuntime()
-            router = _RejectingRouter()
-            planner = RecordingPlanner()
             with create_application(
                 database_path,
                 agent_runtime=runtime,
-                router=router,
-                planner=planner,
                 evaluation_database_path=Path(directory) / "evaluation.sqlite3",
             ) as application:
                 snapshot = DatasetSnapshot.from_database(database_path)
                 case = _case(snapshot)
-                standard_runs = asyncio.run(application.evaluate_case(case, _variant("standard_execution")))
-                self.assertEqual(planner.calls, 0)
-                standard_trace = application.read_trace(standard_runs[0].trace_id or "")
-                planned_runs = asyncio.run(application.evaluate_case(case, _variant("planned_execution")))
-                self.assertEqual(planner.calls, 1)
-            self.assertEqual(router.calls, 0)
-            self.assertEqual(len(runtime.requests), 2)
+                runs = asyncio.run(application.evaluate_case(case, _variant("standard_execution")))
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(len(runtime.requests), 1)
             self.assertEqual(runtime.requests[0].query, case.query)
-            self.assertIsNone(runtime.requests[0].plan_guidance)
-            self.assertIsNotNone(runtime.requests[1].plan_guidance)
-            self.assertEqual(standard_runs[0].execution_override["forced_route"], "standard_execution")
-            self.assertTrue(any(item.operation == "router.bypassed" for item in standard_trace.timeline))
-            self.assertEqual(planned_runs[0].execution_override["forced_route"], "planned_execution")
             connection = sqlite3.connect(database_path)
             table_names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             connection.close()
@@ -801,7 +752,6 @@ class ReviewTests(unittest.TestCase):
                 tool_calls=(),
                 usage={"total_tokens": 12},
             ),
-            route_decision=RouteDecision("standard_execution", 1.0, "rule", "test"),
         )
         measurements = operational_measurements(result, trace)
         facts = measurements["tool_result_facts"]

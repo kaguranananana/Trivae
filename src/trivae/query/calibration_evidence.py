@@ -284,9 +284,6 @@ def _draft_claims_payload(artifact: AnswerArtifact, index: _EvidenceIndex) -> di
                     handles.append(handle)
         claims.append({
             "text": block.text,
-            "finding": primary.finding if primary is not None else "",
-            "criterion": primary.criterion if primary is not None else "",
-            "sufficiency": primary.sufficiency if primary is not None else "partial",
             "sources": handles,
             "limitations": list(primary.limitations) if primary is not None else [],
         })
@@ -419,7 +416,7 @@ def build_empty_output_recovery_prompt(
     return (
         "Synthesize a well-grounded, strictly calibrated final answer JSON for the user's question using ONLY the retrieved Trivae evidence below.\n"
         "Return ONLY one valid JSON object starting immediately with `{` (no markdown fences, no commentary):\n"
-        '{"claims":[{"text":"...","finding":"...","criterion":"...","sufficiency":"sufficient|partial|insufficient","sources":["m1-1"],"limitations":[]}],"limitations":[]}\n'
+        '{"claims":[{"text":"...","sources":["m1-1"],"limitations":[]}],"limitations":[]}\n'
         "Rules: lead with a clear takeaway; attribute personal opinions accurately without overgeneralizing into consensus; "
         "separate bot/forwarded posts from human firsthand experience; never cite messages replying to an unrelated topic; "
         "never write internal handles (mN-K/sN-K) inside claims[*].text; every claim must cite 1..20 verbatim handles from below.\n\n"

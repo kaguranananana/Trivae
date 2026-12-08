@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import httpx
-import pytest
 
 from tests.test_chatgpt_responses import (
     TOKEN,
@@ -24,9 +23,9 @@ from tests.test_chatgpt_responses import (
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope
-from trivae.query.contracts import ExecutionOverride, QueryRequest
+from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import MessageSource
-from trivae.query.runtime.chatgpt_responses import JSON_MODE_DEVELOPER_INSTRUCTION, ChatGPTResponsesError
+from trivae.query.runtime.chatgpt_responses import JSON_MODE_DEVELOPER_INSTRUCTION
 from trivae.query.runtime.contracts import AgentRunRequest
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
@@ -180,7 +179,6 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
                     available_capabilities=("get_recent_messages",),
                     trace_profile="debug",
                     request_id="chatgpt-query-first",
-                    execution_override=ExecutionOverride(forced_route="planned_execution"),
                 ),
                 on_event=events.append,
             )
@@ -201,7 +199,7 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
             model_turns = [
                 event for event in trace.timeline if event.operation == "model.turn" and event.phase == "started"
             ]
-            assert model_turns[0].payload["model_visible_context"][1:] == requests[1]["input"]
+            assert model_turns[0].payload["model_visible_context"][1:] == requests[0]["input"]
             assert all(
                 any(
                     item.get("role") == "developer" and item.get("content") == JSON_MODE_DEVELOPER_INSTRUCTION
@@ -228,7 +226,6 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
                     conversation_id=first.conversation_id,
                     available_capabilities=("get_recent_messages",),
                     trace_profile="debug",
-                    execution_override=ExecutionOverride(forced_route="standard_execution"),
                 )
             )
             assert second.is_successful, second
@@ -244,17 +241,14 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
             await application.aclose()
 
     asyncio.run(run())
-    planner = requests[0]
-    assert "tools" not in planner
-    runtime_requests = requests[1:]
-    # 两次查询各经历 tool turn -> synthesis turn -> calibration pass（共 6 次非 Planner 请求）。
-    assert len(runtime_requests) == 6
-    assert "Alpha was deployed" in str(runtime_requests[1]["input"])
+    # 两次查询各经历 tool turn -> synthesis turn -> calibration pass（共 6 次请求）。
+    assert len(requests) == 6
+    assert "Alpha was deployed" in str(requests[1]["input"])
     # 第一次合成耗尽产品工具轮预算；随后执行无工具校准，下一轮仍使用真实历史而不是服务器 conversation ID。
-    assert not runtime_requests[1].get("tools")
-    assert "Evidence Auditor" in str(runtime_requests[2]["input"])
-    assert "Evidence Auditor" in str(runtime_requests[5]["input"])
-    history = runtime_requests[3]["input"]
+    assert not requests[1].get("tools")
+    assert "Evidence Auditor" in str(requests[2]["input"])
+    assert "Evidence Auditor" in str(requests[5]["input"])
+    history = requests[3]["input"]
     assert [item["role"] for item in history] == ["developer", "user", "assistant", "user"]
     assert "Alpha" in history[2]["content"]
     assert all(payload["store"] is False and payload["stream"] is True for payload in requests)
@@ -280,7 +274,6 @@ def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp
                     ExecutionScope(allowed_session_ids=("qq:100",)),
                     available_capabilities=("get_recent_messages",),
                     trace_profile="debug",
-                    execution_override=ExecutionOverride(forced_route="standard_execution"),
                 )
             )
             assert not result.is_successful
@@ -299,11 +292,9 @@ def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ["runtime", "planner", "router"])
-def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path, stage):
-    """真实 Application 路径回放 SSE 额度错误，三阶段都只能发送最初的一次 HTTP，且绝不泄露凭据。"""
+def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path):
+    """真实 Application 路径回放 SSE 额度错误，只能发送最初的一次 HTTP，且绝不泄露凭据。"""
     from tests.test_chatgpt_responses import ProviderCallBudget, read_artifact
-    from trivae.query.router import RuleRouter
 
     sent = []
 
@@ -319,29 +310,16 @@ def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path, st
         runtime = await install_runtime(application, handler)
         budget = ProviderCallBudget(8, total_ledger=tmp_path / "total.json", total_maximum=8)
         runtime._model._client.event_hooks["request"].append(budget.before_request)
-        # 明确选用既有 LLM Router，避免测试受本机可选 Jev 配置影响。
-        application._router = RuleRouter(completion=runtime.complete_text_with_observation)
-        override = ExecutionOverride() if stage == "router" else ExecutionOverride(
-            forced_route="standard_execution" if stage == "runtime" else "planned_execution")
         try:
             request = QueryRequest("查找架构讨论", ExecutionScope(allowed_session_ids=("qq:100",)),
-                available_capabilities=("get_recent_messages",), trace_profile="debug", execution_override=override)
-            if stage == "runtime":
-                result = await application.query(request)
-                assert not result.is_successful
-                assert result.final_answer is None and result.answer_artifact is None
-                assert result.runtime_result.error.code == "subscription_sharing_usage_limit_exceeded"
-                assert TOKEN not in result.runtime_result.error.message
-                assert result.runtime_result.tool_calls == ()
-                trace_id = result.trace_id
-            else:
-                # Router/Planner 不能把已分类额度错误降级为继续 Runtime。
-                with pytest.raises(ChatGPTResponsesError) as failure:
-                    await application.query(request)
-                assert failure.value.stops_inference is True
-                assert failure.value.origin_stage == stage
-                trace_id = failure.value.trace_id
-            trace = application.read_trace(trace_id)
+                available_capabilities=("get_recent_messages",), trace_profile="debug")
+            result = await application.query(request)
+            assert not result.is_successful
+            assert result.final_answer is None and result.answer_artifact is None
+            assert result.runtime_result.error.code == "subscription_sharing_usage_limit_exceeded"
+            assert TOKEN not in result.runtime_result.error.message
+            assert result.runtime_result.tool_calls == ()
+            trace = application.read_trace(result.trace_id)
             serialized = str(trace)
             assert "subscription_sharing_usage_limit_exceeded" in serialized
             assert "nested-quota" in serialized

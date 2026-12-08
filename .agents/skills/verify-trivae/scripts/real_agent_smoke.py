@@ -16,12 +16,12 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
-from fixture_server import FixedRouter, populate_fixture
+from fixture_server import populate_fixture
 
 from trivae.bootstrap.application import create_application
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.config.settings import ModelSettings
-from trivae.query.contracts import ExecutionOverride, QueryRequest
+from trivae.query.contracts import QueryRequest
 
 
 def provider_settings() -> ModelSettings:
@@ -53,7 +53,7 @@ async def run() -> int:
     with tempfile.TemporaryDirectory(prefix="trivae-real-agent-smoke.") as workspace:
         root = Path(workspace)
         raw = populate_fixture(root)
-        application = create_application(root / "canonical.sqlite3", agent_settings=settings, router=FixedRouter())
+        application = create_application(root / "canonical.sqlite3", agent_settings=settings)
         try:
             application.import_directory(raw)
             application.rebuild_lexical_index()
@@ -63,7 +63,6 @@ async def run() -> int:
                         "请查找这个技术项目的实际使用反馈。需要引用直接回复的原始消息作为证据。",
                         ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=2_500, max_results=10),
                         available_capabilities=("lexical_search", "get_message_context"),
-                        execution_override=ExecutionOverride(forced_route="standard_execution"),
                     )
                 ),
                 timeout=120,

@@ -37,7 +37,6 @@ LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
     "src/trivae/data/storage/sqlite_read_helpers.py": 600,
     "src/trivae/observability/transcript.py": 600,
     "src/trivae/retrieval/semantic/builder.py": 600,
-    "src/trivae/query/planner.py": 600,
     "src/trivae/query/evidence/finalization.py": 600,
 }
 
