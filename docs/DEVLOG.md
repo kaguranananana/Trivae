@@ -13,6 +13,9 @@
   - **收尾轮保留 `tools` 与 `tool_choice` 前缀并由运行时强拦截**：核对 DeepSeek V4.1 编码器（`renders_tool_prompt = tool_choice != None && !tools.is_empty()`）后，[runtime_hooks.py](../src/trivae/query/runtime/runtime_hooks.py) 对非 `chatgpt-plan` 链路在 `finalizing` 时保持 `tools` 与 `tool_choice` 不变，避免服务端在收尾轮剥离工具定义或丢弃 `reasoning_content` 导致整段前缀失效；禁调工具由尾部临时 `system` 指令配合 `on_llm_end` / `on_tool_start` 硬拦截保证（`chatgpt-plan` 仍沿用 `agent.tools.clear()`）。
   - **重排 Calibration 与 Planner 静态前缀**：在 `CALIBRATION_AUDIT_PROMPT` 将 6 项审计清单移至 `{query}`/`{prior_context}` 之前；在 [planner.py](../src/trivae/query/planner.py) 将 `available capabilities` 与 `capability summaries` 移至 `locale`/`query`/`prior_context` 之前。
 - 验证：更新 4 处旧位置断言并新增 3 项前缀字节级一致性与强拦截回归（[test_agent_runtime.py](../tests/test_agent_runtime.py)），`uv run ruff check src tests`、`uv run mypy src`（139 文件）与 `uv run pytest -q`（**881 passed, 1 skipped**）均退出 `0`；回滚可通过 `git revert` 一键恢复。
+- 真实模型对照实测（同 6 题 `cap1-01/04/05/14/21/24`、`deepseek-flash`、`frozen-20261028-validated` 隔离 APFS 工作库；优化前基线 `data/evaluation/answer-quality-upgrade-6case-v2/candidate` vs 优化后 `data/evaluation/prompt-cache-6case-20261208/candidate`，`6/6` 全部 `status=completed`、`fin=valid`）：
+  - **Runtime Agent 主循环**：`cached_input_tokens / input_tokens` 由 `76,160 / 522,968`（**`14.6%`**）提升至 `180,352 / 377,462`（**`47.8%`**，`+33.2 pp` / **3.27×**），未命中全价输入 Token 由 `446,808` 降至 `197,110`（**-55.9%**）；3 轮多回合查询第 3 轮缓存命中率：`cap1-14` `19.7% → 91.8%`（`36,224 / 39,441`）、`cap1-21` `7.4% → 87.2%`（`37,120 / 42,557`）、`cap1-01` `7.2% → 70.7%`（`22,784 / 32,241`）；`cap1-04/05/24` 触发 `finalizing` 仍稳定命中 `7,296–7,680`（未出现 `tools` 剥离雪崩且 0 例违规工具调用）。
+  - **全链路（含 Router / Planner / Agent / Calibration）**：由 `79,488 / 605,231`（**`13.1%`**）提升至 `186,240 / 459,224`（**`40.6%`**，`+27.5 pp`），Calibration 后 5 题全部稳定命中 `768` Token 静态审计前缀，Planner `cap1-24` 命中 `1,024 / 1,354`（`75.6%`）。
 
 ## 2026-12-07 · `feat/answer-quality-upgrade`：双向回复链、提前预算收尾与投影压缩、独立证据核验校准阶段
 
