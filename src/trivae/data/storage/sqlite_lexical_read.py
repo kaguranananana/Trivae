@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 
 from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION
 from trivae.data.storage.sqlite_lexical_text import (
@@ -20,25 +21,106 @@ from trivae.retrieval.structured import (
     ScopeFilters,
 )
 
+LexicalReadyCacheEntry = tuple[int, int, tuple[object, ...]]
+
+_REQUIRED_LEXICAL_TABLES = frozenset({
+    "messages_fts",
+    "messages_han_fts",
+    "forwarded_messages",
+    "trivae_derived_meta",
+})
+
 
 def _connection_data_version(connection: sqlite3.Connection) -> int:
     row = connection.execute("PRAGMA data_version").fetchone()
     return 0 if row is None else int(row[0])
 
 
+def _connection_schema_version(connection: sqlite3.Connection) -> int:
+    row = connection.execute("PRAGMA schema_version").fetchone()
+    return 0 if row is None else int(row[0])
+
+
+@contextmanager
+def _read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """在只读连接上开启单快照事务，保证就绪校验、计数与 MATCH 读取同一已提交快照。"""
+
+    if connection.in_transaction:
+        yield
+        return
+    connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if connection.in_transaction:
+            connection.rollback()
+
+
+def _lexical_ready_fingerprint(
+    connection: sqlite3.Connection,
+    get_canonical_revision: Callable[[], int],
+    *,
+    schema_version: int,
+) -> tuple[object, ...] | None:
+    """用 O(1) schema_version 与元数据指纹验证派生词法索引未变，避免 trace/会话写入触发全表 COUNT(*)。"""
+
+    tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('messages_fts', 'messages_han_fts', 'forwarded_messages', 'trivae_derived_meta')"
+        ).fetchall()
+    }
+    if tables != _REQUIRED_LEXICAL_TABLES:
+        return None
+    metadata = {
+        str(row["key"]): str(row["value"])
+        for row in connection.execute(
+            "SELECT key, value FROM trivae_derived_meta WHERE key LIKE 'lexical_%'"
+        ).fetchall()
+    }
+    try:
+        canonical_revision = get_canonical_revision()
+    except RetrievalError:
+        return None
+    return (
+        schema_version,
+        canonical_revision,
+        metadata.get("lexical_tokenizer_strategy"),
+        metadata.get("lexical_forward_projection"),
+        metadata.get("lexical_canonical_revision"),
+        metadata.get("lexical_canonical_count"),
+        metadata.get("lexical_forwarded_count"),
+    )
+
+
 def ensure_lexical_ready(
     connection: sqlite3.Connection,
     *,
     get_canonical_revision: Callable[[], int],
-    ready_cache: list[tuple[int, int, int] | None] | None = None,
+    ready_cache: list[LexicalReadyCacheEntry | None] | None = None,
 ) -> None:
     """显式区分 index 缺失、stale 与 canonical data 问题，不做 LIKE 降级。"""
 
     data_version = _connection_data_version(connection) if ready_cache is not None else 0
     total_changes = connection.total_changes if ready_cache is not None else 0
+    schema_version = _connection_schema_version(connection) if ready_cache is not None else 0
     if ready_cache is not None and ready_cache[0] is not None:
-        if ready_cache[0][:2] == (data_version, total_changes) and ready_cache[0][2] == get_canonical_revision():
-            return
+        cached_dv, cached_changes, cached_fp = ready_cache[0]
+        if cached_changes == total_changes:
+            if cached_dv == data_version:
+                try:
+                    if get_canonical_revision() == cached_fp[1]:
+                        return
+                except RetrievalError:
+                    pass
+            else:
+                current_fp = _lexical_ready_fingerprint(
+                    connection, get_canonical_revision, schema_version=schema_version
+                )
+                if current_fp is not None and current_fp == cached_fp:
+                    ready_cache[0] = (data_version, total_changes, cached_fp)
+                    return
 
     table = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'"
@@ -100,8 +182,17 @@ def ensure_lexical_ready(
         or int(fts_count_row["total"]) != canonical_count + forward_count
     ):
         raise LexicalIndexError("messages_fts is stale; rebuild the derived index")
-    if ready_cache is not None:
-        ready_cache[0] = (data_version, total_changes, canonical_revision)
+    if ready_cache is not None and _connection_data_version(connection) == data_version:
+        fingerprint = (
+            schema_version,
+            canonical_revision,
+            metadata.get("lexical_tokenizer_strategy"),
+            metadata.get("lexical_forward_projection"),
+            metadata.get("lexical_canonical_revision"),
+            metadata.get("lexical_canonical_count"),
+            metadata.get("lexical_forwarded_count"),
+        )
+        ready_cache[0] = (data_version, total_changes, fingerprint)
 
 
 def lexical_match_union(query: LexicalQuery, *, scored: bool) -> tuple[str, list[object]]:
@@ -149,16 +240,17 @@ def count_lexical_hits(
     query: LexicalQuery,
     *,
     get_canonical_revision: Callable[[], int],
-    ready_cache: list[tuple[int, int, int] | None] | None = None,
+    ready_cache: list[LexicalReadyCacheEntry | None] | None = None,
 ) -> int:
     """统计普通消息与各转发位置的命中，重复转发不会被正文或 source ID 合并。"""
 
-    ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision, ready_cache=ready_cache)
-    union_sql, parameters = lexical_match_union(query, scored=False)
-    row = connection.execute(f"SELECT COUNT(*) AS total FROM ({union_sql})", parameters).fetchone()
-    if row is None:
-        raise RetrievalError("Lexical count returned no scalar row")
-    return int(row["total"])
+    with _read_snapshot(connection):
+        ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision, ready_cache=ready_cache)
+        union_sql, parameters = lexical_match_union(query, scored=False)
+        row = connection.execute(f"SELECT COUNT(*) AS total FROM ({union_sql})", parameters).fetchone()
+        if row is None:
+            raise RetrievalError("Lexical count returned no scalar row")
+        return int(row["total"])
 
 
 def read_lexical_hits(
@@ -167,34 +259,35 @@ def read_lexical_hits(
     *,
     get_canonical_revision: Callable[[], int],
     read_message_by_id: Callable[[str], MessageProjection | None],
-    ready_cache: list[tuple[int, int, int] | None] | None = None,
+    ready_cache: list[LexicalReadyCacheEntry | None] | None = None,
 ) -> tuple[MessageHit, ...]:
     """FTS 只提供候选 ID/score，所有证据正文重新从 canonical root JSON 恢复。"""
 
-    ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision, ready_cache=ready_cache)
-    union_sql, parameters = lexical_match_union(query, scored=True)
-    rows = connection.execute(
-        f"""
-        {union_sql}
-        ORDER BY lexical_score ASC, timestamp ASC, missing_seq ASC, order_seq ASC, internal_message_id ASC
-        LIMIT ?
-        """,
-        [*parameters, query.limit],
-    ).fetchall()
-    hits: list[MessageHit] = []
-    for row in rows:
-        message = read_message_by_id(str(row["internal_message_id"]))
-        if message is None or message.session_id != row["session_id"]:
-            raise LexicalIndexError("Lexical candidate cannot be recovered from its canonical source")
-        hits.append(
-            MessageHit(
-                message=message,
-                matched_terms=query.terms,
-                score=float(row["lexical_score"]),
-                score_type="fts5_bm25",
+    with _read_snapshot(connection):
+        ensure_lexical_ready(connection, get_canonical_revision=get_canonical_revision, ready_cache=ready_cache)
+        union_sql, parameters = lexical_match_union(query, scored=True)
+        rows = connection.execute(
+            f"""
+            {union_sql}
+            ORDER BY lexical_score ASC, timestamp ASC, missing_seq ASC, order_seq ASC, internal_message_id ASC
+            LIMIT ?
+            """,
+            [*parameters, query.limit],
+        ).fetchall()
+        hits: list[MessageHit] = []
+        for row in rows:
+            message = read_message_by_id(str(row["internal_message_id"]))
+            if message is None or message.session_id != row["session_id"]:
+                raise LexicalIndexError("Lexical candidate cannot be recovered from its canonical source")
+            hits.append(
+                MessageHit(
+                    message=message,
+                    matched_terms=query.terms,
+                    score=float(row["lexical_score"]),
+                    score_type="fts5_bm25",
+                )
             )
-        )
-    return tuple(hits)
+        return tuple(hits)
 
 
 def count_direct_replies_for_messages(

@@ -410,3 +410,188 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         self.assertEqual(len(res.artifact.evidence_items), 1)
         self.assertEqual(len(res.artifact.evidence_items[0].sources), 1)
         self.assertEqual(res.artifact.evidence_items[0].sufficiency, "partial")
+
+    def test_unrelated_table_writes_preserve_count_and_lexical_caches_while_real_mutations_invalidate(self) -> None:
+        """同库 Trace/Conversation 写入会递增 PRAGMA data_version，但不应触发全表 COUNT(*) 缓存抖动。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw1, raw2 = root / "raw1", root / "raw2"
+            raw1.mkdir()
+            raw2.mkdir()
+            write_export(
+                raw1, "c(100).json", [make_message("m1", 1, 1_700_000_000_000, "缓存抖动回归验证")],
+                chat_name="缓存群", peer_uid=None, version="5.5.64",
+            )
+            with create_application(root / "messages.sqlite3", semantic_provider=_DeterministicProvider()) as app:
+                app.import_directory(raw1)
+                app.rebuild_lexical_index()
+                repo = app.read_repository
+                self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
+                self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 1)
+
+                dv_before = repo._connection.execute("PRAGMA data_version").fetchone()[0]
+                # 同库写入无关表（conversations），模拟每轮工具调用前后的 trace/会话写入。
+                app.create_conversation()
+                dv_after = repo._connection.execute("PRAGMA data_version").fetchone()[0]
+                self.assertNotEqual(dv_before, dv_after)
+
+                sql_log: list[str] = []
+                repo._connection.set_trace_callback(sql_log.append)
+                try:
+                    self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
+                    self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 1)
+                finally:
+                    repo._connection.set_trace_callback(None)
+
+                self.assertFalse(
+                    any(sql.strip() == "SELECT COUNT(*) AS total FROM messages_fts" for sql in sql_log),
+                    f"unrelated write should not rescan messages_fts: {sql_log}",
+                )
+                self.assertFalse(
+                    any("SELECT COUNT(*) AS total FROM messages" in sql for sql in sql_log),
+                    f"unrelated write should not rescan messages: {sql_log}",
+                )
+
+                # 在 canonical 未变时直接原子 rebuild_lexical_index()，schema_version 变化须触发重新核验计数。
+                app.rebuild_lexical_index()
+                rebuild_sql: list[str] = []
+                repo._connection.set_trace_callback(rebuild_sql.append)
+                try:
+                    self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 1)
+                finally:
+                    repo._connection.set_trace_callback(None)
+                self.assertTrue(
+                    any(sql.strip() == "SELECT COUNT(*) AS total FROM messages_fts" for sql in rebuild_sql),
+                    f"atomic rebuild should re-verify lexical counts: {rebuild_sql}",
+                )
+
+                # 删除派生索引仍须立刻暴露不可用。
+                assert app._lexical_index is not None
+                app._lexical_index.drop()
+                with self.assertRaises(LexicalIndexError):
+                    app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
+
+                # 重建后恢复可用，模拟并发导入在只读快照内提交：count_messages 保持单快照一致，不污染缓存。
+                app.rebuild_lexical_index()
+                self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 1)
+                write_export(
+                    raw2, "c(100).json",
+                    [
+                        make_message("m1", 1, 1_700_000_000_000, "缓存抖动回归验证"),
+                        make_message("m2", 2, 1_700_000_010_000, "新增第二条缓存消息"),
+                    ],
+                    chat_name="缓存群", peer_uid=None, version="5.5.64",
+                )
+                repo._unfiltered_count_cache = None
+                orig_rev = repo.canonical_revision
+                rev_calls = 0
+
+                def _commit_during_snapshot() -> int:
+                    nonlocal rev_calls
+                    rev_calls += 1
+                    if rev_calls == 1:
+                        app.import_directory(raw2)
+                    return orig_rev()
+
+                repo.canonical_revision = _commit_during_snapshot  # type: ignore[method-assign]
+                try:
+                    self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
+                finally:
+                    repo.canonical_revision = orig_rev  # type: ignore[method-assign]
+                # 并发提交不得污染缓存；下一次读取（及写入无关表后）必须看到最新计数 2。
+                self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 2)
+                app.create_conversation()
+                self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 2)
+                with self.assertRaises(LexicalIndexError):
+                    app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
+
+                # 热缓存分支 + 单快照事务：count 后并发导入提交，read_lexical_hits 的新快照立即抛出 LexicalIndexError。
+                app.rebuild_lexical_index()
+                self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 2)
+                raw3 = root / "raw3"
+                raw3.mkdir()
+                write_export(
+                    raw3, "c(100).json",
+                    [
+                        make_message("m1", 1, 1_700_000_000_000, "缓存抖动回归验证"),
+                        make_message("m2", 2, 1_700_000_010_000, "新增第二条缓存消息"),
+                        make_message("m3", 3, 1_700_000_020_000, "并发热缓存新增第三条"),
+                    ],
+                    chat_name="缓存群", peer_uid=None, version="5.5.64",
+                )
+                import trivae.data.storage.sqlite_lexical_read as lex_read_mod
+
+                orig_dv = lex_read_mod._connection_data_version
+                dv_calls = 0
+
+                def _import_after_dv(conn: object) -> int:
+                    nonlocal dv_calls
+                    val = orig_dv(conn)  # type: ignore[arg-type]
+                    dv_calls += 1
+                    if dv_calls == 1:
+                        app.import_directory(raw3)
+                    return val
+
+                lex_read_mod._connection_data_version = _import_after_dv  # type: ignore[assignment]
+                try:
+                    with self.assertRaises(LexicalIndexError):
+                        app.lexical_retrieval.search(LexicalQuery(keyword="第三条"))
+                finally:
+                    lex_read_mod._connection_data_version = orig_dv
+
+    def test_order_boundary_pushes_timestamp_range_into_session_time_index(self) -> None:
+        """_order_boundary 必须将 timestamp 区间下推至 idx_messages_session_time，且保持同毫秒/空 seq 排序精确。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            ts_base = 1_700_000_000_000
+            messages = [
+                make_message("m1", 1, ts_base, "第一条"),
+                make_message("m2", 2, ts_base + 1_000, "同毫秒 seq=2"),
+                make_message("m3", 3, ts_base + 1_000, "同毫秒 seq=3"),
+                make_message("m4", None, ts_base + 1_000, "同毫秒 seq=NULL"),
+                make_message("m5", 5, ts_base + 2_000, "最后一条"),
+            ]
+            write_export(raw, "order(100).json", messages, chat_name="排序群", peer_uid=None, version="5.5.64")
+            with create_application(root / "messages.sqlite3", semantic_provider=_DeterministicProvider()) as app:
+                app.import_directory(raw)
+                repo = app.read_repository
+
+                # 验证同毫秒与 NULL seq 的范围与上下文排序完全精确。
+                ranged = repo.read_message_range("qq:100", "qq:100:m2", "qq:100:m4", 10)
+                self.assertEqual(
+                    [m.internal_message_id for m in ranged],
+                    ["qq:100:m2", "qq:100:m3", "qq:100:m4"],
+                )
+                ctx = repo.read_message_context("qq:100", "qq:100:m3", before=2, after=2)
+                self.assertEqual(
+                    [m.internal_message_id for m in ctx],
+                    ["qq:100:m1", "qq:100:m2", "qq:100:m3", "qq:100:m4", "qq:100:m5"],
+                )
+
+                # 验证 EXPLAIN QUERY PLAN 使用 idx_messages_session_time 做 timestamp 区间下推。
+                start_sql, start_p = repo._order_boundary("m", ">=", ts_base + 1_000, 0, 2, "qq:100:m2")
+                end_sql, end_p = repo._order_boundary("m", "<=", ts_base + 1_000, 1, 0, "qq:100:m4")
+                range_plan = "\n".join(
+                    str(row["detail"])
+                    for row in repo._connection.execute(
+                        f"EXPLAIN QUERY PLAN SELECT m.internal_message_id FROM messages AS m "
+                        f"WHERE m.session_id = ? AND {start_sql} AND {end_sql}",
+                        ["qq:100", *start_p, *end_p],
+                    ).fetchall()
+                )
+                self.assertIn("idx_messages_session_time", range_plan)
+                self.assertIn("timestamp", range_plan)
+
+                before_sql, before_p = repo._order_boundary("m", "<", ts_base + 1_000, 0, 3, "qq:100:m3")
+                nb_plan = "\n".join(
+                    str(row["detail"])
+                    for row in repo._connection.execute(
+                        f"EXPLAIN QUERY PLAN SELECT m.internal_message_id FROM messages AS m "
+                        f"WHERE m.session_id = ? AND {before_sql}",
+                        ["qq:100", *before_p],
+                    ).fetchall()
+                )
+                self.assertIn("idx_messages_session_time", nb_plan)
+                self.assertIn("timestamp", nb_plan)

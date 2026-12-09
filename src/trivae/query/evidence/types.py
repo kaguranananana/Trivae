@@ -18,7 +18,8 @@ StructuredLocatorKind = Literal["scalar", "row", "field", "aggregate"]
 ToolResultStatus = Literal["ok", "partial", "error"]
 
 MAX_CONTENT_BLOCKS = 40
-MAX_EVIDENCE_ITEMS = 20
+# 每条 claim 编译为 1 个 EvidenceItem，上限与 MAX_CONTENT_BLOCKS / MAX_CITATION_BINDINGS 对齐。
+MAX_EVIDENCE_ITEMS = MAX_CONTENT_BLOCKS
 MAX_SOURCES_PER_EVIDENCE = 20
 MAX_CITATION_BINDINGS = 40
 MAX_LIMITATIONS = 20

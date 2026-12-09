@@ -245,22 +245,25 @@ def compile_model_answer_candidate(candidate: ModelAnswerCandidate, *, has_tool_
     """由 Host 确定性生成 block/evidence/binding identity，再交给同一 strict finalizer。"""
 
     blocks = tuple(AnswerContentBlock(f"claim-{i + 1}", c.text) for i, c in enumerate(candidate.claims))
-    if not has_tool_results:
-        claim_lims = tuple(lim for c in candidate.claims for lim in c.limitations)
-        return AnswerArtifact(content_blocks=blocks, limitations=(*candidate.limitations, *claim_lims))
-    evidence_items = tuple(
-        EvidenceItem(
-            evidence_id=f"e{i + 1}",
-            finding=c.finding if c.finding is not None else c.text[:120],
-            criterion=c.criterion if c.criterion is not None else "cited_sources",
-            sufficiency=c.sufficiency,
-            sources=tuple(EvidenceSource(rel, SourceHandleReference(sid)) for sid, rel in c.sources),
-            limitations=c.limitations,
+    try:
+        if not has_tool_results:
+            claim_lims = tuple(lim for c in candidate.claims for lim in c.limitations)
+            return AnswerArtifact(content_blocks=blocks, limitations=(*candidate.limitations, *claim_lims))
+        evidence_items = tuple(
+            EvidenceItem(
+                evidence_id=f"e{i + 1}",
+                finding=c.finding if c.finding is not None else c.text[:120],
+                criterion=c.criterion if c.criterion is not None else "cited_sources",
+                sufficiency=c.sufficiency,
+                sources=tuple(EvidenceSource(rel, SourceHandleReference(sid)) for sid, rel in c.sources),
+                limitations=c.limitations,
+            )
+            for i, c in enumerate(candidate.claims)
         )
-        for i, c in enumerate(candidate.claims)
-    )
-    bindings = tuple(CitationBinding(f"claim-{i + 1}", (f"e{i + 1}",)) for i in range(len(candidate.claims)))
-    return AnswerArtifact(blocks, bindings, evidence_items, candidate.limitations)
+        bindings = tuple(CitationBinding(f"claim-{i + 1}", (f"e{i + 1}",)) for i in range(len(candidate.claims)))
+        return AnswerArtifact(blocks, bindings, evidence_items, candidate.limitations)
+    except AnswerContractError as exc:
+        raise _model_error("INVALID_ANSWER_ARTIFACT", str(exc)) from exc
 
 
 def parse_answer_output(output: str) -> AnswerArtifact:

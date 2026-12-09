@@ -13,7 +13,9 @@ from trivae.data.ingestion.qq_forward import ForwardMessageTree, split_forward_m
 from trivae.data.model import ChatSession
 from trivae.data.storage.sqlite_forward import FORWARD_CONTENT_PREDICATE
 from trivae.data.storage.sqlite_lexical_read import (
+    LexicalReadyCacheEntry,
     _connection_data_version,
+    _read_snapshot,
 )
 from trivae.data.storage.sqlite_lexical_read import (
     count_direct_replies_for_messages as _count_direct_replies_for_messages,
@@ -72,10 +74,10 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA query_only = ON")
         self._connection.execute("PRAGMA foreign_keys = ON")
-        # 只缓存缺失路径与计数，不缓存消息正文；data_version 或 canonical revision 改变即失效。
+        # 只缓存缺失路径与计数，不缓存消息正文；canonical revision 或派生元数据改变即失效。
         self._forward_inventory: tuple[int, int, tuple[tuple[str, int, str], ...]] | None = None
-        self._lexical_ready_cache: list[tuple[int, int, int] | None] = [None]
-        self._unfiltered_count_cache: tuple[int, int, int] | None = None
+        self._lexical_ready_cache: list[LexicalReadyCacheEntry | None] = [None]
+        self._unfiltered_count_cache: tuple[int, int, int | None, int] | None = None
 
     def close(self) -> None:
         """释放独立 read connection；Application 负责调用此生命周期方法。"""
@@ -123,21 +125,36 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             clock=perf_counter,
         )
 
+    def _try_canonical_revision(self) -> int | None:
+        try:
+            return self.canonical_revision()
+        except RetrievalError:
+            return None
+
     def count_messages(self, query: MessageQuery) -> int:
         """统计同一 scope 的所有 canonical message。"""
         where_sql, parameters = _where_clause(query)
         unfiltered = where_sql == "1 = 1" and not parameters
-        if unfiltered:
-            key = (_connection_data_version(self._connection), self._connection.total_changes)
-            if self._unfiltered_count_cache is not None and self._unfiltered_count_cache[:2] == key:
-                return self._unfiltered_count_cache[2]
-        row = self._connection.execute(f"SELECT COUNT(*) AS total FROM messages AS m WHERE {where_sql}", parameters).fetchone()
-        if row is None:
-            raise RetrievalError("Structured count returned no scalar row")
-        total = int(row["total"])
-        if unfiltered:
-            self._unfiltered_count_cache = (key[0], key[1], total)
-        return total
+        if not unfiltered:
+            row = self._connection.execute(f"SELECT COUNT(*) AS total FROM messages AS m WHERE {where_sql}", parameters).fetchone()
+            if row is None:
+                raise RetrievalError("Structured count returned no scalar row")
+            return int(row["total"])
+        with _read_snapshot(self._connection):
+            dv, changes = _connection_data_version(self._connection), self._connection.total_changes
+            cached = self._unfiltered_count_cache
+            rev = self._try_canonical_revision()
+            if cached is not None and cached[1] == changes:
+                if (cached[2] is not None and rev == cached[2]) or (cached[2] is None and cached[0] == dv):
+                    if cached[0] != dv:
+                        self._unfiltered_count_cache = (dv, changes, cached[2], cached[3])
+                    return cached[3]
+            row = self._connection.execute("SELECT COUNT(*) AS total FROM messages AS m").fetchone()
+            if row is None:
+                raise RetrievalError("Structured count returned no scalar row")
+            total = int(row["total"])
+            self._unfiltered_count_cache = (dv, changes, rev, total)
+            return total
 
     def latest_message_timestamp(self, scope: ScopeFilters) -> int | None:
         """只在 trusted scope 内求 archive latest，不使用 machine current time。"""
@@ -923,33 +940,22 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
         if operator not in ("<", ">", "<=", ">="):
             raise ValueError(f"Unsupported order boundary operator: {operator}")
-        # 只有最后一个排序字段使用调用方的包含/不包含比较符。
-        # timestamp、missing_seq、seq 是更高优先级字段，必须永远使用严格方向。
+        # 附加等价的闭区间 timestamp 边界让 SQLite 下推至 idx_messages_session_time，避免顶层 OR 触发整群全扫。
+        inclusive_operator = ">=" if operator in (">", ">=") else "<="
         prefix_operator = ">" if operator in (">", ">=") else "<"
         missing_expression = f"CASE WHEN {alias}.seq IS NULL THEN 1 ELSE 0 END"
         seq_expression = f"COALESCE({alias}.seq, 0)"
-        boundary = f"""
-        (
-            {alias}.timestamp {prefix_operator} ?
-            OR ({alias}.timestamp = ? AND {missing_expression} {prefix_operator} ?)
-            OR ({alias}.timestamp = ? AND {missing_expression} = ? AND {seq_expression} {prefix_operator} ?)
-            OR (
-                {alias}.timestamp = ? AND {missing_expression} = ? AND {seq_expression} = ?
-                AND {alias}.internal_message_id {operator} ?
-            )
+        boundary = (
+            f"({alias}.timestamp {inclusive_operator} ? AND ("
+            f"{alias}.timestamp {prefix_operator} ? "
+            f"OR ({alias}.timestamp = ? AND {missing_expression} {prefix_operator} ?) "
+            f"OR ({alias}.timestamp = ? AND {missing_expression} = ? AND {seq_expression} {prefix_operator} ?) "
+            f"OR ({alias}.timestamp = ? AND {missing_expression} = ? AND {seq_expression} = ? "
+            f"AND {alias}.internal_message_id {operator} ?)))"
         )
-        """
         parameters: list[object] = [
-            timestamp,
-            timestamp,
-            missing_seq,
-            timestamp,
-            missing_seq,
-            seq,
-            timestamp,
-            missing_seq,
-            seq,
-            internal_message_id,
+            timestamp, timestamp, timestamp, missing_seq,
+            timestamp, missing_seq, seq, timestamp, missing_seq, seq, internal_message_id,
         ]
         return boundary, parameters
 

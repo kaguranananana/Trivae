@@ -980,6 +980,57 @@ class ProvenanceValidationTests(unittest.TestCase):
         with self.assertRaises(AnswerContractError):
             parse_model_answer_candidate(explicit_empty)
 
+    def test_more_than_twenty_claims_finalize_valid_and_compile_contract_errors_stay_structured(self) -> None:
+        """21..40 条 claims 应正常完成编译校验，其余编译期合同溢出应转为 AnswerFinalizationError 而非未捕获异常。"""
+        raw_25 = json.dumps(
+            {
+                "claims": [
+                    {"text": f"开源项目条目 {i}", "sources": ["m1-1"], "limitations": []}
+                    for i in range(1, 26)
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        res = finalize_answer_gracefully(
+            raw_25,
+            run_id=self.record.run_id,
+            tool_results=(self.record,),
+            scope=self.scope,
+        )
+        self.assertIsNone(res.error)
+        self.assertEqual(res.diagnostics.status, "valid")
+        assert res.artifact is not None
+        self.assertEqual(len(res.artifact.content_blocks), 25)
+        self.assertEqual(len(res.artifact.evidence_items), 25)
+
+        # 总字数超过 MAX_ANSWER_CHARS 时，应返回结构化 finalization error，而非泄漏未捕获 AnswerContractError。
+        raw_too_long = json.dumps(
+            {
+                "claims": [
+                    {"text": f"段{i}：" + ("长内容" * 400), "sources": ["m1-1"], "limitations": []}
+                    for i in range(1, 20)
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        with self.assertRaises(AnswerFinalizationError):
+            finalize_answer(
+                raw_too_long,
+                run_id=self.record.run_id,
+                tool_results=(self.record,),
+                scope=self.scope,
+            )
+        graceful = finalize_answer_gracefully(
+            raw_too_long,
+            run_id=self.record.run_id,
+            tool_results=(self.record,),
+            scope=self.scope,
+        )
+        self.assertIsNotNone(graceful.error)
+        self.assertEqual(graceful.diagnostics.status, "failed")
+
     def test_cross_call_seen_messages_dedup_handles_same_as_expansion_and_budget_omission(self) -> None:
         """跨工具调用消息去重：重复消息返回 same_as，更长全文展开不折叠，被预算裁掉的不标记已见。"""
 
