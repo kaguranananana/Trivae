@@ -82,4 +82,11 @@ describe('ChatComposer interaction', () => {
     expect(wrapper.emitted('send')).toBeUndefined()
   })
 
+  it('switches toolbar status text when calibrating', async () => {
+    const wrapper = mount(ChatComposer, { props: { running: true, calibrating: false } })
+    expect(wrapper.get('.composer-context').text()).toContain('正在检索与整理')
+    await wrapper.setProps({ calibrating: true })
+    expect(wrapper.get('.composer-context').text()).toContain('初稿已生成，正在核验来源与链接')
+  })
+
 })

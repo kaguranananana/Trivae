@@ -803,6 +803,164 @@ class TemporalOverviewContractTests(unittest.TestCase):
         finally:
             trace_store.close()
 
+    def test_same_window_unfiltered_and_min_chars_sweep_finalize_without_coverage_mismatch(self) -> None:
+        """同时间窗先全量探查(limit=10)再按 min_chars=80 扫长帖，收尾必须分别保留覆盖事实而非误报 COVERAGE_MISMATCH。"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            db_path = directory / "dense-window.sqlite3"
+            messages = [
+                *[
+                    make_message(f"short-{i}", i, BASE_TIMESTAMP + i * 100, f"短水群 {i}", sender_uid="u_a")
+                    for i in range(1, 21)
+                ],
+                *[
+                    make_message(
+                        f"long-{i}",
+                        100 + i,
+                        BASE_TIMESTAMP + 3_000 + i * 100,
+                        f"高信号长讨论第 {i} 条：" + ("架构收敛与沙箱隔离实践说明。" * 8),
+                        sender_uid="u_b",
+                    )
+                    for i in range(1, 9)
+                ],
+            ]
+            export = write_export(directory, "Dense(941).json", messages, chat_name="Dense Fixture", peer_uid=None, version="5.5.64")
+            store = SQLiteCanonicalStore(db_path)
+            try:
+                SharedImporter(store).import_paths([export])
+                repo = SQLiteCanonicalReadRepository(db_path)
+                try:
+                    tool = RecentMessagesTool(RecentMessagesCapability(StructuredRetrieval(repo)))
+                    probe = tool.invoke(
+                        GetRecentMessagesInput(start_timestamp=BASE_TIMESTAMP, end_timestamp=WINDOW_END, limit=10),
+                        self.scope,
+                    )
+                    sweep = tool.invoke(
+                        GetRecentMessagesInput(
+                            start_timestamp=BASE_TIMESTAMP,
+                            end_timestamp=WINDOW_END,
+                            min_chars=80,
+                            limit=50,
+                        ),
+                        self.scope,
+                    )
+                    probe_record = build_tool_result_record(
+                        run_id="run-dense-sweep",
+                        tool_call_id="run-dense-sweep/tool-call/1",
+                        tool_result_id="run-dense-sweep/tool-call/1/result",
+                        tool_name="get_recent_messages",
+                        envelope=probe,
+                        scope=self.scope,
+                    )
+                    sweep_record = build_tool_result_record(
+                        run_id="run-dense-sweep",
+                        tool_call_id="run-dense-sweep/tool-call/2",
+                        tool_result_id="run-dense-sweep/tool-call/2/result",
+                        tool_name="get_recent_messages",
+                        envelope=sweep,
+                        scope=self.scope,
+                    )
+                    output = json.dumps(
+                        {
+                            "claims": [
+                                {
+                                    "text": "### 架构收敛\n\n- **沙箱隔离**：群内长讨论聚焦架构收敛与沙箱隔离 [m2-1]",
+                                    "limitations": [],
+                                }
+                            ],
+                            "limitations": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                    artifact = finalize_answer(
+                        output,
+                        run_id="run-dense-sweep",
+                        tool_results=(probe_record, sweep_record),
+                        scope=self.scope,
+                    )
+                    self.assertIsNone(artifact.resolved_time_range)
+                    self.assertIsNone(artifact.retrieval_coverage)
+                    self.assertEqual(len(artifact.retrieval_windows), 2)
+                    self.assertEqual(artifact.retrieval_windows[0].retrieval_coverage["eligible_units"], 28)
+                    self.assertEqual(artifact.retrieval_windows[0].retrieval_coverage["status"], "partial")
+                    self.assertEqual(artifact.retrieval_windows[1].retrieval_coverage["eligible_units"], 8)
+                    self.assertEqual(artifact.retrieval_windows[1].retrieval_coverage["status"], "complete")
+                    self.assertEqual(
+                        deserialize_answer_artifact(serialize_answer_artifact(artifact)).retrieval_windows,
+                        artifact.retrieval_windows,
+                    )
+
+                    # 同 min_chars 筛选条件下若 eligible_units 真实冲突，仍必须拒绝。
+                    conflicting_cov = dict(sweep_record.query_scope_snapshot["coverage"])
+                    conflicting_cov["eligible_units"] = 9
+                    conflicting_sweep = replace(
+                        sweep_record,
+                        tool_call_id="run-dense-sweep/tool-call/3",
+                        tool_result_id="run-dense-sweep/tool-call/3/result",
+                        query_scope_snapshot={
+                            **sweep_record.query_scope_snapshot,
+                            "total_hits": 9,
+                            "coverage": conflicting_cov,
+                        },
+                    )
+                    with self.assertRaises(AnswerFinalizationError) as raised:
+                        finalize_answer(
+                            output,
+                            run_id="run-dense-sweep",
+                            tool_results=(sweep_record, conflicting_sweep),
+                            scope=self.scope,
+                        )
+                    self.assertEqual(raised.exception.code, "COVERAGE_MISMATCH")
+
+                    # 同候选集仅 sender_user_ids 顺序不同，必须聚合为同一覆盖窗口并保留顶层 coverage。
+                    sender_ab = build_tool_result_record(
+                        run_id="run-sender-set",
+                        tool_call_id="run-sender-set/tool-call/1",
+                        tool_result_id="run-sender-set/tool-call/1/result",
+                        tool_name="get_recent_messages",
+                        envelope=tool.invoke(
+                            GetRecentMessagesInput(
+                                start_timestamp=BASE_TIMESTAMP,
+                                end_timestamp=WINDOW_END,
+                                sender_user_ids=("qq:uid:u_a", "qq:uid:u_b"),
+                                limit=5,
+                            ),
+                            self.scope,
+                        ),
+                        scope=self.scope,
+                    )
+                    sender_ba = build_tool_result_record(
+                        run_id="run-sender-set",
+                        tool_call_id="run-sender-set/tool-call/2",
+                        tool_result_id="run-sender-set/tool-call/2/result",
+                        tool_name="get_recent_messages",
+                        envelope=tool.invoke(
+                            GetRecentMessagesInput(
+                                start_timestamp=BASE_TIMESTAMP,
+                                end_timestamp=WINDOW_END,
+                                sender_user_ids=("qq:uid:u_b", "qq:uid:u_a"),
+                                limit=50,
+                            ),
+                            self.scope,
+                        ),
+                        scope=self.scope,
+                    )
+                    merged_sender_artifact = finalize_answer(
+                        json.dumps({"claims": [{"text": "双人同窗全量覆盖 [m2-1]", "limitations": []}], "limitations": []}, ensure_ascii=False),
+                        run_id="run-sender-set",
+                        tool_results=(sender_ab, sender_ba),
+                        scope=self.scope,
+                    )
+                    self.assertEqual(len(merged_sender_artifact.retrieval_windows), 1)
+                    self.assertIsNotNone(merged_sender_artifact.resolved_time_range)
+                    self.assertEqual(merged_sender_artifact.retrieval_coverage["status"], "complete")
+                    self.assertEqual(merged_sender_artifact.retrieval_coverage["eligible_units"], 28)
+                finally:
+                    repo.close()
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

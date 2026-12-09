@@ -36,7 +36,7 @@ from trivae.query.runtime.usage import aggregate_usage
 if TYPE_CHECKING:
     from trivae.observability.collector import TraceCollector
 
-_DEFAULT_CALIBRATION_TIMEOUT_SECONDS = 90.0
+_DEFAULT_CALIBRATION_TIMEOUT_SECONDS = 25.0
 CalibrationStatus = Literal["applied", "retained_draft", "skipped", "failed", "aborted"]
 _T = TypeVar("_T")
 

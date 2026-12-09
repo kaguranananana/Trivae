@@ -21,11 +21,11 @@ pnpm -C web test && pnpm -C web build
 
 ## 3. Code Review 与提交门禁
 
-风险分级路径与审查输出见根目录 `REVIEW.md`（跨多路径按最高级别执行）：
+风险分级路径与审查输出见根目录 `REVIEW.md`（跨多路径按最高级别执行），全程由 Agent 自主闭环，不中途打断用户审代码，交付时用大白话讲清方案、修复点、验证输出与回滚说明：
 
 - **Low**：验证通过后直接提交并推送（当次明确要求不提交除外）。
-- **Medium**：验证通过后执行 `~/.agents/skills/codex-review/run-review.sh`（最多 3 轮，超限交人工）；`[Important]` 清零或合理关闭后提交推送，汇报附验证输出、审查结论与回滚说明。
-- **High**：验证通过后**暂停提交与推送**，执行 `~/.agents/skills/codex-review/run-review.sh --deep`（最多 3 轮）；清零后汇总改动范围、VS Code 重点文件阅读导览、验证输出、审查结论与回滚说明，经用户确认后再提交推送。
+- **Medium**：验证通过后执行 `~/.agents/skills/codex-review/run-review.sh`（最多 2 轮：1 主审 + 1 复检）；真实缺陷修齐、低价值边缘项自主权衡处理并重跑验证通过后直接提交推送。
+- **High**：验证通过后执行 `~/.agents/skills/codex-review/run-review.sh --deep`（最多 2 轮：1 主审 + 1 复检）；真实缺陷修齐并重跑验证通过后直接提交推送（仅在涉及不可逆线上数据操作、外部付费或重大产品方向变更时暂停询问用户）。
 
 ## 4. 不可约红线
 

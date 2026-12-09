@@ -371,6 +371,7 @@ class ObservabilityTests(unittest.TestCase):
                 item for item in projection.timeline if item.operation == "answer.finalization.completed"
             )
             self.assertEqual(answer_event.payload["answer_text"], "Trace smoke answer")
+            self.assertEqual(answer_event.payload["answer_shape"]["content_block_newline_counts"], [0])
             application.close()
 
             reopened = create_application(path, agent_runtime=_CompletedRuntime())

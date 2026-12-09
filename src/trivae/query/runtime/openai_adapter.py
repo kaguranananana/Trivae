@@ -940,10 +940,10 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         }
 
     def _calibration_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
-        """校准阶段使用轻量思考（low）以保持证据核验精度，避免关闭思考导致引用错配。"""
+        """校准阶段仅做轻量硬伤保底 Patch；对 DeepSeek Flash 关闭长链思考避免前台长时阻塞。"""
 
         if self._provider_name == "deepseek" and self._model_name == "deepseek-flash":
-            return "low"
+            return "none"
         return self._resolved_reasoning_effort()
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:

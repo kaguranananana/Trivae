@@ -237,10 +237,21 @@ def _recent_time_range_key(time_range: Mapping[str, object]) -> tuple[object, ob
     return (time_range.get("resolved_start_timestamp"), time_range.get("resolved_end_timestamp"))
 
 
+def _recent_window_group_key(time_range: Mapping[str, object], record: ToolResultRecord) -> tuple[object, ...]:
+    """区分同一时间窗下不同候选集筛选条件（session/sender/min_chars），避免误判 COVERAGE_MISMATCH。"""
+
+    snapshot = record.query_scope_snapshot
+    raw_sessions = snapshot.get("session_ids")
+    raw_senders = snapshot.get("sender_user_ids")
+    sessions = frozenset(raw_sessions) if isinstance(raw_sessions, (list, tuple)) else raw_sessions
+    senders = frozenset(raw_senders) if isinstance(raw_senders, (list, tuple)) else raw_senders
+    return (*_recent_time_range_key(time_range), sessions, senders, snapshot.get("min_chars"))
+
+
 def _group_recent_records(
     tool_results: tuple[ToolResultRecord, ...],
 ) -> tuple[tuple[dict[str, object], tuple[ToolResultRecord, ...]], ...]:
-    observed: dict[tuple[object, object], tuple[dict[str, object], list[ToolResultRecord]]] = {}
+    observed: dict[tuple[object, ...], tuple[dict[str, object], list[ToolResultRecord]]] = {}
     unknown_with_facts = False
     for record in tool_results:
         if record.tool_name != "get_recent_messages":
@@ -249,7 +260,7 @@ def _group_recent_records(
         if time_range is None:
             unknown_with_facts = unknown_with_facts or bool(record.message_items)
             continue
-        observed.setdefault(_recent_time_range_key(time_range), (time_range, []))[1].append(record)
+        observed.setdefault(_recent_window_group_key(time_range, record), (time_range, []))[1].append(record)
     if observed and unknown_with_facts:
         raise _model_error("TIME_RANGE_MISMATCH", "recent results mix a resolved window with an unresolved message window")
     return tuple((time_range, tuple(records)) for time_range, records in observed.values())

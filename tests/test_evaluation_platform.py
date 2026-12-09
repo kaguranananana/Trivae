@@ -152,7 +152,7 @@ def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monke
     assert manifest["suite"]["suite_id"] == "eval"
     assert manifest["effective_model_treatment"]["tool_transport"] == "direct"
     assert manifest["effective_model_treatment"]["agent_reasoning_effort"] == "low"
-    assert manifest["effective_model_treatment"]["calibration_reasoning_effort"] == "low"
+    assert manifest["effective_model_treatment"]["calibration_reasoning_effort"] == "none"
 
     prompt_candidate = replace(variant, prompt_identity="evidence-strength-claims-v1")
     with pytest.raises(EvaluationContractError, match="variant conditions differ"):

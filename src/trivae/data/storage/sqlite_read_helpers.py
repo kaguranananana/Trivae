@@ -312,6 +312,10 @@ def _where_clause(scope: ScopeFilters, alias: str = "m") -> tuple[str, list[obje
         placeholders = ", ".join("?" for _ in scope.sender_user_ids)
         clauses.append(f"{alias}.sender_user_id IN ({placeholders})")
         parameters.extend(scope.sender_user_ids)
+    min_chars = getattr(scope, "min_chars", None)
+    if min_chars is not None:
+        clauses.append(f"length(COALESCE({alias}.content_text, '')) >= ?")
+        parameters.append(min_chars)
     if scope.message_types is not None:
         placeholders = ", ".join("?" for _ in scope.message_types)
         clauses.append(f"{alias}.message_type IN ({placeholders})")

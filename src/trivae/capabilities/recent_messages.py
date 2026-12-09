@@ -118,6 +118,7 @@ class RecentMessagesCapability:
             "end_timestamp",
             "session_ids",
             "sender_user_ids",
+            "min_chars",
             "limit",
             "cursor",
         ),
@@ -207,6 +208,7 @@ class RecentMessagesCapability:
             sender_user_ids=request.sender_user_ids,
             limit=request.limit,
             before_cursor=cursor,
+            min_chars=request.min_chars,
         )
         result = self.retrieval.retrieve_recent_messages(query)
         if resolved_time_range_details is not None:

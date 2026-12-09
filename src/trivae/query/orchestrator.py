@@ -323,6 +323,9 @@ class QueryOrchestrator:
                         "content_block_text_lengths": tuple(
                             len(block.text) for block in answer_artifact.content_blocks
                         ),
+                        "content_block_newline_counts": tuple(
+                            block.text.count("\n") for block in answer_artifact.content_blocks
+                        ),
                     },
                     "limitation_count": len(answer_artifact.limitations),
                     "finalization_status": finalization_diagnostics.status,

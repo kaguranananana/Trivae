@@ -1858,6 +1858,68 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             [(record1.tool_result_id, "context"), (record2.tool_result_id, "supports")],
         )
 
+    def test_structured_markdown_sections_survive_streaming_finalization_and_calibration(self) -> None:
+        from trivae.query.calibration_evidence import build_calibration_evidence_pack
+        from trivae.query.calibration_patch import apply_calibration_patch
+        from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
+        from trivae.query.streaming import AnswerArtifactDeltaParser
+
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        msg1 = _message(internal_message_id="qq:100:m1", content="harness 变轻，参考 https://example.com/harness")
+        msg2 = _message(internal_message_id="qq:100:m2", content="沙箱回归 OS 原生原语")
+        record = ToolResultRecord(
+            run_id="run-current",
+            tool_call_id="run-current/tool-call/1",
+            tool_result_id="run-current/tool-call/1/result",
+            tool_name="lexical_search",
+            status="ok",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",)},
+            message_items=(
+                ToolMessageItem("message/qq:100:m1", msg1),
+                ToolMessageItem("message/qq:100:m2", msg2),
+            ),
+        )
+        block0 = "核心结论：未来 Agent 架构向轻 harness、厚沙箱收敛 [m1-1, m1-2]。"
+        block1 = (
+            "### 架构与运行层分工\n\n"
+            "群内讨论聚焦两条收口方向：\n\n"
+            "- **Harness 变轻**：减少常驻提示词，详见 https://example.com/harness [m1-1]\n"
+            "- **沙箱变厚**：隔离收敛到 OS 原生原语 [m1-2]"
+        )
+        raw = json.dumps({"claims": [{"text": block0, "limitations": []}, {"text": block1, "limitations": []}], "limitations": []}, ensure_ascii=False)
+
+        # 流式逐片解码必须正确还原 JSON \n 与双换行分块边界
+        parser = AnswerArtifactDeltaParser()
+        streamed = "".join(parser.feed(raw[i : i + 7]) for i in range(0, len(raw), 7)) + parser.finish()
+        self.assertEqual(streamed, f"{block0}\n\n{block1}")
+
+        # Finalization 编译行内引用后必须保留 ### 标题、空行与 - 列表结构
+        artifact = finalize_answer(raw, run_id="run-current", tool_results=(record,), scope=scope)
+        self.assertEqual(artifact.content_blocks[1].text.splitlines()[0], "### 架构与运行层分工")
+        self.assertIn("- **Harness 变轻**：减少常驻提示词，详见 https://example.com/harness[[cite:1]]", artifact.content_blocks[1].text)
+        self.assertIn("- **沙箱变厚**：隔离收敛到 OS 原生原语[[cite:2]]", artifact.content_blocks[1].text)
+        self.assertEqual(artifact.content_blocks[1].text.count("\n"), 5)
+
+        # Calibration 证据包往返与提示词模板格式化均保持 Markdown 分节完整
+        evidence_pack, draft_payload, _, _, _ = build_calibration_evidence_pack(artifact, (record,))
+        rendered_prompt = CALIBRATION_AUDIT_PROMPT.format(
+            query="未来趋势",
+            prior_context="(none)",
+            risk_flags="(none)",
+            draft_json=json.dumps(draft_payload, ensure_ascii=False),
+            evidence_pack=evidence_pack,
+        )
+        self.assertIn("### 架构与运行层分工", rendered_prompt)
+        patch_kind, patched_json, _ = apply_calibration_patch(
+            json.dumps({"ok": False, "replace": [{"index": 1, "text": draft_payload["claims"][1]["text"]}]}, ensure_ascii=False),
+            draft_payload,
+        )
+        self.assertEqual(patch_kind, "patched")
+        assert patched_json is not None
+        final_artifact = finalize_answer(patched_json, run_id="run-current", tool_results=(record,), scope=scope)
+        self.assertEqual(final_artifact.content_blocks[1].text, artifact.content_blocks[1].text)
+
 
 if __name__ == "__main__":
     unittest.main()

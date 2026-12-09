@@ -4,6 +4,21 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-09 · 实用性优先检索与总结、校准去阻塞及前端核验提示
+
+- **问题根因**（源自实机长周报 Trace `trace-5be0e3bf3e5a478e8b00482204eabb9b`）：
+  1. 3,901 条消息的大时间窗中，主 Agent 仅以 `limit=20–25` 盲抽 146 条（3.7%、耗用 6.4% 证据预算），且搜到 3 篇 bot 日报仅展开 1 篇，导致高价值项目/链接与深度讨论被水群淹没、输出沦为两句话报菜名；
+  2. 独立校准在 `deepseek-flash` `reasoning_effort="low"` 下单次飙出 `8,140` reasoning tokens（非流式阻塞 `38.3s`，占总耗时 65%）；
+  3. 前端「正在核验」状态仅挂在回答顶部头像旁，长文本滚到底部后完全不可见，输入框仍显示「正在检索与整理」，体感如卡死。
+- **改动落地**：
+  - [prompt.py](../src/trivae/query/runtime/prompt.py)、[calibration_patch.py](../src/trivae/query/calibration_patch.py)、[orchestrator.py](../src/trivae/query/orchestrator.py)：大时间窗总结改为高信号全窗检索（`lexical_search(keyword="https")` 匹配 FTS5 exact ASCII token 捞取全部外链 + `get_recent_messages(min_chars=80, limit=400–600)` 过滤短水群直达长讨论/日报 + 单轮并行 `get_message_context` 读完整正文）；将「实用价值、讲清是什么/干什么、逐字保留可点击 URL、宁缺毋滥过滤水群、JoyeBot 问答与日报作为一级干货完整保留」设为综合首要目标，并移除把 `JoyeBot` 标为风险来源的静态告警；进一步收紧多主题回答的信息架构（开篇总览 + 3–6 个互斥主题分节、禁止按原帖平铺重复）与 Markdown 排版契约（`###` 标题 + `\n` + `- ` 要点列表，禁止 0 换行文字墙），`CALIBRATION_AUDIT_PROMPT` 聚焦硬伤保底并明令保留细节、Markdown 结构、JoyeBot 干货与链接；`answer_shape` 新增 `content_block_newline_counts` 便于在 Trace 中直接观测排版退化。
+  - [structured.py](../src/trivae/retrieval/structured.py)、[sqlite_read_helpers.py](../src/trivae/data/storage/sqlite_read_helpers.py)、[contracts.py](../src/trivae/capabilities/contracts.py)、[recent_messages.py](../src/trivae/capabilities/recent_messages.py)、[openai_tools.py](../src/trivae/query/runtime/openai_tools.py)、[tool_records.py](../src/trivae/query/evidence/tool_records.py)：为 `get_recent_messages` 新增可选 `min_chars` 字符下限过滤（含 cursor 延续一致性），支持在密集大窗口跳过短水群直接覆盖全部长分享、深度讨论与日报；同步修复 `_group_recent_records` 仅按时间边界分组导致同窗无筛选探查与 `min_chars=80` 扫描混算触发 `COVERAGE_MISMATCH` 的根因，改为按 `(start_timestamp, end_timestamp, frozenset(session_ids), frozenset(sender_user_ids), min_chars)` 分组。
+  - 新增 [inline_citations.py](../src/trivae/query/evidence/inline_citations.py) 并接入 [finalization.py](../src/trivae/query/evidence/finalization.py)、[calibration_evidence.py](../src/trivae/query/calibration_evidence.py)：确定性将正文内已验证 handle（`[mN-K]` / `（mN-K、mN-K2）`）编译为权威全局序号 `[[cite:N]]` 并剥离未绑定内部编号（彻底杜绝正文中裸露 `m3-5`），校准前自动还原回 run-local handle。
+  - [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py)、[calibration.py](../src/trivae/query/calibration.py)、[types.py](../src/trivae/query/evidence/types.py)：`deepseek-flash` 校准阶段切换为 `reasoning_effort="none"`（实测校准由 `38.3s` 降至 `4.66s`），默认校准超时由 `90s` 收紧至 `25s`，单消息 `MAX_SOURCE_URLS` 由 `12` 提升至 `32`。
+  - [markdown.ts](../web/src/utils/markdown.ts)、[AssistantTurn.vue](../web/src/components/chat/AssistantTurn.vue)、[ChatComposer.vue](../web/src/components/composer/ChatComposer.vue)、[App.vue](../web/src/App.vue)、[style.css](../web/src/style.css)：将紧跟原话的 `[[cite:N]]` 渲染为可直接点击弹窗看原消息的柔和虚线原话按钮（`.inline-quote-cite`），其余渲染为极简行内角标（`.inline-cite-badge`），段内来源已全数行内绑定时自动收起段尾冗余 `[44]..[50]` 按钮；流式期隐藏未编译 handle、复制正文自动清除 `[[cite:N]]`；在正文底部与输入框同步展示校准状态，并优化 `.answer-blocks` 分块留白、章节标题分隔线与列表层次。
+  - 同步补充/更新 [test_agent_runtime.py](../tests/test_agent_runtime.py)、[test_evaluation_platform.py](../tests/test_evaluation_platform.py)、[test_recent_messages.py](../tests/test_recent_messages.py)、[test_temporal_overview_coverage.py](../tests/test_temporal_overview_coverage.py)、[test_evidence.py](../tests/test_evidence.py)、[test_observability.py](../tests/test_observability.py)、[AssistantTurn.test.ts](../web/tests/AssistantTurn.test.ts) 与 [ChatComposer.test.ts](../web/tests/ChatComposer.test.ts)。
+- **离线验证**：`uv run ruff check src tests`、`uv run mypy src`（144 源文件）、`uv run pytest -q`（**889 passed, 1 skipped**）、`pnpm -C web test`（**75 passed**）与 `pnpm -C web build` 均退出 `0`；2 轮 Codex 审查闭环。
+
 ## 2026-12-09 · 全栈性能与 Web UI 体验重构（Wave 1–4：`feat/ux-100x-overhaul`）
 
 - **Wave 1（异步事件循环解耦、SQLite 索引/PRAGMA、预热与前端样式瘦身）**：

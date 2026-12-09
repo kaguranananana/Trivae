@@ -941,7 +941,8 @@ class GetRecentMessagesSDKToolAdapter:
         description = (
             "Read chronological messages in a time window for time-determined overviews or topic discovery. "
             "Defaults to last 2 days anchored at archive_latest. Start with limit=20; continue with exact host next_cursor "
-            "or sample disjoint subwindows. Pass canonical user_id in sender_user_ids when filtering by a person."
+            "or pass min_chars (e.g. 60-100) with larger limit (e.g. 300-500) to skip short chatter and cover substantive "
+            "discussions across dense windows. Pass canonical user_id in sender_user_ids when filtering by a person."
         )
 
         @function_tool(
@@ -960,6 +961,7 @@ class GetRecentMessagesSDKToolAdapter:
             session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             cursor: dict[str, object] | None = None,
+            min_chars: Annotated[int | None, Field(strict=True, ge=1)] = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
         ) -> dict[str, object]:
             """只接受 typed 时间窗字段；trusted scope 不从模型参数读取。
@@ -977,6 +979,8 @@ class GetRecentMessagesSDKToolAdapter:
                     null for a topic-wide query. Never pass a display name, nickname, group card, or UIN.
                 cursor: Optional host-issued continuation cursor. When present, pass it back exactly;
                     do not combine it with time_range or edit its scope/position.
+                min_chars: Optional minimum message character length to skip brief chatter/reactions
+                    and focus on substantive shares, discussions, or digests in dense windows.
                 limit: Positive message count no greater than the trusted result bound.
             """
 
@@ -991,6 +995,7 @@ class GetRecentMessagesSDKToolAdapter:
                     session_ids=None if session_ids is None else tuple(session_ids),
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     cursor=cursor,
+                    min_chars=min_chars,
                     limit=limit,
                 ),
             )

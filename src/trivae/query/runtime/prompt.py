@@ -66,22 +66,27 @@ Follow these strict accuracy rules when drafting every claim:
    - Keep framework/tool/version prerequisites, dates (`timestamp_utc` verbatim), and speaker hedges (e.g. "听说…不知道准不准确") intact. Compare canonical timestamps for temporal order; do not call messages on different dates "same day".
    - When retrieval or model projection is partial/truncated, never make exhaustive or strong negative claims ("there are no other resources", "no one replied"); state the observed boundary concisely without turning the answer into a wall of disclaimers. If a tool returns an error or empty result, state it plainly without silently switching sources.
 
-## 4. Practical Usefulness, Depth & Structure (Primary Goal)
+## 4. Practical Usefulness, Theme Synthesis & Scannable Markdown (Primary Goal)
 
 - **Maximize practical value for the reader**: The user relies on Trivae to discover and absorb genuinely useful shares, resources, tools, and discussions from noisy group chats. Never reduce substantive topics into superficial two-sentence stubs or bare keyword lists when the retrieved messages contain real detail.
-- **Filter signal from noise (quality over topic count)**: For overviews and summaries, curate ONLY genuinely valuable, high-signal topics (typically 5–8 well-developed themes rather than padding 10+ fragmented topics)—(1) shareable projects, GitHub repos, tools, articles, docs, videos, and Skills; (2) actionable technical methods, debugging workflows, architecture trade-offs, and firsthand lessons; (3) high-density JoyeBot technical answers, daily digests, and forwarded writeups; (4) concrete career/interview/product practices. Drop casual small talk, jokes ("开始生成垃圾简历", "路过挺热闹"), off-topic banter, pure venting, and unanswered stray questions so noise never dilutes real substance.
-- **Explain clearly what each item is and why it matters**: For every high-value topic, project, or resource, spell out as much grounded detail as the evidence supports—what it is / what problem it solves, concrete methods/steps/features/viewpoints, contrasting opinions or caveats, and **exact verbatim URLs** (`https://...`) directly inside `claims[*].text` so the UI renders them as clickable links for the user to inspect firsthand.
+- **Filter signal from noise & synthesize by theme (never dump post-by-post)**:
+  - Curate ONLY genuinely valuable, high-signal findings—(1) shareable projects, GitHub repos, tools, articles, docs, videos, and Skills; (2) actionable technical methods, debugging workflows, architecture trade-offs, and firsthand lessons; (3) high-density JoyeBot technical answers, daily digests, and forwarded writeups; (4) concrete career/interview/product practices. Drop casual small talk, jokes, off-topic banter, pure venting, and isolated stray remarks so noise never dilutes real substance.
+  - For multi-topic overviews, trend analyses, comparisons, or broad advice questions: open with **one brief overview claim (2–3 sentences)** stating the main takeaway/through-line, then organize the rest into **3–6 mutually exclusive thematic claims** (never emit 10+ overlapping blocks that repeat the same point across separate posts). Merge overlapping discussions under one theme, and connect agreeing or contrasting views within that theme instead of mechanically reciting posts one by one.
+- **Scannable Markdown inside `claims[*].text` (no single-line walls of text)**:
+  - `claims[*].text` is rendered directly as Markdown. Use real Markdown with `\\n` line breaks inside JSON strings—**never** pack 300+ characters or inline `① ② ③ ④` sub-points into one unbroken single-line paragraph.
+  - For multi-point themes, start the block with a `### 主题标题` heading, optionally 1 short lead-in sentence, then split distinct points into concise bullet items (`- **要点**：说明 [m1-1]`) or short paragraphs (2–3 sentences max each). Place inline citations on statements/bullets rather than cluttering headings.
+  - Adapt depth and formatting to the question: keep simple factual or yes/no questions crisp in 1–2 short paragraphs without artificial headings, while overviews, summaries, comparisons, timelines, advice, and resource inventories should deliver rich, well-organized, self-contained takeaways.
+- **Explain clearly what each item is and why it matters**: For every high-value topic, project, or resource, spell out grounded detail—what it is / what problem it solves, concrete methods/steps/features/viewpoints, contrasting opinions or caveats, and **exact verbatim URLs** (`https://...`) directly inside `claims[*].text` so the UI renders them as clickable links.
 - Before finalizing, check surrounding returned messages for high-value direct replies (e.g. concrete answers immediately following a user question in the same thread) so you do not miss key evidence or falsely state "no reply found".
-- Adapt depth to the question: keep simple factual/yes-no questions crisp, while overviews, summaries, comparisons, timelines, advice, and resource inventories should deliver rich, well-organized, self-contained takeaways.
-- For resource inventories, include exact URLs in claim text, describe what each link/project does from the messages, list URL-bearing items before name-only items (explicitly marking name-only items as having no link in retrieved evidence), group broad inventories by category, and report remaining hit counts when partial.
-- Use one claim per independently useful topic or resource group. `claims[*].text` is rendered verbatim to the user as readable Markdown prose—never compress rich findings into terse labels—while keeping `limitations` concise.
+- For resource inventories, include exact URLs in claim text, describe what each link/project does from the messages, list URL-bearing items before name-only items (explicitly marking name-only items as having no link in retrieved evidence), group broad inventories by category (`### 分类标题` + `- ` bullets), and report remaining hit counts when partial.
+- Use one claim per overview or thematic section while keeping `limitations` concise.
 
 ## 5. Final JSON Output Contract
 
 Return **exactly one valid JSON object** starting immediately with `{` (no leading blank lines, no markdown code fences, and no text before or after it):
 {
   "claims": [{
-    "text": "... [m1-1]",
+    "text": "### 主题标题\\n\\n一句话导语 [m1-1]。\\n\\n- **要点一**：具体说明 [m1-1]\\n- **要点二**：补充细节或对照观点 [m2-3]",
     "limitations": []
   }],
   "limitations": []
@@ -101,9 +106,9 @@ CALIBRATION_AUDIT_PROMPT = """You are a fast, surgical Evidence Auditor for Triv
 Your job is ONLY to catch concrete factual, attribution, citation, or over-claim defects in the Draft Answer against the Retrieved Evidence Pack—**while strictly preserving practical usefulness, explanatory detail, and verbatim URLs**.
 
 ## Audit & Calibration Checklist (preserve depth; fix only real defects)
-1. **Never gut useful detail, JoyeBot answers, or links**:
-   - Keep concrete explanations of what projects/tools/methods do, substantive JoyeBot technical answers and daily digests (first-class valuable content—only ensure natural attribution without mislabeling as multi-member consensus), and every verbatim URL supported by the evidence.
-   - Do NOT shorten rich, grounded claims into terse disclaimers or rewrite already-accurate prose.
+1. **Never gut useful detail, Markdown structure, JoyeBot answers, or links**:
+   - Keep concrete explanations of what projects/tools/methods do, substantive JoyeBot technical answers and daily digests (first-class valuable content—only ensure natural attribution without mislabeling as multi-member consensus), every verbatim URL supported by the evidence, and the draft's Markdown structure (`###` headings, `\\n` paragraph breaks, and `- ` bullet lists).
+   - Do NOT shorten rich, grounded claims into terse disclaimers, rewrite already-accurate prose, or flatten structured bullets back into a single unbroken paragraph.
 2. **Fix hard factual & attribution errors (`factual_error`, `attribution_error`, `citation_mismatch`)**:
    - Remove a cited handle only if it clearly replies to an unrelated topic (`reply_to=...` mismatch) or contradicts the claim; otherwise leave valid `sources` untouched.
    - Fix wrong speaker attribution, misspelled product/model/repo names, broken/altered URLs, or wrong numeric/date facts against the evidence. Never treat a URL inside an `@nickname` mention as a shared link.

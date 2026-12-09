@@ -20,7 +20,13 @@ import BlockThinking from '@/components/chat/BlockThinking.vue'
 import BlockTool from '@/components/chat/BlockTool.vue'
 import SourcesBlock from '@/components/chat/SourcesBlock.vue'
 import TraceFooter from '@/components/chat/TraceFooter.vue'
-import { renderMarkdown, splitStableMarkdownBlocks } from '@/utils/markdown'
+import {
+  extractInlineCitationIndices,
+  renderMarkdown,
+  splitStableMarkdownBlocks,
+  stripInlineCitations,
+  stripStreamingHandles,
+} from '@/utils/markdown'
 import { readableLimitations } from '@/utils/presentation'
 
 const props = defineProps<{
@@ -84,7 +90,9 @@ const trustedUrls = computed(() => {
 
 const streamingBlocks = computed(() => {
   if (!props.item.answer) return { stableHtml: [] as string[], tailHtml: '' }
-  const { stable, tail } = splitStableMarkdownBlocks(props.item.answer)
+  // 流式期间先隐藏尚未编译的原始 handle（如 [m3-5]），避免界面短暂闪现内部编号。
+  const cleanAnswer = isStreaming.value ? stripStreamingHandles(props.item.answer) : props.item.answer
+  const { stable, tail } = splitStableMarkdownBlocks(cleanAnswer)
   const urls = trustedUrls.value
   return {
     stableHtml: stable.map((chunk) => renderMarkdown(chunk, urls)),
@@ -94,7 +102,30 @@ const streamingBlocks = computed(() => {
 const showAnswer = computed(() => props.item.answer.length > 0)
 const canRetry = computed(() => props.item.status === 'failed' || props.item.status === 'aborted' || props.item.status === 'error')
 const sourcesPanel = ref<InstanceType<typeof SourcesBlock> | null>(null)
-const renderedBlocks = computed(() => props.item.answerBlocks?.map((block) => ({ ...block, html: renderMarkdown(block.text, trustedUrls.value) })) ?? [])
+const renderedBlocks = computed(
+  () =>
+    props.item.answerBlocks?.map((block) => {
+      const inlineCited = extractInlineCitationIndices(block.text)
+      const trailingSourceIndices =
+        inlineCited.size > 0
+          ? block.source_indices.filter((index) => !inlineCited.has(index))
+          : block.source_indices
+      return {
+        ...block,
+        html: renderMarkdown(block.text, trustedUrls.value),
+        trailingSourceIndices,
+      }
+    }) ?? [],
+)
+function handleAnswerClick(event: MouseEvent): void {
+  const target = event.target as HTMLElement | null
+  const button = target?.closest<HTMLButtonElement>('button[data-cite-index]')
+  if (!button) return
+  const index = Number(button.dataset.citeIndex)
+  if (Number.isInteger(index) && index > 0) {
+    sourcesPanel.value?.openSource(index, button)
+  }
+}
 const limitations = computed(() => readableLimitations(props.item.limitations))
 const copied = ref(false)
 const copyError = ref('')
@@ -104,8 +135,8 @@ async function copyAnswer(): Promise<void> {
   copyError.value = ''
   copied.value = false
   try {
-    // 复制原始 Markdown，保留结构和引用标记供用户粘贴整理。
-    await navigator.clipboard.writeText(props.item.answer)
+    // 复制原始 Markdown（去除内部行内引用标记），方便用户直接粘贴整理。
+    await navigator.clipboard.writeText(stripInlineCitations(props.item.answer))
     copied.value = true
   } catch (error) {
     // 浏览器拒绝剪贴板时显式提示，不伪造复制成功。
@@ -184,17 +215,21 @@ const statusLabel = computed(() => {
     </template>
 
     <!-- 最终回答始终位于过程分组之外，方便阅读和复制。 -->
-    <div v-if="showAnswer && !isStreaming && renderedBlocks.length" class="answer-blocks">
+    <div v-if="showAnswer && !isStreaming && renderedBlocks.length" class="answer-blocks" @click="handleAnswerClick">
       <section v-for="block in renderedBlocks" :key="block.block_id" class="answer-block">
-        <div class="md-body mt-3" v-html="block.html" />
-        <div v-if="block.source_indices.length" class="citation-links" aria-label="本段来源">
-          <span>来源</span><button v-for="index in block.source_indices" :key="index" :aria-label="`查看来源 ${index}`" @click="sourcesPanel?.openSource(index, $event.currentTarget as HTMLElement)">[{{ index }}]</button>
+        <div class="md-body" v-html="block.html" />
+        <div v-if="block.trailingSourceIndices.length" class="citation-links" aria-label="本段来源">
+          <span>来源</span><button v-for="index in block.trailingSourceIndices" :key="index" :aria-label="`查看来源 ${index}`" @click="sourcesPanel?.openSource(index, $event.currentTarget as HTMLElement)">[{{ index }}]</button>
         </div>
       </section>
     </div>
-    <div v-else-if="showAnswer" class="md-body mt-3">
+    <div v-else-if="showAnswer" class="md-body mt-3" @click="handleAnswerClick">
       <div v-for="(html, idx) in streamingBlocks.stableHtml" :key="idx" v-html="html" />
       <div v-if="streamingBlocks.tailHtml" v-html="streamingBlocks.tailHtml" />
+    </div>
+    <div v-if="item.calibrating" class="answer-calibrating" role="status">
+      <span class="answer-calibrating-dot" aria-hidden="true" />
+      <span>正在核验来源与链接…</span>
     </div>
 
     <div v-if="statusLabel" class="mt-2 flex items-center gap-3 text-xs text-error">

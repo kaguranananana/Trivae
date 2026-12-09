@@ -95,6 +95,13 @@ const currentScopeDisplay = computed(() => {
 /** Composer 只在绑定合法 scope 的 buffer 上可用；unselected 与 legacy/未知历史都禁用。 */
 const composerEnabled = computed(() => currentBuffer.value?.scope != null)
 
+/** 当前流式回答是否已进入来源与链接核验阶段。 */
+const activeCalibrating = computed(
+  () =>
+    chat.activeStreamRequestId !== null &&
+    (currentBuffer.value?.items.some((item) => item.role === 'assistant' && item.status === 'running' && item.calibrating) ?? false),
+)
+
 /** 刷新和前进/后退共用同一恢复路径，不产生新的历史记录。 */
 async function restoreUrl(): Promise<void> {
   const conversationId = readConversationIdFromUrl()
@@ -314,7 +321,7 @@ function handleDeleted(conversationId: string): void {
         </div>
       </div>
 
-      <ChatComposer ref="composer" :context-key="currentBuffer" :disabled="!composerEnabled" :busy="chat.busy" :running="chat.activeStreamRequestId !== null" @send="handleSend" @stop="chat.stopCurrent()" />
+      <ChatComposer ref="composer" :context-key="currentBuffer" :disabled="!composerEnabled" :busy="chat.busy" :running="chat.activeStreamRequestId !== null" :calibrating="activeCalibrating" @send="handleSend" @stop="chat.stopCurrent()" />
     </main>
   </div>
 </template>

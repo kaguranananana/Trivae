@@ -6,6 +6,7 @@ const props = defineProps<{
   disabled?: boolean
   busy?: boolean
   running: boolean
+  calibrating?: boolean
   contextKey?: string | object | null
 }>()
 const emit = defineEmits<{ send: [query: string, accepted: () => void]; stop: [] }>()
@@ -74,7 +75,7 @@ function onKeydown(event: KeyboardEvent): void {
     <div class="composer-box" :class="{ 'composer-disabled': disabled }">
       <textarea ref="textarea" v-model="draft" rows="1" aria-label="输入问题" :placeholder="disabled ? '选择聊天范围后，即可开始提问' : '向 Trivae 提问…'" :disabled="disabled" @input="resize" @compositionstart="composing = true" @compositionend="composing = false" @keydown="onKeydown" />
       <div class="composer-toolbar">
-        <span class="composer-context">{{ running ? '正在检索与整理，你可以先写下一条问题' : busy ? '有问题正在处理中，请稍候…' : '基于聊天记录回答' }}</span>
+        <span class="composer-context">{{ running ? (calibrating ? '初稿已生成，正在核验来源与链接…' : '正在检索与整理，你可以先写下一条问题') : busy ? '有问题正在处理中，请稍候…' : '基于聊天记录回答' }}</span>
         <button v-if="running" class="send-button stop-button" aria-label="停止生成" title="停止生成（Esc）" @click="emit('stop')"><span class="stop-square" /></button>
         <button v-else class="send-button" aria-label="发送问题" title="发送问题（Enter）" :disabled="disabled || busy || !draft.trim()" @click="submit">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>

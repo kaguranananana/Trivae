@@ -137,6 +137,85 @@ function linkifyTrustedText(
   return tokens
 }
 
+const INLINE_CITE_OR_QUOTE_RE = /(「[^」\n]{1,120}」|“[^”\n]{1,120}”)\[\[cite:(\d+)\]\](?!\[\[cite:)|\[\[cite:(\d+)\]\]/g
+const INLINE_CITE_ONLY_RE = /\[\[cite:(\d+)\]\]/g
+const STREAMING_HANDLE_RE = /[ \t]*(?:\[\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*\]|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*\)|（\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*）)/g
+
+/** 清理正文里的内部 `[[cite:N]]` 标记，供剪贴板复制使用。 */
+export function stripInlineCitations(text: string): string {
+  return text.replace(INLINE_CITE_ONLY_RE, '')
+}
+
+/** 隐藏流式输出尚未最终编译的原始 handle（如 `[m3-5]`、`（m3-5、m3-6）`）。 */
+export function stripStreamingHandles(text: string): string {
+  return text.replace(STREAMING_HANDLE_RE, '')
+}
+
+/** 提取正文里已被行内绑定的来源序号集合。 */
+export function extractInlineCitationIndices(text: string): Set<number> {
+  const indices = new Set<number>()
+  for (const match of text.matchAll(INLINE_CITE_ONLY_RE)) {
+    const value = Number(match[1])
+    if (Number.isInteger(value) && value > 0) indices.add(value)
+  }
+  return indices
+}
+
+function createInlineCitationTokens(
+  text: string,
+  tokenConstructor: StateCore['Token'],
+): Token[] {
+  if (!text.includes('[[cite:')) {
+    const plain = new tokenConstructor('text', '', 0)
+    plain.content = text
+    return [plain]
+  }
+  const tokens: Token[] = []
+  let cursor = 0
+  INLINE_CITE_OR_QUOTE_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = INLINE_CITE_OR_QUOTE_RE.exec(text)) !== null) {
+    if (match.index > cursor) {
+      const before = new tokenConstructor('text', '', 0)
+      before.content = text.slice(cursor, match.index)
+      tokens.push(before)
+    }
+    const quoteText = match[1]
+    const quoteCite = match[2]
+    const badgeCite = match[3]
+    if (quoteText && quoteCite) {
+      const open = new tokenConstructor('inline_quote_cite_open', 'button', 1)
+      open.attrSet('type', 'button')
+      open.attrSet('class', 'inline-quote-cite')
+      open.attrSet('data-cite-index', quoteCite)
+      open.attrSet('aria-label', `查看原话来源 ${quoteCite}`)
+      open.attrSet('title', `点击查看原消息 [${quoteCite}]`)
+      const inner = new tokenConstructor('text', '', 0)
+      inner.content = quoteText
+      const close = new tokenConstructor('inline_quote_cite_close', 'button', -1)
+      tokens.push(open, inner, close)
+    } else if (badgeCite) {
+      const open = new tokenConstructor('inline_cite_badge_open', 'button', 1)
+      open.attrSet('type', 'button')
+      open.attrSet('class', 'inline-cite-badge')
+      open.attrSet('data-cite-index', badgeCite)
+      open.attrSet('aria-label', `查看来源 ${badgeCite}`)
+      open.attrSet('title', `点击查看来源 [${badgeCite}]`)
+      const inner = new tokenConstructor('text', '', 0)
+      inner.content = badgeCite
+      const close = new tokenConstructor('inline_cite_badge_close', 'button', -1)
+      tokens.push(open, inner, close)
+    }
+    cursor = match.index + match[0].length
+  }
+  if (cursor < text.length) {
+    const after = new tokenConstructor('text', '', 0)
+    after.content = text.slice(cursor)
+    tokens.push(after)
+  }
+  return tokens
+}
+
 function transformInlineTokens(
   children: Token[],
   trustedUrls: readonly string[],
@@ -170,12 +249,18 @@ function transformInlineTokens(
     }
 
     if (token.type !== 'text' || token.content.length === 0) {
-      // code、fence、image 和其他 token 不进入正文 URL 自动匹配。
+      // code、fence、image 和其他 token 不进入正文 URL 与行内引用自动匹配。
       transformed.push(token)
       continue
     }
 
-    transformed.push(...linkifyTrustedText(token.content, trustedUrls, tokenConstructor))
+    for (const urlToken of linkifyTrustedText(token.content, trustedUrls, tokenConstructor)) {
+      if (urlToken.type === 'text' && urlToken.content.includes('[[cite:')) {
+        transformed.push(...createInlineCitationTokens(urlToken.content, tokenConstructor))
+      } else {
+        transformed.push(urlToken)
+      }
+    }
   }
 
   return transformed

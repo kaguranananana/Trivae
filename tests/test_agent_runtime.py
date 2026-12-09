@@ -279,8 +279,8 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
         # 校准阶段对已验证的 DeepSeek Flash 关闭思考，常规 completion 保留低档位。
         cal_result = asyncio.run(runtime.complete_calibration_text_with_observation("return a JSON object"))
-        self.assertEqual(completions.kwargs["reasoning_effort"], "low")
-        self.assertEqual(cal_result.observation.request["reasoning_effort"], "low")
+        self.assertEqual(completions.kwargs["reasoning_effort"], "none")
+        self.assertEqual(cal_result.observation.request["reasoning_effort"], "none")
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
 
     def test_deepseek_tool_turn_replays_reasoning_content_for_next_request(self) -> None:

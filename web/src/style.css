@@ -100,6 +100,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .assistant-identity { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 550; margin-bottom: 14px; }
 .assistant-avatar { width: 26px; height: 26px; border-radius: 8px; font-size: 13px; }
 .assistant-working { font-size: 12px; font-weight: 400; color: var(--chat-muted); }
+.answer-calibrating { display: inline-flex; align-items: center; gap: 8px; margin-top: 12px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--chat-border); background: #f7f8fa; color: var(--chat-muted); font-size: 12px; }
+.answer-calibrating-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ui-primary); animation: calibrating-pulse 1.2s ease-in-out infinite; }
+@keyframes calibrating-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
 .answer-actions { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
 .copy-answer { display: inline-flex; align-items: center; gap: 6px; padding: 5px 7px; margin-left: -7px; border: 0; border-radius: 6px; background: transparent; color: var(--chat-muted); font-size: 12px; }
 .copy-answer svg { width: 16px; height: 16px; }
@@ -122,20 +125,27 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .composer-hint { max-width: 740px; margin: 9px auto 0; display: flex; justify-content: space-between; color: #9199a2; font-size: 10px; gap: 12px; }
 .sidebar-backdrop { display: none; }
 
-/* Markdown 的段落、标题和表格按长回答阅读设置，不改变引用渲染规则。 */
+/* Markdown 的段落、标题、分块层次和表格按长回答阅读设置，不改变引用渲染规则。 */
+.answer-blocks { display: flex; flex-direction: column; gap: 18px; margin-top: 12px; }
+.answer-block + .answer-block:has(> .md-body > :is(h2, h3):first-child) { padding-top: 16px; border-top: 1px solid var(--chat-border); }
+.answer-block .md-body > :first-child { margin-top: 0; }
+.answer-block .md-body > :last-child { margin-bottom: 0; }
+.answer-block .citation-links { margin: 8px 0 0; }
 .md-body { font-size: 15px; line-height: 1.85; overflow-wrap: anywhere; }
 .md-body p { margin: 12px 0; }
-.md-body h1, .md-body h2, .md-body h3, .md-body h4 { font-weight: 600; line-height: 1.5; margin: 24px 0 12px; }
+.md-body strong { font-weight: 600; color: var(--chat-ink); }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { font-weight: 600; line-height: 1.5; margin: 22px 0 10px; color: var(--chat-ink); }
 .md-body h1 { font-size: 24px; }
-.md-body h2 { font-size: 21px; }
-.md-body h3 { font-size: 18px; }
-.md-body h4 { font-size: 16px; }
+.md-body h2 { font-size: 20px; }
+.md-body h3 { font-size: 17px; letter-spacing: -0.01em; }
+.md-body h4 { font-size: 15.5px; }
 .md-body pre { margin: 16px 0; border: 1px solid var(--chat-border); border-radius: 12px; background: #f7f8fa; padding: 16px; overflow-x: auto; font-size: 13px; }
 .md-body code { border-radius: 4px; background: #f0f2f5; padding: 2px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .87em; }
 .md-body pre code { background: transparent; padding: 0; }
-.md-body ul { margin: 12px 0; list-style: disc; padding-left: 24px; }
-.md-body ol { margin: 12px 0; list-style: decimal; padding-left: 24px; }
-.md-body li { margin: 5px 0; }
+.md-body ul { margin: 10px 0 12px; list-style: disc; padding-left: 22px; }
+.md-body ol { margin: 10px 0 12px; list-style: decimal; padding-left: 22px; }
+.md-body li { margin: 7px 0; line-height: 1.8; }
+.md-body li::marker { color: #8c96a3; }
 .md-body a { color: var(--ui-primary); text-decoration: underline; text-underline-offset: 3px; }
 .md-body table { display: block; max-width: 100%; overflow-x: auto; margin: 16px 0; border-collapse: collapse; font-size: 13px; }
 .md-body th, .md-body td { border: 1px solid var(--chat-border); padding: 9px 12px; text-align: left; min-width: 100px; }
@@ -199,6 +209,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .citation-links { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; color: var(--chat-muted); font-size: 12px; margin: 6px 0 16px; }
 .citation-links button { color: var(--ui-primary); border: 1px solid #d5e5df; background: #f7faf8; border-radius: 6px; padding: 4px 8px; min-width: 34px; min-height: 34px; }
 .citation-links button:hover { background: #e8f3ef; border-color: var(--ui-primary); }
+.inline-quote-cite { display: inline; padding: 0 2px; border: 0; border-bottom: 1.5px dashed #7db8a6; border-radius: 3px; background: transparent; color: inherit; font: inherit; line-height: inherit; cursor: pointer; text-align: left; transition: background-color .15s ease, border-color .15s ease; }
+.inline-quote-cite:hover, .inline-quote-cite:focus-visible { background: #eaf5f1; border-bottom-color: var(--ui-primary); color: var(--chat-ink); }
+.inline-cite-badge { display: inline-flex; align-items: center; justify-content: center; vertical-align: 2px; margin: 0 2px; padding: 0 5px; min-width: 18px; height: 18px; border: 1px solid #cfe3dc; border-radius: 999px; background: #f2f9f6; color: var(--ui-primary); font-size: 11px; font-weight: 500; line-height: 1; cursor: pointer; transition: background-color .15s ease, border-color .15s ease; }
+.inline-cite-badge:hover, .inline-cite-badge:focus-visible { background: #e1f1eb; border-color: var(--ui-primary); }
 .answer-limitations { font-size: 13px; line-height: 1.75; margin-top: 20px; border-left: 2px solid #cbd3da; padding-left: 12px; color: #58636f; }
 .answer-limitations > span { font-weight: 550; }
 .answer-limitations ul { padding-left: 18px; list-style: disc; }

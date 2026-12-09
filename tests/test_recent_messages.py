@@ -146,6 +146,36 @@ class RecentMessagesCapabilityTests(unittest.TestCase):
         self.assertFalse(result.truncated)
         self.assertEqual(result.coverage.status, "complete")
 
+    def test_min_chars_filters_short_chatter_and_persists_in_cursor(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:920",))
+        all_msgs = self.capability.execute(
+            GetRecentMessagesInput(
+                time_range={"kind": "relative", "amount": 30, "unit": "day", "anchor": "archive_latest"},
+                limit=10,
+            ),
+            scope,
+        )
+        max_len = max(len(m.normalized_content) for m in all_msgs.messages)
+        filtered = self.capability.execute(
+            GetRecentMessagesInput(
+                time_range={"kind": "relative", "amount": 30, "unit": "day", "anchor": "archive_latest"},
+                min_chars=max_len,
+                limit=1,
+            ),
+            scope,
+        )
+        self.assertGreaterEqual(filtered.total_hits, 1)
+        self.assertTrue(all(len(m.normalized_content) >= max_len for m in filtered.messages))
+        if filtered.metadata.details.get("next_cursor") is not None:
+            cursor = filtered.metadata.details["next_cursor"]
+            self.assertEqual(cursor["min_chars"], max_len)
+            with self.assertRaises(CapabilityContractError):
+                GetRecentMessagesInput(cursor=cursor, min_chars=max_len + 1, limit=1)
+            next_page = self.capability.execute(GetRecentMessagesInput(cursor=cursor, limit=1), scope)
+            self.assertTrue(all(len(m.normalized_content) >= max_len for m in next_page.messages))
+        with self.assertRaises(CapabilityContractError):
+            GetRecentMessagesInput(min_chars=0, limit=5)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -296,6 +296,7 @@ class GetRecentMessagesInput:
     limit: int = DEFAULT_RECENT_MESSAGES_LIMIT
     cursor: RecentMessagesCursor | Mapping[str, object] | None = None
     sender_user_ids: tuple[str, ...] | None = None
+    min_chars: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
@@ -322,8 +323,11 @@ class GetRecentMessagesInput:
                 raise CapabilityContractError("cursor session_ids do not match the request")
             if self.sender_user_ids is not None and self.sender_user_ids != normalized_cursor.sender_user_ids:
                 raise CapabilityContractError("cursor sender_user_ids do not match the request")
+            if self.min_chars is not None and self.min_chars != normalized_cursor.min_chars:
+                raise CapabilityContractError("cursor min_chars does not match the request")
             object.__setattr__(self, "session_ids", normalized_cursor.session_ids)
             object.__setattr__(self, "sender_user_ids", normalized_cursor.sender_user_ids)
+            object.__setattr__(self, "min_chars", normalized_cursor.min_chars)
             normalized_time_range = None
         elif normalized_time_range is None and self.start_timestamp is None and self.end_timestamp is None:
             normalized_time_range = RelativeTimeRange(
@@ -338,6 +342,8 @@ class GetRecentMessagesInput:
         _require_positive_int(self.limit, "limit must be positive")
         if self.limit > MAX_RECENT_MESSAGES_LIMIT:
             raise CapabilityContractError(f"limit must not exceed {MAX_RECENT_MESSAGES_LIMIT}")
+        if self.min_chars is not None:
+            _require_positive_int(self.min_chars, "min_chars must be positive")
 
 
 @dataclass(frozen=True)
