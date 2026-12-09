@@ -18,8 +18,14 @@ from trivae.query.evidence import (
     ToolMessageItem,
     ToolResultRecord,
     ToolStructuredItem,
+    answer_source_summaries,
     has_incomplete_empty_result_evidence,
     has_verified_zero_result_evidence,
+    source_reference_key,
+)
+from trivae.query.evidence.inline_citations import (
+    artifact_index_to_handle_map,
+    restore_inline_citation_handles,
 )
 from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
 from trivae.retrieval.structured import MessageProjection, message_sort_key
@@ -258,12 +264,20 @@ def _draft_claims_payload(artifact: AnswerArtifact, index: _EvidenceIndex) -> di
     """按精确 tool_result_id + result_item_id 还原初版 claims，严防长消息分页引用改绑。"""
     evidence_by_id: dict[str, EvidenceItem] = {item.evidence_id: item for item in artifact.evidence_items}
     binding_by_block = {binding.content_block_id: binding.evidence_ids for binding in artifact.citation_bindings}
+    key_to_index = {source_reference_key(summary.reference): summary.index for summary in answer_source_summaries(artifact)}
+    index_to_handle = artifact_index_to_handle_map(
+        artifact,
+        resolve_message_handle={ek: h for ek, (h, _) in index.by_entry_key.items()},
+        fallback_message_handle={mid: index.by_entry_key[ek][0] for mid, ek in index.preferred_by_msg_id.items()},
+        resolve_structured_handle=index.handle_by_struct_key,
+    )
     claims: list[dict[str, object]] = []
     for block in artifact.content_blocks:
         eids = binding_by_block.get(block.block_id, ())
         primary = evidence_by_id.get(eids[0]) if eids else None
         sources_payload: list[object] = []
         seen_handles: set[str] = set()
+        block_index_to_handles: dict[int, list[str]] = {}
         for eid in eids:
             ev_item = evidence_by_id.get(eid)
             if ev_item is None:
@@ -279,18 +293,28 @@ def _draft_claims_payload(artifact: AnswerArtifact, index: _EvidenceIndex) -> di
                         handle = index.by_entry_key[fallback_key][0]
                 elif isinstance(ref, StructuredSource):
                     handle = index.handle_by_struct_key.get((ref.tool_result_id, ref.locator_kind, ref.locator))
-                if handle is not None and handle not in seen_handles:
-                    seen_handles.add(handle)
-                    sources_payload.append(
-                        handle if src.relation == "supports" else {"source_id": handle, "relation": src.relation}
-                    )
+                if handle is not None:
+                    src_idx = key_to_index.get(source_reference_key(ref))
+                    if src_idx is not None:
+                        handles_for_idx = block_index_to_handles.setdefault(src_idx, [])
+                        if handle not in handles_for_idx:
+                            handles_for_idx.append(handle)
+                    if handle not in seen_handles:
+                        seen_handles.add(handle)
+                        sources_payload.append(
+                            handle if src.relation == "supports" else {"source_id": handle, "relation": src.relation}
+                        )
+        effective_index_map: dict[int, str | tuple[str, ...]] = dict(index_to_handle)
+        for src_idx, handles_for_idx in block_index_to_handles.items():
+            effective_index_map[src_idx] = tuple(handles_for_idx)
+        restored_text = restore_inline_citation_handles(block.text, effective_index_map)
         claim_entry: dict[str, object] = {
-            "text": block.text,
+            "text": restored_text,
             "sources": sources_payload,
             "limitations": list(primary.limitations) if primary is not None else [],
         }
         if primary is not None:
-            if primary.finding != block.text[:120]:
+            if primary.finding != block.text[:120] and primary.finding != restored_text[:120]:
                 claim_entry["finding"] = primary.finding
             if primary.criterion != "cited_sources":
                 claim_entry["criterion"] = primary.criterion
@@ -433,9 +457,9 @@ def build_empty_output_recovery_prompt(
     return (
         "Synthesize a well-grounded, strictly calibrated final answer JSON for the user's question using ONLY the retrieved Trivae evidence below.\n"
         "Return ONLY one valid JSON object starting immediately with `{` (no markdown fences, no commentary):\n"
-        '{"claims":[{"text":"...","sources":["m1-1"],"limitations":[]}],"limitations":[]}\n'
+        '{"claims":[{"text":"... [m1-1]","limitations":[]}],"limitations":[]}\n'
         "Rules: lead with a clear takeaway; attribute personal opinions accurately without overgeneralizing into consensus; "
         "separate bot/forwarded posts from human firsthand experience; never cite messages replying to an unrelated topic; "
-        "never write internal handles (mN-K/sN-K) inside claims[*].text; every claim must cite 1..20 verbatim handles from below.\n\n"
+        "cite 1..20 verbatim handles per claim inline as `[mN-K]`/`[sN-K]` (optional `sources` array only needed for extra non-inline handles).\n\n"
         f"## User Question\n{query}\n\n## Reference / Prior Context\n{_prior_context_text(prior_context)}\n\n## Retrieved Evidence\n{evidence_text}\n"
     )

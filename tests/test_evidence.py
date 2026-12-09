@@ -1649,6 +1649,215 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(summaries[0].evidence_ids, ("e1", "e2", "e3"))
         self.assertEqual(summaries[0].relations, ("supports", "context"))
 
+    def test_inline_citations_compile_valid_handles_strip_unknown_and_restore(self) -> None:
+        from trivae.query.evidence.inline_citations import (
+            compile_inline_citations_text,
+            restore_inline_citation_handles,
+        )
+
+        compiled = compile_inline_citations_text(
+            "群友提到「跟里面的大牛交流」[m3-5]，并分享 https://github.com/a/m3-5-demo （m3-5、m3-6），忽略 (m99-9) 与 m88-1。",
+            {"m3-5": 1, "m3-6": 2},
+        )
+        self.assertEqual(
+            compiled,
+            "群友提到「跟里面的大牛交流」[[cite:1]]，并分享 https://github.com/a/m3-5-demo[[cite:1]][[cite:2]]，忽略 与 。",
+        )
+        restored = restore_inline_citation_handles(compiled, {1: "m3-5", 2: "m3-6"})
+        self.assertIn("[m3-5]", restored)
+        self.assertIn("[m3-5, m3-6]", restored)
+
+    def test_inline_only_claims_without_sources_pass_strict_finalization_and_compile_message_and_structured(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        record = _record(scope=scope)
+        # 复现真实线上故障：正文带未转义英文双引号 + 行内 [m1-1, s1-1]，完全省略 sources 字段。
+        raw = '{"claims":[{"text":"群友说"Agent 进入工程化阶段" [m1-1, s1-1]。"}],"limitations":[]}'
+
+        result = finalize_answer_gracefully(raw, run_id=record.run_id, tool_results=(record,), scope=scope)
+
+        self.assertEqual(result.diagnostics.status, "valid")
+        self.assertEqual(result.diagnostics.degradation_codes, ("repaired_unescaped_json_quotes",))
+        self.assertEqual(result.diagnostics.validated_citation_count, 2)
+        assert result.artifact is not None
+        self.assertEqual(result.artifact.content_blocks[0].text, '群友说"Agent 进入工程化阶段"[[cite:1]][[cite:2]]。')
+        self.assertEqual(len(result.artifact.evidence_items), 1)
+        self.assertIsInstance(result.artifact.evidence_items[0].sources[0].reference, MessageSource)
+        self.assertIsInstance(result.artifact.evidence_items[0].sources[1].reference, StructuredSource)
+
+    def test_inline_only_forged_handle_is_rejected_strictly_and_stripped_on_degraded_recovery(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        record = _record(scope=scope)
+
+        # 1. 纯伪造行内 handle：strict 拒绝；degraded 丢弃引用且正文 0 残留 [m99-9]
+        forged_only = json.dumps({"claims": [{"text": "据称存在某方案 [m99-9]。"}], "limitations": []}, ensure_ascii=False)
+        with self.assertRaises(AnswerFinalizationError) as raised:
+            finalize_answer(forged_only, run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(raised.exception.code, "UNRESOLVED_SOURCE_HANDLE")
+
+        degraded = finalize_answer_gracefully(forged_only, run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(degraded.diagnostics.status, "degraded")
+        self.assertEqual(degraded.diagnostics.validated_citation_count, 0)
+        assert degraded.artifact is not None
+        self.assertEqual(degraded.artifact.evidence_items, ())
+        self.assertEqual(degraded.artifact.answer_text, "据称存在某方案。")
+        self.assertNotIn("m99-9", degraded.artifact.answer_text)
+
+        # 2. 合法 + 伪造混合行内 handle：degraded 保留合法来源编译为 [[cite:1]]，伪造 handle 被清理
+        mixed = json.dumps({"claims": [{"text": "实测结论 [m1-1, m99-9]。"}], "limitations": []}, ensure_ascii=False)
+        mixed_res = finalize_answer_gracefully(mixed, run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(mixed_res.diagnostics.status, "degraded")
+        self.assertEqual(mixed_res.diagnostics.validated_citation_count, 1)
+        assert mixed_res.artifact is not None
+        self.assertEqual(mixed_res.artifact.answer_text, "实测结论[[cite:1]]。")
+        self.assertNotIn("m99-9", mixed_res.artifact.answer_text)
+
+    def test_degraded_zero_evidence_artifact_never_leaks_raw_inline_handles(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        record = _record(scope=scope)
+        # 无效 finding 导致 recovery 放弃该 evidence，唯一出口仍必须剥离正文中的 [m1-1]
+        raw = json.dumps(
+            {
+                "claims": [{"text": "保留正文 [m1-1]。", "finding": None, "sources": ["m1-1"], "limitations": []}],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        result = finalize_answer_gracefully(raw, run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(result.diagnostics.status, "degraded")
+        assert result.artifact is not None
+        self.assertEqual(result.artifact.evidence_items, ())
+        self.assertEqual(result.artifact.answer_text, "保留正文。")
+
+    def test_explicit_source_relation_is_preserved_when_merged_with_inline_handles(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        record = _record(scope=scope)
+        raw = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "该观点有反例 [m1-1] 且统计显示 [s1-1]。",
+                        "sources": [{"source_id": "m1-1", "relation": "contradicts"}],
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        artifact = finalize_answer(raw, run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(artifact.content_blocks[0].text, "该观点有反例[[cite:1]] 且统计显示[[cite:2]]。")
+        self.assertEqual(len(artifact.evidence_items[0].sources), 2)
+        self.assertEqual(artifact.evidence_items[0].sources[0].relation, "contradicts")
+        self.assertEqual(artifact.evidence_items[0].sources[1].relation, "supports")
+
+    def test_model_injected_cite_tokens_are_stripped_and_markdown_indent_preserved(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        record = _record(scope=scope)
+        raw = json.dumps(
+            {
+                "claims": [
+                    {"text": "See https://example.com/guide[m1-1].", "limitations": []},
+                    {
+                        "text": '示例：\n\n    printf "a  b"\n        return 1  \n- See https://example.com/guide[[cite:1]]. [s1-1]。',
+                        "limitations": [],
+                    },
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        artifact = finalize_answer(raw, run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(artifact.content_blocks[0].text, "See https://example.com/guide[[cite:1]].")
+        # 紧贴 URL+句号的预写 [[cite:1]] 必须剥离，同时代码块内双空格、缩进和行尾硬换行全部原样保留
+        self.assertEqual(
+            artifact.content_blocks[1].text,
+            '示例：\n\n    printf "a  b"\n        return 1  \n- See https://example.com/guide.[[cite:2]]。',
+        )
+
+        # 无工具结果时也剥离预写 [[cite:1]]；正文仅剩 [[cite:1]] 时拒绝而不是回退泄露
+        no_tool = finalize_answer("结论 [[cite:1]] 说明。", run_id=None, tool_results=(), scope=scope)
+        self.assertEqual(no_tool.answer_text, "结论 说明。")
+        cite_only = finalize_answer_gracefully("[[cite:1]]", run_id=None, tool_results=(), scope=scope)
+        self.assertEqual(cite_only.diagnostics.status, "failed")
+        self.assertIsNone(cite_only.artifact)
+
+    def test_url_citation_and_multipage_same_message_survive_calibration_roundtrip(self) -> None:
+        from trivae.query.calibration_evidence import build_calibration_evidence_pack
+        from trivae.query.calibration_patch import apply_calibration_patch
+
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        page1_msg = _message(internal_message_id="qq:100:long", content="page-1 https://example.com/resource")
+        page2_msg = _message(internal_message_id="qq:100:long", content="page-2 counterexample")
+        record1 = ToolResultRecord(
+            run_id="run-current",
+            tool_call_id="run-current/tool-call/1",
+            tool_result_id="run-current/tool-call/1/result",
+            tool_name="get_message_context",
+            status="ok",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",)},
+            message_items=(ToolMessageItem("message/qq:100:long", page1_msg, content_offset=0, content_total_chars=200),),
+        )
+        record2 = ToolResultRecord(
+            run_id="run-current",
+            tool_call_id="run-current/tool-call/2",
+            tool_result_id="run-current/tool-call/2/result",
+            tool_name="get_message_context",
+            status="ok",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",)},
+            message_items=(ToolMessageItem("message/qq:100:long", page2_msg, content_offset=100, content_total_chars=200),),
+        )
+        raw = json.dumps(
+            {
+                "claims": [
+                    {"text": "详见 https://example.com/resource [m1-1]", "limitations": []},
+                    {
+                        "text": "后半页存在反例 [m2-1]。",
+                        "sources": [{"source_id": "m2-1", "relation": "contradicts"}],
+                        "limitations": [],
+                    },
+                    {
+                        "text": "同条消息两页引用 [m2-1]。",
+                        "sources": [{"source_id": "m1-1", "relation": "context"}],
+                        "limitations": [],
+                    },
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        first = finalize_answer(raw, run_id="run-current", tool_results=(record1, record2), scope=scope)
+        self.assertEqual(first.content_blocks[0].text, "详见 https://example.com/resource[[cite:1]]")
+        self.assertEqual(first.content_blocks[1].text, "后半页存在反例[[cite:1]]。")
+
+        _, draft_payload, _, _, _ = build_calibration_evidence_pack(first, (record1, record2))
+        claims = draft_payload["claims"]
+        assert isinstance(claims, list)
+        # URL 还原后必须保留空格，跨 claim 与同 claim 多分页均不丢页
+        self.assertEqual(claims[0]["text"], "详见 https://example.com/resource [m1-1]")
+        self.assertEqual(claims[1]["text"], "后半页存在反例[m2-1]。")
+        self.assertEqual(claims[2]["text"], "同条消息两页引用[m1-1, m2-1]。")
+
+        # 模拟校准器沿用草稿正文并省略 sources 发起 replace，两页与 context 关系都必须保留
+        patch_raw = json.dumps(
+            {"ok": False, "replace": [{"index": 2, "text": f"补充说明：{claims[2]['text']}"}], "limitations": ["补充范围说明"]},
+            ensure_ascii=False,
+        )
+        patch_kind, patched_json, _ = apply_calibration_patch(patch_raw, draft_payload)
+        self.assertEqual(patch_kind, "patched")
+        assert patched_json is not None
+        second = finalize_answer(patched_json, run_id="run-current", tool_results=(record1, record2), scope=scope)
+        self.assertEqual(second.content_blocks[0].text, "详见 https://example.com/resource[[cite:1]]")
+        self.assertEqual(second.content_blocks[1].text, "后半页存在反例[[cite:1]]。")
+        self.assertEqual(len(second.evidence_items[1].sources), 1)
+        self.assertEqual(second.evidence_items[1].sources[0].relation, "contradicts")
+        self.assertEqual(second.evidence_items[1].sources[0].reference.tool_result_id, record2.tool_result_id)
+        self.assertEqual(
+            [(s.reference.tool_result_id, s.relation) for s in second.evidence_items[2].sources],
+            [(record1.tool_result_id, "context"), (record2.tool_result_id, "supports")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

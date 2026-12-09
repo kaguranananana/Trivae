@@ -9,14 +9,14 @@ from typing import Literal
 
 from trivae.query.calibration_evidence import _index_tool_results, _reply_key
 from trivae.query.evidence import ToolResultRecord
+from trivae.query.evidence.inline_citations import extract_inline_citation_handles
 from trivae.query.json_repair import repair_unescaped_json_quotes
 
 _OVERGENERALIZE_RE = re.compile(
     r"共识|一致认为|大家普遍|普遍认为|主流观点|主流做法|最主流|常见做法|常见折中|相当一部分|倾向判断|多数人|大家都|高性价比|通行做法|被提到最多|最省事|最典型|最值得关注|常有"
 )
-_FWD_OR_BOT_LABEL_RE = re.compile(r"转发|转述|机器人|bot|汇总|摘要|整理|转载", re.IGNORECASE)
+_FWD_LABEL_RE = re.compile(r"转发|转述|汇总|摘要|整理|转载|日报", re.IGNORECASE)
 _TIME_OR_NUM_RE = re.compile(r"(?:\d{4}[-/年]\d{1,2}|\d{1,2}月\d{1,2}[日号]|免费|套餐|额度|折扣|学生|小时|分钟|起冲|限量|\$|￥)")
-_BOT_AUTHOR_RE = re.compile(r"bot|机器人|助手|小冰|joyebot", re.IGNORECASE)
 
 
 def build_static_risk_flags(
@@ -44,8 +44,8 @@ def build_static_risk_flags(
             else []
         )
         flags: list[str] = []
-        human_authors: set[str] = set()
-        has_fwd_or_bot = False
+        distinct_authors: set[str] = set()
+        has_forward = False
         unlinked_replies: list[str] = []
         source_set = set(sources)
         for s in sources:
@@ -54,21 +54,20 @@ def build_static_risk_flags(
                 continue
             msg = index.by_entry_key[ek_opt][1].message
             author = msg.sender_name or msg.sender_user_id or "unknown"
-            is_bot = bool(_BOT_AUTHOR_RE.search(author))
-            if msg.forward is not None or is_bot:
-                has_fwd_or_bot = True
+            if msg.forward is not None:
+                has_forward = True
             else:
-                human_authors.add(author)
+                distinct_authors.add(author)
             if msg.reply_to_source_message_id is not None:
                 pk = index.reply_key_to_entry_key.get(_reply_key(msg, msg.reply_to_source_message_id))
                 if pk is not None and pk in index.by_entry_key:
                     p_handle = index.by_entry_key[pk][0]
                     if p_handle not in source_set:
                         unlinked_replies.append(f"{s}->{p_handle}")
-        if _OVERGENERALIZE_RE.search(text) and len(human_authors) <= 2:
-            flags.append(f"OVERGENERALIZE(human_speakers={len(human_authors)})")
-        if has_fwd_or_bot and not _FWD_OR_BOT_LABEL_RE.search(text):
-            flags.append("UNLABELED_FWD_OR_BOT")
+        if _OVERGENERALIZE_RE.search(text) and len(distinct_authors) <= 2:
+            flags.append(f"OVERGENERALIZE(speakers={len(distinct_authors)})")
+        if has_forward and not _FWD_LABEL_RE.search(text):
+            flags.append("UNLABELED_FORWARD")
         if unlinked_replies:
             flags.append(f"CHECK_REPLY_TARGET({','.join(unlinked_replies[:3])})")
         if _TIME_OR_NUM_RE.search(text):
@@ -140,8 +139,27 @@ def apply_calibration_patch(
         if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= claim_count or idx in drop_set:
             return "invalid", None, 0
         text = patch.get("text")
-        sources = patch.get("sources")
-        if not isinstance(text, str) or not text.strip() or not isinstance(sources, list):
+        raw_sources = patch.get("sources")
+        if not isinstance(text, str) or not text.strip():
+            return "invalid", None, 0
+        if raw_sources is None:
+            # Patch 省略 sources 时，为仍在正文中引用的 handle 保留初版的非 supports relation（如 context/contradicts）。
+            inline_set = set(extract_inline_citation_handles(text))
+            prev_sources = claims[idx].get("sources")
+            sources: list[object] = (
+                [
+                    entry
+                    for entry in prev_sources
+                    if isinstance(entry, Mapping)
+                    and isinstance(entry.get("source_id"), str)
+                    and entry["source_id"] in inline_set
+                ]
+                if isinstance(prev_sources, list)
+                else []
+            )
+        elif isinstance(raw_sources, list):
+            sources = raw_sources
+        else:
             return "invalid", None, 0
         lims = patch.get("limitations", claims[idx].get("limitations", []))
         if not isinstance(lims, list):
@@ -158,9 +176,15 @@ def apply_calibration_patch(
         if not isinstance(added, Mapping):
             return "invalid", None, 0
         text = added.get("text")
-        sources = added.get("sources")
+        raw_sources = added.get("sources")
         lims = added.get("limitations", [])
-        if not isinstance(text, str) or not text.strip() or not isinstance(sources, list) or not isinstance(lims, list):
+        if not isinstance(text, str) or not text.strip() or not isinstance(lims, list):
+            return "invalid", None, 0
+        if raw_sources is None:
+            sources = []
+        elif isinstance(raw_sources, list):
+            sources = raw_sources
+        else:
             return "invalid", None, 0
         added_claim: dict[str, object] = {"text": text, "sources": sources, "limitations": lims}
         for opt_key in ("finding", "criterion", "sufficiency"):

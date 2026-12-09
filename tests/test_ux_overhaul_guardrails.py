@@ -181,6 +181,24 @@ class UXOverhaulGuardrailsTests(unittest.TestCase):
         kind, patched, ops = apply_calibration_patch('{"ok": true}', {"claims": [{"text": "a", "sources": ["m1-1"], "limitations": []}], "limitations": []})
         self.assertEqual((kind, patched, ops), ("unchanged", None, 0))
 
+        # Patch 省略 sources、仅在正文写行内 [m1-1] 时，校准仍严格提取校验并编译为 [[cite:1]]
+        async def inline_only_patch(_prompt: str) -> CompletionResult:
+            return CompletionResult(
+                json.dumps({"ok": False, "replace": [{"index": 0, "text": f"Alice 仅个人提到值得关注 [{msg_ref}]。"}]}, ensure_ascii=False),
+                CompletionObservation(provider="deepseek", model="deepseek-flash", request={}, latency_ms=40.0, finish_reason="stop", usage={}),
+            )
+
+        inline_out = asyncio.run(
+            EvidenceAnswerCalibrator(inline_only_patch).calibrate(
+                request=req, draft_finalization=draft_fin, run_id="run-1", tool_results=(record,),
+            )
+        )
+        self.assertEqual(inline_out.status, "applied")
+        self.assertEqual(inline_out.reason, "calibrated_patch")
+        assert inline_out.finalization.artifact is not None
+        self.assertEqual(inline_out.finalization.artifact.answer_text, "Alice 仅个人提到值得关注[[cite:1]]。")
+        self.assertEqual(inline_out.finalization.diagnostics.validated_citation_count, 1)
+
         # Patch 仅改顶层 limitations 时，未修改声明的 contradicts / sufficient 语义必须完整保留
         contra_raw = json.dumps(
             {

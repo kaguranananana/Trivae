@@ -7,6 +7,11 @@ from dataclasses import replace
 from typing import Any, Literal, Mapping
 
 from trivae.capabilities.contracts import ExecutionScope
+from trivae.query.evidence.inline_citations import (
+    compile_artifact_inline_citations,
+    merge_inline_claim_sources,
+    strip_injected_inline_citations,
+)
 from trivae.query.evidence.models import (
     INSUFFICIENT_EVIDENCE_KIND,
     NO_RESULT_KIND,
@@ -217,7 +222,8 @@ def parse_model_answer_candidate(output: str) -> ModelAnswerCandidate:
         raw_lims = _payload_list(raw_claim, "limitations", code="INVALID_MODEL_CANDIDATE", path=f"{path}.limitations")
         try:
             text_val = raw_claim["text"]
-            kwargs: dict[str, Any] = {"text": text_val, "sources": sources, "limitations": tuple(raw_lims)}
+            merged_sources = merge_inline_claim_sources(sources, text_val) if isinstance(text_val, str) else sources
+            kwargs: dict[str, Any] = {"text": text_val, "sources": merged_sources, "limitations": tuple(raw_lims)}
             if "finding" in raw_claim:
                 if raw_claim["finding"] is None:
                     raise AnswerContractError("claim finding must be a non-empty string")
@@ -439,6 +445,32 @@ def _finalize_source(
     )
 
 
+def finalize_artifact_surface(
+    artifact: AnswerArtifact,
+    tool_results: tuple[ToolResultRecord, ...],
+) -> AnswerArtifact:
+    """strict 与 recovery 共用的唯一产物收尾出口：挂载执行事实，剥离预写 `[[cite:N]]` 并编译/清理 handle。"""
+
+    try:
+        attached = _attach_execution_facts(artifact, tool_results)
+        if tool_results:
+            return compile_artifact_inline_citations(attached, tool_results=tool_results)
+        new_blocks: list[AnswerContentBlock] = []
+        changed = False
+        for block in attached.content_blocks:
+            cleaned = strip_injected_inline_citations(block.text)
+            if cleaned != block.text:
+                changed = True
+                new_blocks.append(AnswerContentBlock(block.block_id, cleaned))
+            else:
+                new_blocks.append(block)
+        return replace(attached, content_blocks=tuple(new_blocks)) if changed else attached
+    except AnswerFinalizationError:
+        raise
+    except AnswerContractError as exc:
+        raise _model_error("INVALID_ANSWER_ARTIFACT", str(exc)) from exc
+
+
 def validate_answer_artifact(
     artifact: AnswerArtifact,
     *,
@@ -458,7 +490,7 @@ def validate_answer_artifact(
             if not item.sources:
                 raise _model_error("MISSING_EVIDENCE", "tool-backed evidence must include at least one source", f"evidence_items[{idx}].sources")
     if not artifact.evidence_items:
-        return _attach_execution_facts(artifact, tool_results)
+        return finalize_artifact_surface(artifact, tool_results)
     if not run_id:
         raise _model_error("INVALID_PROVENANCE", "current run identity is unavailable")
     records = _record_index(tool_results, run_id, accepted_run_ids)
@@ -476,7 +508,7 @@ def validate_answer_artifact(
         for i, item in enumerate(artifact.evidence_items)
     )
     try:
-        return _attach_execution_facts(replace(artifact, evidence_items=finalized_items), tool_results)
+        return finalize_artifact_surface(replace(artifact, evidence_items=finalized_items), tool_results)
     except AnswerFinalizationError:
         raise
     except AnswerContractError as exc:
@@ -503,7 +535,7 @@ def finalize_answer(
             outcome = _parse_empty_outcome(normalized, INSUFFICIENT_EVIDENCE_KIND)
             if not has_incomplete_empty_result_evidence(tool_results):
                 raise _model_error("INVALID_FINAL_OUTPUT", "insufficient-evidence answer lacks incomplete empty retrieval")
-            return _attach_execution_facts(
+            return finalize_artifact_surface(
                 AnswerArtifact((AnswerContentBlock("insufficient-evidence", outcome.summary),), limitations=(*outcome.limitations, INSUFFICIENT_EVIDENCE_KIND)),
                 tool_results,
             )
@@ -511,7 +543,7 @@ def finalize_answer(
             no_result = parse_model_no_result_candidate(normalized)
             if not has_verified_zero_result_evidence(tool_results):
                 raise _model_error("INVALID_FINAL_OUTPUT", "zero-result final answer lacks verified complete-and-empty retrieval evidence")
-            return _attach_execution_facts(compile_model_no_result_answer(no_result), tool_results)
+            return finalize_artifact_surface(compile_model_no_result_answer(no_result), tool_results)
         candidate = (
             compile_model_answer_candidate(parse_model_answer_candidate(normalized), has_tool_results=bool(tool_results))
             if isinstance(decoded, Mapping) and "claims" in decoded

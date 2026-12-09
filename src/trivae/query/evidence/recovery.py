@@ -14,8 +14,10 @@ from trivae.query.evidence.finalization import (
     _record_index,
     compile_model_no_result_answer,
     finalize_answer,
+    finalize_artifact_surface,
     parse_model_no_result_candidate,
 )
+from trivae.query.evidence.inline_citations import merge_inline_claim_sources
 from trivae.query.evidence.models import (
     NO_RESULT_KIND,
     AnswerArtifact,
@@ -28,7 +30,7 @@ from trivae.query.evidence.models import (
     FinalizationResult,
     SourceHandleReference,
 )
-from trivae.query.evidence.tool_records import ToolResultRecord, _attach_execution_facts
+from trivae.query.evidence.tool_records import ToolResultRecord
 from trivae.query.evidence.types import (
     MAX_CITATION_BINDINGS,
     MAX_CONTENT_BLOCKS,
@@ -208,6 +210,14 @@ def _recovery_candidate_artifact(
         blocks.append(AnswerContentBlock(block_id, text))
         claim_lims = _recovery_limitations(raw_claim.get("limitations", []), f"{path}.limitations", state)
         model_sources, had_invalid = _recovery_model_sources(raw_claim.get("sources", []), f"{path}.sources", state)
+        if has_tool_results:
+            merged_sources = merge_inline_claim_sources(model_sources, text)
+            if len(merged_sources) > MAX_SOURCES_PER_EVIDENCE:
+                had_invalid = True
+                state.drop_field(f"{path}.sources")
+                model_sources = merged_sources[:MAX_SOURCES_PER_EVIDENCE]
+            else:
+                model_sources = merged_sources
         finding = (
             _recovery_text(raw_claim.get("finding"), f"{path}.finding", state)
             if "finding" in raw_claim
@@ -423,7 +433,7 @@ def finalize_answer_gracefully(
                     bindings.append(CitationBinding(block_id, tuple(eids)))
                 except AnswerContractError:
                     state.drop_citation()
-            recovered = _attach_execution_facts(replace(recovered, evidence_items=usable_evidence, citation_bindings=tuple(bindings)), tool_results)
+            recovered = finalize_artifact_surface(replace(recovered, evidence_items=usable_evidence, citation_bindings=tuple(bindings)), tool_results)
         except AnswerFinalizationError as recovery_error:
             return _recovery_error_result(recovery_error)
         except AnswerContractError:
