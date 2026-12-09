@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { renderMarkdown, splitStableMarkdownBlocks } from '@/utils/markdown'
+import { renderMarkdown, splitQuotedUserMessage, splitStableMarkdownBlocks } from '@/utils/markdown'
 
 describe('renderMarkdown trusted URL contract', () => {
   it('renders only an exact trusted URL and keeps link attributes', () => {
@@ -83,5 +83,23 @@ describe('renderMarkdown trusted URL contract', () => {
     expect(tail).toBe('尾段正文')
     const html = renderMarkdown(stable[0]!)
     expect((html.match(/<ol>/g) ?? []).length).toBe(1)
+  })
+
+  it('renders all inline citations uniformly as superscript badges without dashed quote underlines', () => {
+    const html = renderMarkdown('他说「更少花活」[[cite:1]]，详见总结[[cite:2]]。')
+    expect(html).not.toContain('inline-quote-cite')
+    expect((html.match(/inline-cite-badge/g) ?? []).length).toBe(2)
+    expect(html).toContain('「更少花活」')
+  })
+
+  it('splits quoted follow-up user messages cleanly into quote and body', () => {
+    expect(splitQuotedUserMessage('> 持久化底座\n\n帮我详细展开')).toEqual({
+      quote: '持久化底座',
+      body: '帮我详细展开',
+    })
+    expect(splitQuotedUserMessage('普通问题')).toEqual({
+      quote: null,
+      body: '普通问题',
+    })
   })
 })

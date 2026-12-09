@@ -3,10 +3,11 @@
 import type {
   ConversationDTO,
   ConversationSummaryDTO,
-  ContextMessageDTO,
+  FollowUpQuoteRequestDTO,
   ReadinessDTO,
   ScopeRequest,
   SessionDTO,
+  SourceContextResponseDTO,
   StreamEnvelope,
   StreamEvent,
 } from '@/types/contracts'
@@ -73,10 +74,10 @@ export const api = {
     conversationId: string,
     ordinal: number,
     sourceIndex: number,
-    before = 2,
-    after = 2,
+    before = 3,
+    after = 3,
   ) =>
-    request<{ messages: ContextMessageDTO[] }>(
+    request<SourceContextResponseDTO>(
       `/api/conversations/${conversationId}/messages/${ordinal}/sources/${sourceIndex}/context?before=${before}&after=${after}`,
     ),
 
@@ -90,7 +91,13 @@ export const api = {
    * 事件按 request_id 归属，store 负责写回 owner buffer；abort 真正取消 backend query。
    */
   async streamQuery(
-    payload: { query: string; scope: ScopeRequest; conversation_id?: string | null; request_id: string },
+    payload: {
+      query: string
+      scope: ScopeRequest
+      conversation_id?: string | null
+      request_id: string
+      quote?: FollowUpQuoteRequestDTO
+    },
     handlers: StreamHandlers,
     signal: AbortSignal,
   ): Promise<void> {

@@ -550,6 +550,27 @@ class ConversationTimestampOrderTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_to_model_context_strips_inline_citation_markers(self) -> None:
+        base = _artifact()
+        cited = AnswerArtifact(
+            content_blocks=(AnswerContentBlock("claim-1", "群里讨论过持久化底座[[cite:1]][[cite:2]]。"),),
+            citation_bindings=(CitationBinding("claim-1", ("evidence-message",)),),
+            evidence_items=base.evidence_items[:1],
+            limitations=(),
+        )
+        msg = ConversationMessage(
+            message_id="m-assistant",
+            conversation_id="c-1",
+            ordinal=1,
+            role="assistant",
+            content=cited.answer_text,
+            created_at="2026-12-09T00:00:00Z",
+            answer_artifact=cited,
+        )
+        compiled = msg.to_model_context()
+        self.assertIn("群里讨论过持久化底座。", compiled.content)
+        self.assertNotIn("[[cite:", compiled.content)
+
 
 if __name__ == "__main__":
     unittest.main()

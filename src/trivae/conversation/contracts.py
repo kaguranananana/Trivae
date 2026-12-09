@@ -180,9 +180,11 @@ class ConversationMessage:
         artifact = self.answer_artifact
         if artifact is None:
             raise ConversationError("assistant message is missing an answer artifact")
+        from trivae.query.evidence.inline_citations import strip_injected_inline_citations
+
         lines = [
             "[Historical assistant answer; its evidence is context only and is not fresh evidence for this run.]",
-            artifact.answer_text,
+            strip_injected_inline_citations(artifact.answer_text),
         ]
         if artifact.limitations:
             lines.append(f"Historical answer limitations: {'; '.join(artifact.limitations)}")

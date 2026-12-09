@@ -12,6 +12,7 @@ import { api } from '@/api/client'
 import { scopeKey, selectableScopesEqual } from '@/utils/scope'
 import type {
   ConversationSummaryDTO,
+  FollowUpQuoteRequestDTO,
   ProcessProjection,
   ScopeRequest,
   SourceItem,
@@ -84,6 +85,7 @@ export interface UserItem {
   role: 'user'
   content: string
   createdAt: number
+  quote?: FollowUpQuoteRequestDTO
 }
 
 export interface AssistantItem {
@@ -422,6 +424,7 @@ export const useChatStore = defineStore('chat', () => {
     onFinished?: (summary?: ConversationSummaryDTO | null) => void,
     onCreated?: (conversationId: string) => void,
     onAccepted?: () => void,
+    quote?: FollowUpQuoteRequestDTO,
   ): Promise<void> {
     const trimmed = query.trim()
     if (!trimmed || creatingConversation.value) return
@@ -468,6 +471,7 @@ export const useChatStore = defineStore('chat', () => {
       role: 'user',
       content: trimmed,
       createdAt: Date.now(),
+      ...(quote ? { quote } : {}),
     })
     const assistant: AssistantItem = reactive({
       id: nextId('assistant'),
@@ -502,6 +506,7 @@ export const useChatStore = defineStore('chat', () => {
           scope: targetScope,
           conversation_id: targetBuffer.conversationId,
           request_id: requestId,
+          ...(quote ? { quote } : {}),
         },
         {
           onEvent: (event) => {

@@ -6,10 +6,13 @@ import { useConversationsStore } from '@/stores/conversations'
 import { useScopeStore } from '@/stores/scope'
 import { onKeyStroke, useMediaQuery, useStorage, useEventListener } from '@vueuse/core'
 import AssistantTurn from '@/components/chat/AssistantTurn.vue'
+import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import ChatComposer from '@/components/composer/ChatComposer.vue'
 import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
 import SourceScopeSidebar from '@/components/sidebar/SourceScopeSidebar.vue'
 import { useFollowTail } from '@/composables/useFollowTail'
+import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget } from '@/types/contracts'
+import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
 import { readConversationIdFromUrl, readScopeFromUrl, writeConversationIdToUrl, writeNavigationToUrl } from '@/utils/url'
 
@@ -31,10 +34,64 @@ const sidebarOpen = ref(false)
 const sidebarCollapsed = useStorage('trivae:sidebar-collapsed', false)
 let navigationGeneration = 0
 const isMobile = useMediaQuery('(max-width: 760px)')
+const isNarrowSplit = useMediaQuery('(max-width: 960px)')
+const isMediumDesktop = useMediaQuery('(max-width: 1280px)')
+const activeSourcePanel = ref<SourceInspectionTarget | null>(null)
+const sourceSidePanel = ref<InstanceType<typeof SourceSidePanel> | null>(null)
 const navigation = ref<HTMLElement | null>(null)
 const sidebarClose = ref<HTMLButtonElement | null>(null)
 const sidebarToggle = ref<HTMLButtonElement | null>(null)
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
+
+/** 视口较窄的桌面屏幕打开右侧来源分栏时，自动临时收起左侧导航，不覆盖用户偏好。 */
+const effectiveSidebarCollapsed = computed(
+  () => sidebarCollapsed.value || (activeSourcePanel.value !== null && isMediumDesktop.value && !isMobile.value),
+)
+
+function openSourcePanel(target: SourceInspectionTarget): void {
+  if (target.selectedIndex === null && activeSourcePanel.value?.turnId === target.turnId) {
+    closeSourcePanel(true)
+    return
+  }
+  activeSourcePanel.value = {
+    ...target,
+    selectedIndex: target.selectedIndex ?? target.sources[0]?.index ?? null,
+  }
+  if (isNarrowSplit.value) {
+    void nextTick(() => sourceSidePanel.value?.focusClose())
+  }
+}
+
+function selectSourceIndex(index: number): void {
+  if (!activeSourcePanel.value) return
+  activeSourcePanel.value = { ...activeSourcePanel.value, selectedIndex: index }
+}
+
+function closeSourcePanel(restoreFocus = true): void {
+  const trigger = activeSourcePanel.value?.trigger
+  activeSourcePanel.value = null
+  if (restoreFocus && trigger && trigger.isConnected) {
+    void nextTick(() => trigger.focus({ preventScroll: true }))
+  }
+}
+
+function handleQuoteFollowUp(quote: FollowUpQuote): void {
+  if (!composerEnabled.value) return
+  composer.value?.setQuote(quote)
+}
+
+function expandSidebar(): void {
+  sidebarCollapsed.value = false
+  if (isMobile.value) {
+    sidebarOpen.value = !sidebarOpen.value
+    return
+  }
+  // 中等桌面宽屏手动展开左导航时，关闭右侧来源分栏以保证正文阅读宽度。
+  if (isMediumDesktop.value && activeSourcePanel.value) {
+    closeSourcePanel(false)
+  }
+  sidebarOpen.value = false
+}
 const suggestions = [
   { title: '总结近期讨论', query: '总结最近一周的主要讨论，按主题整理，并标注消息来源。', icon: '◎' },
   { title: '查找技术方案', query: '最近讨论过哪些技术方案？整理它们的优缺点和适用场景，并提供来源。', icon: '⌕' },
@@ -111,6 +168,7 @@ async function restoreUrl(): Promise<void> {
   }
   const generation = ++navigationGeneration
   navigationError.value = ''
+  closeSourcePanel(false)
   try {
     chat.clearDisplayed()
     const selection = readScopeFromUrl()
@@ -132,13 +190,13 @@ onMounted(async () => {
 useEventListener(window, 'popstate', () => { void restoreUrl() })
 
 onKeyStroke('Escape', (event) => {
-  // 原生来源对话框自行处理Esc，不能顺带终止后台生成。
   if ((event.target as HTMLElement)?.closest('dialog')) return
-  if (sidebarOpen.value) closeSidebar()
+  if (activeSourcePanel.value) closeSourcePanel(true)
+  else if (sidebarOpen.value) closeSidebar()
   else if (chat.activeStreamRequestId) void chat.stopCurrent()
 })
 
-async function handleSend(query: string, accepted: () => void): Promise<void> {
+async function handleSend(query: string, accepted: () => void, quote?: FollowUpQuoteRequestDTO): Promise<void> {
   // 仅阻止当前活跃会话重复提交；其他会话可并发提问。
   if (chat.busy || chat.activeStreamRequestId) return
   await chat.send(
@@ -159,6 +217,7 @@ async function handleSend(query: string, accepted: () => void): Promise<void> {
       if (chat.currentBuffer?.conversationId === conversationId) writeConversationIdToUrl(conversationId)
     },
     accepted,
+    quote,
   )
 }
 
@@ -168,7 +227,7 @@ function handleRetry(assistantId: string): void {
   for (let i = idx - 1; i >= 0; i -= 1) {
     const prev = items[i]
     if (prev && prev.role === 'user') {
-      void handleSend(prev.content, () => {})
+      void handleSend(prev.content, () => {}, prev.quote)
       return
     }
   }
@@ -188,6 +247,7 @@ async function handleScopeSelect(selection: SelectedSourceScope): Promise<void> 
   }
   const generation = ++navigationGeneration
   navigationError.value = ''
+  closeSourcePanel(false)
   scopeStore.select(selection)
   chat.clearDisplayed()
   writeNavigationToUrl(null, selection)
@@ -224,6 +284,7 @@ async function openConversation(
 async function handleOpen(conversationId: string, fromHistory = false): Promise<void> {
   const generation = navigationGeneration + 1
   navigationError.value = ''
+  closeSourcePanel(false)
   try {
     if (await openConversation(conversationId, { fromHistory })) {
       sidebarOpen.value = false
@@ -237,6 +298,7 @@ async function handleOpen(conversationId: string, fromHistory = false): Promise<
 
 function handleNewChat(): void {
   navigationGeneration += 1
+  closeSourcePanel(false)
   const scope = scopeStore.scope
   if (scope === null) return
   chat.newChat(scope)
@@ -246,6 +308,7 @@ function handleNewChat(): void {
 
 function handleDeleted(conversationId: string): void {
   navigationGeneration += 1
+  closeSourcePanel(false)
   if (chat.currentKey === conversationId) chat.closeBuffer(conversationId)
   writeNavigationToUrl(null, selectedSourceScope.value)
   const scope = scopeStore.scope
@@ -254,7 +317,7 @@ function handleDeleted(conversationId: string): void {
 </script>
 
 <template>
-  <div class="chat-shell" :class="{ 'sidebar-collapsed': sidebarCollapsed, 'sidebar-open': sidebarOpen }">
+  <div class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
     <button v-if="sidebarOpen" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
     <aside id="chat-navigation" ref="navigation" class="chat-navigation" aria-label="聊天导航" :role="sidebarOpen && isMobile ? 'dialog' : undefined" :aria-modal="sidebarOpen && isMobile ? true : undefined">
       <div class="sidebar-brand">
@@ -269,13 +332,13 @@ function handleDeleted(conversationId: string): void {
       <div class="sidebar-footer"><span class="status-dot" />本地工作空间<span class="ml-auto">群聊知识助手</span></div>
     </aside>
 
-    <main class="chat-main" :inert="sidebarOpen && isMobile">
+    <main class="chat-main" :inert="(sidebarOpen && isMobile) || (activeSourcePanel !== null && isNarrowSplit)">
       <header class="chat-header">
-        <button ref="sidebarToggle" class="icon-button sidebar-toggle" aria-label="展开侧栏" aria-controls="chat-navigation" :aria-expanded="isMobile ? sidebarOpen : !sidebarCollapsed" @click="sidebarCollapsed = false; sidebarOpen = isMobile ? !sidebarOpen : false">
+        <button ref="sidebarToggle" class="icon-button sidebar-toggle" aria-label="展开侧栏" aria-controls="chat-navigation" :aria-expanded="isMobile ? sidebarOpen : !effectiveSidebarCollapsed" @click="expandSidebar">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></svg>
         </button>
         <div class="header-identity"><span class="font-semibold">Trivae</span><span class="header-subtitle">群聊知识助手</span></div>
-        <button class="scope-chip" data-testid="current-scope" :title="currentScopeDisplay.title" @click="sidebarCollapsed = false; sidebarOpen = isMobile">
+        <button class="scope-chip" data-testid="current-scope" :title="currentScopeDisplay.title" @click="expandSidebar">
           <span class="status-dot" /><span>{{ currentScopeDisplay.label }}</span><span aria-hidden="true">⌄</span>
         </button>
       </header>
@@ -311,9 +374,23 @@ function handleDeleted(conversationId: string): void {
 
           <template v-for="item in currentBuffer?.items ?? []" :key="item.id">
             <div v-if="item.role === 'user'" class="user-turn">
-              <div class="user-bubble">{{ item.content }}</div>
+              <div class="user-bubble">
+                <blockquote v-if="splitQuotedUserMessage(item.content).quote" class="user-quote-preview">
+                  {{ splitQuotedUserMessage(item.content).quote }}
+                </blockquote>
+                <div>{{ splitQuotedUserMessage(item.content).body }}</div>
+              </div>
             </div>
-            <AssistantTurn v-else :item="item" :conversation-id="currentBuffer?.conversationId ?? null" @retry="handleRetry(item.id)" />
+            <AssistantTurn
+              v-else
+              :item="item"
+              :conversation-id="currentBuffer?.conversationId ?? null"
+              :active-source-turn-id="activeSourcePanel?.turnId ?? null"
+              :can-follow-up="composerEnabled"
+              @retry="handleRetry(item.id)"
+              @inspect-source="openSourcePanel"
+              @quote-followup="handleQuoteFollowUp"
+            />
           </template>
         </div>
         <div v-if="!following" class="follow-tail">
@@ -323,5 +400,22 @@ function handleDeleted(conversationId: string): void {
 
       <ChatComposer ref="composer" :context-key="currentBuffer" :disabled="!composerEnabled" :busy="chat.busy" :running="chat.activeStreamRequestId !== null" :calibrating="activeCalibrating" @send="handleSend" @stop="chat.stopCurrent()" />
     </main>
+
+    <button
+      v-if="activeSourcePanel && isNarrowSplit"
+      type="button"
+      class="source-pane-backdrop"
+      tabindex="-1"
+      aria-label="关闭来源面板"
+      @click="closeSourcePanel(true)"
+    />
+    <SourceSidePanel
+      v-if="activeSourcePanel"
+      ref="sourceSidePanel"
+      :target="activeSourcePanel"
+      :is-narrow="isNarrowSplit"
+      @close="closeSourcePanel(true)"
+      @select="selectSourceIndex"
+    />
   </div>
 </template>

@@ -70,6 +70,33 @@ class ConversationRenameRequest(BaseModel):
     title: str = Field(min_length=1, max_length=120)
 
 
+class FollowUpQuoteRequest(BaseModel):
+    """划词/分块引用追问载荷；仅传文本与历史来源序号，具体消息锚点由后端从可信存储解析。"""
+
+    text: str = Field(min_length=1, max_length=2000)
+    source_message_ordinal: int | None = Field(default=None, ge=0)
+    source_indices: list[int] = Field(default_factory=list, max_length=10)
+
+    @field_validator("text")
+    @classmethod
+    def _validate_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("quote text must be a non-empty string")
+        return normalized
+
+    @field_validator("source_indices")
+    @classmethod
+    def _validate_source_indices(cls, value: list[int]) -> list[int]:
+        deduped: list[int] = []
+        for item in value:
+            if item < 1:
+                raise ValueError("source_indices must contain positive integers")
+            if item not in deduped:
+                deduped.append(item)
+        return deduped
+
+
 class QueryStreamRequest(BaseModel):
     """流式 Query 请求；scope/conversation 与 Application 契约一一对应。"""
 
@@ -77,6 +104,7 @@ class QueryStreamRequest(BaseModel):
     scope: ScopeRequest
     conversation_id: str | None = Field(default=None, min_length=1)
     request_id: str | None = Field(default=None, min_length=1)
+    quote: FollowUpQuoteRequest | None = None
 
     @field_validator("query")
     @classmethod

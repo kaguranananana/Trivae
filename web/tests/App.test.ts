@@ -278,4 +278,155 @@ describe('App source scope navigation', () => {
     wrapper.unmount()
   })
 
+  it('opens split-pane source inspector alongside the answer and supports section quote follow-up', async () => {
+    const streamPayloads: Record<string, unknown>[] = []
+    const convWithAnswer = {
+      ...allSummary,
+      messages: [
+        { message_id: 'u1', ordinal: 0, role: 'user', content: 'agent 趋势是什么', created_at: '2026-08-30T08:00:00Z', trace_id: null, process_projection: null },
+        {
+          message_id: 'a1',
+          ordinal: 1,
+          role: 'assistant',
+          content: '### 核心主线\n\n持久化运行时正在成为底座[[cite:1]]。',
+          created_at: '2026-08-30T08:00:05Z',
+          trace_id: 'trace-1',
+          process_projection: null,
+          answer_blocks: [{ block_id: 'b1', text: '### 核心主线\n\n持久化运行时正在成为底座[[cite:1]]。', source_indices: [1] }],
+          sources: [
+            {
+              index: 1,
+              kind: 'message',
+              evidence_ids: ['e1'],
+              relations: ['supports'],
+              snapshot: {
+                session_display: '研发群',
+                author_display: 'JoyeBot',
+                timestamp_ms: 1_725_000_000_000,
+                timezone: 'UTC',
+                excerpt: '简短摘录',
+                excerpt_truncated: true,
+                source_message_id: 'm1',
+                urls: [],
+              },
+            },
+          ],
+        },
+      ],
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
+      if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
+      if (url === '/api/conversations/conv-all') return new Response(JSON.stringify(convWithAnswer))
+      if (url.includes('/sources/1/context')) {
+        return new Response(JSON.stringify({
+          outer_before: [{ internal_message_id: 'q0', session_id: 's1', session_display: '研发群', sender: '群友', timestamp: 900, content: '@JoyeBot 问个趋势', is_target: false }],
+          messages: [{ internal_message_id: 'm1', session_id: 's1', session_display: '研发群', sender: 'JoyeBot', timestamp: 1000, content: '持久化完整原文', is_target: true }],
+        }))
+      }
+      if (url === '/api/query/stream') {
+        streamPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(
+          `${JSON.stringify({ type: 'stream.started', request_id: 'r1', conversation_id: 'conv-all' })}\n${JSON.stringify({ type: 'stream.end', request_id: 'r1', status: 'completed', conversation_id: 'conv-all', sources: [], limitations: [] })}\n`,
+          { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    window.history.replaceState(null, '', '/?conversation_id=conv-all')
+    const wrapper = mount(App, { attachTo: document.body, global: { plugins: [createPinia()] } })
+    await flushPromises()
+
+    // 点击行内角标打开右侧分栏（非遮罩 dialog），左右同屏可见。
+    const citeBtn = wrapper.get('button.inline-cite-badge[data-cite-index="1"]')
+    await citeBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.get('aside.source-pane').text()).toContain('@JoyeBot 问个趋势')
+    expect(wrapper.get('aside.source-pane [data-source-content]').text()).toBe('持久化完整原文')
+
+    // 关闭来源分栏恢复焦点到触发按钮。
+    await wrapper.get('[aria-label="关闭来源面板"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('aside.source-pane').exists()).toBe(false)
+    expect(document.activeElement).toBe(citeBtn.element)
+
+    // 点击「追问此节」填充引用条并随流式请求携带 quote 锚点信息。
+    await wrapper.get('button.block-followup-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="composer-quote"]').text()).toContain('核心主线')
+    await wrapper.findAll('.composer-quote-chip')[0]!.trigger('click')
+    await flushPromises()
+    expect(streamPayloads).toHaveLength(1)
+    expect(streamPayloads[0]).toMatchObject({
+      conversation_id: 'conv-all',
+      quote: {
+        source_message_ordinal: 1,
+        source_indices: [1],
+      },
+    })
+    wrapper.unmount()
+    window.history.replaceState(null, '', '/')
+  })
+
+  it('preserves follow-up quote metadata when retrying a failed quoted turn', async () => {
+    const streamPayloads: Record<string, unknown>[] = []
+    let callCount = 0
+    const longQuote = '长引用内容。'.repeat(70)
+    const convWithAnswer = {
+      ...allSummary,
+      messages: [
+        { message_id: 'u1', ordinal: 0, role: 'user', content: '原问题', created_at: '2026-08-30T08:00:00Z', trace_id: null, process_projection: null },
+        {
+          message_id: 'a1',
+          ordinal: 1,
+          role: 'assistant',
+          content: longQuote,
+          created_at: '2026-08-30T08:00:05Z',
+          trace_id: 'trace-1',
+          process_projection: null,
+          answer_blocks: [{ block_id: 'b1', text: longQuote, source_indices: [1] }],
+          sources: [],
+        },
+      ],
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
+      if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
+      if (url === '/api/conversations/conv-all') return new Response(JSON.stringify(convWithAnswer))
+      if (url === '/api/query/stream') {
+        callCount += 1
+        streamPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        const status = callCount === 1 ? 'failed' : 'completed'
+        return new Response(
+          `${JSON.stringify({ type: 'stream.started', request_id: `r${callCount}`, conversation_id: 'conv-all' })}\n${JSON.stringify({ type: 'stream.end', request_id: `r${callCount}`, status, conversation_id: 'conv-all', sources: [], limitations: [] })}\n`,
+          { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    window.history.replaceState(null, '', '/?conversation_id=conv-all')
+    const wrapper = mount(App, { attachTo: document.body, global: { plugins: [createPinia()] } })
+    await flushPromises()
+
+    await wrapper.get('button.block-followup-btn').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('.composer-quote-chip')[0]!.trigger('click')
+    await flushPromises()
+    expect(streamPayloads).toHaveLength(1)
+
+    const retryBtn = wrapper.findAll('button').find((b) => b.text() === '重试')
+    expect(retryBtn).toBeDefined()
+    await retryBtn!.trigger('click')
+    await flushPromises()
+    expect(streamPayloads).toHaveLength(2)
+    expect(streamPayloads[1]?.quote).toEqual(streamPayloads[0]?.quote)
+    wrapper.unmount()
+    window.history.replaceState(null, '', '/')
+  })
+
 })

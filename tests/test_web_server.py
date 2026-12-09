@@ -565,6 +565,176 @@ class ConversationListSelectorApiTests(unittest.TestCase):
 
         self._run(scenario())
 
+    def test_forwarded_source_context_includes_outer_group_neighbors_and_quote_followup_hint(self) -> None:
+        """转发子消息上下文应带出外层触发群聊邻居；引用追问应将锚点注入 runtime 且不污染落库正文。"""
+        from trivae.capabilities.contracts import ExecutionScope
+        from trivae.query.evidence import (
+            AnswerArtifact,
+            AnswerContentBlock,
+            CitationBinding,
+            EvidenceItem,
+            EvidenceSource,
+            MessageDisplaySnapshot,
+            MessageSource,
+        )
+        from trivae.retrieval.structured import ForwardProvenance
+
+        captured_runtime_queries: list[str] = []
+
+        class _CapturingRuntime:
+            def stream(self, request: AgentRunRequest, abort_event: object | None = None) -> Any:
+                captured_runtime_queries.append(request.query)
+
+                async def _iterator() -> AsyncIterator[RuntimeEvent]:
+                    yield _runtime_event("run_started")
+                    yield _runtime_event("content_delta", text="ok")
+                    yield _runtime_event("completed", result=_completed_result())
+
+                return _iterator()
+
+            async def run(self, request: AgentRunRequest) -> RuntimeResult:
+                captured_runtime_queries.append(request.query)
+                return _completed_result()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "raw"
+                raw.mkdir()
+                fwd_msg = make_message("m-fwd", 2, 1_768_435_200_000, "")
+                fwd_msg["type"] = "forward"
+                fwd_msg["sender"] = {"uid": "u-bot", "uin": "10002", "name": "副校长Bot"}
+                fwd_msg["content"] = {
+                    "text": "[转发消息]",
+                    "elements": [
+                        {
+                            "type": "forward",
+                            "data": {
+                                "messages": [
+                                    {
+                                        "messageId": "inner-1",
+                                        "timestamp": 1_768_435_199_000,
+                                        "sender": {"uid": "u-joye", "uin": "10003", "name": "JoyeBot"},
+                                        "content": {"text": "Agent 趋势核心四条线正文", "elements": [{"type": "text", "data": {"text": "Agent 趋势核心四条线正文"}}]},
+                                    },
+                                    {
+                                        "messageId": "inner-2",
+                                        "timestamp": 1_768_435_199_500,
+                                        "sender": {"uid": "u-joye", "uin": "10003", "name": "JoyeBot"},
+                                        "content": {"text": "第四条：C端与C-pro割裂", "elements": [{"type": "text", "data": {"text": "第四条：C端与C-pro割裂"}}]},
+                                    },
+                                ]
+                            },
+                        }
+                    ],
+                }
+                q_msg = make_message("m-q", 1, 1_768_435_190_000, "@副校长Bot 现在agent发展趋势是什么")
+                after_msg = make_message("m-after", 3, 1_768_435_210_000, "讲得挺透彻")
+                write_export(
+                    raw,
+                    "g(100).json",
+                    [q_msg, fwd_msg, after_msg],
+                    chat_name="技术群",
+                    peer_uid="100",
+                    version="5.5.64",
+                )
+
+                application = create_application(root / "web.sqlite3", agent_runtime=_CapturingRuntime())
+                try:
+                    application.import_directory(raw)
+                    session_id = application.list_sessions()[0].session_id
+                    root_id = f"{session_id}:m-fwd"
+                    child_id = f"{root_id}#forward:0.0"
+                    scope = ExecutionScope(allowed_session_ids=(session_id,))
+                    conv = application.create_conversation(scope)
+                    artifact = AnswerArtifact(
+                        content_blocks=(AnswerContentBlock("claim-1", "核心趋势是四条线[[cite:1]]。"),),
+                        citation_bindings=(CitationBinding("claim-1", ("ev-1",)),),
+                        evidence_items=(
+                            EvidenceItem(
+                                evidence_id="ev-1",
+                                finding="JoyeBot 四条线分析",
+                                criterion="direct",
+                                sufficiency="sufficient",
+                                sources=(
+                                    EvidenceSource(
+                                        "supports",
+                                        MessageSource(
+                                            run_id="r0",
+                                            tool_call_id="r0/tc/1",
+                                            tool_result_id="r0/tr/1",
+                                            result_item_id="msg/1",
+                                            session_id=session_id,
+                                            internal_message_id=child_id,
+                                            snapshot=MessageDisplaySnapshot(
+                                                session_display="技术群",
+                                                author_display="JoyeBot",
+                                                timestamp_ms=1_768_435_200_000,
+                                                timezone="UTC",
+                                                excerpt="Agent 趋势核心四条线",
+                                                excerpt_truncated=False,
+                                                source_message_id=None,
+                                                forward=ForwardProvenance(
+                                                    root_message_id=root_id,
+                                                    parent_message_id=root_id,
+                                                    path="content.elements[0].data.messages[0]",
+                                                    original_timestamp=1_768_435_199_000,
+                                                    root_source_message_id="m-fwd",
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        limitations=(),
+                    )
+                    application.conversation_store.commit_turn(conv.conversation_id, "agent 趋势", artifact)
+
+                    app = create_web_app(application, host="127.0.0.1")
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                        # 1. 转发子消息上下文带出外层前后群聊邻居（且不含外层壳子自身）。
+                        ctx_resp = await client.get(
+                            f"/api/conversations/{conv.conversation_id}/messages/1/sources/1/context?before=2&after=2"
+                        )
+                        self.assertEqual(ctx_resp.status_code, 200)
+                        ctx_json = ctx_resp.json()
+                        self.assertEqual([m["content"] for m in ctx_json["outer_before"]], ["@副校长Bot 现在agent发展趋势是什么"])
+                        self.assertEqual([m["content"] for m in ctx_json["outer_after"]], ["讲得挺透彻"])
+                        self.assertTrue(any(m["is_target"] and "四条线正文" in m["content"] for m in ctx_json["messages"]))
+                        self.assertFalse(any(m["internal_message_id"] == root_id for m in ctx_json["outer_before"] + ctx_json["outer_after"]))
+
+                        # 2. 携带 quote 追问时，后端注入可信锚点（含外层 root_message_id）到 runtime，且落库消息保持干净。
+                        stream_resp = await client.post(
+                            "/api/query/stream",
+                            json={
+                                "query": "> 核心趋势是四条线\n\n帮我详细解释",
+                                "scope": {"mode": "sessions", "session_ids": [session_id]},
+                                "conversation_id": conv.conversation_id,
+                                "quote": {
+                                    "text": "核心趋势是四条线",
+                                    "source_message_ordinal": 1,
+                                    "source_indices": [1],
+                                },
+                            },
+                        )
+                        self.assertEqual(stream_resp.status_code, 200)
+                        self.assertEqual(len(captured_runtime_queries), 1)
+                        self.assertIn(child_id, captured_runtime_queries[0])
+                        self.assertIn("no platform id; do not set include_replies=true", captured_runtime_queries[0])
+                        self.assertIn(
+                            f'outer root_message_id="{root_id}" (replies supported)',
+                            captured_runtime_queries[0],
+                        )
+                        self.assertIn("NOT citable evidence until retrieved via tools in this run", captured_runtime_queries[0])
+                        persisted = application.read_conversation(conv.conversation_id)
+                        self.assertEqual(persisted.messages[2].content, "> 核心趋势是四条线\n\n帮我详细解释")
+                        self.assertNotIn(child_id, persisted.messages[2].content)
+                finally:
+                    await application.aclose()
+
+        self._run(scenario())
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

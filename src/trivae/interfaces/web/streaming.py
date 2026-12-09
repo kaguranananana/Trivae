@@ -25,6 +25,7 @@ from trivae.query.evidence import answer_source_summaries
 from trivae.query.streaming import QueryStreamEvent
 
 from .contracts import QueryStreamRequest, WebScopeError
+from .conversation import build_follow_up_exploration_hint
 from .projection import project_answer_blocks, project_conversation_summary, project_source_summary
 
 NDJSON_MEDIA_TYPE = "application/x-ndjson"
@@ -186,6 +187,13 @@ async def _event_generator(
         "conversation_id": conversation_id,
     })
 
+    exploration_hint = build_follow_up_exploration_hint(
+        application,
+        payload.conversation_id,
+        getattr(payload, "quote", None),
+        scope,
+    )
+
     async def run_query() -> QueryResult:
         return await application.query(
             QueryRequest(
@@ -193,6 +201,7 @@ async def _event_generator(
                 scope=scope,
                 conversation_id=payload.conversation_id,
                 request_id=None,
+                exploration_hint=exploration_hint,
             ),
             on_event=on_event,
             abort_event=abort_event,

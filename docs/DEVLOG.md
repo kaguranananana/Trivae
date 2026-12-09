@@ -4,6 +4,18 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-09 · 分栏来源上下文、统一引用角标、划词引用追问与可读性升级
+
+- **问题根因**（源自实机问答 Trace `trace-1d71db43955a4d9dbe4298990b1587b7` 及 UI 实测）：
+  1. 宽泛主题回答按原帖流水账平铺 8 个重叠大节、中后段压成 250+ 字文字墙与行内 `①②③④`，且虚线下划线原话与绿色圆形角标混用，阅读负担重；
+  2. 点击来源以全屏遮罩 `<dialog>` 盖住主回答，且卡片同时展示摘录与需二次点击展开的完整原文，视觉重复；命中 QQ 合并转发子消息（如 JoyeBot 长回答）时，仅返回转发容器内消息，看不到外层群聊是谁 `@bot` 提问触发的；
+  3. 缺少针对回答局部观点的轻量引用追问与原始消息锚点下钻入口。
+- **改动落地**：
+  - **右侧分栏单来源聚焦检视器与外层转发上下文**：新增 [SourceSidePanel.vue](../web/src/components/chat/SourceSidePanel.vue) 并在 [App.vue](../web/src/App.vue)、[SourcesBlock.vue](../web/src/components/chat/SourcesBlock.vue)、[style.css](../web/src/style.css) 落地桌面端左右分栏（中等视口自动临时收起左导航、窄屏回退抽屉）；点开即自动拉取完整群聊上下文，命中原消息深色高亮、未命中上下文浅色弱化、消除摘录与原文重复，转发技术溯源收进折叠 `<details>`；[conversation.py](../src/trivae/interfaces/web/conversation.py) 与 [projection.py](../src/trivae/interfaces/web/projection.py) 为合并转发子消息补充同 `scope` 下的外层群聊前后邻居（`outer_before` / `outer_after`）。
+  - **统一引用角标与划词/分块引用追问**：[markdown.ts](../web/src/utils/markdown.ts) 移除偶发触发的虚线下划线引用，统一渲染为低干扰上标角标，并新增用户追问引用块拆分；[AssistantTurn.vue](../web/src/components/chat/AssistantTurn.vue)、[ChatComposer.vue](../web/src/components/composer/ChatComposer.vue)、[chat.ts](../web/src/stores/chat.ts) 支持划词浮层「引用追问」、分块「追问此节」、输入框引用条/一键快捷追问及失败重试保留引用；[contracts.py](../src/trivae/interfaces/web/contracts.py)、[conversation.py](../src/trivae/interfaces/web/conversation.py)、[streaming.py](../src/trivae/interfaces/web/streaming.py) 与 [contracts.py](../src/trivae/query/contracts.py) 由后端从持久化 `answer_artifact` 解析可信消息锚点（含转发 `outer root_message_id` 与平台消息 ID 回复能力标记）注入当轮 runtime 探索提示而不污染落库正文；[contracts.py](../src/trivae/conversation/contracts.py) 剥离历史上下文中的 `[[cite:N]]`。
+  - **首轮回答结构收紧与 E2E 同步**：[prompt.py](../src/trivae/query/runtime/prompt.py) 明确多主题问题采用「2–3 句总览 + 3–5 个跨帖合并主题块 + 讲透要点、去碎片与文字墙」；同步更新 [browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs) 校验分栏不遮挡与自动原文加载，补齐前后端单测。
+- **验证与审查**：`uv run ruff check src tests`、`uv run mypy src`（144 源文件）、`uv run pytest -q`（**891 passed, 1 skipped**）、`pnpm -C web test`（**78 passed**）、`pnpm -C web build` 与 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`）全绿退出 `0`；2 轮 Codex `--deep` 审查闭环修复跨段划选来源收集、重试丢 quote 与无平台 ID 转发子消息禁用 `include_replies=true` 共 4 项问题。
+
 ## 2026-12-09 · 实用性优先检索与总结、校准去阻塞及前端核验提示
 
 - **问题根因**（源自实机长周报 Trace `trace-5be0e3bf3e5a478e8b00482204eabb9b`）：

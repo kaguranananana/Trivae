@@ -137,9 +137,25 @@ function linkifyTrustedText(
   return tokens
 }
 
-const INLINE_CITE_OR_QUOTE_RE = /(「[^」\n]{1,120}」|“[^”\n]{1,120}”)\[\[cite:(\d+)\]\](?!\[\[cite:)|\[\[cite:(\d+)\]\]/g
 const INLINE_CITE_ONLY_RE = /\[\[cite:(\d+)\]\]/g
 const STREAMING_HANDLE_RE = /[ \t]*(?:\[\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*\]|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*\)|（\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*）)/g
+
+/** 拆分带前置引用块的用户追问（`> 引用...\n\n追问正文`），供气泡优雅分层渲染。 */
+export function splitQuotedUserMessage(content: string): { quote: string | null; body: string } {
+  if (!content.startsWith('> ')) return { quote: null, body: content }
+  const lines = content.split('\n')
+  const quoteLines: string[] = []
+  let idx = 0
+  while (idx < lines.length && (lines[idx] ?? '').startsWith('> ')) {
+    quoteLines.push((lines[idx] ?? '').slice(2))
+    idx += 1
+  }
+  while (idx < lines.length && (lines[idx] ?? '').trim() === '') idx += 1
+  const body = lines.slice(idx).join('\n').trim()
+  const quote = quoteLines.join('\n').trim()
+  if (!quote || !body) return { quote: null, body: content }
+  return { quote, body }
+}
 
 /** 清理正文里的内部 `[[cite:N]]` 标记，供剪贴板复制使用。 */
 export function stripInlineCitations(text: string): string {
@@ -172,29 +188,16 @@ function createInlineCitationTokens(
   }
   const tokens: Token[] = []
   let cursor = 0
-  INLINE_CITE_OR_QUOTE_RE.lastIndex = 0
+  INLINE_CITE_ONLY_RE.lastIndex = 0
   let match: RegExpExecArray | null
-  while ((match = INLINE_CITE_OR_QUOTE_RE.exec(text)) !== null) {
+  while ((match = INLINE_CITE_ONLY_RE.exec(text)) !== null) {
     if (match.index > cursor) {
       const before = new tokenConstructor('text', '', 0)
       before.content = text.slice(cursor, match.index)
       tokens.push(before)
     }
-    const quoteText = match[1]
-    const quoteCite = match[2]
-    const badgeCite = match[3]
-    if (quoteText && quoteCite) {
-      const open = new tokenConstructor('inline_quote_cite_open', 'button', 1)
-      open.attrSet('type', 'button')
-      open.attrSet('class', 'inline-quote-cite')
-      open.attrSet('data-cite-index', quoteCite)
-      open.attrSet('aria-label', `查看原话来源 ${quoteCite}`)
-      open.attrSet('title', `点击查看原消息 [${quoteCite}]`)
-      const inner = new tokenConstructor('text', '', 0)
-      inner.content = quoteText
-      const close = new tokenConstructor('inline_quote_cite_close', 'button', -1)
-      tokens.push(open, inner, close)
-    } else if (badgeCite) {
+    const badgeCite = match[1]
+    if (badgeCite) {
       const open = new tokenConstructor('inline_cite_badge_open', 'button', 1)
       open.attrSet('type', 'button')
       open.attrSet('class', 'inline-cite-badge')

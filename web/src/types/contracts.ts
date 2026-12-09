@@ -83,6 +83,35 @@ export interface ContextMessageDTO {
   unexpanded_forward_paths?: string[]
 }
 
+export interface SourceContextResponseDTO {
+  source_index?: number
+  messages: ContextMessageDTO[]
+  outer_before?: ContextMessageDTO[]
+  outer_after?: ContextMessageDTO[]
+}
+
+export interface FollowUpQuoteRequestDTO {
+  text: string
+  source_message_ordinal?: number | null
+  source_indices?: number[]
+}
+
+export interface FollowUpQuote {
+  text: string
+  sourceMessageOrdinal?: number
+  sourceIndices: number[]
+}
+
+export interface SourceInspectionTarget {
+  turnId: string
+  sources: SourceItem[]
+  conversationId: string | null
+  traceId: string | null
+  messageOrdinal?: number
+  selectedIndex: number | null
+  trigger?: HTMLElement | null
+}
+
 export interface ToolResultItem {
   kind: 'message' | 'structured'
   source_handle: string

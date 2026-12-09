@@ -3,8 +3,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import SourcesBlock from '@/components/chat/SourcesBlock.vue'
+import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import { api } from '@/api/client'
-import type { SourceItem } from '@/types/contracts'
+import type { SourceInspectionTarget, SourceItem } from '@/types/contracts'
 
 const messageSource: SourceItem = {
   index: 1,
@@ -33,126 +34,150 @@ const structuredSource: SourceItem = {
   value: 42,
 }
 
-describe('SourcesBlock', () => {
+function makeTarget(overrides: Partial<SourceInspectionTarget> = {}): SourceInspectionTarget {
+  return {
+    turnId: 'turn-1',
+    sources: [messageSource],
+    conversationId: 'c1',
+    traceId: 't1',
+    messageOrdinal: 7,
+    selectedIndex: 1,
+    ...overrides,
+  }
+}
+
+describe('SourcesBlock & SourceSidePanel', () => {
   afterEach(() => vi.restoreAllMocks())
 
-  it('uses the known ordinal for multiple sources without refetching conversation history', async () => {
-    const conversation = vi.spyOn(api, 'conversation')
-    vi.spyOn(api, 'sourceContext').mockResolvedValue({ messages: [{ internal_message_id: 'm', session_id: 's', session_display: '群', sender: '作者', timestamp: 1, content: '原文', is_target: true }] })
-    const wrapper = mount(SourcesBlock, { props: { sources: [messageSource, { ...messageSource, index: 2 }], conversationId: 'c', traceId: 't', messageOrdinal: 7 } })
-    await wrapper.get('button').trigger('click')
-    for (const button of wrapper.findAll('button').filter((button) => button.text() === '查看完整原消息')) {
-      await button.trigger('click')
-      await flushPromises()
-    }
-    expect(conversation).not.toHaveBeenCalled()
-    expect(api.sourceContext).toHaveBeenCalledWith('c', 7, 1, 3, 3)
-    expect(api.sourceContext).toHaveBeenCalledWith('c', 7, 2, 3, 3)
+  it('does not render an empty SourcesBlock and emits open on click', async () => {
+    const empty = mount(SourcesBlock, { props: { sources: [] } })
+    expect(empty.find('button').exists()).toBe(false)
+    empty.unmount()
+
+    const wrapper = mount(SourcesBlock, { props: { sources: [messageSource, structuredSource], active: false } })
+    const btn = wrapper.get('button')
+    expect(btn.attributes('aria-expanded')).toBe('false')
+    expect(btn.text()).toContain('查看消息来源 · 2')
+    await btn.trigger('click')
+    expect(wrapper.emitted('open')).toHaveLength(1)
+    expect(wrapper.emitted('open')![0]![0]).toBeNull()
     wrapper.unmount()
   })
 
-  it('allows an explicit reread after conversation or source request fails', async () => {
-    // 已观察到的失败状态不能永久缓存；只由用户点击重读，不自动重试。
+  it('auto-loads full canonical context on open without duplicating excerpt and reuses known ordinal', async () => {
+    const conversation = vi.spyOn(api, 'conversation')
+    const context = vi.spyOn(api, 'sourceContext').mockResolvedValue({
+      outer_before: [
+        {
+          internal_message_id: 'outer-q',
+          session_id: 's1',
+          session_display: '群',
+          sender: '群友甲',
+          timestamp: 900,
+          content: '@JoyeBot 现在 agent 趋势是什么？',
+          is_target: false,
+        },
+      ],
+      messages: [
+        {
+          internal_message_id: 'm1',
+          session_id: 's1',
+          session_display: '群',
+          sender: 'Alice',
+          timestamp: 1000,
+          content: '完整原消息正文，包含全部细节。',
+          is_target: true,
+        },
+        {
+          internal_message_id: 'm2',
+          session_id: 's1',
+          session_display: '群',
+          sender: 'Bob',
+          timestamp: 1050,
+          content: '同组下一条补充消息',
+          is_target: false,
+        },
+      ],
+      outer_after: [
+        {
+          internal_message_id: 'outer-r',
+          session_id: 's1',
+          session_display: '群',
+          sender: '群友乙',
+          timestamp: 1100,
+          content: '这个总结很有启发',
+          is_target: false,
+        },
+      ],
+    })
+
+    const wrapper = mount(SourceSidePanel, {
+      props: {
+        target: makeTarget({ sources: [messageSource, { ...messageSource, index: 2 }] }),
+      },
+    })
+    await flushPromises()
+
+    expect(conversation).not.toHaveBeenCalled()
+    expect(context).toHaveBeenCalledWith('c1', 7, 1, 3, 3)
+    expect(wrapper.text()).toContain('转发前的群聊对话')
+    expect(wrapper.text()).toContain('@JoyeBot 现在 agent 趋势是什么？')
+    expect(wrapper.text()).toContain('转发后的群聊对话')
+    expect(wrapper.text()).toContain('这个总结很有启发')
+    // 命中原消息高亮，未命中上下文浅色弱化，且不再把旧摘录重复展示一遍。
+    expect(wrapper.get('.source-ctx-msg.is-target [data-source-content]').text()).toBe('完整原消息正文，包含全部细节。')
+    expect(wrapper.findAll('.source-ctx-msg.is-context')).toHaveLength(3)
+    expect(wrapper.text()).not.toContain('canonical source excerpt')
+
+    // 切换到来源 [2] 后自动加载 [2]，切回 [1] 命中缓存不重复请求。
+    await wrapper.findAll('[role="tab"]')[1]!.trigger('click')
+    expect(wrapper.emitted('select')).toEqual([[2]])
+    await wrapper.setProps({ target: makeTarget({ sources: [messageSource, { ...messageSource, index: 2 }], selectedIndex: 2 }) })
+    await flushPromises()
+    expect(context).toHaveBeenCalledWith('c1', 7, 2, 3, 3)
+
+    await wrapper.setProps({ target: makeTarget({ sources: [messageSource, { ...messageSource, index: 2 }], selectedIndex: 1 }) })
+    await flushPromises()
+    expect(context).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('resolves ordinal once when omitted and allows explicit reread after failure', async () => {
     vi.spyOn(api, 'conversation')
       .mockRejectedValueOnce(new Error('本地来源读取失败'))
       .mockResolvedValue({
-        conversation_id: 'c1', created_at: '', updated_at: '', scope: null,
+        conversation_id: 'c1',
+        created_at: '',
+        updated_at: '',
+        scope: null,
         messages: [{ message_id: 'm1', ordinal: 7, role: 'assistant', content: '', created_at: '', trace_id: 't1', process_projection: null }],
       })
-    const context = vi.spyOn(api, 'sourceContext').mockRejectedValueOnce(new Error('读取中断')).mockResolvedValue({
-      messages: [{ internal_message_id: 'm', session_id: 's', session_display: '群', sender: '作者', timestamp: 1, content: '重读成功的原文', is_target: true }],
+    const context = vi
+      .spyOn(api, 'sourceContext')
+      .mockRejectedValueOnce(new Error('读取中断'))
+      .mockResolvedValue({
+        messages: [{ internal_message_id: 'm', session_id: 's', session_display: '群', sender: '作者', timestamp: 1, content: '重读成功的原文', is_target: true }],
+      })
+
+    const wrapper = mount(SourceSidePanel, {
+      props: { target: makeTarget({ messageOrdinal: undefined }) },
     })
-    const wrapper = mount(SourcesBlock, { props: { sources: [messageSource], conversationId: 'c1', traceId: 't1' } })
-    await wrapper.get('button').trigger('click')
-    await wrapper.findAll('button').find((button) => button.text() === '查看完整原消息')!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('本地来源读取失败')
     expect(wrapper.find('[data-source-content]').exists()).toBe(false)
 
-    await wrapper.findAll('button').find((button) => button.text() === '重新读取')!.trigger('click')
+    await wrapper.get('.source-reread').trigger('click')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('读取中断')
-    const retry = wrapper.findAll('button').find((button) => button.text() === '重新读取')
-    expect(retry).toBeDefined()
-    await retry!.trigger('click')
+
+    await wrapper.get('.source-reread').trigger('click')
     await flushPromises()
     expect(context).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-source-content]').text()).toBe('重读成功的原文')
     wrapper.unmount()
   })
 
-  it('loads the full canonical source using the persisted message ordinal', async () => {
-    // 原文尾部不在引用摘录里，点击后必须通过正式接口完整显示。
-    const content = '原消息背景。'.repeat(220) + '尾部问题：岗位偏全栈还是前端？'
-    vi.spyOn(api, 'conversation').mockResolvedValue({
-      conversation_id: 'conversation-1', created_at: '', updated_at: '', scope: null,
-      messages: [{ message_id: 'message-7', ordinal: 7, role: 'assistant', content: '', created_at: '',
-        trace_id: 'trace-1', process_projection: null }],
-    })
-    const context = vi.spyOn(api, 'sourceContext').mockResolvedValue({ messages: [{
-      internal_message_id: 'original-1', session_id: 'session-1', session_display: '讨论组',
-      sender: 'Alice', timestamp: 1000, content, is_target: true,
-    }] })
-    const wrapper = mount(SourcesBlock, {
-      props: { sources: [messageSource], conversationId: 'conversation-1', traceId: 'trace-1' },
-    })
-    await wrapper.get('button').trigger('click')
-    const readButton = wrapper.findAll('button').find((button) => button.text() === '查看完整原消息')!
-    await readButton.trigger('click')
-    await flushPromises()
-
-    expect(context).toHaveBeenCalledWith('conversation-1', 7, 1, 3, 3)
-    expect(wrapper.get('[data-source-content]').text()).toBe(content)
-    await readButton.trigger('click')
-    expect(wrapper.find('[data-source-content]').exists()).toBe(false)
-    await readButton.trigger('click')
-    expect(context).toHaveBeenCalledTimes(1)
-  })
-
-  it('starts collapsed, expands complete details, and collapses again', async () => {
-    const wrapper = mount(SourcesBlock, { props: { sources: [messageSource, structuredSource] } })
-    const button = wrapper.get('button')
-
-    expect(button.attributes('type')).toBe('button')
-    expect(button.attributes('aria-expanded')).toBe('false')
-    expect(button.text()).toBe('▶ 来源 · 2')
-    expect(wrapper.find('ol').exists()).toBe(false)
-
-    await button.trigger('click')
-    expect(button.attributes('aria-expanded')).toBe('true')
-    expect(button.text()).toBe('▼ 来源 · 2')
-    expect(wrapper.find('ol').text()).toContain('Alice')
-    expect(wrapper.find('ol').text()).toContain('GitHub 讨论组')
-    expect(wrapper.find('ol').text()).toContain('canonical source excerpt')
-    expect(wrapper.find('ol').text()).toContain('aggregate:total_count')
-    expect(wrapper.find('ol').text()).toContain('42')
-
-    await button.trigger('click')
-    expect(button.attributes('aria-expanded')).toBe('false')
-    expect(wrapper.find('ol').exists()).toBe(false)
-
-    // 跨回答隔离与重挂载归零：打开第一条不影响第二条，卸载后重新挂载回到折叠态。
-    const secondTurn = mount(SourcesBlock, { props: { sources: [structuredSource] } })
-    await button.trigger('click')
-    expect(wrapper.find('ol').exists()).toBe(true)
-    expect(secondTurn.find('ol').exists()).toBe(false)
-    wrapper.unmount()
-    secondTurn.unmount()
-    const replayTurn = mount(SourcesBlock, { props: { sources: [messageSource] } })
-    expect(replayTurn.get('button').attributes('aria-expanded')).toBe('false')
-    expect(replayTurn.find('ol').exists()).toBe(false)
-    replayTurn.unmount()
-  })
-
-  it('does not render an empty Sources block', () => {
-    const wrapper = mount(SourcesBlock, { props: { sources: [] } })
-
-    expect(wrapper.find('button').exists()).toBe(false)
-    expect(wrapper.find('ol').exists()).toBe(false)
-  })
-
-  it('shows internal sender, original time, forwarded time and the precise export location', async () => {
-    // 同一个 child snapshot 同时保存两种时间，界面必须明确它们分别代表什么。
+  it('shows structured source value, forward provenance details, and unexpanded forward warning', async () => {
     const forwarded: SourceItem = {
       ...messageSource,
       snapshot: {
@@ -171,14 +196,18 @@ describe('SourcesBlock', () => {
         },
       },
     }
-    const wrapper = mount(SourcesBlock, { props: { sources: [forwarded] } })
-    await wrapper.get('button').trigger('click')
-    const text = wrapper.get('ol').text()
-
+    const wrapper = mount(SourceSidePanel, {
+      props: {
+        target: makeTarget({
+          sources: [forwarded, structuredSource],
+          conversationId: null,
+          traceId: null,
+        }),
+      },
+    })
+    const text = wrapper.text()
     expect(text).toContain('转发到本群：')
     expect(text).toContain('原始发送：')
-    expect(text).toContain(new Date(1_720_000_000_000).toLocaleString('zh-CN', { hour12: false }))
-    expect(text).toContain(new Date(messageSource.snapshot!.timestamp_ms).toLocaleString('zh-CN', { hour12: false }))
     expect(text).toContain('内部消息 ID：inside-1')
     expect(text).toContain('发送者 ID：u-original')
     expect(text).toContain('QQ：12345')
@@ -186,9 +215,15 @@ describe('SourcesBlock', () => {
     expect(text).toContain('直接父消息：qq:100:outer#forward:0.1')
     expect(text).toContain('来源文件：group(100).json · messages[6235].content.elements[0]')
     expect(text).not.toContain('raw/group(100).json')
-  })
 
-  it('states that empty exported nodes are missing without presenting the preview as content', async () => {
+    // 切换到结构化来源
+    await wrapper.setProps({
+      target: makeTarget({ sources: [forwarded, structuredSource], selectedIndex: 2, conversationId: null, traceId: null }),
+    })
+    expect(wrapper.text()).toContain('aggregate:total_count')
+    expect(wrapper.text()).toContain('42')
+
+    // 未展开转发节点提示
     const missing: SourceItem = {
       ...messageSource,
       snapshot: {
@@ -196,11 +231,12 @@ describe('SourcesBlock', () => {
         unexpanded_forward_paths: ['content.elements[0].data.messages[2].content.elements[0]'],
       },
     }
-    const wrapper = mount(SourcesBlock, { props: { sources: [missing] } })
-    await wrapper.get('button').trigger('click')
-
-    expect(wrapper.get('ol').text()).toContain('导出 messages=[]；预览不能代表缺失正文')
-    expect(wrapper.get('ol').text()).toContain('content.elements[0].data.messages[2].content.elements[0]')
-    expect(wrapper.get('ol').text()).not.toContain('转发到本群：')
+    await wrapper.setProps({
+      target: makeTarget({ sources: [missing], selectedIndex: 1, conversationId: null, traceId: null }),
+    })
+    expect(wrapper.text()).toContain('导出 messages=[]；预览不能代表缺失正文')
+    expect(wrapper.text()).toContain('content.elements[0].data.messages[2].content.elements[0]')
+    expect(wrapper.text()).not.toContain('转发到本群：')
+    wrapper.unmount()
   })
 })

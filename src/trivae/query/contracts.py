@@ -102,6 +102,7 @@ class QueryRequest:
     conversation_id: str | None = None
     trace_profile: TraceProfile = "normal"
     execution_override: ExecutionOverride = field(default_factory=ExecutionOverride)
+    exploration_hint: str | None = None
 
     def __post_init__(self) -> None:
         """在应用入口校验并规范化查询字段，减少下游分支。"""
@@ -122,6 +123,10 @@ class QueryRequest:
             raise QueryContractError("trace_profile must be normal or debug")
         if not isinstance(self.execution_override, ExecutionOverride):
             raise QueryContractError("execution_override must be an ExecutionOverride")
+        if self.exploration_hint is not None:
+            if not isinstance(self.exploration_hint, str) or not self.exploration_hint.strip():
+                raise QueryContractError("exploration_hint must be a non-empty string when provided")
+            object.__setattr__(self, "exploration_hint", self.exploration_hint.strip())
         object.__setattr__(self, "query", self.query.strip())
         QueryContext(
             query=self.query,
@@ -149,8 +154,9 @@ class QueryRequest:
     ) -> AgentRunRequest:
         """将应用请求编译为同一 Runtime 的输入，不改变 trusted scope identity。"""
 
+        runtime_query = f"{self.query}\n\n{self.exploration_hint}" if self.exploration_hint else self.query
         return AgentRunRequest(
-            query=self.query,
+            query=runtime_query,
             scope=self.scope,
             available_capabilities=self.available_capabilities,
             model_context=self.prior_context,

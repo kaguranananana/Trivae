@@ -1,6 +1,7 @@
 <script setup lang="ts">
-/** 输入框：按对话隔离草稿，自动增高，中文组字期间不会发送。 */
+/** 输入框：按对话隔离草稿与引用追问，自动增高，中文组字期间不会发送。 */
 import { nextTick, ref, watch } from 'vue'
+import type { FollowUpQuote, FollowUpQuoteRequestDTO } from '@/types/contracts'
 
 const props = defineProps<{
   disabled?: boolean
@@ -9,28 +10,36 @@ const props = defineProps<{
   calibrating?: boolean
   contextKey?: string | object | null
 }>()
-const emit = defineEmits<{ send: [query: string, accepted: () => void]; stop: [] }>()
+const emit = defineEmits<{
+  send: [query: string, accepted: () => void, quote?: FollowUpQuoteRequestDTO]
+  stop: []
+}>()
 const draft = ref('')
+const pendingQuote = ref<FollowUpQuote | null>(null)
 const textarea = ref<HTMLTextAreaElement | null>(null)
 const composing = ref(false)
-// 草稿只保存在当前页面内存中，按 scope draft / conversation key 隔离。
-// App 传入稳定的 buffer 对象；草稿转正式对话只改 key，不会切走正在编辑的输入。
+// 草稿与待发送引用均按 scope draft / conversation key 隔离，切换对话互不串线。
 const drafts = new Map<string | object, string>()
+const quotes = new Map<string | object, FollowUpQuote | null>()
+
+const quickFollowUps = [
+  { label: '展开细讲', prompt: '请结合原始聊天记录，帮我再详细展开解释一下这部分内容。' },
+  { label: '看群聊原讨论', prompt: '群里当时围绕这部分具体是怎么讨论的？前后有哪些人的观点或补充？' },
+]
 
 watch(() => props.contextKey, (key, previousKey) => {
-  // 把离开的对话与草稿绑定，返回时才能恢复原文。
-  if (previousKey) drafts.set(previousKey, draft.value)
-  // 未选范围使用空输入，避免向其他对话暴露旧草稿。
+  if (previousKey) {
+    drafts.set(previousKey, draft.value)
+    quotes.set(previousKey, pendingQuote.value)
+  }
   draft.value = key ? drafts.get(key) ?? '' : ''
+  pendingQuote.value = key ? quotes.get(key) ?? null : null
 })
 
-/** 先还原高度，再按真实内容高度增长；超过上限后只滚动输入区。 */
 function resize(): void {
   const element = textarea.value
   if (!element) return
-  // 去除上次固定高度，使删除文本后也能收缩。
   element.style.height = 'auto'
-  // 内容最多占 200px，长问题留在输入区内滚动。
   element.style.height = `${Math.min(element.scrollHeight, 200)}px`
 }
 watch(draft, () => { void nextTick(resize) })
@@ -42,28 +51,51 @@ function setDraft(query: string): void {
   draft.value = query
   focus()
 }
-defineExpose({ focus, setDraft })
-
-function submit(): void {
-  // 门禁必须在清空草稿之前，避免生成中按 Enter 导致文字丢失。
-  if (props.disabled || props.running || props.busy || composing.value) return
-  // 去除首尾空白，保持问题正文的换行。
-  const query = draft.value.trim()
-  // 空问题不触发请求。
-  if (!query) return
-  // 创建成功且问题进入消息列表后才清空，创建失败仍可编辑和再次提交。
-  const submittedDraft = draft.value
-  const submittedContext = props.contextKey
-  emit('send', query, () => {
-    // 等待创建期间的新输入属于用户，不能被旧提交的确认覆盖。
-    if (props.contextKey === submittedContext && draft.value === submittedDraft) draft.value = ''
-    // 用户已切走时，只清理原对话中仍未修改的已接收草稿。
-    else if (submittedContext && drafts.get(submittedContext) === submittedDraft) drafts.set(submittedContext, '')
-  })
+function setQuote(quote: FollowUpQuote): void {
+  pendingQuote.value = quote
+  if (props.contextKey) quotes.set(props.contextKey, quote)
   focus()
 }
+function clearQuote(): void {
+  pendingQuote.value = null
+  if (props.contextKey) quotes.set(props.contextKey, null)
+}
+defineExpose({ focus, setDraft, setQuote, clearQuote })
+
+function submit(overridePrompt?: string): void {
+  if (props.disabled || props.running || props.busy || composing.value) return
+  const question = (overridePrompt ?? draft.value).trim()
+  if (!question) return
+  const submittedDraft = draft.value
+  const submittedQuote = pendingQuote.value
+  const submittedContext = props.contextKey
+
+  const onAccepted = (): void => {
+    if (props.contextKey === submittedContext) {
+      if (!overridePrompt && draft.value === submittedDraft) draft.value = ''
+      if (pendingQuote.value === submittedQuote) pendingQuote.value = null
+    } else if (submittedContext) {
+      if (!overridePrompt && drafts.get(submittedContext) === submittedDraft) drafts.set(submittedContext, '')
+      if (quotes.get(submittedContext) === submittedQuote) quotes.set(submittedContext, null)
+    }
+  }
+
+  if (submittedQuote) {
+    const compactQuote = submittedQuote.text.replace(/\s+/g, ' ').trim().slice(0, 280)
+    const composedQuery = `> ${compactQuote}\n\n${question}`
+    const quoteDto: FollowUpQuoteRequestDTO = {
+      text: submittedQuote.text,
+      source_message_ordinal: submittedQuote.sourceMessageOrdinal ?? null,
+      source_indices: submittedQuote.sourceIndices,
+    }
+    emit('send', composedQuery, onAccepted, quoteDto)
+  } else {
+    emit('send', question, onAccepted)
+  }
+  focus()
+}
+
 function onKeydown(event: KeyboardEvent): void {
-  // 浏览器原生组字状态与 composition 事件共同保证中文确认键不触发发送。
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing || composing.value) return
   event.preventDefault()
   submit()
@@ -73,15 +105,48 @@ function onKeydown(event: KeyboardEvent): void {
 <template>
   <footer class="composer-footer">
     <div class="composer-box" :class="{ 'composer-disabled': disabled }">
-      <textarea ref="textarea" v-model="draft" rows="1" aria-label="输入问题" :placeholder="disabled ? '选择聊天范围后，即可开始提问' : '向 Trivae 提问…'" :disabled="disabled" @input="resize" @compositionstart="composing = true" @compositionend="composing = false" @keydown="onKeydown" />
+      <div v-if="pendingQuote" class="composer-quote" data-testid="composer-quote">
+        <div class="composer-quote-row">
+          <div class="composer-quote-text" :title="pendingQuote.text">
+            <span class="composer-quote-label">引用追问</span>
+            <p>{{ pendingQuote.text }}</p>
+          </div>
+          <button type="button" class="composer-quote-clear" aria-label="取消引用" @click="clearQuote">×</button>
+        </div>
+        <div class="composer-quote-chips">
+          <button
+            v-for="chip in quickFollowUps"
+            :key="chip.label"
+            type="button"
+            class="composer-quote-chip"
+            :disabled="disabled || running || busy"
+            @click="submit(chip.prompt)"
+          >
+            {{ chip.label }}
+          </button>
+        </div>
+      </div>
+
+      <textarea
+        ref="textarea"
+        v-model="draft"
+        rows="1"
+        aria-label="输入问题"
+        :placeholder="disabled ? '选择聊天范围后，即可开始提问' : pendingQuote ? '针对上面引用的内容继续追问…' : '向 Trivae 提问…'"
+        :disabled="disabled"
+        @input="resize"
+        @compositionstart="composing = true"
+        @compositionend="composing = false"
+        @keydown="onKeydown"
+      />
       <div class="composer-toolbar">
-        <span class="composer-context">{{ running ? (calibrating ? '初稿已生成，正在核验来源与链接…' : '正在检索与整理，你可以先写下一条问题') : busy ? '有问题正在处理中，请稍候…' : '基于聊天记录回答' }}</span>
+        <span class="composer-context">{{ running ? (calibrating ? '初稿已生成，正在核验来源与链接…' : '正在检索与整理，你可以先写下一条问题') : busy ? '有问题正在处理中，请稍候…' : pendingQuote ? '将顺着引用线索深挖原聊天记录' : '基于聊天记录回答' }}</span>
         <button v-if="running" class="send-button stop-button" aria-label="停止生成" title="停止生成（Esc）" @click="emit('stop')"><span class="stop-square" /></button>
-        <button v-else class="send-button" aria-label="发送问题" title="发送问题（Enter）" :disabled="disabled || busy || !draft.trim()" @click="submit">
+        <button v-else class="send-button" aria-label="发送问题" title="发送问题（Enter）" :disabled="disabled || busy || !draft.trim()" @click="submit()">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>
         </button>
       </div>
     </div>
-    <div class="composer-hint"><span>Enter 发送 · Shift+Enter 换行</span><span>回答可通过消息来源核实</span></div>
+    <div class="composer-hint"><span>Enter 发送 · Shift+Enter 换行</span><span>划选回答内容可引用追问 · 点击角标对照原消息</span></div>
   </footer>
 </template>

@@ -89,4 +89,34 @@ describe('ChatComposer interaction', () => {
     expect(wrapper.get('.composer-context').text()).toContain('初稿已生成，正在核验来源与链接')
   })
 
+  it('attaches follow-up quote per context, supports custom question and quick chip submission', async () => {
+    const wrapper = mount(ChatComposer, { props: { running: false, contextKey: 'conv-a' } })
+    const vm = wrapper.vm as unknown as {
+      setQuote: (q: { text: string; sourceMessageOrdinal?: number; sourceIndices: number[] }) => void
+    }
+    vm.setQuote({ text: '持久化运行时是标准底座', sourceMessageOrdinal: 2, sourceIndices: [3] })
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="composer-quote"]').text()).toContain('持久化运行时是标准底座')
+
+    // 切走会话后引用隔离，切回恢复。
+    await wrapper.setProps({ contextKey: 'conv-b' })
+    expect(wrapper.find('[data-testid="composer-quote"]').exists()).toBe(false)
+    await wrapper.setProps({ contextKey: 'conv-a' })
+    expect(wrapper.get('[data-testid="composer-quote"]').text()).toContain('持久化运行时是标准底座')
+
+    // 一键快捷追问发送完整引用文本与 quote DTO，确认后清空引用条。
+    await wrapper.findAll('.composer-quote-chip')[0]!.trigger('click')
+    const sent = wrapper.emitted('send')
+    expect(sent).toHaveLength(1)
+    expect(sent![0]![0]).toContain('> 持久化运行时是标准底座')
+    expect(sent![0]![2]).toEqual({
+      text: '持久化运行时是标准底座',
+      source_message_ordinal: 2,
+      source_indices: [3],
+    })
+    ;(sent![0]![1] as () => void)()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="composer-quote"]').exists()).toBe(false)
+  })
+
 })

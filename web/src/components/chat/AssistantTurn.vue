@@ -1,12 +1,13 @@
 <script setup lang="ts">
 /**
- * 一轮 assistant 回答（ChatLab ChatMessage 模式）：
+ * 一轮 assistant 回答：
  * 运行中 = timeline 模式，过程块实时出现；完成后收拢为「执行过程」组。
- * Trivae 的 QueryStreamAdapter 只把最终 answer 投影为正文，过程块永远没有 text 块，
- * 因此 Answer 始终渲染在 Process Group 外。
+ * 支持点击统一引用角标打开右侧分栏来源，以及划词/分块引用追问。
  */
 import { computed, ref, watch } from 'vue'
+import { useEventListener } from '@vueuse/core'
 import type { AssistantItem, ProcessBlock } from '@/stores/chat'
+import type { FollowUpQuote, SourceInspectionTarget } from '@/types/contracts'
 import {
   buildProcessSegments,
   getProcessSegmentDurationMs,
@@ -29,13 +30,27 @@ import {
 } from '@/utils/markdown'
 import { readableLimitations } from '@/utils/presentation'
 
-const props = defineProps<{
-  item: AssistantItem
-  conversationId: string | null
+const props = withDefaults(
+  defineProps<{
+    item: AssistantItem
+    conversationId: string | null
+    activeSourceTurnId?: string | null
+    canFollowUp?: boolean
+  }>(),
+  {
+    activeSourceTurnId: null,
+    canFollowUp: true,
+  },
+)
+const emit = defineEmits<{
+  retry: []
+  'inspect-source': [target: SourceInspectionTarget]
+  'quote-followup': [quote: FollowUpQuote]
 }>()
-const emit = defineEmits<{ retry: [] }>()
 
 const isStreaming = computed(() => props.item.status === 'running')
+const turnEl = ref<HTMLElement | null>(null)
+const answerContainer = ref<HTMLElement | null>(null)
 
 const segments = computed(() => {
   const isFoldable = (block: ProcessBlock): boolean => block.kind !== 'error'
@@ -50,7 +65,6 @@ const segmentOpen = ref<Record<string, boolean>>({})
 function isOpen(index: number): boolean {
   const override = segmentOpen.value[`seg-${index}`]
   if (override !== undefined) return override
-  // ChatLab 行为：运行中的活动段实时展开；完成后折叠，错误组保持展开。
   return (
     isActiveProcessSegment(segments.value, index, isStreaming.value) ||
     hasProcessSegmentError(segments.value[index], (block) => block.kind === 'error')
@@ -90,7 +104,6 @@ const trustedUrls = computed(() => {
 
 const streamingBlocks = computed(() => {
   if (!props.item.answer) return { stableHtml: [] as string[], tailHtml: '' }
-  // 流式期间先隐藏尚未编译的原始 handle（如 [m3-5]），避免界面短暂闪现内部编号。
   const cleanAnswer = isStreaming.value ? stripStreamingHandles(props.item.answer) : props.item.answer
   const { stable, tail } = splitStableMarkdownBlocks(cleanAnswer)
   const urls = trustedUrls.value
@@ -101,7 +114,8 @@ const streamingBlocks = computed(() => {
 })
 const showAnswer = computed(() => props.item.answer.length > 0)
 const canRetry = computed(() => props.item.status === 'failed' || props.item.status === 'aborted' || props.item.status === 'error')
-const sourcesPanel = ref<InstanceType<typeof SourcesBlock> | null>(null)
+const followUpEnabled = computed(() => props.canFollowUp !== false && showAnswer.value && !isStreaming.value)
+
 const renderedBlocks = computed(
   () =>
     props.item.answerBlocks?.map((block) => {
@@ -117,29 +131,162 @@ const renderedBlocks = computed(
       }
     }) ?? [],
 )
+
+function openSourceInspector(index: number | null, trigger?: HTMLElement | null): void {
+  if (props.item.sources.length === 0) return
+  emit('inspect-source', {
+    turnId: props.item.id,
+    sources: props.item.sources,
+    conversationId: props.conversationId,
+    traceId: props.item.traceId,
+    messageOrdinal: props.item.messageOrdinal,
+    selectedIndex: index,
+    trigger: trigger ?? null,
+  })
+}
+
 function handleAnswerClick(event: MouseEvent): void {
   const target = event.target as HTMLElement | null
   const button = target?.closest<HTMLButtonElement>('button[data-cite-index]')
   if (!button) return
   const index = Number(button.dataset.citeIndex)
   if (Number.isInteger(index) && index > 0) {
-    sourcesPanel.value?.openSource(index, button)
+    openSourceInspector(index, button)
   }
 }
+
+// ---------- 划词引用追问浮层 ----------
+const selectionPopover = ref<{
+  top: number
+  left: number
+  quote: FollowUpQuote
+} | null>(null)
+
+function extractIndicesFromRange(range: Range): number[] {
+  const indices: number[] = []
+  const container = answerContainer.value
+  if (!container) return indices
+
+  const addIndex = (idx: number): void => {
+    if (Number.isInteger(idx) && idx > 0 && !indices.includes(idx)) indices.push(idx)
+  }
+
+  const collectBadgesIn = (root: HTMLElement): boolean => {
+    let found = false
+    for (const btn of root.querySelectorAll<HTMLButtonElement>('button[data-cite-index]')) {
+      try {
+        if (range.intersectsNode(btn)) {
+          addIndex(Number(btn.dataset.citeIndex))
+          found = true
+        }
+      } catch {
+        // 某些 DOM 节点不可相交测试时忽略。
+      }
+    }
+    return found
+  }
+
+  // 按每个与选区相交的 answer-block 分别提取：该块内命中行内角标时优先取精确角标，否则回退该块绑定来源。
+  const blocks = props.item.answerBlocks
+  if (blocks?.length) {
+    const blockMap = new Map(blocks.map((b) => [b.block_id, b.source_indices]))
+    for (const blockEl of container.querySelectorAll<HTMLElement>('section.answer-block[data-block-id]')) {
+      try {
+        if (!range.intersectsNode(blockEl)) continue
+      } catch {
+        continue
+      }
+      if (!collectBadgesIn(blockEl)) {
+        const bound = blockEl.dataset.blockId ? blockMap.get(blockEl.dataset.blockId) : undefined
+        if (bound) bound.forEach(addIndex)
+      }
+    }
+    return indices
+  }
+
+  if (collectBadgesIn(container)) return indices
+  return props.item.sources.slice(0, 5).map((s) => s.index)
+}
+
+function updateSelectionPopover(): void {
+  if (!followUpEnabled.value || !answerContainer.value || !turnEl.value) {
+    selectionPopover.value = null
+    return
+  }
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+    selectionPopover.value = null
+    return
+  }
+  const range = selection.getRangeAt(0)
+  if (!answerContainer.value.contains(range.commonAncestorContainer)) {
+    selectionPopover.value = null
+    return
+  }
+  const rawText = selection.toString().replace(/\s+/g, ' ').trim()
+  if (rawText.length < 2) {
+    selectionPopover.value = null
+    return
+  }
+  const turnRect = turnEl.value.getBoundingClientRect()
+  const rangeRect = range.getBoundingClientRect()
+  if (rangeRect.width === 0 && rangeRect.height === 0) {
+    selectionPopover.value = null
+    return
+  }
+  const top = Math.max(0, rangeRect.top - turnRect.top - 40)
+  const centerLeft = rangeRect.left - turnRect.left + rangeRect.width / 2
+  const left = Math.max(64, Math.min(turnRect.width - 64, centerLeft))
+  selectionPopover.value = {
+    top,
+    left,
+    quote: {
+      text: rawText.slice(0, 1200),
+      sourceMessageOrdinal: props.item.messageOrdinal,
+      sourceIndices: extractIndicesFromRange(range).slice(0, 10),
+    },
+  }
+}
+
+function triggerSelectionQuote(): void {
+  const payload = selectionPopover.value?.quote
+  if (!payload) return
+  selectionPopover.value = null
+  window.getSelection()?.removeAllRanges()
+  emit('quote-followup', payload)
+}
+
+function quoteSection(block: { text: string; source_indices: number[] }): void {
+  const cleaned = stripInlineCitations(block.text)
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return
+  emit('quote-followup', {
+    text: cleaned.slice(0, 260),
+    sourceMessageOrdinal: props.item.messageOrdinal,
+    sourceIndices: [...block.source_indices].slice(0, 10),
+  })
+}
+
+useEventListener(document, 'selectionchange', () => {
+  if (!selectionPopover.value) return
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed) selectionPopover.value = null
+})
+
 const limitations = computed(() => readableLimitations(props.item.limitations))
 const copied = ref(false)
 const copyError = ref('')
-// 回答流式更新后取消旧复制提示，避免声称新内容已被复制。
 watch(() => props.item.answer, () => { copied.value = false })
 async function copyAnswer(): Promise<void> {
   copyError.value = ''
   copied.value = false
   try {
-    // 复制原始 Markdown（去除内部行内引用标记），方便用户直接粘贴整理。
     await navigator.clipboard.writeText(stripInlineCitations(props.item.answer))
     copied.value = true
   } catch (error) {
-    // 浏览器拒绝剪贴板时显式提示，不伪造复制成功。
     copyError.value = `复制失败：${error instanceof Error ? error.message : String(error)}`
   }
 }
@@ -159,14 +306,14 @@ const statusLabel = computed(() => {
 </script>
 
 <template>
-  <article class="assistant-turn" aria-label="Trivae 的回答">
+  <article ref="turnEl" class="assistant-turn" aria-label="Trivae 的回答">
     <div class="assistant-identity">
       <span class="assistant-avatar" aria-hidden="true">T</span>
       <span>Trivae</span>
       <span v-if="item.calibrating" class="assistant-working" role="status">正在核验来源与表述…</span>
       <span v-else-if="isStreaming" class="assistant-working" role="status">正在整理…</span>
     </div>
-    <!-- 执行过程：继续沿用实时展开、完成折叠和错误可见的契约。 -->
+
     <template v-for="(segment, index) in segments" :key="`seg-${index}`">
       <div v-if="segment.type === 'process'">
         <div
@@ -214,19 +361,62 @@ const statusLabel = computed(() => {
       </div>
     </template>
 
-    <!-- 最终回答始终位于过程分组之外，方便阅读和复制。 -->
-    <div v-if="showAnswer && !isStreaming && renderedBlocks.length" class="answer-blocks" @click="handleAnswerClick">
-      <section v-for="block in renderedBlocks" :key="block.block_id" class="answer-block">
+    <div
+      v-if="showAnswer && !isStreaming && renderedBlocks.length"
+      ref="answerContainer"
+      class="answer-blocks"
+      @click="handleAnswerClick"
+      @mouseup="updateSelectionPopover"
+    >
+      <section
+        v-for="block in renderedBlocks"
+        :key="block.block_id"
+        :data-block-id="block.block_id"
+        class="answer-block"
+      >
+        <button
+          v-if="followUpEnabled"
+          type="button"
+          class="block-followup-btn"
+          aria-label="追问此节"
+          title="引用此节继续追问"
+          @click="quoteSection(block)"
+        >
+          追问此节
+        </button>
         <div class="md-body" v-html="block.html" />
         <div v-if="block.trailingSourceIndices.length" class="citation-links" aria-label="本段来源">
-          <span>来源</span><button v-for="index in block.trailingSourceIndices" :key="index" :aria-label="`查看来源 ${index}`" @click="sourcesPanel?.openSource(index, $event.currentTarget as HTMLElement)">[{{ index }}]</button>
+          <span>来源</span><button v-for="index in block.trailingSourceIndices" :key="index" type="button" :aria-label="`查看来源 ${index}`" @click="openSourceInspector(index, $event.currentTarget as HTMLElement)">[{{ index }}]</button>
         </div>
       </section>
     </div>
-    <div v-else-if="showAnswer" class="md-body mt-3" @click="handleAnswerClick">
+    <div
+      v-else-if="showAnswer"
+      ref="answerContainer"
+      class="md-body mt-3"
+      @click="handleAnswerClick"
+      @mouseup="updateSelectionPopover"
+    >
       <div v-for="(html, idx) in streamingBlocks.stableHtml" :key="idx" v-html="html" />
       <div v-if="streamingBlocks.tailHtml" v-html="streamingBlocks.tailHtml" />
     </div>
+
+    <div
+      v-if="selectionPopover"
+      class="selection-quote-popover"
+      :style="{ top: `${selectionPopover.top}px`, left: `${selectionPopover.left}px` }"
+    >
+      <button
+        type="button"
+        class="selection-quote-btn"
+        aria-label="引用选中内容追问"
+        @mousedown.prevent
+        @click="triggerSelectionQuote"
+      >
+        引用追问
+      </button>
+    </div>
+
     <div v-if="item.calibrating" class="answer-calibrating" role="status">
       <span class="answer-calibrating-dot" aria-hidden="true" />
       <span>正在核验来源与链接…</span>
@@ -243,7 +433,12 @@ const statusLabel = computed(() => {
       <span>阅读提示</span><ul><li v-for="limitation in limitations" :key="limitation">{{ limitation }}</li></ul>
     </div>
 
-    <SourcesBlock v-if="item.sources.length > 0" ref="sourcesPanel" :sources="item.sources" :conversation-id="conversationId" :trace-id="item.traceId" :message-ordinal="item.messageOrdinal" />
+    <SourcesBlock
+      v-if="item.sources.length > 0"
+      :sources="item.sources"
+      :active="activeSourceTurnId === item.id"
+      @open="(index, trigger) => openSourceInspector(index, trigger)"
+    />
     <div v-if="showAnswer && !isStreaming" class="answer-actions">
       <button class="copy-answer" :aria-label="copied ? '已复制回答' : '复制回答'" @click="copyAnswer">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M15 8V4H4v11h4" /></svg>{{ copied ? '已复制' : '复制回答' }}

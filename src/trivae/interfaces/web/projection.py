@@ -21,7 +21,7 @@ from trivae.query.evidence import (
 )
 from trivae.retrieval.structured import MessageProjection
 
-MAX_SOURCE_CONTEXT_MESSAGES = 10
+MAX_SOURCE_CONTEXT_MESSAGES = 12
 
 
 def project_readiness(readiness: ApplicationReadiness) -> dict[str, object]:
@@ -185,40 +185,62 @@ def project_conversation(conversation: Conversation) -> dict[str, object]:
     }
 
 
+def _project_context_entry(
+    message: MessageProjection,
+    *,
+    is_target: bool,
+) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "internal_message_id": message.internal_message_id,
+        "session_id": message.session_id,
+        "session_display": message.session_display,
+        "sender": message.sender_name or message.sender_user_id or message.sender_platform_id,
+        "timestamp": message.timestamp,
+        "content": message.normalized_content,
+        "is_target": is_target,
+    }
+    if message.forward is not None:
+        # drill-down 与回答来源保留相同的父子链；timestamp 仍按外层转发时间解释。
+        entry["forward"] = message.forward.to_dict()
+        entry["timestamp_semantics"] = "forwarded_at"
+        entry["original_timestamp_utc"] = (
+            None
+            if message.forward.original_timestamp is None
+            else format_timestamp_utc(message.forward.original_timestamp)
+        )
+        entry["source_message_id"] = message.source_message_id
+        entry["sender_platform_id"] = message.sender_platform_id
+        entry["sender_uin"] = message.sender_uin
+    if message.unexpanded_forward_paths:
+        entry["unexpanded_forward_paths"] = list(message.unexpanded_forward_paths)
+    return entry
+
+
 def project_context_messages(
     messages: tuple[MessageProjection, ...],
     *,
     target_internal_message_id: str,
+    outer_before: tuple[MessageProjection, ...] = (),
+    outer_after: tuple[MessageProjection, ...] = (),
 ) -> dict[str, object]:
     """来源上下文 drill-down；目标消息与邻居都来自 canonical read。"""
 
-    projected: list[dict[str, object]] = []
-    for message in messages[:MAX_SOURCE_CONTEXT_MESSAGES]:
-        entry: dict[str, object] = {
-            "internal_message_id": message.internal_message_id,
-            "session_id": message.session_id,
-            "session_display": message.session_display,
-            "sender": message.sender_name or message.sender_user_id or message.sender_platform_id,
-            "timestamp": message.timestamp,
-            "content": message.normalized_content,
-            "is_target": message.internal_message_id == target_internal_message_id,
-        }
-        if message.forward is not None:
-            # drill-down 与回答来源保留相同的父子链；timestamp 仍按外层转发时间解释。
-            entry["forward"] = message.forward.to_dict()
-            entry["timestamp_semantics"] = "forwarded_at"
-            entry["original_timestamp_utc"] = (
-                None
-                if message.forward.original_timestamp is None
-                else format_timestamp_utc(message.forward.original_timestamp)
-            )
-            entry["source_message_id"] = message.source_message_id
-            entry["sender_platform_id"] = message.sender_platform_id
-            entry["sender_uin"] = message.sender_uin
-        if message.unexpanded_forward_paths:
-            entry["unexpanded_forward_paths"] = list(message.unexpanded_forward_paths)
-        projected.append(entry)
-    return {"messages": projected}
+    projected = [
+        _project_context_entry(message, is_target=message.internal_message_id == target_internal_message_id)
+        for message in messages[:MAX_SOURCE_CONTEXT_MESSAGES]
+    ]
+    payload: dict[str, object] = {"messages": projected}
+    if outer_before:
+        payload["outer_before"] = [
+            _project_context_entry(message, is_target=False)
+            for message in outer_before[:MAX_SOURCE_CONTEXT_MESSAGES]
+        ]
+    if outer_after:
+        payload["outer_after"] = [
+            _project_context_entry(message, is_target=False)
+            for message in outer_after[:MAX_SOURCE_CONTEXT_MESSAGES]
+        ]
+    return payload
 
 
 def _json_safe(value: Any) -> Any:
