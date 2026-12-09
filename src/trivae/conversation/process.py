@@ -32,6 +32,7 @@ class TurnProcessCollector:
         self._status: Literal["completed", "failed", "aborted"] | None = None
         # thinking 段在 started 与 completed 之间积累文本；visibility 由 delta 提供。
         self._thinking_index: int | None = None
+        self._search_hit_messages: int | None = None
 
     def handle(self, event: QueryStreamEvent) -> None:
         """消费一个 live event；未知类型不产生伪造步骤。"""
@@ -127,6 +128,12 @@ class TurnProcessCollector:
                     existing["total_items"] = result.get("total_items")
                     existing["item_kind"] = result.get("item_kind")
                     existing["limitations"] = result.get("limitations")
+                    for key in ("hit_items", "total_hits", "retrieved_count"):
+                        if key in result and result.get(key) is not None:
+                            existing[key] = result.get(key)
+                    cumulative = result.get("cumulative_search_hit_messages")
+                    if isinstance(cumulative, int) and not isinstance(cumulative, bool):
+                        self._search_hit_messages = cumulative
             summary = event.result_summary
             if isinstance(summary, Mapping) and "status" in summary:
                 existing["result_status"] = summary.get("status")
@@ -153,7 +160,7 @@ class TurnProcessCollector:
     def to_projection(self) -> dict[str, object]:
         """输出可直接进入 Conversation Store 的 bounded 普通值 mapping。"""
 
-        return {
+        projection: dict[str, object] = {
             "schema_version": 1,
             "router": self._router,
             "plan": self._plan,
@@ -162,6 +169,9 @@ class TurnProcessCollector:
             "error": self._error,
             "status": self._status,
         }
+        if self._search_hit_messages is not None:
+            projection["search_hit_messages"] = self._search_hit_messages
+        return projection
 
 
 def _bounded_arguments(arguments: Mapping[str, object] | None) -> object:

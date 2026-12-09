@@ -14,6 +14,7 @@ import type {
   ConversationSummaryDTO,
   FollowUpQuoteRequestDTO,
   ProcessProjection,
+  RetrievalWindowDTO,
   ScopeRequest,
   SourceItem,
   StreamEnvelope,
@@ -104,6 +105,10 @@ export interface AssistantItem {
   interrupted: boolean
   // 正式引用绑定随历史和终态投影传入；运行中正文保持原有流式体验。
   answerBlocks?: AnswerBlockDTO[]
+  resolvedTimeRange?: Record<string, unknown> | null
+  retrievalCoverage?: Record<string, unknown> | null
+  retrievalWindows?: RetrievalWindowDTO[]
+  searchHitMessages?: number | null
   messageOrdinal?: number
   calibrating?: boolean
 }
@@ -324,6 +329,9 @@ export const useChatStore = defineStore('chat', () => {
     sources?: SourceItem[]
     limitations?: string[]
     answer_blocks?: AnswerBlockDTO[]
+    resolved_time_range?: Record<string, unknown> | null
+    retrieval_coverage?: Record<string, unknown> | null
+    retrieval_windows?: RetrievalWindowDTO[]
     ordinal?: number
   }): AssistantItem {
     const blocks: ProcessBlock[] = []
@@ -376,6 +384,9 @@ export const useChatStore = defineStore('chat', () => {
           const restoredSummary: Record<string, unknown> = {}
           if (step.result_status) restoredSummary['status'] = step.result_status
           if (step.total_items !== undefined && step.total_items !== null) restoredSummary['total_items'] = step.total_items
+          if (step.hit_items !== undefined && step.hit_items !== null) restoredSummary['hit_items'] = step.hit_items
+          if (step.total_hits !== undefined && step.total_hits !== null) restoredSummary['total_hits'] = step.total_hits
+          if (step.retrieved_count !== undefined && step.retrieved_count !== null) restoredSummary['retrieved_count'] = step.retrieved_count
           if (step.item_kind) restoredSummary['item_kind'] = step.item_kind
           if (step.limitations?.length) restoredSummary['limitations'] = step.limitations
           blocks.push({
@@ -414,6 +425,10 @@ export const useChatStore = defineStore('chat', () => {
       processProjection: projection,
       interrupted: false,
       answerBlocks: message.answer_blocks,
+      resolvedTimeRange: message.resolved_time_range ?? null,
+      retrievalCoverage: message.retrieval_coverage ?? null,
+      retrievalWindows: message.retrieval_windows,
+      searchHitMessages: projection?.search_hit_messages ?? null,
       messageOrdinal: message.ordinal,
     }
   }
@@ -572,6 +587,15 @@ export const useChatStore = defineStore('chat', () => {
         assistant.sources = envelope.sources ?? assistant.sources
         assistant.answerBlocks = envelope.answer_blocks
         assistant.limitations = envelope.limitations ?? assistant.limitations
+        if (envelope.resolved_time_range !== undefined) {
+          assistant.resolvedTimeRange = envelope.resolved_time_range
+        }
+        if (envelope.retrieval_coverage !== undefined) {
+          assistant.retrievalCoverage = envelope.retrieval_coverage
+        }
+        if (envelope.retrieval_windows !== undefined) {
+          assistant.retrievalWindows = envelope.retrieval_windows
+        }
         assistant.traceId = envelope.trace_id ?? assistant.traceId
         if (typeof envelope.message_ordinal === 'number') {
           assistant.messageOrdinal = envelope.message_ordinal
@@ -713,7 +737,13 @@ export const useChatStore = defineStore('chat', () => {
         if (event.result_summary) {
           block.resultSummary = { ...(block.resultSummary ?? {}), ...event.result_summary }
         }
-        if (event.result_projection) block.resultProjection = event.result_projection
+        if (event.result_projection) {
+          block.resultProjection = event.result_projection
+          const cumulative = event.result_projection.result?.cumulative_search_hit_messages
+          if (typeof cumulative === 'number' && Number.isFinite(cumulative)) {
+            assistant.searchHitMessages = cumulative
+          }
+        }
         if (event.error_code) block.errorCode = event.error_code
         if (event.duration_ms !== null && event.duration_ms !== undefined) block.durationMs = event.duration_ms
         break

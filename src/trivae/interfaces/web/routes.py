@@ -99,6 +99,10 @@ def create_api_router(
             after=after,
         )
 
+    @router.get("/conversations/{conversation_id}/messages/{ordinal}/sources/messages")
+    def source_messages(conversation_id: str, ordinal: int) -> dict[str, object]:
+        return conversation_routes.inspect_source_messages(application, conversation_id, ordinal)
+
     @router.post("/query/stream")
     async def query_stream(raw_request: Request, payload: QueryStreamRequest) -> object:
         return await stream_query(application, raw_request, payload, registry=registry)

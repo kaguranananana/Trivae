@@ -90,6 +90,16 @@ export interface SourceContextResponseDTO {
   outer_after?: ContextMessageDTO[]
 }
 
+export interface SourceMessageContentDTO {
+  index: number
+  content: string
+  truncated: boolean
+}
+
+export interface SourceMessagesResponseDTO {
+  messages: SourceMessageContentDTO[]
+}
+
 export interface FollowUpQuoteRequestDTO {
   text: string
   source_message_ordinal?: number | null
@@ -142,6 +152,7 @@ export interface ToolResultProjection {
     limitations: string[]
     transport_truncated: boolean
     transport_max_items: number
+    cumulative_search_hit_messages?: number
   }
 }
 
@@ -158,9 +169,17 @@ export interface ProcessStep {
   duration_ms?: number | null
   result_status?: string | null
   total_items?: number | null
+  hit_items?: number | null
+  total_hits?: number | null
+  retrieved_count?: number | null
   item_kind?: string | null
   limitations?: string[] | null
   retrieval?: Record<string, unknown> | null
+}
+
+export interface RetrievalWindowDTO {
+  resolved_time_range: Record<string, unknown>
+  retrieval_coverage: Record<string, unknown> | null
 }
 
 export interface ProcessProjection {
@@ -171,6 +190,7 @@ export interface ProcessProjection {
   usage?: Record<string, number> | null
   error?: Record<string, unknown> | null
   status?: string | null
+  search_hit_messages?: number | null
 }
 
 export interface ConversationSummaryDTO {
@@ -194,6 +214,9 @@ export interface MessageDTO {
   sources?: SourceItem[]
   limitations?: string[]
   answer_blocks?: AnswerBlockDTO[]
+  resolved_time_range?: Record<string, unknown> | null
+  retrieval_coverage?: Record<string, unknown> | null
+  retrieval_windows?: RetrievalWindowDTO[]
 }
 
 /** 后端正式内容块与去重来源编号的绑定，不解析正文猜引用。 */
@@ -223,6 +246,9 @@ export interface StreamEnvelope {
   sources?: SourceItem[]
   limitations?: string[]
   answer_blocks?: AnswerBlockDTO[]
+  resolved_time_range?: Record<string, unknown> | null
+  retrieval_coverage?: Record<string, unknown> | null
+  retrieval_windows?: RetrievalWindowDTO[]
   error_code?: string | null
   error_message?: string | null
 }

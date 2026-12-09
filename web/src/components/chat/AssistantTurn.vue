@@ -21,6 +21,7 @@ import BlockThinking from '@/components/chat/BlockThinking.vue'
 import BlockTool from '@/components/chat/BlockTool.vue'
 import SourcesBlock from '@/components/chat/SourcesBlock.vue'
 import TraceFooter from '@/components/chat/TraceFooter.vue'
+import { api } from '@/api/client'
 import {
   extractInlineCitationIndices,
   renderMarkdown,
@@ -28,16 +29,23 @@ import {
   stripInlineCitations,
   stripStreamingHandles,
 } from '@/utils/markdown'
-import { readableLimitations } from '@/utils/presentation'
+import {
+  buildReadingHints,
+  formatAnswerAndSourcesForCopy,
+  readableLimitations,
+  type CopyableSourceContent,
+} from '@/utils/presentation'
 
 const props = withDefaults(
   defineProps<{
     item: AssistantItem
     conversationId: string | null
+    question?: string | null
     activeSourceTurnId?: string | null
     canFollowUp?: boolean
   }>(),
   {
+    question: null,
     activeSourceTurnId: null,
     canFollowUp: true,
   },
@@ -276,18 +284,88 @@ useEventListener(document, 'selectionchange', () => {
   if (!selection || selection.isCollapsed) selectionPopover.value = null
 })
 
-const limitations = computed(() => readableLimitations(props.item.limitations))
+const limitations = computed(() =>
+  showAnswer.value && !isStreaming.value
+    ? buildReadingHints(props.item)
+    : readableLimitations(props.item.limitations),
+)
 const copied = ref(false)
+const copiedWithSources = ref(false)
+const copyingWithSources = ref(false)
 const copyError = ref('')
-watch(() => props.item.answer, () => { copied.value = false })
+let cachedSourceContents: Map<number, CopyableSourceContent> | null = null
+
+watch(
+  () => [props.item.id, props.item.answer, props.item.sources] as const,
+  () => {
+    copied.value = false
+    copiedWithSources.value = false
+    cachedSourceContents = null
+  },
+)
+
 async function copyAnswer(): Promise<void> {
   copyError.value = ''
   copied.value = false
+  copiedWithSources.value = false
   try {
     await navigator.clipboard.writeText(stripInlineCitations(props.item.answer))
     copied.value = true
   } catch (error) {
     copyError.value = `复制失败：${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+async function resolveFullSourceContents(): Promise<Map<number, CopyableSourceContent>> {
+  if (cachedSourceContents) return cachedSourceContents
+  const map = new Map<number, CopyableSourceContent>()
+  const hasTruncated = props.item.sources.some(
+    (source) => source.kind === 'message' && source.snapshot?.excerpt_truncated,
+  )
+  if (!hasTruncated || !props.conversationId) {
+    return map
+  }
+  let ordinal = props.item.messageOrdinal
+  if (ordinal === undefined && props.item.traceId) {
+    const conversation = await api.conversation(props.conversationId)
+    ordinal = conversation.messages.find(
+      (msg) => msg.role === 'assistant' && msg.trace_id === props.item.traceId,
+    )?.ordinal
+  }
+  if (ordinal === undefined) return map
+  const response = await api.sourceMessages(props.conversationId, ordinal)
+  for (const entry of response.messages) {
+    map.set(entry.index, { content: entry.content, truncated: entry.truncated })
+  }
+  cachedSourceContents = map
+  return map
+}
+
+async function copyAnswerWithSources(): Promise<void> {
+  copyError.value = ''
+  copied.value = false
+  copiedWithSources.value = false
+  copyingWithSources.value = true
+  try {
+    let fullContents = new Map<number, CopyableSourceContent>()
+    try {
+      fullContents = await resolveFullSourceContents()
+    } catch {
+      // 完整原文读取失败时回退到已有来源摘录，保证复制操作仍可完成。
+    }
+    const payload = formatAnswerAndSourcesForCopy({
+      answer: props.item.answer,
+      sources: props.item.sources,
+      answerBlocks: props.item.answerBlocks,
+      fullContentsByIndex: fullContents,
+      question: props.question,
+    })
+    await navigator.clipboard.writeText(payload)
+    copiedWithSources.value = true
+  } catch (error) {
+    copyError.value = `复制失败：${error instanceof Error ? error.message : String(error)}`
+  } finally {
+    copyingWithSources.value = false
   }
 }
 
@@ -440,8 +518,18 @@ const statusLabel = computed(() => {
       @open="(index, trigger) => openSourceInspector(index, trigger)"
     />
     <div v-if="showAnswer && !isStreaming" class="answer-actions">
-      <button class="copy-answer" :aria-label="copied ? '已复制回答' : '复制回答'" @click="copyAnswer">
+      <button type="button" class="copy-answer" :aria-label="copied ? '已复制回答' : '复制回答'" @click="copyAnswer">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M15 8V4H4v11h4" /></svg>{{ copied ? '已复制' : '复制回答' }}
+      </button>
+      <button
+        v-if="item.sources.length > 0"
+        type="button"
+        class="copy-answer"
+        :disabled="copyingWithSources"
+        :aria-label="copiedWithSources ? '已复制回答和命中的消息' : '复制回答和命中的消息'"
+        @click="copyAnswerWithSources"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M15 8V4H4v11h4" /></svg>{{ copyingWithSources ? '正在读取消息…' : copiedWithSources ? '已复制回答和消息' : '复制回答和命中的消息' }}
       </button>
       <span v-if="copyError" class="text-xs text-error" role="alert">{{ copyError }}</span>
     </div>

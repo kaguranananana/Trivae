@@ -590,6 +590,9 @@ class AnswerArtifactDeltaParser:
         frame.state = "comma_or_end"
 
 
+_SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
+
+
 class QueryStreamAdapter:
     """把同次 Query 的 RuntimeEvent 与 normalized event 合并为单调 live stream。"""
 
@@ -623,6 +626,7 @@ class QueryStreamAdapter:
         self._active_thinking_visibility: ThinkingVisibility | None = None
         # provisional 模式下本回合已流出的正文，供 Tool 边界 superseded 时降级。
         self._provisional_turn_text: list[str] = []
+        self._search_hit_message_ids: set[tuple[str, str]] = set()
 
     def handle_runtime_event(self, event: RuntimeEvent) -> None:
         """投影 reasoning/content/usage；persistent Trace mapper仍独立忽略 token delta。"""
@@ -653,11 +657,21 @@ class QueryStreamAdapter:
                 )
                 self._provisional_turn_text = []
             if event.type == "tool_completed" and event.tool_result is not None:
+                projection = project_tool_result_structure(event.tool_result)
+                if event.tool_result.tool_name in _SEARCH_TOOL_NAMES:
+                    for msg_item in event.tool_result.message_items:
+                        if msg_item.is_hit:
+                            self._search_hit_message_ids.add(
+                                (msg_item.message.session_id, msg_item.message.internal_message_id)
+                            )
+                    result_obj = projection.get("result")
+                    if isinstance(result_obj, dict):
+                        result_obj["cumulative_search_hit_messages"] = len(self._search_hit_message_ids)
                 self._emit(
                     "tool.completed",
                     tool_name=event.tool_name,
                     tool_call_id=event.tool_call_id,
-                    result_projection=project_tool_result_structure(event.tool_result),
+                    result_projection=projection,
                     source_sequence=event.sequence,
                 )
             return

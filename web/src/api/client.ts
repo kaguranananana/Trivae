@@ -8,6 +8,7 @@ import type {
   ScopeRequest,
   SessionDTO,
   SourceContextResponseDTO,
+  SourceMessagesResponseDTO,
   StreamEnvelope,
   StreamEvent,
 } from '@/types/contracts'
@@ -79,6 +80,11 @@ export const api = {
   ) =>
     request<SourceContextResponseDTO>(
       `/api/conversations/${conversationId}/messages/${ordinal}/sources/${sourceIndex}/context?before=${before}&after=${after}`,
+    ),
+
+  sourceMessages: (conversationId: string, ordinal: number) =>
+    request<SourceMessagesResponseDTO>(
+      `/api/conversations/${conversationId}/messages/${ordinal}/sources/messages`,
     ),
 
   tracePath: (traceId: string) => request<{ path: string }>(`/api/traces/${traceId}/path`),

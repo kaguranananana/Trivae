@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 from fastapi import HTTPException
 
@@ -151,16 +152,12 @@ def delete_conversation(application: TrivaeApplication, conversation_id: str) ->
     return {"status": "deleted", "conversation_id": conversation_id}
 
 
-def inspect_source_context(
+def _load_scoped_assistant_message(
     application: TrivaeApplication,
     conversation_id: str,
     ordinal: int,
-    source_index: int,
-    *,
-    before: int = 2,
-    after: int = 2,
-) -> dict[str, object]:
-    """来源上下文 drill-down：在 conversation 的 trusted scope 内重读 canonical 消息。"""
+) -> tuple[ExecutionScope, Any]:
+    """在 trusted scope 内加载指定 ordinal 的 assistant 消息与 artifact。"""
 
     try:
         get_message = getattr(application.conversation_store, "get_message_with_scope", None)
@@ -183,6 +180,21 @@ def inspect_source_context(
             status_code=404,
             detail={"error_code": "MESSAGE_NOT_FOUND", "message": "assistant message is unavailable"},
         )
+    return conversation_scope, message
+
+
+def inspect_source_context(
+    application: TrivaeApplication,
+    conversation_id: str,
+    ordinal: int,
+    source_index: int,
+    *,
+    before: int = 2,
+    after: int = 2,
+) -> dict[str, object]:
+    """来源上下文 drill-down：在 conversation 的 trusted scope 内重读 canonical 消息。"""
+
+    scope, message = _load_scoped_assistant_message(application, conversation_id, ordinal)
     summary = next(
         (item for item in answer_source_summaries(message.answer_artifact) if item.index == source_index),
         None,
@@ -197,7 +209,6 @@ def inspect_source_context(
         )
     before_bounded = max(0, min(before, MAX_CONVERSATION_CONTEXT_BEFORE))
     after_bounded = max(0, min(after, MAX_CONVERSATION_CONTEXT_AFTER))
-    scope: ExecutionScope = conversation_scope
     try:
         messages = application.inspect_message_source(summary.reference, scope, before=before_bounded, after=after_bounded)
     except SourceInspectionError as exc:
@@ -218,6 +229,38 @@ def inspect_source_context(
         outer_after=outer_after,
     )
     return {"source_index": source_index, **payload}
+
+
+def inspect_source_messages(
+    application: TrivaeApplication,
+    conversation_id: str,
+    ordinal: int,
+) -> dict[str, object]:
+    """批量读取一条回答全部引用来源消息的完整 canonical 正文（供复制回答与消息使用）。"""
+
+    scope, message = _load_scoped_assistant_message(application, conversation_id, ordinal)
+    items: list[dict[str, object]] = []
+    for summary in answer_source_summaries(message.answer_artifact):
+        ref = summary.reference
+        if not isinstance(ref, MessageSource):
+            continue
+        try:
+            loaded = application.inspect_message_source(ref, scope, before=0, after=0)
+            target = next((m for m in loaded if m.internal_message_id == ref.internal_message_id), None)
+            if target is not None:
+                items.append({"index": summary.index, "content": target.normalized_content, "truncated": False})
+                continue
+        except SourceInspectionError:
+            pass
+        except ConversationError as exc:
+            raise _conversation_http_error(exc, 500, "CONVERSATION_STORE_ERROR") from exc
+        if ref.snapshot is not None:
+            items.append({
+                "index": summary.index,
+                "content": ref.snapshot.excerpt,
+                "truncated": ref.snapshot.excerpt_truncated,
+            })
+    return {"messages": items}
 
 
 def _read_forward_outer_neighbors(
@@ -327,6 +370,7 @@ __all__ = [
     "create_conversation",
     "delete_conversation",
     "inspect_source_context",
+    "inspect_source_messages",
     "list_conversations",
     "read_conversation",
     "rename_conversation",

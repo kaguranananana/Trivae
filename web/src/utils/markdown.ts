@@ -162,6 +162,11 @@ export function stripInlineCitations(text: string): string {
   return text.replace(INLINE_CITE_ONLY_RE, '')
 }
 
+/** 把 `[[cite:N]]` 转为可读角标 `[N]`，便于连同命中消息一并粘贴给其他模型参考。 */
+export function formatInlineCitationsForCopy(text: string): string {
+  return text.replace(INLINE_CITE_ONLY_RE, '[$1]')
+}
+
 /** 隐藏流式输出尚未最终编译的原始 handle（如 `[m3-5]`、`（m3-5、m3-6）`）。 */
 export function stripStreamingHandles(text: string): string {
   return text.replace(STREAMING_HANDLE_RE, '')

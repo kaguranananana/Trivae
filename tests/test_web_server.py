@@ -735,6 +735,112 @@ class ConversationListSelectorApiTests(unittest.TestCase):
 
         self._run(scenario())
 
+    def test_source_messages_endpoint_returns_full_canonical_content(self) -> None:
+        from trivae.capabilities.contracts import ExecutionScope
+        from trivae.query.evidence import (
+            AnswerArtifact,
+            AnswerContentBlock,
+            CitationBinding,
+            EvidenceItem,
+            EvidenceSource,
+            MessageDisplaySnapshot,
+            MessageSource,
+            StructuredSource,
+        )
+
+        long_text = "长消息头：" + ("A" * 1300) + "：长消息尾"
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "raw"
+                raw.mkdir()
+                write_export(
+                    raw,
+                    "g(101).json",
+                    [make_message("m-long", 1, 1_768_435_200_000, long_text)],
+                    chat_name="长消息群",
+                    peer_uid="101",
+                    version="5.5.64",
+                )
+                application = create_application(root / "web.sqlite3")
+                try:
+                    application.import_directory(raw)
+                    session_id = application.list_sessions()[0].session_id
+                    msg_id = f"{session_id}:m-long"
+                    scope = ExecutionScope(allowed_session_ids=(session_id,))
+                    conv = application.create_conversation(scope)
+                    resolved_range = {
+                        "kind": "relative",
+                        "anchor_timestamp": 1_768_435_200_000,
+                        "resolved_start_timestamp": 1_768_348_800_000,
+                        "resolved_end_timestamp": 1_768_435_200_001,
+                        "unit": "day",
+                        "amount": 1,
+                    }
+                    artifact = AnswerArtifact(
+                        content_blocks=(AnswerContentBlock("claim-1", "总结[[cite:1]][[cite:2]]。"),),
+                        citation_bindings=(CitationBinding("claim-1", ("ev-1",)),),
+                        evidence_items=(
+                            EvidenceItem(
+                                evidence_id="ev-1",
+                                finding="长消息与统计",
+                                criterion="direct",
+                                sufficiency="sufficient",
+                                sources=(
+                                    EvidenceSource(
+                                        "supports",
+                                        MessageSource(
+                                            run_id="r0",
+                                            tool_call_id="r0/tc/1",
+                                            tool_result_id="r0/tr/1",
+                                            result_item_id="msg/1",
+                                            session_id=session_id,
+                                            internal_message_id=msg_id,
+                                            snapshot=MessageDisplaySnapshot(
+                                                session_display="长消息群",
+                                                author_display="发送者",
+                                                timestamp_ms=1_768_435_200_000,
+                                                timezone="UTC",
+                                                excerpt=long_text[:999] + "…",
+                                                excerpt_truncated=True,
+                                                source_message_id="m-long",
+                                            ),
+                                        ),
+                                    ),
+                                    EvidenceSource(
+                                        "context",
+                                        StructuredSource(
+                                            run_id="r0",
+                                            tool_call_id="r0/tc/2",
+                                            tool_result_id="r0/tr/2",
+                                            locator_kind="aggregate",
+                                            locator="total_count",
+                                            value_snapshot=1,
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        resolved_time_range=resolved_range,
+                    )
+                    application.conversation_store.commit_turn(conv.conversation_id, "长消息", artifact)
+                    app = create_web_app(application, host="127.0.0.1")
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                        resp = await client.get(f"/api/conversations/{conv.conversation_id}/messages/1/sources/messages")
+                        self.assertEqual(resp.status_code, 200)
+                        body = resp.json()
+                        self.assertEqual(body["messages"], [{"index": 1, "content": long_text, "truncated": False}])
+
+                        conv_resp = await client.get(f"/api/conversations/{conv.conversation_id}")
+                        self.assertEqual(conv_resp.status_code, 200)
+                        assistant_msg = conv_resp.json()["messages"][1]
+                        self.assertEqual(assistant_msg["resolved_time_range"], resolved_range)
+                finally:
+                    await application.aclose()
+
+        self._run(scenario())
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

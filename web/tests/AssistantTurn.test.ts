@@ -202,6 +202,293 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     wrapper.unmount()
   })
 
+  it('filters defensive limitations from reading hints while showing hit counts and time range', () => {
+    const item = assistantItem([
+      {
+        index: 1,
+        kind: 'message',
+        evidence_ids: ['e1'],
+        relations: ['supports'],
+        snapshot: {
+          session_display: '技术群',
+          author_display: 'Alice',
+          timestamp_ms: 1_725_000_000_000,
+          timezone: 'UTC',
+          excerpt: '讨论内容',
+          excerpt_truncated: false,
+          source_message_id: 'm1',
+          urls: [],
+        },
+      },
+    ])
+    item.limitations = [
+      'tool_result_partial',
+      'retrieval_partial',
+      'retrieval_truncated',
+      'coverage:partial',
+      'coverage:unknown',
+      'unexpanded_forward_content',
+      'tool_error:TIMEOUT',
+      '仅两位群友个人反馈',
+    ]
+    item.blocks = [
+      {
+        kind: 'tool',
+        toolCallId: 'tc-1',
+        toolName: 'lexical_search',
+        status: 'completed',
+        retrieval: { total_hits: 24, returned_messages: 10 },
+      },
+    ]
+    item.resolvedTimeRange = {
+      resolved_start_timestamp: 1_724_900_000_000,
+      resolved_end_timestamp: 1_725_000_000_000,
+    }
+    const wrapper = mount(AssistantTurn, { props: { item, conversationId: 'conv-1' } })
+    const hintsText = wrapper.get('.answer-limitations').text()
+    expect(hintsText).not.toContain('部分工具只返回了部分结果')
+    expect(hintsText).not.toContain('检索未覆盖全部相关消息')
+    expect(hintsText).not.toContain('部分转发正文缺失')
+    expect(hintsText).not.toContain('检索结果存在截断')
+    expect(hintsText).not.toContain('尚不明确')
+    expect(hintsText).toContain('检索命中 24 条消息（已读 10 条），回答引用 1 条消息')
+    expect(hintsText).toContain('检索时间范围：')
+    expect(hintsText).toContain('部分工具执行失败（TIMEOUT）')
+    expect(hintsText).toContain('仅两位群友个人反馈')
+    wrapper.unmount()
+
+    const plain = assistantItem([])
+    const plainWrapper = mount(AssistantTurn, { props: { item: plain, conversationId: null } })
+    expect(plainWrapper.find('.answer-limitations').exists()).toBe(false)
+    expect(plainWrapper.find('[aria-label="复制回答和命中的消息"]').exists()).toBe(false)
+    plainWrapper.unmount()
+  })
+
+  it('copies answer with full hit messages (fetching canonical text only when truncated)', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.spyOn(navigator.clipboard, 'writeText').mockImplementation(writeText)
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ messages: [{ index: 2, content: '完整长消息正文XYZ', truncated: false }] })),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const item = assistantItem([
+      {
+        index: 1,
+        kind: 'message',
+        evidence_ids: ['e1'],
+        relations: ['supports'],
+        snapshot: {
+          session_display: '技术群',
+          author_display: 'Alice',
+          timestamp_ms: 1_725_000_000_000,
+          timezone: 'UTC',
+          excerpt: '短消息原文',
+          excerpt_truncated: false,
+          source_message_id: 'm1',
+          urls: [],
+        },
+      },
+      {
+        index: 2,
+        kind: 'message',
+        evidence_ids: ['e2'],
+        relations: ['supports'],
+        snapshot: {
+          session_display: '技术群',
+          author_display: 'Bob',
+          timestamp_ms: 1_725_000_060_000,
+          timezone: 'UTC',
+          excerpt: '截断摘录…',
+          excerpt_truncated: true,
+          source_message_id: 'm2',
+          urls: [],
+        },
+      },
+    ])
+    item.answer = '结论一[[cite:1]]，结论二[[cite:2]]。'
+    item.messageOrdinal = 3
+    const wrapper = mount(AssistantTurn, {
+      props: { item, conversationId: 'conv-1', question: '请总结一下' },
+    })
+
+    await wrapper.get('[aria-label="复制回答和命中的消息"]').trigger('click')
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/conversations/conv-1/messages/3/sources/messages',
+      { headers: { 'Content-Type': 'application/json' } },
+    )
+    const copiedText = writeText.mock.calls[0]![0] as string
+    expect(copiedText).toContain('## 问题\n\n请总结一下')
+    expect(copiedText).toContain('## 回答\n\n结论一[1]，结论二[2]。')
+    expect(copiedText).toContain('## 命中的消息（共 2 条）')
+    expect(copiedText).toContain('### [1] Alice · 技术群')
+    expect(copiedText).toContain('短消息原文')
+    expect(copiedText).toContain('### [2] Bob · 技术群')
+    expect(copiedText).toContain('完整长消息正文XYZ')
+    expect(wrapper.get('[aria-label="已复制回答和命中的消息"]').text()).toContain('已复制回答和消息')
+
+    // 再次点击命中内存缓存，不重复请求后端。
+    await wrapper.get('[aria-label="已复制回答和命中的消息"]').trigger('click')
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    vi.unstubAllGlobals()
+  })
+
+  it('preserves block-level trailing source_indices when copying answer with hit messages', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.spyOn(navigator.clipboard, 'writeText').mockImplementation(writeText)
+    const item = assistantItem([
+      {
+        index: 1,
+        kind: 'message',
+        evidence_ids: ['e1'],
+        relations: ['supports'],
+        snapshot: {
+          session_display: '技术群',
+          author_display: 'Alice',
+          timestamp_ms: 1_725_000_000_000,
+          timezone: 'UTC',
+          excerpt: '消息一正文',
+          excerpt_truncated: false,
+          source_message_id: 'm1',
+          urls: [],
+        },
+      },
+      {
+        index: 2,
+        kind: 'message',
+        evidence_ids: ['e2'],
+        relations: ['supports'],
+        snapshot: {
+          session_display: '技术群',
+          author_display: 'Bob',
+          timestamp_ms: 1_725_000_060_000,
+          timezone: 'UTC',
+          excerpt: '消息二正文',
+          excerpt_truncated: false,
+          source_message_id: 'm2',
+          urls: [],
+        },
+      },
+    ])
+    item.answer = '第一段总结。\n\n第二段引用[[cite:2]]。'
+    item.answerBlocks = [
+      { block_id: 'b1', text: '第一段总结。', source_indices: [1] },
+      { block_id: 'b2', text: '第二段引用[[cite:2]]。', source_indices: [1, 2] },
+    ]
+    const wrapper = mount(AssistantTurn, { props: { item, conversationId: 'conv-1' } })
+    await wrapper.get('[aria-label="复制回答和命中的消息"]').trigger('click')
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    const copiedText = writeText.mock.calls[0]![0] as string
+    expect(copiedText).toContain('第一段总结。\n（来源：[1]）')
+    expect(copiedText).toContain('第二段引用[2]。\n（来源：[1]）')
+    wrapper.unmount()
+  })
+
+  it('deduplicates search hits, ignores semantic chunk counts, handles paginated coverage, and shows search/multi-window ranges', () => {
+    // 1. 语义搜索（chunk total_hits=2 vs 消息 hit_items=15）+ 多轮重复搜索（去重后 searchHitMessages=15）+ query 内时间窗
+    const semanticItem = assistantItem([])
+    semanticItem.searchHitMessages = 15
+    semanticItem.blocks = [
+      {
+        kind: 'tool',
+        toolCallId: 'tc-sem',
+        toolName: 'semantic_search',
+        status: 'completed',
+        retrieval: {
+          total_hits: 2,
+          returned_messages: 15,
+          query: {
+            resolved_time_range: {
+              resolved_start_timestamp: 1_724_900_000_000,
+              resolved_end_timestamp: 1_725_000_000_000,
+            },
+          },
+        },
+      },
+      {
+        kind: 'tool',
+        toolCallId: 'tc-lex',
+        toolName: 'lexical_search',
+        status: 'completed',
+        retrieval: { total_hits: 10, returned_messages: 10 },
+      },
+    ]
+    const semWrapper = mount(AssistantTurn, { props: { item: semanticItem, conversationId: null } })
+    const semHints = semWrapper.get('.answer-limitations').text()
+    expect(semHints).toContain('检索命中 15 条消息')
+    expect(semHints).not.toContain('25')
+    expect(semHints).toContain('检索时间范围：')
+    semWrapper.unmount()
+
+    // 2. 分页读完 120 条（20 + 100）：使用 Host 去重后 retrievalCoverage，显示命中 120 条而非已读 100 条；多窗口展示多个时间范围。
+    const recentItem = assistantItem([])
+    recentItem.blocks = [
+      {
+        kind: 'tool',
+        toolCallId: 'tc-rec-1',
+        toolName: 'get_recent_messages',
+        status: 'completed',
+        resultSummary: { total_items: 20, total_hits: 120, retrieved_count: 20 },
+      },
+      {
+        kind: 'tool',
+        toolCallId: 'tc-rec-2',
+        toolName: 'get_recent_messages',
+        status: 'completed',
+        resultSummary: { total_items: 100, total_hits: 120, retrieved_count: 100 },
+      },
+    ]
+    recentItem.retrievalCoverage = {
+      status: 'complete',
+      basis: 'canonical_store',
+      unit: 'message',
+      eligible_units: 120,
+      covered_units: 120,
+      retrieved_count: 120,
+      has_more: false,
+    }
+    recentItem.retrievalWindows = [
+      {
+        resolved_time_range: { resolved_start_timestamp: 1_724_800_000_000, resolved_end_timestamp: 1_724_886_400_000 },
+        retrieval_coverage: { eligible_units: 50, retrieved_count: 50 },
+      },
+      {
+        resolved_time_range: { resolved_start_timestamp: 1_724_972_800_000, resolved_end_timestamp: 1_725_059_200_000 },
+        retrieval_coverage: { eligible_units: 70, retrieved_count: 70 },
+      },
+    ]
+    const recWrapper = mount(AssistantTurn, { props: { item: recentItem, conversationId: null } })
+    const recHints = recWrapper.get('.answer-limitations').text()
+    expect(recHints).toContain('命中 120 条消息')
+    expect(recHints).not.toContain('已读 100 条')
+    expect(recHints).toContain('；')
+    recWrapper.unmount()
+
+    // 3. 同一时间窗先探查（3901 条取 20）再用 min_chars 扫描（450 条全读）：不把 3901+450 累加为 4351；单侧时间窗（只有起点）也保留显示。
+    const sameWindowFiltered = assistantItem([])
+    sameWindowFiltered.retrievalWindows = [
+      {
+        resolved_time_range: { resolved_start_timestamp: 1_724_900_000_000, resolved_end_timestamp: null },
+        retrieval_coverage: { eligible_units: 3901, retrieved_count: 20 },
+      },
+      {
+        resolved_time_range: { resolved_start_timestamp: 1_724_900_000_000, resolved_end_timestamp: null },
+        retrieval_coverage: { eligible_units: 450, retrieved_count: 450 },
+      },
+    ]
+    const sameWinWrapper = mount(AssistantTurn, { props: { item: sameWindowFiltered, conversationId: null } })
+    const sameWinHints = sameWinWrapper.get('.answer-limitations').text()
+    expect(sameWinHints).toContain('时间窗内共 3901 条消息（已读 450 条）')
+    expect(sameWinHints).not.toContain('4351')
+    expect(sameWinHints).toContain('起')
+    sameWinWrapper.unmount()
+  })
+
   it('collects intersected block and inline badge source indices accurately across blocks', async () => {
     const sources: AssistantItem['sources'] = Array.from({ length: 8 }, (_, idx) => ({
       index: idx + 1,

@@ -302,6 +302,12 @@ async def _finish_stream(
             end["sources"] = [project_source_summary(summary) for summary in summaries]
             end["limitations"] = list(result.answer_artifact.limitations)
             end["answer_blocks"] = project_answer_blocks(result.answer_artifact, summaries=summaries)
+            if result.answer_artifact.resolved_time_range is not None:
+                end["resolved_time_range"] = dict(result.answer_artifact.resolved_time_range)
+            if result.answer_artifact.retrieval_coverage is not None:
+                end["retrieval_coverage"] = dict(result.answer_artifact.retrieval_coverage)
+            if result.answer_artifact.retrieval_windows:
+                end["retrieval_windows"] = [window.to_dict() for window in result.answer_artifact.retrieval_windows]
         if conversation_id is not None and status == "completed":
             get_summary = getattr(application.conversation_store, "get_summary", None)
             if callable(get_summary):

@@ -375,6 +375,45 @@ class TurnProcessCollectorTests(unittest.TestCase):
         self.assertEqual(tool_step["tool_name"], "get_recent_messages")
         self.assertEqual(tool_step["status"], "completed")
         self.assertEqual(tool_step["total_items"], 2)
+        self.assertEqual(tool_step["hit_items"], 2)
+        self.assertEqual(projection["search_hit_messages"], 2)
+
+    def test_search_hit_messages_are_deduplicated_across_tool_calls(self) -> None:
+        collector = TurnProcessCollector()
+        adapter = QueryStreamAdapter(collector.handle)
+        first = _record(2)
+        second_items = (
+            first.message_items[0],
+            ToolMessageItem("message/m2", _message(2, "新命中"), False, (), True),
+            ToolMessageItem("message/m3", _message(3, "上下文"), False, (), False),
+        )
+        second = ToolResultRecord(
+            run_id="run-1",
+            tool_call_id="run-1/tool-call/2",
+            tool_result_id="run-1/tool-result/2",
+            tool_name="lexical_search",
+            status="ok",
+            scope_snapshot={},
+            query_scope_snapshot={},
+            message_items=second_items,
+        )
+        for idx, (call_id, rec) in enumerate((("run-1/tool-call/1", first), ("run-1/tool-call/2", second)), start=1):
+            adapter.handle_normalized_event(
+                _normalized(
+                    "tool.call.started",
+                    {"tool_name": rec.tool_name, "request": {}},
+                    stage="tool",
+                    operation_id=call_id,
+                )
+            )
+            adapter.handle_runtime_event(
+                _runtime_event("tool_completed", tool_name=rec.tool_name, tool_call_id=call_id, tool_result=rec)
+            )
+            _ = idx
+        adapter.handle_normalized_event(_normalized("query.completed", {}))
+        projection = collector.to_projection()
+        # 第一次命中 m0/m1，第二次命中 m0(重复)+m2（m3 为 is_hit=False 上下文），去重后应为 3 条。
+        self.assertEqual(projection["search_hit_messages"], 3)
 
 
 class ConversationManagementTests(unittest.TestCase):

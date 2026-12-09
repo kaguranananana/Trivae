@@ -4,6 +4,17 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-09 · 精简阅读提示与「复制回答和命中的消息」
+
+- **需求背景**：
+  1. 回答底部「阅读提示」长期展示 `部分工具只返回了部分结果`、`检索未覆盖全部相关消息`、`部分转发正文缺失` 等防御性免责提示，干扰阅读，用户希望改为展示检索命中数、引用来源数、时间范围及真正必要的错误/不足提示；
+  2. 需要支持在复制回答的同时一并复制命中的来源消息完整正文，便于直接粘贴给其他大模型详细解释。
+- **改动落地**：
+  - **后端投影与批量原文读取**：[streaming.py](../src/trivae/query/streaming.py) 与 [process.py](../src/trivae/conversation/process.py) 按 `(session_id, internal_message_id)` 跨轮去重检索命中消息（`search_hit_messages`）并保留 `hit_items`/`total_hits`/`retrieved_count`；[projection.py](../src/trivae/interfaces/web/projection.py) 与 [streaming.py](../src/trivae/interfaces/web/streaming.py) 投影 `resolved_time_range`、`retrieval_coverage` 与 `retrieval_windows`；[conversation.py](../src/trivae/interfaces/web/conversation.py) 与 [routes.py](../src/trivae/interfaces/web/routes.py) 新增 `GET /api/conversations/{conversation_id}/messages/{ordinal}/sources/messages` 批量在 trusted scope 内读取引用来源的完整 canonical 正文（异常单条回退摘录）。
+  - **前端阅读提示与一键复制回答+消息**：[presentation.ts](../web/src/utils/presentation.ts)、[markdown.ts](../web/src/utils/markdown.ts)、[chat.ts](../web/src/stores/chat.ts)、[contracts.ts](../web/src/types/contracts.ts)、[client.ts](../web/src/api/client.ts)、[AssistantTurn.vue](../web/src/components/chat/AssistantTurn.vue)、[App.vue](../web/src/App.vue) 与 [style.css](../web/src/style.css) 过滤防御性覆盖/转发提示（原始字段仍在 [TraceFooter.vue](../web/src/components/chat/TraceFooter.vue) 保留），改用 Host 去重命中数、时间窗覆盖、单侧/多窗/检索 `query` 时间范围与真实报错；新增「复制回答和命中的消息」按钮（保留行内 `[N]` 与段落末尾 `（来源：[N]）`，仅存在截断摘录时按需单次拉取完整正文并缓存）。
+  - 补充 [test_web_server.py](../tests/test_web_server.py)、[test_web_streaming_contract.py](../tests/test_web_streaming_contract.py)、[AssistantTurn.test.ts](../web/tests/AssistantTurn.test.ts) 与 [chatStore.test.ts](../web/tests/chatStore.test.ts) 回归测试。
+- **验证与审查**：`uv run ruff check src tests`、`uv run mypy src`（144 源文件）、`pnpm -C web test`（**83 passed**）、`pnpm -C web build`、`uv run pytest -q`（**893 passed, 1 skipped**）与 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`）全绿退出 `0`；2 轮 Codex 审查闭环修复块尾来源保留、语义/多轮检索按消息去重、分页窗口覆盖汇总、同窗筛选去重与单侧/搜索时间窗展示。
+
 ## 2026-12-09 · 分栏来源上下文、统一引用角标、划词引用追问与可读性升级
 
 - **问题根因**（源自实机问答 Trace `trace-1d71db43955a4d9dbe4298990b1587b7` 及 UI 实测）：

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
-import { useChatStore } from '@/stores/chat'
+import { useChatStore, type ChatItem } from '@/stores/chat'
 import { useConversationsStore } from '@/stores/conversations'
 import { useScopeStore } from '@/stores/scope'
 import { onKeyStroke, useMediaQuery, useStorage, useEventListener } from '@vueuse/core'
@@ -42,6 +42,11 @@ const navigation = ref<HTMLElement | null>(null)
 const sidebarClose = ref<HTMLButtonElement | null>(null)
 const sidebarToggle = ref<HTMLButtonElement | null>(null)
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
+
+function precedingQuestion(items: readonly ChatItem[] | undefined, index: number): string | null {
+  const prev = items?.[index - 1]
+  return prev?.role === 'user' ? prev.content : null
+}
 
 /** 视口较窄的桌面屏幕打开右侧来源分栏时，自动临时收起左侧导航，不覆盖用户偏好。 */
 const effectiveSidebarCollapsed = computed(
@@ -372,7 +377,7 @@ function handleDeleted(conversationId: string): void {
             </div>
           </div>
 
-          <template v-for="item in currentBuffer?.items ?? []" :key="item.id">
+          <template v-for="(item, index) in currentBuffer?.items ?? []" :key="item.id">
             <div v-if="item.role === 'user'" class="user-turn">
               <div class="user-bubble">
                 <blockquote v-if="splitQuotedUserMessage(item.content).quote" class="user-quote-preview">
@@ -385,6 +390,7 @@ function handleDeleted(conversationId: string): void {
               v-else
               :item="item"
               :conversation-id="currentBuffer?.conversationId ?? null"
+              :question="precedingQuestion(currentBuffer?.items, index)"
               :active-source-turn-id="activeSourcePanel?.turnId ?? null"
               :can-follow-up="composerEnabled"
               @retry="handleRetry(item.id)"

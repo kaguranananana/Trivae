@@ -170,6 +170,12 @@ def project_message(message: ConversationMessage) -> dict[str, object]:
         payload["sources"] = [project_source_summary(summary) for summary in summaries]
         payload["limitations"] = list(message.answer_artifact.limitations)
         payload["answer_blocks"] = project_answer_blocks(message.answer_artifact, summaries=summaries)
+        if message.answer_artifact.resolved_time_range is not None:
+            payload["resolved_time_range"] = dict(message.answer_artifact.resolved_time_range)
+        if message.answer_artifact.retrieval_coverage is not None:
+            payload["retrieval_coverage"] = dict(message.answer_artifact.retrieval_coverage)
+        if message.answer_artifact.retrieval_windows:
+            payload["retrieval_windows"] = [window.to_dict() for window in message.answer_artifact.retrieval_windows]
     return payload
 
 

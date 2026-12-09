@@ -535,4 +535,81 @@ describe('chat store stream routing', () => {
     expect(created).toEqual(['conv-1'])
     vi.unstubAllGlobals()
   })
+
+  it('restores hit_items, total_hits, retrieved_count, and resolved_time_range on conversation replay', async () => {
+    const resolvedRange = {
+      resolved_start_timestamp: 1_724_900_000_000,
+      resolved_end_timestamp: 1_725_000_000_000,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/conversations/conv-replay')) {
+        return new Response(
+          JSON.stringify({
+            conversation_id: 'conv-replay',
+            created_at: '2026-08-30T08:00:00+08:00',
+            updated_at: '2026-08-30T08:00:00+08:00',
+            scope: { mode: 'all' },
+            messages: [
+              {
+                message_id: 'm1',
+                ordinal: 1,
+                role: 'user',
+                content: '最近讨论了什么',
+                created_at: '2026-08-30T08:00:00+08:00',
+                trace_id: null,
+                process_projection: null,
+              },
+              {
+                message_id: 'm2',
+                ordinal: 2,
+                role: 'assistant',
+                content: '讨论摘要。',
+                created_at: '2026-08-30T08:00:05+08:00',
+                trace_id: 'trace-r',
+                resolved_time_range: resolvedRange,
+                process_projection: {
+                  schema_version: 1,
+                  steps: [
+                    {
+                      kind: 'tool',
+                      tool_call_id: 'tc-1',
+                      tool_name: 'get_recent_messages',
+                      status: 'completed',
+                      total_items: 40,
+                      hit_items: 40,
+                      total_hits: 120,
+                      retrieved_count: 40,
+                      item_kind: 'messages',
+                    },
+                  ],
+                },
+                sources: [],
+                limitations: [],
+              },
+            ],
+          }),
+        )
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    const chat = useChatStore()
+    await chat.openConversation('conv-replay')
+    const assistant = chat.buffers['conv-replay']?.items[1]
+    expect(assistant?.role).toBe('assistant')
+    if (assistant?.role === 'assistant') {
+      expect(assistant.resolvedTimeRange).toEqual(resolvedRange)
+      const toolBlock = assistant.blocks[0]
+      expect(toolBlock?.kind).toBe('tool')
+      if (toolBlock?.kind === 'tool') {
+        expect(toolBlock.resultSummary).toMatchObject({
+          total_items: 40,
+          hit_items: 40,
+          total_hits: 120,
+          retrieved_count: 40,
+        })
+      }
+    }
+    vi.unstubAllGlobals()
+  })
 })
