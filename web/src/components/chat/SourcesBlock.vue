@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, reactive } from 'vue'
-import type { SourceItem } from '@/types/contracts'
+import { computed, nextTick, ref, reactive, watch } from 'vue'
+import type { ContextMessageDTO, SourceItem } from '@/types/contracts'
 import { api } from '@/api/client'
 
 const props = defineProps<{ sources: SourceItem[]; conversationId?: string | null; traceId?: string | null; messageOrdinal?: number }>()
@@ -39,6 +39,7 @@ function closePanel(): void {
 defineExpose({ openSource })
 
 let ordinal = props.messageOrdinal
+watch(() => props.messageOrdinal, (value) => { if (value !== undefined) ordinal = value })
 let ordinalRequest: Promise<number> | null = null
 /** 同一轮只定位一次持久化ordinal，不为每条来源重复下载整份对话。 */
 async function resolveOrdinal(): Promise<number> {
@@ -52,8 +53,8 @@ async function resolveOrdinal(): Promise<number> {
   })()
   try { return await ordinalRequest } finally { ordinalRequest = null }
 }
-// 原文按来源独立展开；只在用户点击时读取本地Canonical消息，不触发模型推理。
-const originals = ref<Record<number, { open: boolean; loading: boolean; error: string | null; content: string | null }>>({})
+// 原文及 ±3 前后群聊上下文按来源独立展开；只在用户点击时读取本地 Canonical 消息。
+const originals = ref<Record<number, { open: boolean; loading: boolean; error: string | null; content: string | null; contextMessages: ContextMessageDTO[] }>>({})
 
 async function toggleOriginal(index: number): Promise<void> {
   const prior = originals.value[index]
@@ -67,15 +68,16 @@ async function toggleOriginal(index: number): Promise<void> {
 /** 重读只由明确用户动作触发，错误继续显示，不做后台自动重试。 */
 async function readOriginal(index: number): Promise<void> {
   if (!props.conversationId || !props.traceId) return
-  const state = reactive({ open: true, loading: true, error: null as string | null, content: null as string | null })
+  const state = reactive({ open: true, loading: true, error: null as string | null, content: null as string | null, contextMessages: [] as ContextMessageDTO[] })
   originals.value[index] = state
   try {
     const messageOrdinal = await resolveOrdinal()
-    const result = await api.sourceContext(props.conversationId, messageOrdinal, index, 0, 0)
+    const result = await api.sourceContext(props.conversationId, messageOrdinal, index, 3, 3)
     const target = result.messages.find((message) => message.is_target)
     if (!target) throw new Error('来源读取结果中没有对应的原消息。')
-    // 完整原文保留换行，不用摘录覆盖或伪造缺失正文。
+    // 完整原文保留换行，同时呈现前后 ±3 条群聊上下文供核验语境。
     state.content = target.content
+    state.contextMessages = result.messages
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error)
   } finally {
@@ -172,8 +174,24 @@ function toggleExpanded(): void {
               >
                 {{ originals[item.index]?.loading ? '正在读取原消息…' : originals[item.index]?.open ? '收起原消息' : '查看完整原消息' }}
               </button>
-              <div v-if="originals[item.index]?.open" class="mt-1">
+              <div v-if="originals[item.index]?.open" class="mt-2">
                 <div v-if="originals[item.index]?.error" class="source-error"><p class="text-error" role="alert">{{ originals[item.index]?.error }}</p><button class="source-reread" @click="readOriginal(item.index)">重新读取</button></div>
+                <div v-else-if="originals[item.index]?.contextMessages.length" class="space-y-1.5 rounded-lg border border-default bg-elevated/40 p-2 text-xs">
+                  <div
+                    v-for="ctx in originals[item.index]?.contextMessages"
+                    :key="ctx.internal_message_id"
+                    class="rounded px-2 py-1.5"
+                    :class="ctx.is_target ? 'border-l-2 border-primary bg-white' : 'text-dimmed'"
+                  >
+                    <div class="mb-0.5 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span class="font-medium" :class="ctx.is_target ? 'text-default' : 'text-dimmed'">{{ ctx.sender ?? '未知发送者' }}</span>
+                      <span>{{ formatTimestamp(ctx.timestamp) }}</span>
+                      <span v-if="ctx.is_target" class="rounded bg-primary/15 px-1 text-[10px] text-primary">命中原消息</span>
+                    </div>
+                    <p v-if="ctx.is_target" data-source-content class="whitespace-pre-wrap break-words text-default">{{ ctx.content }}</p>
+                    <p v-else class="whitespace-pre-wrap break-words">{{ ctx.content }}</p>
+                  </div>
+                </div>
                 <p v-else-if="originals[item.index]?.content !== null" data-source-content class="whitespace-pre-wrap break-words text-default">{{ originals[item.index]?.content }}</p>
               </div>
             </template>

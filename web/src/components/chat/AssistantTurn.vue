@@ -20,13 +20,14 @@ import BlockThinking from '@/components/chat/BlockThinking.vue'
 import BlockTool from '@/components/chat/BlockTool.vue'
 import SourcesBlock from '@/components/chat/SourcesBlock.vue'
 import TraceFooter from '@/components/chat/TraceFooter.vue'
-import { renderMarkdown } from '@/utils/markdown'
+import { renderMarkdown, splitStableMarkdownBlocks } from '@/utils/markdown'
 import { readableLimitations } from '@/utils/presentation'
 
 const props = defineProps<{
   item: AssistantItem
   conversationId: string | null
 }>()
+const emit = defineEmits<{ retry: [] }>()
 
 const isStreaming = computed(() => props.item.status === 'running')
 
@@ -81,8 +82,17 @@ const trustedUrls = computed(() => {
   return [...urls]
 })
 
-const answerHtml = computed(() => renderMarkdown(props.item.answer, trustedUrls.value))
+const streamingBlocks = computed(() => {
+  if (!props.item.answer) return { stableHtml: [] as string[], tailHtml: '' }
+  const { stable, tail } = splitStableMarkdownBlocks(props.item.answer)
+  const urls = trustedUrls.value
+  return {
+    stableHtml: stable.map((chunk) => renderMarkdown(chunk, urls)),
+    tailHtml: tail ? renderMarkdown(tail, urls) : '',
+  }
+})
 const showAnswer = computed(() => props.item.answer.length > 0)
+const canRetry = computed(() => props.item.status === 'failed' || props.item.status === 'aborted' || props.item.status === 'error')
 const sourcesPanel = ref<InstanceType<typeof SourcesBlock> | null>(null)
 const renderedBlocks = computed(() => props.item.answerBlocks?.map((block) => ({ ...block, html: renderMarkdown(block.text, trustedUrls.value) })) ?? [])
 const limitations = computed(() => readableLimitations(props.item.limitations))
@@ -119,7 +129,12 @@ const statusLabel = computed(() => {
 
 <template>
   <article class="assistant-turn" aria-label="Trivae 的回答">
-    <div class="assistant-identity"><span class="assistant-avatar" aria-hidden="true">T</span><span>Trivae</span><span v-if="isStreaming" class="assistant-working" role="status">正在整理…</span></div>
+    <div class="assistant-identity">
+      <span class="assistant-avatar" aria-hidden="true">T</span>
+      <span>Trivae</span>
+      <span v-if="item.calibrating" class="assistant-working" role="status">正在核验来源与表述…</span>
+      <span v-else-if="isStreaming" class="assistant-working" role="status">正在整理…</span>
+    </div>
     <!-- 执行过程：继续沿用实时展开、完成折叠和错误可见的契约。 -->
     <template v-for="(segment, index) in segments" :key="`seg-${index}`">
       <div v-if="segment.type === 'process'">
@@ -153,14 +168,18 @@ const statusLabel = computed(() => {
                 <span class="mb-1 block text-[10px] uppercase tracking-wide">模型说明（非最终回答）</span>
                 <span class="whitespace-pre-wrap">{{ block.text }}</span>
               </div>
-              <div v-else-if="block.kind === 'error'" class="rounded-md bg-error/10 px-3 py-2 text-xs text-error">
-                <span class="font-semibold">执行错误</span>
-                <span v-if="block.code" class="ml-1 font-mono">[{{ block.code }}]</span>
-                <div v-if="block.message" class="mt-1 text-dimmed">{{ block.message }}</div>
-              </div>
             </template>
           </div>
         </div>
+      </div>
+      <div
+        v-else-if="segment.type === 'visible' && segment.block.kind === 'error'"
+        class="mt-2 rounded-md border border-error/40 bg-error/10 px-3 py-2 text-xs text-error"
+        role="alert"
+      >
+        <span class="font-semibold">执行错误</span>
+        <span v-if="segment.block.code" class="ml-1 font-mono">[{{ segment.block.code }}]</span>
+        <div v-if="segment.block.message" class="mt-1 text-dimmed">{{ segment.block.message }}</div>
       </div>
     </template>
 
@@ -173,11 +192,17 @@ const statusLabel = computed(() => {
         </div>
       </section>
     </div>
-    <div v-else-if="showAnswer" class="md-body mt-3" v-html="answerHtml" />
+    <div v-else-if="showAnswer" class="md-body mt-3">
+      <div v-for="(html, idx) in streamingBlocks.stableHtml" :key="idx" v-html="html" />
+      <div v-if="streamingBlocks.tailHtml" v-html="streamingBlocks.tailHtml" />
+    </div>
 
-    <div v-if="statusLabel" class="mt-2 text-xs text-error">
-      {{ statusLabel }}
-      <span v-if="item.interrupted">（页面刷新导致执行中断）</span>
+    <div v-if="statusLabel" class="mt-2 flex items-center gap-3 text-xs text-error">
+      <span>
+        {{ statusLabel }}
+        <span v-if="item.interrupted">（页面刷新导致执行中断）</span>
+      </span>
+      <button v-if="canRetry" type="button" class="rounded border border-default px-2 py-0.5 text-default hover:bg-elevated" @click="emit('retry')">重试</button>
     </div>
     <div v-if="limitations.length" class="answer-limitations">
       <span>阅读提示</span><ul><li v-for="limitation in limitations" :key="limitation">{{ limitation }}</li></ul>

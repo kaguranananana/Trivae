@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
@@ -121,26 +122,28 @@ class HybridRetrieval:
         }
         lex_keyword = query.keyword or query.query
         lex_limit = min(max(query.limit * 2, 40), MAX_LEXICAL_RESULT_LIMIT)
-        lex_result = self.lexical_retrieval.search(
-            LexicalQuery(
-                keyword=lex_keyword,
-                limit=lex_limit,
-                context_before=0,
-                context_after=0,
-                **scope_kwargs,  # type: ignore[arg-type]
-            )
+        lex_query = LexicalQuery(
+            keyword=lex_keyword,
+            limit=lex_limit,
+            context_before=0,
+            context_after=0,
+            **scope_kwargs,  # type: ignore[arg-type]
         )
         sem_limit = min(max(query.limit, 10), MAX_SEMANTIC_RESULT_LIMIT)
-        sem_result = self.semantic_retrieval.search(
-            SemanticQuery(
-                query=query.query,
-                limit=sem_limit,
-                context_before=0,
-                context_after=0,
-                dense_top_k=query.dense_top_k,
-                **scope_kwargs,  # type: ignore[arg-type]
-            )
+        sem_query = SemanticQuery(
+            query=query.query,
+            limit=sem_limit,
+            context_before=0,
+            context_after=0,
+            dense_top_k=query.dense_top_k,
+            **scope_kwargs,  # type: ignore[arg-type]
         )
+        # 利用线程隔离只读连接池，真正并行执行 FTS5 词法与 Dense 语义召回。
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            lex_future = executor.submit(self.lexical_retrieval.search, lex_query)
+            sem_future = executor.submit(self.semantic_retrieval.search, sem_query)
+            lex_result = lex_future.result()
+            sem_result = sem_future.result()
 
         messages_by_id: dict[str, MessageProjection] = {}
         lex_ranks: dict[str, int] = {}

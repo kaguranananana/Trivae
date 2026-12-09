@@ -145,7 +145,7 @@ describe('conversations store scoped fetch', () => {
     vi.unstubAllGlobals()
   })
 
-  it('refreshes the active selection after rename and filters locally after delete', async () => {
+  it('updates title in place after rename without redundant list refresh and filters locally after delete', async () => {
     const requests: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -163,12 +163,71 @@ describe('conversations store scoped fetch', () => {
 
     await store.rename('conv-all', '改名')
     expect(requests).toContain('PATCH /api/conversations/conv-all')
-    expect(requests[requests.length - 1]).toBe('GET /api/conversations?scope_mode=all&limit=100')
+    expect(requests.filter((entry) => entry.startsWith('GET '))).toHaveLength(1)
     expect(store.conversations[0]?.title).toBe('改名')
 
     await store.remove('conv-all')
     expect(requests).toContain('DELETE /api/conversations/conv-all')
     expect(store.conversations).toEqual([])
+    vi.unstubAllGlobals()
+  })
+
+  it('refreshes server search results after rename when a search filter is active', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      requests.push(`${init?.method ?? 'GET'} ${url}`)
+      if (init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ ...allSummary, title: '全新标题' }))
+      }
+      if (requests.length === 1) {
+        return conversationsResponse([allSummary])
+      }
+      return conversationsResponse([])
+    }))
+
+    const store = useConversationsStore()
+    await store.refresh({ kind: 'all' }, '旧词')
+    expect(store.conversations).toHaveLength(1)
+    await store.rename('conv-all', '全新标题')
+    expect(store.conversations).toEqual([])
+    expect(requests).toEqual([
+      'GET /api/conversations?scope_mode=all&limit=100&query=%E6%97%A7%E8%AF%8D',
+      'PATCH /api/conversations/conv-all',
+      'GET /api/conversations?scope_mode=all&limit=100&query=%E6%97%A7%E8%AF%8D',
+    ])
+    vi.unstubAllGlobals()
+  })
+
+  it('prevents stale in-flight refresh or loadMore responses from overwriting upsertSummary or duplicating rows', async () => {
+    const pendingResolvers: Array<(resp: Response) => void> = []
+    vi.stubGlobal('fetch', vi.fn(async () => new Promise<Response>((resolve) => {
+      pendingResolvers.push(resolve)
+    })))
+
+    const store = useConversationsStore()
+    // 1. 清空搜索发出的 refresh 正在途时收到新摘要 -> 触发新刷新，旧快照不得覆盖新摘要。
+    const firstRefresh = store.refresh({ kind: 'all' }, '')
+    await Promise.resolve()
+    const freshSummary = summary('conv-new', '2026-08-30T11:00:00+08:00', { mode: 'all' })
+    store.upsertSummary(freshSummary)
+    await Promise.resolve()
+    expect(pendingResolvers).toHaveLength(2)
+    pendingResolvers[0]?.(conversationsResponse([allSummary]))
+    pendingResolvers[1]?.(conversationsResponse([freshSummary, allSummary]))
+    await firstRefresh
+    await Promise.resolve()
+    expect(store.conversations.map((item) => item.conversation_id)).toEqual(['conv-new', 'conv-all'])
+
+    // 2. loadMore 正在途时 upsertSummary 置顶了某条旧页会话 -> 取消旧分页请求且不产生重复行。
+    store.hasMore = true
+    const morePromise = store.loadMore()
+    await Promise.resolve()
+    const pinned = summary('conv-page2', '2026-08-30T12:00:00+08:00', { mode: 'all' })
+    store.upsertSummary(pinned)
+    pendingResolvers[2]?.(conversationsResponse([pinned]))
+    await morePromise
+    expect(store.conversations.filter((item) => item.conversation_id === 'conv-page2')).toHaveLength(1)
     vi.unstubAllGlobals()
   })
 })

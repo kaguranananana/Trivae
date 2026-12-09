@@ -12,6 +12,9 @@ from trivae.query.evidence.tool_records import ToolMessageItem, ToolResultRecord
 from trivae.query.evidence.transcript import (
     INDEX_PREVIEW_CHARS,
     MIN_DEDUP_CONTENT_CHARS,
+    SMALL_INDEX_EXPAND_THRESHOLD,
+    TOP_INDEX_EXPAND_COUNT,
+    TOP_INDEX_PREVIEW_CHARS,
     DetailLevel,
     build_compact_message_data,
     render_compact_transcript,
@@ -166,6 +169,7 @@ def _project_model_data(
     hit_message_ids: set[str] = set()
     if isinstance(raw_hits := projected.get("hits"), list):
         projected_hits: list[dict[str, object]] = []
+        expand_top_limit = len(raw_hits) if len(raw_hits) <= SMALL_INDEX_EXPAND_THRESHOLD else TOP_INDEX_EXPAND_COUNT
         for idx, raw_hit in enumerate(raw_hits):
             if not isinstance(raw_hit, Mapping):
                 raise ToolResultProjectionError(f"canonical hit {idx} is not an object")
@@ -177,11 +181,16 @@ def _project_model_data(
                 indexed = by_internal_id.get(internal_id)
                 if indexed is None:
                     raise ToolResultProjectionError("message projection is missing from the canonical tool record")
+                hit_max_chars = (
+                    TOP_INDEX_PREVIEW_CHARS
+                    if detail == "index" and idx < expand_top_limit
+                    else default_max_chars
+                )
                 entry, slot = _model_message_projection(
                     indexed[1],
                     f"m{scope_id}-{indexed[0] + 1}",
                     reply_handles,
-                    maximum_chars=default_max_chars,
+                    maximum_chars=hit_max_chars,
                     detail=detail,
                     seen_messages=seen_messages,
                 )

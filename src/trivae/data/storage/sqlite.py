@@ -23,6 +23,7 @@ from trivae.data.model import (
     SourceDescriptor,
 )
 from trivae.data.storage.sqlite_forward import ensure_canonical_revision
+from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -165,8 +166,13 @@ CREATE TABLE IF NOT EXISTS import_errors (
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_time
     ON messages(session_id, timestamp, seq, internal_message_id);
-CREATE INDEX IF NOT EXISTS idx_messages_session_source_id
-    ON messages(session_id, source_message_id);
+-- 全局时间窗与最新时间戳查询走独立时间索引，避免扫全库。
+CREATE INDEX IF NOT EXISTS idx_messages_time
+    ON messages(timestamp, seq, internal_message_id);
+-- 合并转发根消息部分索引，避免每次冷检索扫描全量 content_json。
+CREATE INDEX IF NOT EXISTS idx_messages_forward_roots
+    ON messages(session_id, timestamp, seq, internal_message_id)
+    WHERE instr(content_json, '"type":"forward"') > 0;
 -- 回复关系补查按会话和回复目标定位，避免每个候选都扫描整段群聊。
 CREATE INDEX IF NOT EXISTS idx_messages_session_reply
     ON messages(session_id, reply_to_source_message_id, timestamp, seq, internal_message_id);
@@ -199,9 +205,8 @@ class SQLiteCanonicalStore:
         # 只让 Composition Root 创建 Store；Store 本身不在 import 时创建全局连接。
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
-        self.connection = sqlite3.connect(str(database_path))
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection = sqlite3.connect(str(database_path), check_same_thread=False)
+        configure_sqlite_connection(self.connection, readonly=False)
         # 定时入库和 FTS 重建与 Web 共用此库；WAL 保留读端已提交快照，避免缓存写出锁读。
         journal = self.connection.execute("PRAGMA journal_mode = WAL").fetchone()
         # 模式切换失败会返回旧模式；直接报错，不能让调度继续阻塞线上读取。

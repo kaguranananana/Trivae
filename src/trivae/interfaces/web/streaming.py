@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from collections import deque
 from typing import Any, AsyncIterator, Mapping
 from uuid import uuid4
 
@@ -23,7 +25,7 @@ from trivae.query.evidence import answer_source_summaries
 from trivae.query.streaming import QueryStreamEvent
 
 from .contracts import QueryStreamRequest, WebScopeError
-from .projection import project_answer_blocks, project_source_summary
+from .projection import project_answer_blocks, project_conversation_summary, project_source_summary
 
 NDJSON_MEDIA_TYPE = "application/x-ndjson"
 _DISCONNECT_POLL_SECONDS = 0.2
@@ -100,14 +102,18 @@ def _validate_request(application: TrivaeApplication, payload: QueryStreamReques
     if payload.conversation_id is None:
         return scope
     try:
-        conversation = application.read_conversation(payload.conversation_id)
+        get_scope = getattr(application.conversation_store, "get_conversation_scope", None)
+        if callable(get_scope):
+            conversation_scope = get_scope(payload.conversation_id)
+        else:
+            conversation_scope = application.read_conversation(payload.conversation_id).scope
     except ConversationNotFoundError as exc:
         raise HTTPException(
             status_code=404,
             detail={"error_code": "CONVERSATION_NOT_FOUND", "message": str(exc)},
         ) from exc
     # follow-up 的 scope 必须与 conversation 契约一致；这是 Application 校验之外的早期反馈。
-    if conversation.scope is None:
+    if conversation_scope is None:
         raise HTTPException(
             status_code=409,
             detail={
@@ -115,7 +121,7 @@ def _validate_request(application: TrivaeApplication, payload: QueryStreamReques
                 "message": "conversation scope metadata is unavailable",
             },
         )
-    if conversation.scope != scope:
+    if conversation_scope != scope:
         raise HTTPException(
             status_code=409,
             detail={
@@ -154,10 +160,22 @@ async def _event_generator(
 ) -> AsyncIterator[bytes]:
     """单一 query task + 事件队列 + 断连轮询的最小 streaming loop。"""
 
-    queue: asyncio.Queue[QueryStreamEvent] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    pending: deque[QueryStreamEvent] = deque()
+    pending_lock = threading.Lock()
+    wake = asyncio.Event()
 
     def on_event(event: QueryStreamEvent) -> None:
-        queue.put_nowait(event)
+        # 无论来自事件循环还是工作线程，均同步按 Trace 顺序入队，停流时不会乱序或丢失已落盘事件。
+        with pending_lock:
+            pending.append(event)
+        try:
+            if asyncio.get_running_loop() is loop:
+                wake.set()
+                return
+        except RuntimeError:
+            pass
+        loop.call_soon_threadsafe(wake.set)
 
     abort_event = asyncio.Event()
     registry.register(request_id, abort_event)
@@ -183,20 +201,32 @@ async def _event_generator(
         )
 
     task = asyncio.create_task(run_query())
+    task.add_done_callback(lambda _done: wake.set())
     try:
         while True:
-            if task.done():
-                while not queue.empty():
-                    yield encode_stream_event(queue.get_nowait())
-                break
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=_DISCONNECT_POLL_SECONDS)
+            with pending_lock:
+                batch = list(pending)
+                pending.clear()
+                if not batch:
+                    wake.clear()
+            for event in batch:
                 yield encode_stream_event(event)
+            if task.done():
+                with pending_lock:
+                    tail = list(pending)
+                    pending.clear()
+                for event in tail:
+                    yield encode_stream_event(event)
+                break
+            if batch:
+                continue
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=_DISCONNECT_POLL_SECONDS)
             except asyncio.TimeoutError:
                 # Browser disconnect（关闭页面 / AbortController）必须真正取消 backend query。
                 if await http_request.is_disconnected():
                     abort_event.set()
-        for chunk in await _finish_stream(task, request_id, conversation_id):
+        for chunk in await _finish_stream(application, task, request_id, conversation_id):
             yield chunk
     except asyncio.CancelledError:
         # streaming response 自身被取消（客户端断开）时仍要取消 query task。
@@ -210,6 +240,7 @@ async def _event_generator(
 
 
 async def _finish_stream(
+    application: TrivaeApplication,
     task: asyncio.Task[QueryResult],
     request_id: str,
     conversation_id: str | None,
@@ -254,13 +285,21 @@ async def _finish_stream(
     }
     if result is not None:
         end["trace_id"] = result.trace_id
+        if result.assistant_message_ordinal is not None:
+            end["message_ordinal"] = result.assistant_message_ordinal
         if result.answer_artifact is not None:
             # Sources 来自 validated artifact，不从模型文本猜测。
-            end["sources"] = [
-                project_source_summary(summary) for summary in answer_source_summaries(result.answer_artifact)
-            ]
+            summaries = answer_source_summaries(result.answer_artifact)
+            end["sources"] = [project_source_summary(summary) for summary in summaries]
             end["limitations"] = list(result.answer_artifact.limitations)
-            end["answer_blocks"] = project_answer_blocks(result.answer_artifact)
+            end["answer_blocks"] = project_answer_blocks(result.answer_artifact, summaries=summaries)
+        if conversation_id is not None and status == "completed":
+            get_summary = getattr(application.conversation_store, "get_summary", None)
+            if callable(get_summary):
+                try:
+                    end["conversation_summary"] = project_conversation_summary(get_summary(conversation_id))
+                except ConversationNotFoundError:
+                    pass
     if error_code is not None:
         end["error_code"] = error_code
     if error_message is not None:

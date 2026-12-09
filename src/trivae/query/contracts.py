@@ -183,6 +183,7 @@ class QueryResult:
     finalization_diagnostics: FinalizationDiagnostics | None = None
     conversation_id: str | None = None
     trace_id: str | None = None
+    assistant_message_ordinal: int | None = None
 
     @property
     def final_answer(self) -> str | None:

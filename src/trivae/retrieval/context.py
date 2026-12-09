@@ -289,6 +289,7 @@ class ContextExpander:
         scope: ScopeFilters | None = None,
         preferred_primary_message_ids: Sequence[str] = (),
         include_direct_replies: bool = False,
+        preloaded_cores: Sequence[tuple[MessageProjection, ...]] | None = None,
     ) -> ContextExpansionResult:
         """恢复 semantic child ranges，再复用同一 bounded context 合并规则。"""
 
@@ -304,13 +305,16 @@ class ContextExpander:
         messages_by_id: dict[str, MessageProjection] = {}
         # range core 与 before/after context 必须分开标记，供 Host 做 hit-preserving trim。
         core_ids: set[str] = set()
-        for item in ranges:
-            core = self.repository.read_message_range(
-                session_id=item.session_id,
-                start_message_id=item.start_message_id,
-                end_message_id=item.end_message_id,
-                limit=item.message_limit,
-            )
+        for index, item in enumerate(ranges):
+            if preloaded_cores is not None and index < len(preloaded_cores):
+                core = preloaded_cores[index]
+            else:
+                core = self.repository.read_message_range(
+                    session_id=item.session_id,
+                    start_message_id=item.start_message_id,
+                    end_message_id=item.end_message_id,
+                    limit=item.message_limit,
+                )
             if not core:
                 raise RetrievalError(
                     f"Semantic range returned no canonical messages: "

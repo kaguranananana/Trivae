@@ -98,7 +98,11 @@ function startRename(conversationId: string, title: string): void {
             <input v-if="renaming === conversation.conversation_id" ref="renameInput" v-model="renameTitle" class="rename-input" aria-label="对话名称" @keyup.enter="confirmRename(conversation.conversation_id)" @keyup.esc="renaming = null" @blur="confirmRename(conversation.conversation_id)" @click.stop />
             <template v-else>
               <button class="conversation-link" :aria-current="currentKey === conversation.conversation_id ? 'true' : undefined" :title="conversation.title" @click.stop="emit('open', conversation.conversation_id)">
-                <span class="truncate">{{ conversation.title }}</span><span class="conversation-preview truncate">{{ conversation.preview ?? '（空对话）' }}</span>
+                <span class="flex items-center gap-1.5 truncate">
+                  <span v-if="chat.streamingConversationIds.has(conversation.conversation_id)" class="status-dot animate-pulse" aria-label="生成中" />
+                  <span class="truncate">{{ conversation.title }}</span>
+                </span>
+                <span class="conversation-preview truncate">{{ conversation.preview ?? '（空对话）' }}</span>
               </button>
               <div class="conversation-actions">
                 <button aria-label="重命名" title="重命名" @click.stop="startRename(conversation.conversation_id, conversation.title)">重命名</button>

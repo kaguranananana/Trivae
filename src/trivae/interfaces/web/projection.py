@@ -128,11 +128,15 @@ def project_source_summary(summary: AnswerSourceSummary) -> dict[str, object]:
     return base
 
 
-def project_answer_blocks(artifact: AnswerArtifact) -> list[dict[str, object]]:
+def project_answer_blocks(
+    artifact: AnswerArtifact,
+    *,
+    summaries: tuple[AnswerSourceSummary, ...] | None = None,
+) -> list[dict[str, object]]:
     """按正式证据绑定投影段落引用，绝不从正文或列表顺序猜测。"""
 
-    # 去重来源编号与 Sources 面板使用同一个公共函数。
-    summaries = answer_source_summaries(artifact)
+    # 去重来源编号与 Sources 面板使用同一个公共函数，避免重复计算。
+    resolved_summaries = answer_source_summaries(artifact) if summaries is None else summaries
     # 每段只关联其显式绑定的 Evidence。
     bindings = {binding.content_block_id: set(binding.evidence_ids) for binding in artifact.citation_bindings}
     return [
@@ -141,7 +145,7 @@ def project_answer_blocks(artifact: AnswerArtifact) -> list[dict[str, object]]:
             "text": block.text,
             "source_indices": [
                 summary.index
-                for summary in summaries
+                for summary in resolved_summaries
                 if bindings.get(block.block_id, set()).intersection(summary.evidence_ids)
             ],
         }
@@ -162,12 +166,10 @@ def project_message(message: ConversationMessage) -> dict[str, object]:
         "process_projection": _json_safe(message.process_projection),
     }
     if message.answer_artifact is not None:
-        payload["sources"] = [
-            project_source_summary(summary)
-            for summary in answer_source_summaries(message.answer_artifact)
-        ]
+        summaries = answer_source_summaries(message.answer_artifact)
+        payload["sources"] = [project_source_summary(summary) for summary in summaries]
         payload["limitations"] = list(message.answer_artifact.limitations)
-        payload["answer_blocks"] = project_answer_blocks(message.answer_artifact)
+        payload["answer_blocks"] = project_answer_blocks(message.answer_artifact, summaries=summaries)
     return payload
 
 

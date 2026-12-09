@@ -6,6 +6,8 @@ frontend 不被允许直接访问 SQLite、Retrieval 或 provider。
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from trivae.bootstrap.application import TrivaeApplication
@@ -37,15 +39,15 @@ def create_api_router(
     router = APIRouter(prefix="/api")
 
     @router.get("/readiness")
-    async def readiness() -> dict[str, object]:
+    def readiness() -> dict[str, object]:
         return project_readiness(application.readiness())
 
     @router.get("/source-sessions")
-    async def source_sessions() -> list[dict[str, object]]:
+    def source_sessions() -> list[dict[str, object]]:
         return project_sessions(application.list_sessions())
 
     @router.get("/conversations")
-    async def conversations(
+    def conversations(
         scope_mode: str | None = None,
         session_id: str | None = None,
         limit: int = 50,
@@ -65,23 +67,23 @@ def create_api_router(
         )
 
     @router.post("/conversations", status_code=201)
-    async def create_conversation(payload: ConversationCreateRequest) -> dict[str, object]:
+    def create_conversation(payload: ConversationCreateRequest) -> dict[str, object]:
         return conversation_routes.create_conversation(application, payload)
 
     @router.get("/conversations/{conversation_id}")
-    async def read_conversation(conversation_id: str) -> dict[str, object]:
+    def read_conversation(conversation_id: str) -> dict[str, object]:
         return conversation_routes.read_conversation(application, conversation_id)
 
     @router.patch("/conversations/{conversation_id}")
-    async def rename_conversation(conversation_id: str, payload: ConversationRenameRequest) -> dict[str, object]:
+    def rename_conversation(conversation_id: str, payload: ConversationRenameRequest) -> dict[str, object]:
         return conversation_routes.rename_conversation(application, conversation_id, payload)
 
     @router.delete("/conversations/{conversation_id}")
-    async def delete_conversation(conversation_id: str) -> dict[str, object]:
+    def delete_conversation(conversation_id: str) -> dict[str, object]:
         return conversation_routes.delete_conversation(application, conversation_id)
 
     @router.get("/conversations/{conversation_id}/messages/{ordinal}/sources/{source_index}/context")
-    async def source_context(
+    def source_context(
         conversation_id: str,
         ordinal: int,
         source_index: int,
@@ -112,7 +114,7 @@ def create_api_router(
         return {"status": "abort_requested", "request_id": payload.request_id}
 
     @router.get("/traces/{trace_id}")
-    async def read_trace(trace_id: str) -> TraceProjection:
+    def read_trace(trace_id: str) -> TraceProjection:
         try:
             return application.read_trace(trace_id)
         except TraceStoreError as exc:
@@ -122,7 +124,7 @@ def create_api_router(
             ) from exc
 
     @router.get("/traces/{trace_id}/path")
-    async def trace_path(trace_id: str) -> dict[str, object]:
+    def trace_path(trace_id: str) -> dict[str, object]:
         try:
             return trace_log_path_payload(application, trace_id)
         except TraceRevealError as exc:
@@ -140,7 +142,7 @@ def create_api_router(
                 },
             )
         try:
-            return reveal_trace_in_finder(application, trace_id)
+            return await asyncio.to_thread(reveal_trace_in_finder, application, trace_id)
         except TraceRevealError as exc:
             return _reveal_error(exc)
 

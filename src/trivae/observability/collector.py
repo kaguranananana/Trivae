@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -166,7 +167,9 @@ class TraceCollector:
         self.policy = CapturePolicy.for_profile(profile, secret_values=secret_values)
         self.logger = logger or logging.getLogger(__name__)
         self._event_observer = event_observer
+        self._lock = threading.RLock()
         self._sequence = 0
+        self._terminated = False
         self._degraded = False
         self._warnings: list[str] = []
         try:
@@ -200,48 +203,53 @@ class TraceCollector:
         failure: FailureInfo | None = None,
         occurred_at: str | None = None,
     ) -> NormalizedQueryEvent | None:
-        self._sequence += 1
-        raw_payload: Mapping[str, object] = {} if payload is None else payload
-        try:
-            captured_payload, capture_limitations = self.policy.capture(raw_payload)
-            live_limitations = [*limitations, *(["trace_collector_degraded"] if self._degraded else [])]
-            event = NormalizedQueryEvent(
-                schema_version=self.schema_version,
-                event_id=f"event-{uuid.uuid4().hex}",
-                trace_id=self.trace_id,
-                request_id=self.request_id,
-                sequence=self._sequence,
-                occurred_at=occurred_at or utc_now(),
-                observed_at=utc_now(),
-                stage=stage,
-                operation=operation,
-                phase=phase,
-                operation_id=operation_id,
-                parent_operation_id=parent_operation_id,
-                outcome=outcome,
-                duration_ms=duration_ms,
-                payload=captured_payload,
-                limitations=tuple(dict.fromkeys((*live_limitations, *capture_limitations))),
-                failure=failure,
-            )
-            live_event = replace(event, payload=raw_payload, limitations=tuple(dict.fromkeys(live_limitations)))
-        except (TraceCaptureError, TraceContractError) as exc:
-            self._record_diagnostic_failure("PAYLOAD_INVALID", exc)
-            return None
-
-        try:
-            self.store.append_event(event)
-        except Exception as exc:
-            self._record_diagnostic_failure("APPEND_FAILED", exc)
-
-        if stage == "query" and operation in {"query.completed", "query.failed", "query.aborted"}:
+        with self._lock:
+            # 终态事件（completed/failed/aborted）一旦落盘，忽略已取消后台工作线程滞后补写的残余事件。
+            if self._terminated:
+                return None
+            self._sequence += 1
+            raw_payload: Mapping[str, object] = {} if payload is None else payload
             try:
-                self.store.mark_terminal(self.trace_id, operation.removeprefix("query."), event.observed_at)
+                captured_payload, capture_limitations = self.policy.capture(raw_payload)
+                live_limitations = [*limitations, *(["trace_collector_degraded"] if self._degraded else [])]
+                event = NormalizedQueryEvent(
+                    schema_version=self.schema_version,
+                    event_id=f"event-{uuid.uuid4().hex}",
+                    trace_id=self.trace_id,
+                    request_id=self.request_id,
+                    sequence=self._sequence,
+                    occurred_at=occurred_at or utc_now(),
+                    observed_at=utc_now(),
+                    stage=stage,
+                    operation=operation,
+                    phase=phase,
+                    operation_id=operation_id,
+                    parent_operation_id=parent_operation_id,
+                    outcome=outcome,
+                    duration_ms=duration_ms,
+                    payload=captured_payload,
+                    limitations=tuple(dict.fromkeys((*live_limitations, *capture_limitations))),
+                    failure=failure,
+                )
+                live_event = replace(event, payload=raw_payload, limitations=tuple(dict.fromkeys(live_limitations)))
+            except (TraceCaptureError, TraceContractError) as exc:
+                self._record_diagnostic_failure("PAYLOAD_INVALID", exc)
+                return None
+
+            try:
+                self.store.append_event(event)
             except Exception as exc:
-                self._record_diagnostic_failure("TERMINAL_UPDATE_FAILED", exc)
-        if self._event_observer is not None:
-            self._event_observer(live_event)
-        return event
+                self._record_diagnostic_failure("APPEND_FAILED", exc)
+
+            if stage == "query" and operation in {"query.completed", "query.failed", "query.aborted"}:
+                self._terminated = True
+                try:
+                    self.store.mark_terminal(self.trace_id, operation.removeprefix("query."), event.observed_at)
+                except Exception as exc:
+                    self._record_diagnostic_failure("TERMINAL_UPDATE_FAILED", exc)
+            if self._event_observer is not None:
+                self._event_observer(live_event)
+            return event
 
     def _record_diagnostic_failure(self, code: str, exc: Exception) -> None:
         self._degraded = True

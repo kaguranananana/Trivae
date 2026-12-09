@@ -10,10 +10,12 @@ import asyncio
 import logging
 import threading
 import webbrowser
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.staticfiles import StaticFiles
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
@@ -54,12 +56,30 @@ def create_web_app(
     application: TrivaeApplication,
     *,
     host: str = DEFAULT_WEB_HOST,
+    enable_warmup: bool = False,
 ) -> FastAPI:
-    """构造 FastAPI app：API 路由 + 可选 SPA 静态托管。"""
+    """构造 FastAPI app：API 路由 + 可选 SPA 静态托管与后台预热。"""
 
-    app = FastAPI(title="Trivae Local Web", docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if enable_warmup:
+            application.warmup_background()
+        yield
+
+    app = FastAPI(title="Trivae Local Web", docs_url=None, redoc_url=None, lifespan=lifespan)
     allow_reveal = host in LOCAL_HOSTS
     registry = QueryStopRegistry()
+
+    @app.middleware("http")
+    async def _cache_static_assets(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        if request.url.path.startswith("/assets/"):
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        return response
+
     app.include_router(create_api_router(application, registry=registry, allow_reveal=allow_reveal))
     dist = _resolve_dist_directory()
     if dist is not None:
@@ -89,9 +109,11 @@ def run_web_server(settings: WebServerSettings) -> int:
     load_environment_file(None)
     url = f"http://{settings.host}:{settings.port}"
     with create_application(settings.database_path) as application:
-        app = create_web_app(application, host=settings.host)
+        app = create_web_app(application, host=settings.host, enable_warmup=True)
         if settings.open_browser:
-            threading.Timer(1.0, _open_browser, args=(url,)).start()
+            timer = threading.Timer(1.0, _open_browser, args=(url,))
+            timer.daemon = True
+            timer.start()
 
         async def serve() -> None:
             """在 Uvicorn 的服务 loop 内释放 Query Provider 的 async transport。"""

@@ -95,7 +95,7 @@ describe('ConversationSidebar scope lifecycle', () => {
 
     await wrapper.findAll('button').find((button) => button.text() === '删除')?.trigger('click')
     await flushPromises()
-    expect(conversationsStore.conversations).toEqual([])
+    expect(conversationsStore.conversations.map((item) => item.conversation_id)).toEqual(['conv-old'])
     // 当前项被删除时通知父级清理 buffer 与 URL。
     expect(wrapper.emitted('deleted')).toEqual([['conv-s1']])
 

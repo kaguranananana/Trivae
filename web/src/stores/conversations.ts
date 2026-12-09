@@ -48,6 +48,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   /** 最近一次 refresh 的 navigation selection；rename 后 scoped refresh 复用。 */
   const activeSelection = ref<SelectedSourceScope>(null)
   let generation = 0
+  let activeFetchKind: 'none' | 'refresh' | 'loadMore' = 'none'
 
   const dateGroups = computed<ConversationGroup[]>(() => {
     const dateBuckets = new Map<string, ConversationSummaryDTO[]>()
@@ -68,22 +69,27 @@ export const useConversationsStore = defineStore('conversations', () => {
    * selection=null 时不发请求：列表立即清空，显示未选择状态。
    */
   async function refresh(selection: SelectedSourceScope, search?: string): Promise<void> {
+    const sameScope = navigationSelectionsEqual(selection, activeSelection.value)
     // 范围切换清空旧搜索，同范围刷新保留搜索条件。
-    query.value = search ?? (navigationSelectionsEqual(selection, activeSelection.value) ? query.value : '')
+    query.value = search ?? (sameScope ? query.value : '')
     error.value = ''
     hasMore.value = false
     generation += 1
     const requestGeneration = generation
     activeSelection.value = selection
-    // 立即清空：A→B 切换时 B 立即看到空列表，而不是 A 的旧数据。
-    conversations.value = []
-    loaded.value = false
+    // 跨范围切换才清空旧列表；同范围刷新/搜索采用 stale-while-revalidate，彻底消除侧栏闪白。
+    if (!sameScope || selection === null) {
+      conversations.value = []
+      loaded.value = false
+    }
     const scopeRequest = compileNavigationScope(selection)
     if (scopeRequest === null) {
       loading.value = false
+      activeFetchKind = 'none'
       return
     }
     loading.value = true
+    activeFetchKind = 'refresh'
     try {
       const results = await api.conversations(toListSelector(scopeRequest), 100, query.value)
       // race guard：只有仍是最新请求时才提交 response。
@@ -98,8 +104,35 @@ export const useConversationsStore = defineStore('conversations', () => {
     } finally {
       if (requestGeneration === generation) {
         loading.value = false
+        activeFetchKind = 'none'
       }
     }
+  }
+
+  /** 收到 stream.end 摘要后原地置顶更新，0 额外请求、0 闪屏；若列表正在刷新则重拉新快照防回写覆盖。 */
+  function upsertSummary(summary: ConversationSummaryDTO): void {
+    if (query.value.trim()) return
+    const scopeRequest = compileNavigationScope(activeSelection.value)
+    if (!scopeRequest) return
+    const matchesAll = scopeRequest.mode === 'all' && summary.scope?.mode === 'all'
+    const matchesSession =
+      scopeRequest.mode === 'sessions' &&
+      summary.scope?.mode === 'sessions' &&
+      summary.scope.session_ids?.length === 1 &&
+      scopeRequest.session_ids?.[0] === summary.scope.session_ids[0]
+    if (!matchesAll && !matchesSession) return
+    if (activeFetchKind === 'refresh') {
+      void refresh(activeSelection.value).catch(() => { /* 错误状态由 refresh 维护 */ })
+      return
+    }
+    if (activeFetchKind === 'loadMore') {
+      generation += 1
+      loading.value = false
+      activeFetchKind = 'none'
+    }
+    const remaining = conversations.value.filter((item) => item.conversation_id !== summary.conversation_id)
+    conversations.value = [summary, ...remaining]
+    loaded.value = true
   }
 
   /** 继续读取同一范围和搜索条件，失败保留已读结果及明确错误。 */
@@ -108,16 +141,21 @@ export const useConversationsStore = defineStore('conversations', () => {
     if (!scopeRequest || loading.value || !hasMore.value) return
     const requestGeneration = generation
     loading.value = true
+    activeFetchKind = 'loadMore'
     error.value = ''
     try {
       const results = await api.conversations(toListSelector(scopeRequest), 100, query.value, conversations.value.length)
       if (requestGeneration !== generation) return
-      conversations.value.push(...results)
+      const existingIds = new Set(conversations.value.map((item) => item.conversation_id))
+      conversations.value.push(...results.filter((item) => !existingIds.has(item.conversation_id)))
       hasMore.value = results.length === 100
     } catch (cause) {
       if (requestGeneration === generation) error.value = cause instanceof Error ? cause.message : String(cause)
     } finally {
-      if (requestGeneration === generation) loading.value = false
+      if (requestGeneration === generation) {
+        loading.value = false
+        activeFetchKind = 'none'
+      }
     }
   }
 
@@ -129,14 +167,35 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   async function rename(conversationId: string, title: string): Promise<void> {
     await api.renameConversation(conversationId, title)
-    await refresh(activeSelection.value)
+    if (query.value.trim() || activeFetchKind === 'refresh') {
+      await refresh(activeSelection.value)
+      return
+    }
+    if (activeFetchKind === 'loadMore') {
+      generation += 1
+      loading.value = false
+      activeFetchKind = 'none'
+    }
+    const trimmed = title.trim().slice(0, 120)
+    const target = conversations.value.find((item) => item.conversation_id === conversationId)
+    if (target && trimmed) target.title = trimmed
+    else await refresh(activeSelection.value)
   }
 
   async function remove(conversationId: string): Promise<void> {
     // 只删除 AI conversation；canonical chat 数据不受影响。
     await api.deleteConversation(conversationId)
+    if (activeFetchKind === 'refresh') {
+      await refresh(activeSelection.value)
+      return
+    }
+    if (activeFetchKind === 'loadMore') {
+      generation += 1
+      loading.value = false
+      activeFetchKind = 'none'
+    }
     conversations.value = conversations.value.filter((item) => item.conversation_id !== conversationId)
   }
 
-  return { conversations, dateGroups, loaded, loading, activeSelection, query, error, hasMore, refresh, loadMore, search, rename, remove }
+  return { conversations, dateGroups, loaded, loading, activeSelection, query, error, hasMore, refresh, upsertSummary, loadMore, search, rename, remove }
 })

@@ -262,7 +262,7 @@ def _draft_claims_payload(artifact: AnswerArtifact, index: _EvidenceIndex) -> di
     for block in artifact.content_blocks:
         eids = binding_by_block.get(block.block_id, ())
         primary = evidence_by_id.get(eids[0]) if eids else None
-        handles: list[str] = []
+        sources_payload: list[object] = []
         seen_handles: set[str] = set()
         for eid in eids:
             ev_item = evidence_by_id.get(eid)
@@ -281,12 +281,22 @@ def _draft_claims_payload(artifact: AnswerArtifact, index: _EvidenceIndex) -> di
                     handle = index.handle_by_struct_key.get((ref.tool_result_id, ref.locator_kind, ref.locator))
                 if handle is not None and handle not in seen_handles:
                     seen_handles.add(handle)
-                    handles.append(handle)
-        claims.append({
+                    sources_payload.append(
+                        handle if src.relation == "supports" else {"source_id": handle, "relation": src.relation}
+                    )
+        claim_entry: dict[str, object] = {
             "text": block.text,
-            "sources": handles,
+            "sources": sources_payload,
             "limitations": list(primary.limitations) if primary is not None else [],
-        })
+        }
+        if primary is not None:
+            if primary.finding != block.text[:120]:
+                claim_entry["finding"] = primary.finding
+            if primary.criterion != "cited_sources":
+                claim_entry["criterion"] = primary.criterion
+            if primary.sufficiency != "partial":
+                claim_entry["sufficiency"] = primary.sufficiency
+        claims.append(claim_entry)
     return {"claims": claims, "limitations": list(artifact.limitations)}
 
 
@@ -354,11 +364,18 @@ def build_calibration_evidence_pack(
     return pack, _draft_claims_payload(artifact, index), msg_count, struct_count, cited_complete
 
 
-def build_calibration_prompt(request: QueryRequest, evidence_pack: str, draft_payload: Mapping[str, object]) -> str:
-    """构造高专注度的六维证据核验与认知校准提示词。"""
+def build_calibration_prompt(
+    request: QueryRequest,
+    evidence_pack: str,
+    draft_payload: Mapping[str, object],
+    *,
+    risk_flags: str = "(none)",
+) -> str:
+    """构造高专注度的六维证据核验与认知校准提示词（支持静态风险预检与 Surgical JSON Patch）。"""
     return CALIBRATION_AUDIT_PROMPT.format(
         query=request.query,
         prior_context=_prior_context_text(request.prior_context),
+        risk_flags=risk_flags,
         draft_json=json.dumps(draft_payload, ensure_ascii=False, indent=2),
         evidence_pack=evidence_pack,
     )

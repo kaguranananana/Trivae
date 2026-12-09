@@ -88,4 +88,26 @@ describe('AssistantTurn trusted URL wiring', () => {
     wrapper.unmount()
   })
 
+  it('visibly renders error blocks, retry action, and calibration badge', async () => {
+    const failed = assistantItem([])
+    failed.answer = ''
+    failed.status = 'failed'
+    failed.blocks = [{ kind: 'error', code: 'PROVIDER_RATE_LIMIT', message: '上游限流，请稍后重试' }]
+    const wrapper = mount(AssistantTurn, { props: { item: failed, conversationId: null } })
+    expect(wrapper.get('[role="alert"]').text()).toContain('PROVIDER_RATE_LIMIT')
+    expect(wrapper.get('[role="alert"]').text()).toContain('上游限流，请稍后重试')
+    const retryBtn = wrapper.findAll('button').find((b) => b.text() === '重试')
+    expect(retryBtn).toBeDefined()
+    await retryBtn!.trigger('click')
+    expect(wrapper.emitted('retry')).toHaveLength(1)
+    wrapper.unmount()
+
+    const calibrating = assistantItem([])
+    calibrating.status = 'running'
+    calibrating.calibrating = true
+    const calWrapper = mount(AssistantTurn, { props: { item: calibrating, conversationId: null } })
+    expect(calWrapper.get('[role="status"]').text()).toContain('正在核验来源与表述')
+    calWrapper.unmount()
+  })
+
 })

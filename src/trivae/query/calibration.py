@@ -14,6 +14,10 @@ from trivae.query.calibration_evidence import (
     build_calibration_prompt,
     build_empty_output_recovery_prompt,
 )
+from trivae.query.calibration_patch import (
+    apply_calibration_patch,
+    build_static_risk_flags,
+)
 from trivae.query.completion import (
     CompletionCallback,
     CompletionProviderError,
@@ -37,19 +41,10 @@ CalibrationStatus = Literal["applied", "retained_draft", "skipped", "failed", "a
 _T = TypeVar("_T")
 
 __all__ = [
-    "AnswerCalibrator",
-    "CalibrationAborted",
-    "CalibrationOutcome",
-    "EvidenceAnswerCalibrator",
-    "apply_calibration_to_runtime_result",
-    "await_with_abort_and_timeout",
-    "build_calibration_evidence_pack",
-    "build_calibration_prompt",
-    "build_empty_output_recovery_prompt",
-    "execute_orchestrator_calibration",
-    "extract_provider_error_details",
-    "merge_calibration_usage",
-    "recover_empty_final_output",
+    "AnswerCalibrator", "CalibrationAborted", "CalibrationOutcome", "EvidenceAnswerCalibrator",
+    "apply_calibration_to_runtime_result", "await_with_abort_and_timeout", "build_calibration_evidence_pack",
+    "build_calibration_prompt", "build_empty_output_recovery_prompt", "execute_orchestrator_calibration",
+    "extract_provider_error_details", "merge_calibration_usage", "recover_empty_final_output",
 ]
 
 
@@ -156,7 +151,7 @@ class AnswerCalibrator(Protocol):
 
 
 class EvidenceAnswerCalibrator:
-    """使用注入 completion 执行一次独立无工具的证据核验校准，失败/额度受限自动安全回退初版。"""
+    """以独立上下文证据包执行 Surgical JSON Patch 核验校准，兼容全量响应，失败安全保底初版。"""
 
     def __init__(
         self,
@@ -193,15 +188,14 @@ class EvidenceAnswerCalibrator:
         if msg_count == 0 and struct_count == 0:
             return CalibrationOutcome("skipped", draft_finalization, "empty_evidence_pack", draft_claim_count=draft_claim_count)
         if not cited_complete:
-            # 初版已引用的证据（含长分页或 SQL 行）超出校准包预算时，绝不在缺失支撑证据下盲目改写初版。
             return CalibrationOutcome(
                 "skipped", draft_finalization, "cited_evidence_exceeds_budget",
                 draft_claim_count=draft_claim_count,
                 evidence_messages_included=msg_count,
                 evidence_structured_included=struct_count,
             )
-
-        prompt = build_calibration_prompt(request, evidence_pack, draft_payload)
+        risk_flags = build_static_risk_flags(draft_payload, tool_results)
+        prompt = build_calibration_prompt(request, evidence_pack, draft_payload, risk_flags=risk_flags)
         started = perf_counter()
 
         def _fallback(
@@ -227,7 +221,9 @@ class EvidenceAnswerCalibrator:
 
         try:
             completion_result: CompletionResult = await await_with_abort_and_timeout(
-                invoke_completion(self._completion, prompt), timeout=self._timeout_seconds, abort_event=abort_event,
+                invoke_completion(self._completion, prompt),
+                timeout=self._timeout_seconds,
+                abort_event=abort_event,
             )
         except CalibrationAborted:
             return _fallback("aborted", "aborted_during_calibration", latency_ms=(perf_counter() - started) * 1000)
@@ -259,8 +255,22 @@ class EvidenceAnswerCalibrator:
                 latency_ms=latency_ms, provider=provider, model=model, usage=usage, finish_reason=finish_reason,
             )
 
+        patch_kind, candidate_json, _ = apply_calibration_patch(raw, draft_payload)
+        if patch_kind == "unchanged":
+            return CalibrationOutcome(
+                "applied", draft_finalization, "calibrated_unchanged",
+                latency_ms=latency_ms, provider=provider, model=model, usage=usage, finish_reason=finish_reason,
+                draft_claim_count=draft_claim_count, calibrated_claim_count=draft_claim_count,
+                evidence_messages_included=msg_count, evidence_structured_included=struct_count,
+            )
+        if patch_kind == "invalid" or candidate_json is None:
+            return _fallback(
+                "retained_draft", "invalid_calibration_patch",
+                latency_ms=latency_ms, provider=provider, model=model, usage=usage, finish_reason=finish_reason,
+            )
+
         calibrated = finalize_answer_gracefully(
-            raw, run_id=run_id, tool_results=tool_results, scope=request.scope,
+            candidate_json, run_id=run_id, tool_results=tool_results, scope=request.scope,
             accepted_run_ids=() if request.request_id is None else (request.request_id,),
         )
         degraded_vs_valid = draft_finalization.diagnostics.status == "valid" and calibrated.diagnostics.status != "valid"
@@ -275,11 +285,11 @@ class EvidenceAnswerCalibrator:
             )
 
         return CalibrationOutcome(
-            "applied", calibrated, "calibrated",
+            "applied", calibrated, "calibrated_patch" if patch_kind == "patched" else "calibrated",
             latency_ms=latency_ms, provider=provider, model=model, usage=usage, finish_reason=finish_reason,
             draft_claim_count=draft_claim_count, calibrated_claim_count=len(calibrated.artifact.content_blocks),
             evidence_messages_included=msg_count, evidence_structured_included=struct_count,
-            calibrated_raw_output=raw,
+            calibrated_raw_output=candidate_json,
         )
 
 

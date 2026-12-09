@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { renderMarkdown } from '@/utils/markdown'
+import { renderMarkdown, splitStableMarkdownBlocks } from '@/utils/markdown'
 
 describe('renderMarkdown trusted URL contract', () => {
   it('renders only an exact trusted URL and keeps link attributes', () => {
@@ -67,5 +67,21 @@ describe('renderMarkdown trusted URL contract', () => {
     expect(trustedHtml).toContain('&lt;b&gt;raw&lt;/b&gt;')
     expect(trustedHtml).toMatch(/<a\b/)
     expect(untrustedHtml).not.toMatch(/<a\b/)
+  })
+
+  it('splits completed markdown paragraphs stably without breaking fenced code blocks', () => {
+    const mdText = '第一段已完成。\n\n```python\ndef foo():\n\n    return 1\n```\n\n正在生成的尾段'
+    const { stable, tail } = splitStableMarkdownBlocks(mdText)
+    expect(stable).toEqual(['第一段已完成。', '```python\ndef foo():\n\n    return 1\n```'])
+    expect(tail).toBe('正在生成的尾段')
+  })
+
+  it('keeps multi-paragraph ordered lists in a single block during streaming', () => {
+    const mdText = '1. 第一项\n\n   缩进续段\n\n2. 第二项\n\n尾段正文'
+    const { stable, tail } = splitStableMarkdownBlocks(mdText)
+    expect(stable).toEqual(['1. 第一项\n\n   缩进续段\n\n2. 第二项'])
+    expect(tail).toBe('尾段正文')
+    const html = renderMarkdown(stable[0]!)
+    expect((html.match(/<ol>/g) ?? []).length).toBe(1)
   })
 })

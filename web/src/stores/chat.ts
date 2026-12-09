@@ -11,6 +11,7 @@ import { computed, reactive, ref } from 'vue'
 import { api } from '@/api/client'
 import { scopeKey, selectableScopesEqual } from '@/utils/scope'
 import type {
+  ConversationSummaryDTO,
   ProcessProjection,
   ScopeRequest,
   SourceItem,
@@ -102,6 +103,7 @@ export interface AssistantItem {
   // 正式引用绑定随历史和终态投影传入；运行中正文保持原有流式体验。
   answerBlocks?: AnswerBlockDTO[]
   messageOrdinal?: number
+  calibrating?: boolean
 }
 
 export type ChatItem = UserItem | AssistantItem
@@ -113,6 +115,7 @@ export interface ConversationBuffer {
   scope: ScopeRequest | null
   items: ChatItem[]
   loaded: boolean
+  renderTick?: number
 }
 
 interface StreamContext {
@@ -135,6 +138,7 @@ function createBuffer(key: string, scope: ScopeRequest | null, title = '新的�
     scope,
     items: [],
     loaded: false,
+    renderTick: 0,
   })
 }
 
@@ -142,13 +146,16 @@ export const useChatStore = defineStore('chat', () => {
   const buffers = reactive<Record<string, ConversationBuffer>>({})
   const currentKey = ref<string | null>(null)
   const sendingError = ref<string | null>(null)
-  const busy = ref(false)
+  const creatingConversation = ref(false)
   let navigationGeneration = 0
 
   /** stream 事件按 request_id 找到 owner buffer；不依赖"当前 conversation"全局变量。 */
   const streamOwners = new Map<string, string>()
   // streams 必须响应式：Send/Stop 按钮与 activeStreamRequestId 依赖它。
   const streams = reactive(new Map<string, StreamContext>())
+  // 浏览器端按 rAF（~60fps）合批连续 delta 文本，避免每 token 重排。
+  const pendingDeltas = new Map<string, { answer: string; thinking: string; thinkingVisibility: string | null }>()
+  let rafId: number | null = null
 
   const currentBuffer = computed<ConversationBuffer | null>(() => {
     if (currentKey.value === null) return null
@@ -163,6 +170,65 @@ export const useChatStore = defineStore('chat', () => {
     }
     return null
   })
+
+  // 仅锁定当前正在建会话或当前视图已有活跃流，允许切换至其他会话并发提问。
+  const busy = computed<boolean>(() => creatingConversation.value || activeStreamRequestId.value !== null)
+
+  const streamingConversationIds = computed<Set<string>>(() => {
+    const ids = new Set<string>()
+    for (const context of streams.values()) {
+      const buf = buffers[context.bufferKey]
+      if (buf?.conversationId) ids.add(buf.conversationId)
+    }
+    return ids
+  })
+
+  function isBufferStreaming(bufferKey: string): boolean {
+    for (const context of streams.values()) {
+      if (context.bufferKey === bufferKey) return true
+    }
+    return false
+  }
+
+  function flushPendingDeltas(onlyRequestId?: string): void {
+    const targets = onlyRequestId ? (pendingDeltas.has(onlyRequestId) ? [onlyRequestId] : []) : [...pendingDeltas.keys()]
+    for (const reqId of targets) {
+      const delta = pendingDeltas.get(reqId)
+      pendingDeltas.delete(reqId)
+      if (!delta) continue
+      const bufferKey = streamOwners.get(reqId)
+      const buffer = bufferKey ? buffers[bufferKey] : undefined
+      const assistant = buffer ? lastRunningAssistant(buffer) : null
+      if (!buffer || !assistant) continue
+      if (delta.thinking) {
+        const block = lastBlock(assistant, 'thinking')
+        if (block && block.running) {
+          block.text += delta.thinking
+          if (delta.thinkingVisibility && !block.visibility) block.visibility = delta.thinkingVisibility
+        }
+      }
+      if (delta.answer) {
+        assistant.answer += delta.answer
+      }
+      buffer.renderTick = (buffer.renderTick ?? 0) + 1
+    }
+    if (pendingDeltas.size === 0 && rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+      rafId = null
+    }
+  }
+
+  function scheduleDeltaFlush(): void {
+    if (typeof requestAnimationFrame !== 'function') {
+      flushPendingDeltas()
+      return
+    }
+    if (rafId !== null) return
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+      flushPendingDeltas()
+    })
+  }
 
   function ensureDraft(scope: ScopeRequest): ConversationBuffer {
     // 草稿按 exact scope key 隔离：A 的 create request await 期间切到 B，
@@ -305,13 +371,18 @@ export const useChatStore = defineStore('chat', () => {
             textTruncated: step.text_truncated,
           })
         } else if (step.kind === 'tool') {
+          const restoredSummary: Record<string, unknown> = {}
+          if (step.result_status) restoredSummary['status'] = step.result_status
+          if (step.total_items !== undefined && step.total_items !== null) restoredSummary['total_items'] = step.total_items
+          if (step.item_kind) restoredSummary['item_kind'] = step.item_kind
+          if (step.limitations?.length) restoredSummary['limitations'] = step.limitations
           blocks.push({
             kind: 'tool',
             toolCallId: step.tool_call_id ?? '',
             toolName: step.tool_name ?? null,
             arguments: step.arguments ?? null,
             status: step.status === 'failed' ? 'failed' : 'completed',
-            resultSummary: null,
+            resultSummary: Object.keys(restoredSummary).length > 0 ? restoredSummary : null,
             retrieval: step.retrieval ?? null,
             errorCode: step.error_code ?? null,
             durationMs: step.duration_ms ?? null,
@@ -348,12 +419,12 @@ export const useChatStore = defineStore('chat', () => {
   async function send(
     query: string,
     scope: ScopeRequest | null,
-    onFinished?: () => void,
+    onFinished?: (summary?: ConversationSummaryDTO | null) => void,
     onCreated?: (conversationId: string) => void,
     onAccepted?: () => void,
   ): Promise<void> {
     const trimmed = query.trim()
-    if (!trimmed || busy.value) return
+    if (!trimmed || creatingConversation.value) return
     // Store 级双保险：未选择合法 Source Scope 时显式拒绝，绝不 fallback 到 all。
     if (scope === null) {
       sendingError.value = '请先选择一个聊天范围，再发送问题'
@@ -365,12 +436,14 @@ export const useChatStore = defineStore('chat', () => {
       buffer = ensureDraft(scope)
     }
     if (!buffer.scope) buffer.scope = scope
+    // 同一会话已有活跃流时拒绝重复提交，但不阻塞其他会话并发提问。
+    if (isBufferStreaming(buffer.key)) return
 
-    busy.value = true
     sendingError.value = null
 
     // 草稿第一次发送时创建正式 conversation（ChatLab draft buffer rename 模式）。
     if (buffer.conversationId === null) {
+      creatingConversation.value = true
       try {
         const draftScope = buffer.scope
         if (!draftScope) throw new Error('draft buffer is missing its scope')
@@ -379,29 +452,24 @@ export const useChatStore = defineStore('chat', () => {
         // Draft 转正即写入 URL：发送第一条消息后 reload 也能恢复当前 conversation。
         onCreated?.(created.conversation_id)
       } catch (error) {
-        busy.value = false
         sendingError.value = error instanceof Error ? error.message : String(error)
         return
+      } finally {
+        creatingConversation.value = false
       }
     }
 
     const targetBuffer: ConversationBuffer | undefined = buffers[buffer.key]
-    if (!targetBuffer) {
-      busy.value = false
-      return
-    }
+    if (!targetBuffer) return
     const targetScope = targetBuffer.scope
-    if (!targetScope) {
-      busy.value = false
-      throw new Error('conversation buffer is missing its scope')
-    }
+    if (!targetScope) throw new Error('conversation buffer is missing its scope')
     targetBuffer.items.push({
       id: nextId('user'),
       role: 'user',
       content: trimmed,
       createdAt: Date.now(),
     })
-    const assistant: AssistantItem = {
+    const assistant: AssistantItem = reactive({
       id: nextId('assistant'),
       role: 'assistant',
       answer: '',
@@ -414,8 +482,10 @@ export const useChatStore = defineStore('chat', () => {
       startedAt: Date.now(),
       processProjection: null,
       interrupted: false,
-    }
+      calibrating: false,
+    })
     targetBuffer.items.push(assistant)
+    targetBuffer.renderTick = (targetBuffer.renderTick ?? 0) + 1
     // 从此问题已在所属会话中可见，通知输入框接收完成。
     onAccepted?.()
 
@@ -423,6 +493,7 @@ export const useChatStore = defineStore('chat', () => {
     const controller = new AbortController()
     streamOwners.set(requestId, targetBuffer.key)
     streams.set(requestId, { bufferKey: targetBuffer.key, controller, startedAt: Date.now() })
+    let finalSummary: ConversationSummaryDTO | null = null
 
     try {
       await api.streamQuery(
@@ -432,22 +503,33 @@ export const useChatStore = defineStore('chat', () => {
           conversation_id: targetBuffer.conversationId,
           request_id: requestId,
         },
-        { onEvent: (event) => appendEvent(requestId, event) },
+        {
+          onEvent: (event) => {
+            if (event.type === 'stream.end') {
+              finalSummary = (event as StreamEnvelope).conversation_summary ?? null
+            }
+            appendEvent(requestId, event)
+          },
+        },
         controller.signal,
       )
     } catch (error) {
+      flushPendingDeltas(requestId)
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
         sendingError.value = error instanceof Error ? error.message : String(error)
         assistant.status = 'error'
         assistant.blocks.push({ kind: 'error', code: null, message: sendingError.value })
+        targetBuffer.renderTick = (targetBuffer.renderTick ?? 0) + 1
       }
     } finally {
+      flushPendingDeltas(requestId)
       streamOwners.delete(requestId)
       streams.delete(requestId)
+      assistant.calibrating = false
       if (assistant.status === 'running') assistant.status = 'error'
       assistant.durationMs = Date.now() - assistant.startedAt
-      busy.value = streams.size > 0
-      onFinished?.()
+      targetBuffer.renderTick = (targetBuffer.renderTick ?? 0) + 1
+      onFinished?.(finalSummary)
     }
   }
 
@@ -457,6 +539,23 @@ export const useChatStore = defineStore('chat', () => {
     if (!bufferKey) return
     const buffer = buffers[bufferKey]
     if (!buffer) return
+    // 高频 delta 走 rAF 合批；非 delta 边界事件前先同步刷盘保证严格因果顺序。
+    if (event.type === 'answer.delta' || event.type === 'thinking.delta') {
+      const streamEvent = event as StreamEvent
+      const entry = pendingDeltas.get(requestId) ?? { answer: '', thinking: '', thinkingVisibility: null }
+      if (streamEvent.type === 'answer.delta') {
+        entry.answer += streamEvent.content ?? ''
+      } else {
+        entry.thinking += streamEvent.content ?? ''
+        if (streamEvent.thinking_visibility && !entry.thinkingVisibility) {
+          entry.thinkingVisibility = streamEvent.thinking_visibility
+        }
+      }
+      pendingDeltas.set(requestId, entry)
+      scheduleDeltaFlush()
+      return
+    }
+    flushPendingDeltas(requestId)
     // stream.end 是权威终态；query.failed/query.aborted 可能已经先关闭 running 状态。
     const assistant = event.type === 'stream.end'
       ? lastAssistant(buffer)
@@ -464,10 +563,14 @@ export const useChatStore = defineStore('chat', () => {
     if (event.type === 'stream.end') {
       const envelope = event as StreamEnvelope
       if (assistant) {
+        assistant.calibrating = false
         assistant.sources = envelope.sources ?? assistant.sources
         assistant.answerBlocks = envelope.answer_blocks
         assistant.limitations = envelope.limitations ?? assistant.limitations
         assistant.traceId = envelope.trace_id ?? assistant.traceId
+        if (typeof envelope.message_ordinal === 'number') {
+          assistant.messageOrdinal = envelope.message_ordinal
+        }
         assistant.status =
           envelope.status === 'completed'
             ? 'completed'
@@ -490,11 +593,13 @@ export const useChatStore = defineStore('chat', () => {
             })
           }
         }
+        buffer.renderTick = (buffer.renderTick ?? 0) + 1
       }
       return
     }
     if (!assistant || event.type === 'stream.started' || event.type === 'stream.end') return
     applyStreamEvent(assistant, event as StreamEvent)
+    buffer.renderTick = (buffer.renderTick ?? 0) + 1
   }
 
   function lastAssistant(buffer: ConversationBuffer): AssistantItem | null {
@@ -635,7 +740,14 @@ export const useChatStore = defineStore('chat', () => {
           assistant.answer = ''
         }
         break
+      case 'calibration.started':
+        assistant.calibrating = true
+        break
+      case 'calibration.completed':
+        assistant.calibrating = false
+        break
       case 'answer.completed':
+        assistant.calibrating = false
         // finalizer 权威文本覆盖流式累积（修正 parser/finalizer 差异）。
         if (event.content) assistant.answer = event.content
         break
@@ -671,13 +783,19 @@ export const useChatStore = defineStore('chat', () => {
     return undefined
   }
 
-  /** Stop：真正取消 backend query（graceful abort），并继续读取终态事件。 */
+  /** Stop：真正取消 backend query（graceful abort），失败时主动 abort 本地连接。 */
   async function stop(requestId: string): Promise<void> {
-    await fetch('/api/query/stop', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ request_id: requestId }),
-    })
+    const context = streams.get(requestId)
+    try {
+      const response = await fetch('/api/query/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: requestId }),
+      })
+      if (!response.ok) context?.controller.abort()
+    } catch {
+      context?.controller.abort()
+    }
   }
 
   async function stopCurrent(): Promise<void> {
@@ -705,6 +823,7 @@ export const useChatStore = defineStore('chat', () => {
     currentKey,
     currentBuffer,
     activeStreamRequestId,
+    streamingConversationIds,
     sendingError,
     busy,
     hasRunningStream: () => streams.size > 0,

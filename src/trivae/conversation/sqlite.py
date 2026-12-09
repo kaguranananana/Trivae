@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope
 from trivae.data.storage.sqlite import utc_now
+from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
 from trivae.query.evidence import AnswerArtifact, scope_snapshot
 
 from .contracts import (
@@ -26,6 +28,13 @@ from .contracts import (
     ConversationSummary,
 )
 from .serialization import deserialize_answer_artifact, serialize_answer_artifact
+from .sqlite_queries import (
+    MAX_TITLE_OVERRIDE_CHARS,
+    query_conversation_message,
+    query_conversation_scope,
+    query_conversation_summaries,
+    query_single_summary,
+)
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -55,12 +64,11 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
 
 CREATE INDEX IF NOT EXISTS idx_conversation_messages_order
     ON conversation_messages(conversation_id, ordinal);
+CREATE INDEX IF NOT EXISTS idx_conversations_updated
+    ON conversations(updated_at DESC, conversation_id DESC);
 """
 
-# Web/replay 需要的 additive 列；旧数据库按 nullable migration 逐个补齐。
-MAX_TITLE_OVERRIDE_CHARS = 120
 MAX_PROCESS_PROJECTION_CHARS = 32_000
-MAX_PREVIEW_CHARS = 160
 
 
 class SQLiteConversationStore:
@@ -70,9 +78,9 @@ class SQLiteConversationStore:
         # Conversation Store 自己打开连接，避免把 Canonical Store 的写权限传播到上层组件。
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
-        self.connection = sqlite3.connect(str(database_path))
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
+        self._lock = threading.RLock()
+        self.connection = sqlite3.connect(str(database_path), check_same_thread=False)
+        configure_sqlite_connection(self.connection, readonly=False, cache_kb=16_384, mmap_bytes=0)
         self.connection.executescript(SCHEMA_SQL)
         self._ensure_additive_columns()
         self.connection.commit()
@@ -81,51 +89,87 @@ class SQLiteConversationStore:
     def close(self) -> None:
         """关闭 Conversation connection；重复 close 不产生额外副作用。"""
 
-        if self._closed:
-            return
-        self._closed = True
-        self.connection.close()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.connection.close()
 
     @contextmanager
     def _transaction(self, error_message: str, *, immediate: bool = False) -> Iterator[None]:
-        self._ensure_open()
-        try:
-            if immediate:
-                self.connection.execute("BEGIN IMMEDIATE")
-            yield
-            self.connection.commit()
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise ConversationPersistenceError(error_message) from exc
-        except Exception:
-            self.connection.rollback()
-            raise
+        with self._lock:
+            self._ensure_open()
+            try:
+                if immediate:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                yield
+                self.connection.commit()
+            except sqlite3.Error as exc:
+                self.connection.rollback()
+                raise ConversationPersistenceError(error_message) from exc
+            except Exception:
+                self.connection.rollback()
+                raise
 
     def create_conversation(self, scope: ExecutionScope | None = None) -> Conversation:
         """创建并立即提交一个带可选 scope 快照的空 conversation。"""
 
-        self._ensure_open()
-        if scope is not None and not isinstance(scope, ExecutionScope):
-            raise ConversationPersistenceError("conversation scope must be an ExecutionScope or None")
-        conversation_id = uuid.uuid4().hex
-        timestamp = utc_now()
-        scope_json = self._encode_scope(scope)
-        with self._transaction("conversation creation failed"):
-            self.connection.execute(
-                """
-                INSERT INTO conversations(
-                    conversation_id, created_at, updated_at, scope_snapshot_json
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (conversation_id, timestamp, timestamp, scope_json),
-            )
-        return Conversation(conversation_id, timestamp, timestamp, scope=scope)
+        with self._lock:
+            self._ensure_open()
+            if scope is not None and not isinstance(scope, ExecutionScope):
+                raise ConversationPersistenceError("conversation scope must be an ExecutionScope or None")
+            conversation_id = uuid.uuid4().hex
+            timestamp = utc_now()
+            scope_json = self._encode_scope(scope)
+            with self._transaction("conversation creation failed"):
+                self.connection.execute(
+                    """
+                    INSERT INTO conversations(
+                        conversation_id, created_at, updated_at, scope_snapshot_json
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (conversation_id, timestamp, timestamp, scope_json),
+                )
+            return Conversation(conversation_id, timestamp, timestamp, scope=scope)
 
     def get_conversation(self, conversation_id: str) -> Conversation:
         """按稳定 ordinal 读取 conversation，不重新 hydrate 历史 Evidence。"""
 
-        self._ensure_open()
-        return self._load_conversation(conversation_id)
+        with self._lock:
+            self._ensure_open()
+            return self._load_conversation(conversation_id)
+
+    def get_conversation_scope(self, conversation_id: str) -> ExecutionScope | None:
+        """只读单行 scope 快照，供前置校验使用。"""
+
+        with self._lock:
+            self._ensure_open()
+            normalized_id = self._normalize_identity(conversation_id, "conversation_id")
+            return query_conversation_scope(self.connection, normalized_id, decode_scope=self._decode_scope)
+
+    def get_summary(self, conversation_id: str) -> ConversationSummary:
+        """按主键单次 SQL 读取单条会话摘要。"""
+
+        with self._lock:
+            self._ensure_open()
+            normalized_id = self._normalize_identity(conversation_id, "conversation_id")
+            return query_single_summary(self.connection, normalized_id, decode_scope=self._decode_scope)
+
+    def get_message_with_scope(
+        self, conversation_id: str, ordinal: int
+    ) -> tuple[ExecutionScope | None, ConversationMessage | None]:
+        """O(1) 读取指定 ordinal 的单条消息，供源消息上下文检查复用。"""
+
+        with self._lock:
+            self._ensure_open()
+            normalized_id = self._normalize_identity(conversation_id, "conversation_id")
+            return query_conversation_message(
+                self.connection,
+                normalized_id,
+                ordinal,
+                decode_scope=self._decode_scope,
+                deserialize_artifact=deserialize_answer_artifact,
+            )
 
     def list_summaries(
         self,
@@ -135,145 +179,82 @@ class SQLiteConversationStore:
         query: str = "",
         offset: int = 0,
     ) -> tuple[ConversationSummary, ...]:
-        """读取最近 conversation 的 bounded title/count/scope metadata。
+        """用单条 CTE SQL 批量读取最近 conversation 摘要，彻底消除 3N+1 查询风暴。"""
 
-        ``selector`` 是正式 scope identity selector：scope 过滤必须在 SQL ``WHERE``
-        中先于 ``ORDER BY``/``LIMIT`` 完成，否则属于当前 scope、但排在全局 limit
-        之后的历史会被错误丢给客户端。``selector=None`` 保留既有全局列表行为。
-        query搜索标题和全部消息正文；offset在过滤后分页，不改变范围身份。
-        """
+        with self._lock:
+            self._ensure_open()
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > 100:
+                raise ConversationPersistenceError("conversation history limit must be between 1 and 100")
+            if selector is not None and not isinstance(selector, ConversationScopeSelector):
+                raise ConversationPersistenceError("conversation scope selector has an unexpected type")
+            if offset < 0:
+                raise ConversationPersistenceError("conversation history offset must be non-negative")
+            return query_conversation_summaries(
+                self.connection,
+                limit=limit,
+                selector=selector,
+                query=query,
+                offset=offset,
+                decode_scope=self._decode_scope,
+            )
 
-        self._ensure_open()
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > 100:
-            raise ConversationPersistenceError("conversation history limit must be between 1 and 100")
-        if selector is not None and not isinstance(selector, ConversationScopeSelector):
-            raise ConversationPersistenceError("conversation scope selector has an unexpected type")
-        if offset < 0:
-            raise ConversationPersistenceError("conversation history offset must be non-negative")
-        where_clause, selector_params = self._scope_identity_predicate(selector)
-        # 全文搜索在范围过滤后、排序与分页前完成；参数绑定保持搜索词为字面文本。
-        if query.strip():
-            conjunction = " AND " if where_clause else "WHERE "
-            where_clause += conjunction + """(
-                instr(lower(coalesce(title_override, '')), lower(?)) > 0
-                OR EXISTS (
-                    SELECT 1 FROM conversation_messages AS message
-                    WHERE message.conversation_id = conversations.conversation_id
-                    AND instr(lower(message.content), lower(?)) > 0
-                )
-            )"""
-            selector_params = (*selector_params, query.strip(), query.strip())
-        rows = self.connection.execute(
-            f"""
-            SELECT conversation_id, created_at, updated_at, scope_snapshot_json, title_override
-            FROM conversations
-            {where_clause}
-            -- 同一毫秒内按实际插入顺序显示新会话，不能让随机UUID决定最近一页。
-            ORDER BY updated_at DESC, rowid DESC
-            LIMIT ? OFFSET ?
-            """,
-            (*selector_params, limit, offset),
-        ).fetchall()
-        summaries: list[ConversationSummary] = []
-        for row in rows:
-            message_row = self.connection.execute(
-                """
-                SELECT
-                    COUNT(*) AS message_count,
-                    MIN(CASE WHEN role = 'user' THEN ordinal END) AS first_user_ordinal,
-                    MAX(ordinal) AS last_ordinal
-                FROM conversation_messages
-                WHERE conversation_id = ?
-                """,
-                (row["conversation_id"],),
-            ).fetchone()
-            count = 0 if message_row is None else int(message_row["message_count"])
-            first_user_ordinal = None if message_row is None else message_row["first_user_ordinal"]
-            last_ordinal = None if message_row is None else message_row["last_ordinal"]
-            title = "新对话"
-            if first_user_ordinal is not None:
-                title_row = self.connection.execute(
-                    """
-                    SELECT content
-                    FROM conversation_messages
-                    WHERE conversation_id = ? AND ordinal = ? AND role = 'user'
-                    """,
-                    (row["conversation_id"], first_user_ordinal),
+    def commit_turn_fast(
+        self,
+        conversation_id: str,
+        user_content: str,
+        answer_artifact: AnswerArtifact,
+        *,
+        trace_id: str | None = None,
+        process_projection: Mapping[str, object] | None = None,
+    ) -> int:
+        """原子提交本轮消息并直接返回 assistant ordinal，避免无谓全量重载整个会话。"""
+
+        with self._lock:
+            self._ensure_open()
+            if not isinstance(answer_artifact, AnswerArtifact):
+                raise ConversationPersistenceError("only an AnswerArtifact can be committed")
+            artifact_json = serialize_answer_artifact(answer_artifact)
+            normalized_user_content = self._normalize_identity(user_content, "user_content")
+            normalized_trace_id = None if trace_id is None else self._normalize_identity(trace_id, "trace_id")
+            projection_json = self._encode_process_projection(process_projection)
+            with self._transaction("conversation turn transaction failed", immediate=True):
+                conversation_row = self.connection.execute(
+                    "SELECT conversation_id, created_at, updated_at FROM conversations WHERE conversation_id = ?",
+                    (conversation_id,),
                 ).fetchone()
-                if title_row is not None and isinstance(title_row["content"], str):
-                    title = title_row["content"].strip()[:120] or title
-            override = row["title_override"]
-            if isinstance(override, str) and override.strip():
-                # 显式 rename 拥有最高 title 优先级；空 override 回退到首条 user query。
-                title = override.strip()[:MAX_TITLE_OVERRIDE_CHARS]
-            preview = self._load_preview(row["conversation_id"], last_ordinal)
-            summaries.append(
-                ConversationSummary(
-                    conversation_id=row["conversation_id"],
-                    created_at=row["created_at"],
-                    updated_at=row["updated_at"],
-                    title=title,
-                    message_count=count,
-                    scope=self._decode_scope(row["scope_snapshot_json"]),
-                    preview=preview,
+                if conversation_row is None:
+                    raise ConversationNotFoundError(f"conversation not found: {conversation_id}")
+                next_ordinal = self._next_ordinal(conversation_id)
+                timestamp = utc_now()
+                user_message = ConversationMessage(
+                    message_id=uuid.uuid4().hex,
+                    conversation_id=conversation_id,
+                    ordinal=next_ordinal,
+                    role="user",
+                    content=normalized_user_content,
+                    created_at=timestamp,
                 )
-            )
-        return tuple(summaries)
-
-    @staticmethod
-    def _scope_identity_predicate(
-        selector: ConversationScopeSelector | None,
-    ) -> tuple[str, tuple[object, ...]]:
-        """构造 exact scope identity predicate。
-
-        - all：snapshot 存在且 ``allowed_session_ids`` 是 JSON null（legacy SQL NULL
-          的 scope_snapshot_json 被排除，不会伪装成 all）。
-        - session 集合：snapshot 数组长度与 selector 集合大小相等，且不含集合之外
-          的元素。对单 session 这等价于“array 长度恰为 1 且 [0] == session id”，
-          因此 multi-session ``[A,B]`` 不会被归入 A 或 B 的 selector。
-        """
-
-        if selector is None:
-            return "", ()
-        sessions = selector.allowed_session_ids
-        if sessions is None:
-            return (
-                "WHERE scope_snapshot_json IS NOT NULL "
-                "AND json_type(scope_snapshot_json, '$.allowed_session_ids') = 'null'",
-                (),
-            )
-        placeholders = ", ".join("?" for _ in sessions)
-        return (
-            "WHERE scope_snapshot_json IS NOT NULL "
-            "AND json_type(scope_snapshot_json, '$.allowed_session_ids') = 'array' "
-            "AND (SELECT COUNT(*) FROM json_each(scope_snapshot_json, '$.allowed_session_ids')) = ? "
-            "AND NOT EXISTS ("
-            "SELECT 1 FROM json_each(scope_snapshot_json, '$.allowed_session_ids') "
-            f"WHERE value NOT IN ({placeholders})"
-            ")",
-            (len(sessions), *sessions),
-        )
-
-    def _load_preview(self, conversation_id: str, last_ordinal: int | None) -> str | None:
-        """读取最后一条 message 的 bounded preview，空 conversation 无 preview。"""
-
-        if last_ordinal is None:
-            return None
-        row = self.connection.execute(
-            """
-            SELECT role, content
-            FROM conversation_messages
-            WHERE conversation_id = ? AND ordinal = ?
-            """,
-            (conversation_id, last_ordinal),
-        ).fetchone()
-        if row is None or not isinstance(row["content"], str):
-            return None
-        role = "You" if row["role"] == "user" else "Assistant"
-        text = " ".join(row["content"].split())
-        if len(text) > MAX_PREVIEW_CHARS:
-            text = text[: MAX_PREVIEW_CHARS - 1] + "…"
-        return f"{role}: {text}" if text else None
+                assistant_message = ConversationMessage(
+                    message_id=uuid.uuid4().hex,
+                    conversation_id=conversation_id,
+                    ordinal=next_ordinal + 1,
+                    role="assistant",
+                    content=answer_artifact.answer_text,
+                    created_at=timestamp,
+                    answer_artifact=answer_artifact,
+                )
+                self._insert_message(user_message, None, trace_id=None, projection_json=None)
+                self._insert_message(
+                    assistant_message,
+                    artifact_json,
+                    trace_id=normalized_trace_id,
+                    projection_json=projection_json,
+                )
+                self.connection.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE conversation_id = ?",
+                    (timestamp, conversation_id),
+                )
+            return assistant_message.ordinal
 
     def commit_turn(
         self,
@@ -284,82 +265,35 @@ class SQLiteConversationStore:
         trace_id: str | None = None,
         process_projection: Mapping[str, object] | None = None,
     ) -> Conversation:
-        """在同一 transaction 中追加 User 与 validated Assistant message。
+        """在同一 transaction 中追加 User 与 validated Assistant message。"""
 
-        ``trace_id`` 与 ``process_projection`` 是面向 replay 的可选引用：
-        conversation 只保存 bounded 引用与摘要，大 payload 仍归 Trace/Tool 记录所有。
-        """
-
-        self._ensure_open()
-        if not isinstance(answer_artifact, AnswerArtifact):
-            raise ConversationPersistenceError("only an AnswerArtifact can be committed")
-
-        # 先完成 JSON 编码和领域对象检查，避免 transaction 中途才发现 Artifact 不可持久化。
-        artifact_json = serialize_answer_artifact(answer_artifact)
-        normalized_user_content = self._normalize_identity(user_content, "user_content")
-        normalized_trace_id = None if trace_id is None else self._normalize_identity(trace_id, "trace_id")
-        projection_json = self._encode_process_projection(process_projection)
-
-        # BEGIN IMMEDIATE 让 ordinal 分配和两个 message insert 在同一写锁内完成。
-        with self._transaction("conversation turn transaction failed", immediate=True):
-            conversation_row = self.connection.execute(
-                "SELECT conversation_id, created_at, updated_at FROM conversations WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
-            if conversation_row is None:
-                raise ConversationNotFoundError(f"conversation not found: {conversation_id}")
-
-            next_ordinal = self._next_ordinal(conversation_id)
-            timestamp = utc_now()
-            user_message = ConversationMessage(
-                message_id=uuid.uuid4().hex,
-                conversation_id=conversation_id,
-                ordinal=next_ordinal,
-                role="user",
-                content=normalized_user_content,
-                created_at=timestamp,
+        with self._lock:
+            self.commit_turn_fast(
+                conversation_id,
+                user_content,
+                answer_artifact,
+                trace_id=trace_id,
+                process_projection=process_projection,
             )
-            assistant_message = ConversationMessage(
-                message_id=uuid.uuid4().hex,
-                conversation_id=conversation_id,
-                ordinal=next_ordinal + 1,
-                role="assistant",
-                content=answer_artifact.answer_text,
-                created_at=timestamp,
-                answer_artifact=answer_artifact,
-            )
-
-            # User insert 成功不等于 turn 成功；assistant 或 update 失败时外层 transaction 会整体 rollback。
-            self._insert_message(user_message, None, trace_id=None, projection_json=None)
-            self._insert_message(
-                assistant_message,
-                artifact_json,
-                trace_id=normalized_trace_id,
-                projection_json=projection_json,
-            )
-            self.connection.execute(
-                "UPDATE conversations SET updated_at = ? WHERE conversation_id = ?",
-                (timestamp, conversation_id),
-            )
-
-        return self._load_conversation(conversation_id)
+            return self._load_conversation(conversation_id)
 
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
         """显式 rename 覆盖 title；不触碰消息、scope 或 updated_at 排序事实。"""
 
-        self._ensure_open()
-        normalized_id = self._normalize_identity(conversation_id, "conversation_id")
-        if not isinstance(title, str) or not title.strip():
-            raise ConversationPersistenceError("conversation title must be a non-empty string")
-        normalized_title = title.strip()[:MAX_TITLE_OVERRIDE_CHARS]
-        with self._transaction("conversation rename failed"):
-            cursor = self.connection.execute(
-                "UPDATE conversations SET title_override = ? WHERE conversation_id = ?",
-                (normalized_title, normalized_id),
-            )
-        if cursor.rowcount == 0:
-            raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
-        return self._load_conversation(normalized_id)
+        with self._lock:
+            self._ensure_open()
+            normalized_id = self._normalize_identity(conversation_id, "conversation_id")
+            if not isinstance(title, str) or not title.strip():
+                raise ConversationPersistenceError("conversation title must be a non-empty string")
+            normalized_title = title.strip()[:MAX_TITLE_OVERRIDE_CHARS]
+            with self._transaction("conversation rename failed"):
+                cursor = self.connection.execute(
+                    "UPDATE conversations SET title_override = ? WHERE conversation_id = ?",
+                    (normalized_title, normalized_id),
+                )
+            if cursor.rowcount == 0:
+                raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
+            return self._load_conversation(normalized_id)
 
     def delete_conversation(self, conversation_id: str) -> None:
         """只删除 AI conversation 聚合；canonical chat 表不属于本 Store 的 ownership。"""

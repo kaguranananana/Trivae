@@ -189,6 +189,8 @@ export interface StreamEnvelope {
   conversation_id?: string | null
   status?: 'completed' | 'failed' | 'aborted' | 'error'
   trace_id?: string | null
+  message_ordinal?: number | null
+  conversation_summary?: ConversationSummaryDTO | null
   sources?: SourceItem[]
   limitations?: string[]
   answer_blocks?: AnswerBlockDTO[]

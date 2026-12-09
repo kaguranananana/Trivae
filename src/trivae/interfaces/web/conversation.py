@@ -161,16 +161,21 @@ def inspect_source_context(
     """来源上下文 drill-down：在 conversation 的 trusted scope 内重读 canonical 消息。"""
 
     try:
-        conversation = application.read_conversation(conversation_id)
+        get_message = getattr(application.conversation_store, "get_message_with_scope", None)
+        if callable(get_message):
+            conversation_scope, message = get_message(conversation_id, ordinal)
+        else:
+            conversation = application.read_conversation(conversation_id)
+            conversation_scope = conversation.scope
+            message = next((item for item in conversation.messages if item.ordinal == ordinal), None)
     except ConversationNotFoundError as exc:
         raise _conversation_http_error(exc, 404, "CONVERSATION_NOT_FOUND") from exc
-    if conversation.scope is None:
+    if conversation_scope is None:
         raise _conversation_http_error(
             ConversationScopeError("conversation scope metadata is unavailable"),
             409,
             "CONVERSATION_SCOPE_MISSING",
         )
-    message = next((item for item in conversation.messages if item.ordinal == ordinal), None)
     if message is None or message.answer_artifact is None:
         raise HTTPException(
             status_code=404,
@@ -190,7 +195,7 @@ def inspect_source_context(
         )
     before_bounded = max(0, min(before, MAX_CONVERSATION_CONTEXT_BEFORE))
     after_bounded = max(0, min(after, MAX_CONVERSATION_CONTEXT_AFTER))
-    scope: ExecutionScope = conversation.scope
+    scope: ExecutionScope = conversation_scope
     try:
         messages = application.inspect_message_source(summary.reference, scope, before=before_bounded, after=after_bounded)
     except SourceInspectionError as exc:

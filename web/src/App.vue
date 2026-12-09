@@ -22,8 +22,8 @@ const { selectedSourceScope } = storeToRefs(scopeStore)
 const scrollContainer = ref<HTMLElement | null>(null)
 const { following, scrollToBottom, onContentMutated } = useFollowTail(scrollContainer, currentBuffer)
 
-// 只观察模型写入的数据，用户展开过程或原文不会触发滚到底部。
-watch(() => currentBuffer.value?.items, () => onContentMutated(), { deep: true, flush: 'post' })
+// 仅观察浅层 renderTick 计数器，避免 deep watch 每 token 遍历 40+ 条工具结果树。
+watch(() => currentBuffer.value?.renderTick, () => onContentMutated(), { flush: 'post' })
 
 const readinessText = ref('')
 const navigationError = ref('')
@@ -132,13 +132,17 @@ onKeyStroke('Escape', (event) => {
 })
 
 async function handleSend(query: string, accepted: () => void): Promise<void> {
-  // 请求处理中及当前回答生成中保留草稿，阻止重复提交。
+  // 仅阻止当前活跃会话重复提交；其他会话可并发提问。
   if (chat.busy || chat.activeStreamRequestId) return
   await chat.send(
     query,
     scopeStore.scope,
-    () => {
-      // 回答完成后的列表刷新失败也必须可见，不能留下未处理的 Promise。
+    (summary) => {
+      if (summary && !conversationsStore.query.trim()) {
+        conversationsStore.upsertSummary(summary)
+        return
+      }
+      // 搜索激活或兜底终态时刷新列表，保证新回答匹配搜索词时能进入结果。
       void conversationsStore.refresh(scopeStore.selectedSourceScope).catch((error: unknown) => {
         navigationError.value = error instanceof Error ? error.message : String(error)
       })
@@ -149,6 +153,24 @@ async function handleSend(query: string, accepted: () => void): Promise<void> {
     },
     accepted,
   )
+}
+
+function handleRetry(assistantId: string): void {
+  const items = currentBuffer.value?.items ?? []
+  const idx = items.findIndex((item) => item.id === assistantId)
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const prev = items[i]
+    if (prev && prev.role === 'user') {
+      void handleSend(prev.content, () => {})
+      return
+    }
+  }
+}
+
+function dismissError(): void {
+  readinessText.value = ''
+  navigationError.value = ''
+  chat.sendingError = null
 }
 
 /** Source Scope 导航切换：先清主区与列表，再加载新范围；不自动打开其最近 conversation。 */
@@ -253,8 +275,9 @@ function handleDeleted(conversationId: string): void {
 
       <div ref="scrollContainer" class="chat-scroll">
         <div class="conversation-content" :class="{ 'is-empty': !currentBuffer?.items.length }">
-          <div v-if="readinessText || navigationError || chat.sendingError" class="chat-error" role="alert">
-            {{ readinessText || navigationError || chat.sendingError }}
+          <div v-if="readinessText || navigationError || chat.sendingError" class="chat-error flex items-center justify-between gap-2" role="alert">
+            <span>{{ readinessText || navigationError || chat.sendingError }}</span>
+            <button type="button" class="shrink-0 rounded px-1.5 py-0.5 text-xs hover:bg-error/15" aria-label="关闭错误提示" @click="dismissError">×</button>
           </div>
           <div v-if="currentBuffer && currentBuffer.scope === null" class="read-only-hint" data-testid="read-only-hint">
             此对话未标记聊天范围；内容可回放，但不能继续发送。
@@ -283,7 +306,7 @@ function handleDeleted(conversationId: string): void {
             <div v-if="item.role === 'user'" class="user-turn">
               <div class="user-bubble">{{ item.content }}</div>
             </div>
-            <AssistantTurn v-else :item="item" :conversation-id="currentBuffer?.conversationId ?? null" />
+            <AssistantTurn v-else :item="item" :conversation-id="currentBuffer?.conversationId ?? null" @retry="handleRetry(item.id)" />
           </template>
         </div>
         <div v-if="!following" class="follow-tail">

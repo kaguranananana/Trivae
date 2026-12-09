@@ -19,6 +19,7 @@ from trivae.data.storage.sqlite_lexical_text import (
     normalize_lexical_index_text,
     normalize_lexical_unigram_text,
 )
+from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
 from trivae.data.storage.sqlite_read import ORDER_BY_SQL, PROJECTION_COLUMNS, _row_to_forward_tree
 from trivae.retrieval.structured import LexicalIndexError
 
@@ -39,8 +40,8 @@ class SQLiteLexicalIndex:
     """只拥有 FTS 与转发投影，不向 canonical messages 插入内部子消息。"""
 
     def __init__(self, database_path: Path) -> None:
-        self._connection = sqlite3.connect(str(database_path))
-        self._connection.row_factory = sqlite3.Row
+        self._connection = sqlite3.connect(str(database_path), check_same_thread=False)
+        configure_sqlite_connection(self._connection, readonly=False)
 
     def close(self) -> None:
         """关闭 derived-index connection。"""

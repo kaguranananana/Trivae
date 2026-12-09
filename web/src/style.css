@@ -1,5 +1,21 @@
 @import "tailwindcss";
-@import "@nuxt/ui";
+
+@theme {
+  --color-default: #20252b;
+  --color-elevated: #f7f8fa;
+  --color-muted: #727b87;
+  --color-dimmed: #727b87;
+  --color-highlighted: #20252b;
+  --color-inverted: #ffffff;
+  --color-error: #dc2626;
+  --color-success: #16836b;
+  --color-warning: #b7791f;
+  --color-primary: #16836b;
+  --border-color-default: #e6e9ed;
+  --border-color-muted: #e6e9ed;
+  --background-color-muted: #f7f8fa;
+  --background-color-elevated: #f7f8fa;
+}
 
 /* 聊天界面使用中性底色与绿色强调，正文和导航各有独立的层次。 */
 /* Vue 独立入口显式定义语义色，避免 UI 工具类引用未注入的主题变量。 */

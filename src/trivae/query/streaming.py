@@ -28,6 +28,8 @@ QueryStreamEventType = Literal[
     "retrieval.failed",
     "answer.delta",
     "answer.superseded",
+    "calibration.started",
+    "calibration.completed",
     "answer.completed",
     "query.completed",
     "query.failed",
@@ -43,7 +45,7 @@ DEFAULT_THINKING_VISIBILITY_POLICY: ThinkingVisibilityPolicy = frozenset({"publi
 
 # Web/富 UI 的结构化 Tool Result transport 预算；UI 折叠预算（默认 20 条）由前端自己控制，
 # transport 截断与 UI 折叠必须在展示层显式区分。
-WEB_TOOL_RESULT_MAX_ITEMS = 200
+WEB_TOOL_RESULT_MAX_ITEMS = 40
 
 
 @dataclass(frozen=True)
@@ -894,6 +896,16 @@ class QueryStreamAdapter:
                 event,
                 {**common, "tool_call_id": event.parent_operation_id},
             )
+        elif event.operation == "answer.calibration.started":
+            self._complete_thinking(event.sequence)
+            self._emit("calibration.started", **common)
+        elif event.operation in {
+            "answer.calibration.completed",
+            "answer.calibration.skipped",
+            "answer.calibration.failed",
+            "answer.calibration.aborted",
+        }:
+            self._emit("calibration.completed", **common)
         elif event.operation == "answer.finalization.completed":
             self._complete_thinking(event.sequence)
             self._emit(

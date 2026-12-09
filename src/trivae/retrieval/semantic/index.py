@@ -7,11 +7,14 @@ import json
 import math
 import sqlite3
 import struct
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
+from trivae.data.storage.sqlite_pragmas import ThreadLocalReadConnectionPool, configure_sqlite_connection
 from trivae.retrieval.semantic.contracts import (
     SemanticChunk,
     SemanticChunkRange,
@@ -31,42 +34,57 @@ class SQLiteSemanticIndex:
 
     def __init__(self, database_path: Path) -> None:
         self._incremental_active = False
+        self._owner_thread_id = threading.get_ident()
         self.database_path = database_path
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_pool: ThreadLocalReadConnectionPool | None = None
         try:
-            self._connection = sqlite3.connect(self.database_path)
-            self._connection.row_factory = sqlite3.Row
-            self._connection.execute("PRAGMA foreign_keys = ON")
+            self._connection = sqlite3.connect(self.database_path, check_same_thread=False)
+            configure_sqlite_connection(self._connection, readonly=False)
             # 定时增量会跨多批向量持有事务；WAL 让 Web 读端继续读取上次已提交快照。
             journal = self._connection.execute("PRAGMA journal_mode = WAL").fetchone()
             # SQLite 不支持 WAL 时可能只返回旧模式，必须明确暴露而不能悄悄继续互斥读写。
             if journal is None or str(journal[0]).lower() != "wal":
                 raise SemanticIndexStorageError("semantic index requires WAL for concurrent scheduled updates")
-            self._load_sqlite_vec()
+            self._load_sqlite_vec(self._connection)
             self._create_schema()
+            self._read_pool = ThreadLocalReadConnectionPool(self._open_readonly_connection)
         except Exception:
             connection = getattr(self, "_connection", None)
             if connection is not None:
                 connection.close()
             raise
 
-    def _load_sqlite_vec(self) -> None:
+    def _open_readonly_connection(self) -> sqlite3.Connection:
+        encoded = quote(self.database_path.resolve().as_posix(), safe="/:")
+        conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, check_same_thread=False)
+        configure_sqlite_connection(conn, readonly=True)
+        self._load_sqlite_vec(conn)
+        return conn
+
+    def _read_connection(self) -> sqlite3.Connection:
+        if self._read_pool is None or threading.get_ident() == self._owner_thread_id:
+            return self._connection
+        return self._read_pool.get()
+
+    def _load_sqlite_vec(self, connection: sqlite3.Connection | None = None) -> None:
         """显式加载 sqlite-vec；缺失时失败，不退回 Python 全表扫描。"""
 
+        target = self._connection if connection is None else connection
         try:
             module = importlib.import_module("sqlite_vec")
             loader = getattr(module, "load", None)
             if not callable(loader):
                 raise RuntimeError("sqlite_vec.load is unavailable")
-            self._connection.enable_load_extension(True)
-            loader(self._connection)
+            target.enable_load_extension(True)
+            loader(target)
         except Exception as exc:
             raise SemanticIndexStorageError(
                 f"sqlite-vec is required for semantic index: {type(exc).__name__}"
             ) from exc
         finally:
             try:
-                self._connection.enable_load_extension(False)
+                target.enable_load_extension(False)
             except sqlite3.Error:
                 pass
 
@@ -528,7 +546,7 @@ class SQLiteSemanticIndex:
     def state(self) -> SemanticIndexState | None:
         """读取可追踪 state；损坏 metadata 直接暴露为 storage error。"""
 
-        row = self._connection.execute(
+        row = self._read_connection().execute(
             """
             SELECT identity_json, status, canonical_message_count, indexed_message_count,
                    chunk_count, last_error, updated_at, canonical_revision,
@@ -710,7 +728,7 @@ class SQLiteSemanticIndex:
                 "v.vector_id IN (SELECT vector_id FROM semantic_chunks WHERE " + " AND ".join(scope_clauses) + ")"
             )
         with self._storage_errors("semantic dense search failed"):
-            rows = self._connection.execute(
+            rows = self._read_connection().execute(
                 f"""
                 SELECT c.chunk_id, c.parent_id, c.session_id,
                        c.parent_start_message_id, c.parent_end_message_id,
@@ -748,8 +766,10 @@ class SQLiteSemanticIndex:
         return tuple(candidates)
 
     def close(self) -> None:
-        """释放独立 derived connection。"""
+        """释放独立 derived connection 与线程只读连接池。"""
 
+        if self._read_pool is not None:
+            self._read_pool.close()
         self._connection.close()
 
     def _queryable_state(self, identity: SemanticIndexIdentity) -> SemanticIndexState:

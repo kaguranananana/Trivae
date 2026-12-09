@@ -46,8 +46,8 @@ describe('SourcesBlock', () => {
       await flushPromises()
     }
     expect(conversation).not.toHaveBeenCalled()
-    expect(api.sourceContext).toHaveBeenCalledWith('c', 7, 1, 0, 0)
-    expect(api.sourceContext).toHaveBeenCalledWith('c', 7, 2, 0, 0)
+    expect(api.sourceContext).toHaveBeenCalledWith('c', 7, 1, 3, 3)
+    expect(api.sourceContext).toHaveBeenCalledWith('c', 7, 2, 3, 3)
     wrapper.unmount()
   })
 
@@ -101,7 +101,7 @@ describe('SourcesBlock', () => {
     await readButton.trigger('click')
     await flushPromises()
 
-    expect(context).toHaveBeenCalledWith('conversation-1', 7, 1, 0, 0)
+    expect(context).toHaveBeenCalledWith('conversation-1', 7, 1, 3, 3)
     expect(wrapper.get('[data-source-content]').text()).toBe(content)
     await readButton.trigger('click')
     expect(wrapper.find('[data-source-content]').exists()).toBe(false)

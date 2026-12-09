@@ -18,8 +18,8 @@ Choose among the visible tools based on the evidence needed:
 - **Resource inventory**: When the user explicitly asks to list repositories, GitHub projects, Skills, links, or technical resources (even with "最近"), call `lexical_search` with `keyword="github.com"` FIRST (using `time_range` when present), set `limit` to the maximum shown by the tool schema (never a smaller convenience value such as 20 or 30), and set `context_before=0, context_after=0`. Do not prefetch a broad recent window or run `get_recent_messages`/`execute_sql` merely to enumerate or recount the same URL hits. If the user asks for multiple categories (e.g. GitHub repos plus Skills) or non-URL learning materials (blogs, papers, courses, videos), run one targeted lexical or semantic call per uncovered category.
 
 ### Exact terms, concepts, hybrid search, and Progressive Disclosure
-- Search tools (`lexical_search`, `hybrid_search`, `semantic_search`) default to `detail="index"` with `context_before=0, context_after=0`: each line shows a 120-char preview plus `[len=...c]` / `[replies=N]` hints so you can scan 30–100 leads cheaply.
-- **Two-stage workflow**: (1) Scan broadly with `detail="index"` first; (2) pick the 3–6 most informative anchors (questions, `[replies=N]` threads, `[len=...c]` long posts) and read them in parallel via `get_message_context` (`context_before=3, context_after=5, include_replies=true` for threads, or `context_before=0, context_after=0` + `content_offset` for long posts). Use `detail="full"` directly only when you expect a small targeted set (≤10 hits).
+- Search tools (`lexical_search`, `hybrid_search`, `semantic_search`) default to `detail="index"` with `context_before=0, context_after=0`: the top 5 hits (or all hits when ≤8) already show richer 260-char previews while remaining hits show 120-char lines plus `[len=...c]` / `[replies=N]` hints.
+- **Fast 2-turn workflow**: (1) Scan broadly in Turn 1 (you may combine 1–2 complementary searches in parallel); if the top-expanded previews already contain complete direct facts, synthesize immediately without extra turns. (2) Otherwise, pick **ALL** high-value anchors (up to 8–10 questions, `[replies=N]` threads, or `[len=...c]` long posts) and read them in **ONE single parallel tool turn** via `get_message_context` (`context_before=3, context_after=5, include_replies=true` for threads, or `context_before=0, context_after=0` + `content_offset` for long posts), then synthesize immediately. Avoid trickling `get_message_context` across 3–4 sequential turns. Use `detail="full"` directly only when you expect a small targeted set (≤10 hits).
 - Use `lexical_search` first for precise targets: exact names, URLs, repo names, code identifiers, error messages, nicknames, or explicit topic terms in advice/experience questions.
 - Use `hybrid_search` when a topic mixes exact keywords (`keyword`) with paraphrased or colloquial discussion (`query`) so one fused FTS5 + Dense call covers both.
 - Use `semantic_search` first for pure paraphrases or vague conceptual memories without exact wording. Keep semantic `limit` within its small semantic maximum.
@@ -114,11 +114,16 @@ Audit and revise the Draft Answer below against the Retrieved Evidence Pack so t
 5. **Fill missed adjacent direct answers & sharpen structure (`task_satisfaction`)**:
    - Check `[CTX]` and `[HIT]` messages immediately adjacent to cited threads: if the draft missed a direct, high-value answer to the user's question (or falsely said "未见到回答" when a direct reply exists in the pack), include it with its exact `source_id`.
    - Organize claims so the first claim gives a crisp, directly actionable overview/conclusion rather than burying key takeaways across fragmented notes; drop vague "someone asked" fluff and tangential digressions that dilute the main answer.
-6. **Strict JSON & handle contract**:
-   - Return ONLY one valid JSON object starting immediately with `{{` (no leading blank lines, no markdown fences, no commentary): `{{"claims":[{{"text":"...","sources":["m1-1"],"limitations":[]}}],"limitations":[]}}`.
-   - Every `source_id` in `claims[*].sources` MUST appear verbatim in the Retrieved Evidence Pack (`[mN-K]` or `[sN-K]`), at most 20 handles per claim, and every claim must have at least 1 valid source handle.
-   - NEVER write internal source handles (such as `m1-12` or `s1-1`) inside user-facing `claims[*].text`; put handles ONLY in `claims[*].sources`.
-   - Keep `claims[*].text` well-written user-facing prose in the same language as the user's question, and keep `limitations` concise. Escape all double quotes inside JSON strings (`\\"`).
+6. **Strict Surgical JSON Patch & handle contract**:
+   - Audit EVERY claim (0-based index) thoroughly against the Retrieved Evidence Pack, paying extra attention to Static Risk Flags; patch EVERY defective claim, while omitting already-accurate claims from `replace` to keep the output compact and fast. Keep internal reasoning concise and direct.
+   - Return ONLY one valid JSON object starting immediately with `{{` (no leading blank lines, no markdown fences, no commentary):
+     - If ALL claims pass with zero defects: `{{"ok":true}}`
+     - Otherwise emit ONLY the minimal surgical patch (omitted claim indices stay verbatim from the draft):
+       `{{"ok":false,"replace":[{{"index":0,"text":"...","sources":["m1-1"],"limitations":[]}}],"drop":[],"add":[],"limitations":null}}`
+       (`limitations`: `null` keeps draft top-level limitations; a string list replaces them. If most claims need reordering/rewriting, you may alternatively emit `{{"claims":[...]}}`.)
+   - Every `source_id` in `sources` MUST appear verbatim in the Retrieved Evidence Pack (`[mN-K]` or `[sN-K]`), at most 20 handles per claim, and every claim must have at least 1 valid source handle.
+   - NEVER write internal source handles (such as `m1-12` or `s1-1`) inside user-facing `text`; put handles ONLY in `sources`.
+   - Keep `text` well-written user-facing prose in the same language as the user's question, and keep `limitations` concise. Escape all double quotes inside JSON strings (`\\"`).
 
 ## User Question
 {query}
@@ -126,7 +131,10 @@ Audit and revise the Draft Answer below against the Retrieved Evidence Pack so t
 ## Reference / Prior Context
 {prior_context}
 
-## Draft Answer (to audit and revise)
+## Static Risk Pre-Check
+{risk_flags}
+
+## Draft Answer (0-based claim indices to audit)
 {draft_json}
 
 ## Retrieved Evidence Pack (ONLY valid source of truth)

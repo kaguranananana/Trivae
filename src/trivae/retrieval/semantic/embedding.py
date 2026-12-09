@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -62,6 +63,8 @@ class SentenceTransformerEmbeddingProvider:
         self._document_batch_count = 0
         self._model_loader = model_loader
         self._model: Any | None = None
+        self._load_lock = threading.Lock()
+        self._encode_lock = threading.Lock()
 
     @property
     def identity(self) -> EmbeddingModelIdentity:
@@ -79,6 +82,12 @@ class SentenceTransformerEmbeddingProvider:
         """显式预加载模型，供启动检查或真实 smoke 使用。"""
 
         self._load_model()
+
+    def warmup(self) -> None:
+        """预加载模型并执行一次轻量推理，提前触发 Metal/MPS 着色器编译。"""
+
+        self._load_model()
+        self.embed_query("warmup")
 
     def embed_documents(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
         """对 document 原文编码；document 不添加 query instruction。"""
@@ -100,7 +109,6 @@ class SentenceTransformerEmbeddingProvider:
         instructed = f"Instruct: {self.identity.query_instruction}\nQuery: {normalized_texts[0]}"
         encoded = self._encode((instructed,))
         vectors = self._validate_vectors(encoded, 1)
-        # Query traffic 没有长 rebuild 的 batch rhythm；每次完成后释放空闲 MPS cache。
         self._release_mps_cache()
         return vectors[0]
 
@@ -119,25 +127,29 @@ class SentenceTransformerEmbeddingProvider:
             ) from exc
 
     def _load_model(self) -> Any:
-        """延迟导入可选重量依赖，确保应用创建不下载或初始化模型。"""
+        """延迟导入可选重量依赖，优先复用本地缓存避免 HF Hub 网络阻塞。"""
 
         if self._model is not None:
             return self._model
-        try:
-            if self._model_loader is not None:
-                model = self._model_loader(self.identity.model)
-            else:
-                module = importlib.import_module("sentence_transformers")
-                constructor = getattr(module, "SentenceTransformer")
-                # Qwen3 模型仓库提供 last-token pooling 的 sentence-transformers 配置。
-                # 这里保留官方模型配置，identity 明确记录 pooling，避免手写第二套 pooling 语义。
-                model = constructor(self.identity.model, trust_remote_code=True)
-        except Exception as exc:
-            raise SemanticEmbeddingError(
-                f"failed to load embedding model {self.identity.model}: {type(exc).__name__}: {exc}"
-            ) from exc
-        self._model = model
-        return model
+        with self._load_lock:
+            if self._model is not None:
+                return self._model
+            try:
+                if self._model_loader is not None:
+                    model = self._model_loader(self.identity.model)
+                else:
+                    module = importlib.import_module("sentence_transformers")
+                    constructor = getattr(module, "SentenceTransformer")
+                    try:
+                        model = constructor(self.identity.model, trust_remote_code=True, local_files_only=True)
+                    except OSError:
+                        model = constructor(self.identity.model, trust_remote_code=True)
+            except Exception as exc:
+                raise SemanticEmbeddingError(
+                    f"failed to load embedding model {self.identity.model}: {type(exc).__name__}: {exc}"
+                ) from exc
+            self._model = model
+            return model
 
     def _encode(self, texts: Sequence[str]) -> object:
         """调用 sentence-transformers 的标准 encode API，不在 provider 内做降级分支。"""
@@ -147,13 +159,14 @@ class SentenceTransformerEmbeddingProvider:
         if not callable(encode):
             raise SemanticEmbeddingError("embedding model does not expose encode()")
         try:
-            return encode(
-                list(texts),
-                batch_size=self._batch_size,
-                normalize_embeddings=self.identity.normalized,
-                convert_to_numpy=True,
-                show_progress_bar=False,
-            )
+            with self._encode_lock:
+                return encode(
+                    list(texts),
+                    batch_size=self._batch_size,
+                    normalize_embeddings=self.identity.normalized,
+                    convert_to_numpy=True,
+                    show_progress_bar=False,
+                )
         except Exception as exc:
             raise SemanticEmbeddingError(
                 f"embedding encode failed: {type(exc).__name__}: {exc}"

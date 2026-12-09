@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Mapping, cast
+from urllib.parse import quote
 
+from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
 from trivae.observability.contracts import (
     FailureInfo,
     ImportBatchDiagnostic,
@@ -127,9 +130,9 @@ class SQLiteTraceStore(TraceStore):
     def __init__(self, database_path: Path) -> None:
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
-        self.connection = sqlite3.connect(str(database_path))
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
+        self._lock = threading.RLock()
+        self.connection = sqlite3.connect(str(database_path), check_same_thread=False)
+        configure_sqlite_connection(self.connection, readonly=False, cache_kb=16_384, mmap_bytes=0)
         self.connection.executescript(TRACE_SCHEMA_SQL)
         self.connection.commit()
         self._text_log_writer = TraceTextLogWriter(database_path.parent / "traces")
@@ -137,16 +140,17 @@ class SQLiteTraceStore(TraceStore):
 
     @contextmanager
     def _write_tx(self, error_message: str) -> Iterator[None]:
-        self._ensure_open()
-        try:
-            yield
-            self.connection.commit()
-        except TraceStoreError:
-            self.connection.rollback()
-            raise
-        except sqlite3.Error as exc:
-            self.connection.rollback()
-            raise TraceStoreError(error_message) from exc
+        with self._lock:
+            self._ensure_open()
+            try:
+                yield
+                self.connection.commit()
+            except TraceStoreError:
+                self.connection.rollback()
+                raise
+            except sqlite3.Error as exc:
+                self.connection.rollback()
+                raise TraceStoreError(error_message) from exc
 
     @contextmanager
     def _text_log_guard(self, error_message: str) -> Iterator[None]:
@@ -193,21 +197,22 @@ class SQLiteTraceStore(TraceStore):
             self._text_log_writer.append_terminal(trace_id, terminal_outcome, terminal_at)
 
     def read_trace(self, trace_id: str) -> StoredTrace:
-        self._ensure_open()
-        cols = ", ".join((*_EVENT_COLUMNS, "payload_json", "limitations_json", "failure_json"))
-        try:
-            trace_row = self.connection.execute(
-                "SELECT trace_id, request_id, profile, started_at, terminal_at, terminal_outcome FROM traces WHERE trace_id = ?",
-                (trace_id,),
-            ).fetchone()
-            if trace_row is None:
-                raise TraceStoreError(f"trace not found: {trace_id}")
-            event_rows = self.connection.execute(
-                f"SELECT {cols} FROM trace_events WHERE trace_id = ? ORDER BY sequence ASC",
-                (trace_id,),
-            ).fetchall()
-        except sqlite3.Error as exc:
-            raise TraceStoreError("trace read failed") from exc
+        with self._lock:
+            self._ensure_open()
+            cols = ", ".join((*_EVENT_COLUMNS, "payload_json", "limitations_json", "failure_json"))
+            try:
+                trace_row = self.connection.execute(
+                    "SELECT trace_id, request_id, profile, started_at, terminal_at, terminal_outcome FROM traces WHERE trace_id = ?",
+                    (trace_id,),
+                ).fetchone()
+                if trace_row is None:
+                    raise TraceStoreError(f"trace not found: {trace_id}")
+                event_rows = self.connection.execute(
+                    f"SELECT {cols} FROM trace_events WHERE trace_id = ? ORDER BY sequence ASC",
+                    (trace_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise TraceStoreError("trace read failed") from exc
 
         if (profile := trace_row["profile"]) not in ("normal", "debug"):
             raise TraceStoreError("trace row contains an invalid profile")
@@ -252,9 +257,10 @@ class SQLiteTraceStore(TraceStore):
             raise TraceStoreError("trace event row does not match normalized contract") from exc
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self.connection.close()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self.connection.close()
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -266,39 +272,41 @@ class SQLiteImportDiagnosticsReader:
 
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
-        self.connection = sqlite3.connect(str(database_path))
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA query_only = ON")
+        self._lock = threading.RLock()
+        encoded = quote(database_path.resolve().as_posix(), safe="/:")
+        self.connection = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, check_same_thread=False)
+        configure_sqlite_connection(self.connection, readonly=True, cache_kb=8_192, mmap_bytes=0)
         self._closed = False
 
     def read(self, *, source_file: str | None = None, batch_id: str | None = None) -> ImportDiagnosticsProjection:
-        self._ensure_open()
-        filters = [(col, val) for col, val in (("source_file", source_file), ("batch_id", batch_id)) if val is not None]
-        where = "" if not filters else " WHERE " + " AND ".join(f"{col} = ?" for col, _ in filters)
-        try:
-            batch_rows = self.connection.execute(
-                "SELECT batch_id, source_id, source_file, session_id, started_at, finished_at, "
-                "received_count, inserted_count, duplicate_count, conflict_count, error_count, status, error_message "
-                f"FROM import_batches{where} ORDER BY started_at ASC, batch_id ASC",
-                [val for _, val in filters],
-            ).fetchall()
-            errors_by_batch: dict[str, list[ImportErrorDiagnostic]] = defaultdict(list)
-            if batch_ids := [row["batch_id"] for row in batch_rows]:
-                placeholders = ",".join("?" for _ in batch_ids)
-                error_rows = self.connection.execute(
-                    "SELECT error_id, batch_id, error_code, error_message, source_record_index, raw_locator "
-                    f"FROM import_errors WHERE batch_id IN ({placeholders}) ORDER BY batch_id ASC, error_id ASC",
-                    batch_ids,
+        with self._lock:
+            self._ensure_open()
+            filters = [(col, val) for col, val in (("source_file", source_file), ("batch_id", batch_id)) if val is not None]
+            where = "" if not filters else " WHERE " + " AND ".join(f"{col} = ?" for col, _ in filters)
+            try:
+                batch_rows = self.connection.execute(
+                    "SELECT batch_id, source_id, source_file, session_id, started_at, finished_at, "
+                    "received_count, inserted_count, duplicate_count, conflict_count, error_count, status, error_message "
+                    f"FROM import_batches{where} ORDER BY started_at ASC, batch_id ASC",
+                    [val for _, val in filters],
                 ).fetchall()
-                for row in error_rows:
-                    errors_by_batch[row["batch_id"]].append(
-                        ImportErrorDiagnostic(
-                            row["error_id"], row["error_code"], row["error_message"],
-                            row["source_record_index"], row["raw_locator"],
+                errors_by_batch: dict[str, list[ImportErrorDiagnostic]] = defaultdict(list)
+                if batch_ids := [row["batch_id"] for row in batch_rows]:
+                    placeholders = ",".join("?" for _ in batch_ids)
+                    error_rows = self.connection.execute(
+                        "SELECT error_id, batch_id, error_code, error_message, source_record_index, raw_locator "
+                        f"FROM import_errors WHERE batch_id IN ({placeholders}) ORDER BY batch_id ASC, error_id ASC",
+                        batch_ids,
+                    ).fetchall()
+                    for row in error_rows:
+                        errors_by_batch[row["batch_id"]].append(
+                            ImportErrorDiagnostic(
+                                row["error_id"], row["error_code"], row["error_message"],
+                                row["source_record_index"], row["raw_locator"],
+                            )
                         )
-                    )
-        except sqlite3.Error as exc:
-            raise ImportDiagnosticsError("import diagnostics read failed") from exc
+            except sqlite3.Error as exc:
+                raise ImportDiagnosticsError("import diagnostics read failed") from exc
 
         batches = tuple(
             ImportBatchDiagnostic(
@@ -312,9 +320,10 @@ class SQLiteImportDiagnosticsReader:
         return ImportDiagnosticsProjection(source_file=source_file, batch_id=batch_id, batches=batches)
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self.connection.close()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self.connection.close()
 
     def _ensure_open(self) -> None:
         if self._closed:

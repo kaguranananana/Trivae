@@ -150,6 +150,7 @@ class SemanticRetrieval:
         )
         accepted: list[tuple[SemanticHit, int]] = []
         recovered_ranges: list[ContextRange] = []
+        recovered_cores: list[tuple[MessageProjection, ...]] = []
         accepted_message_ids: set[str] = set()
         preferred_message_ids: dict[str, None] = {}
         ranked_message_ids: dict[str, None] = {}
@@ -191,6 +192,7 @@ class SemanticRetrieval:
                     message_limit=len(core),
                 )
             )
+            recovered_cores.append(tuple(core))
             if len(accepted) >= limit:
                 break
 
@@ -206,6 +208,7 @@ class SemanticRetrieval:
             preferred_primary_message_ids=tuple(dict.fromkeys((*preferred_message_ids, *ranked_message_ids))),
             # 请求上下文时，语义命中的明确回复与词法命中使用相同的关系恢复策略。
             include_direct_replies=True,
+            preloaded_cores=tuple(recovered_cores),
         )
         # 邻居同样只能来自请求 scope；内部原始时间不参与当前群的时间过滤。
         expanded_messages = tuple(

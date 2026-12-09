@@ -6,12 +6,17 @@ import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 
-from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION
+from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION, split_forward_message_id
 from trivae.data.storage.sqlite_lexical_text import (
     FTS_TOKENIZER_STRATEGY_ID,
     is_single_han_term,
 )
-from trivae.data.storage.sqlite_read_helpers import _fts_match_expression, _where_clause
+from trivae.data.storage.sqlite_read_helpers import (
+    PROJECTION_COLUMNS,
+    _fts_match_expression,
+    _row_to_forward_tree,
+    _where_clause,
+)
 from trivae.retrieval.structured import (
     LexicalIndexError,
     LexicalQuery,
@@ -275,8 +280,31 @@ def read_lexical_hits(
             [*parameters, query.limit],
         ).fetchall()
         hits: list[MessageHit] = []
+        # 批量水合普通消息（每批 400 条），消除高达 1,000–2,000 次 N+1 单行 SELECT。
+        ordinary_ids = [
+            str(row["internal_message_id"])
+            for row in rows
+            if split_forward_message_id(str(row["internal_message_id"])) is None
+        ]
+        hydrated: dict[str, MessageProjection] = {}
+        for start in range(0, len(ordinary_ids), 400):
+            batch = ordinary_ids[start : start + 400]
+            placeholders = ", ".join("?" for _ in batch)
+            batch_rows = connection.execute(
+                f"""
+                SELECT {PROJECTION_COLUMNS}
+                FROM messages AS m
+                INNER JOIN chat_sessions AS s ON s.session_id = m.session_id
+                WHERE m.internal_message_id IN ({placeholders})
+                """,
+                batch,
+            ).fetchall()
+            for b_row in batch_rows:
+                tree = _row_to_forward_tree(b_row)
+                hydrated[tree.root.internal_message_id] = tree.root
         for row in rows:
-            message = read_message_by_id(str(row["internal_message_id"]))
+            mid = str(row["internal_message_id"])
+            message = hydrated.get(mid) if mid in hydrated else read_message_by_id(mid)
             if message is None or message.session_id != row["session_id"]:
                 raise LexicalIndexError("Lexical candidate cannot be recovered from its canonical source")
             hits.append(

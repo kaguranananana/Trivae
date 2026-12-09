@@ -27,7 +27,7 @@ md.renderer.rules.link_open = (tokens, index, options, environment, self) => {
   return defaultLinkOpen ? defaultLinkOpen(tokens, index, options, environment, self) : self.renderToken(tokens, index, options)
 }
 
-const MAX_CACHE_ENTRIES = 32
+const MAX_CACHE_ENTRIES = 128
 const cache = new Map<string, string>()
 const INVALID_PERCENT_ESCAPE = /%(?![0-9A-Fa-f]{2})/
 const ASCII_URL_CONTINUATION = /^[A-Za-z0-9/?#%&=:+~_@-]$/
@@ -195,6 +195,50 @@ md.core.ruler.after('inline', 'trusted-links', (state) => {
     }
   }
 })
+
+/**
+ * 将流式 Markdown 拆分为已闭合段落（stable）与正在生长的尾段（tail）。
+ * 已闭合段落可命中 LRU 缓存且保持 DOM 节点不重建，避免 O(L²) 全量重解析与划词选区丢失。
+ */
+export function splitStableMarkdownBlocks(text: string): { stable: string[]; tail: string } {
+  if (!text) return { stable: [], tail: '' }
+  const lines = text.split('\n')
+  const stable: string[] = []
+  let chunk: string[] = []
+  let fenceChar: string | null = null
+  let fenceLength = 0
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    const trimmed = line.trimStart()
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed)
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!
+      if (fenceChar === null) {
+        fenceChar = marker[0]!
+        fenceLength = marker.length
+      } else if (marker[0] === fenceChar && marker.length >= fenceLength && trimmed.slice(marker.length).trim() === '') {
+        fenceChar = null
+        fenceLength = 0
+      }
+    }
+    if (fenceChar === null && trimmed === '' && chunk.length > 0 && i < lines.length - 1) {
+      let nextIdx = i + 1
+      while (nextIdx < lines.length && (lines[nextIdx] ?? '').trim() === '') nextIdx += 1
+      const nextLine = lines[nextIdx] ?? ''
+      const continuesListOrIndent =
+        nextIdx < lines.length &&
+        (/^(?: {2,}|\t)/.test(nextLine) || /^\s*(?:\d+[.)]|[-*+])\s/.test(nextLine))
+      if (!continuesListOrIndent) {
+        stable.push(chunk.join('\n'))
+        chunk = []
+        continue
+      }
+    }
+    chunk.push(line)
+  }
+  return { stable, tail: chunk.join('\n') }
+}
 
 export function renderMarkdown(text: string, trustedUrls: readonly string[] = []): string {
   if (!text) return ''

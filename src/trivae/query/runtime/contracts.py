@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Literal, Mapping, Protocol
 
@@ -154,6 +155,8 @@ class RuntimeContext:
     tool_result_budget_exhausted: bool = False
     # 同一次 Run 内已发给模型的消息去重表：(internal_message_id, content_offset) -> (首次 source_id, 字符长度, 是否为 full 视图)。
     seen_projected_messages: dict[tuple[str, int], tuple[str, int, bool]] = field(default_factory=dict, repr=False)
+    # 同一 Run 的异步工具调用共享顺序锁：既释放 FastAPI 事件循环，又保持同轮共享预算结算顺序确定。
+    tool_execution_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def resolve_tool_call_id(self, provider_tool_call_id: str | None) -> str:
         """为一次 SDK tool call 分配稳定的 Trivae-owned identity。"""

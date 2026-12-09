@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
@@ -118,48 +119,49 @@ def protect_tool_result_budget(tool: Any) -> None:
 
     async def invoke_with_budget(context: Any, arguments: str) -> object:
         runtime = context.context
-        call_id = runtime.resolve_tool_call_id(getattr(context, "tool_call_id", None))
-        control = runtime.budget_stop_reservations.get(call_id)
-        if control is None:
-            return await invoke(context, arguments)
-        policy = runtime.tool_result_budget_policy
-        remaining = policy.remaining_run_tool_evidence_budget
-        reason = "ToolResultBudgetExhausted"
-        if not runtime.tool_result_budget_exhausted and remaining is not None and remaining >= control.effective_per_call_budget:
-            try:
+        async with runtime.tool_execution_lock:
+            call_id = runtime.resolve_tool_call_id(getattr(context, "tool_call_id", None))
+            control = runtime.budget_stop_reservations.get(call_id)
+            if control is None:
                 return await invoke(context, arguments)
-            except (ToolResultProjectionError, ToolResultBudgetExhausted) as exc:
-                reason = type(exc).__name__
-            except Exception:
-                policy.cancel_call(control)
-                runtime.budget_stop_reservations.pop(call_id)
-                raise
-        runtime.tool_result_budget_exhausted = True
-        if runtime.trace_context is not None:
-            trace = runtime.trace_context.child(call_id)
-            trace.emit(
-                stage="runtime",
-                operation="runtime.tool.budget_stopped",
-                phase="failed",
-                operation_id=trace.operation_id,
-                parent_operation_id=trace.parent_operation_id,
-                outcome="error",
-                payload={
-                    "tool_name": tool.name,
-                    "budget_failure_type": reason,
-                    "capability_executed": reason == "ToolResultProjectionError",
-                    "remaining_data_budget": policy.remaining_run_tool_evidence_budget,
-                },
-                failure=FailureInfo(
-                    error_code="TOOL_RESULT_BUDGET_EXHAUSTED",
-                    origin_stage="runtime",
-                    observed_stage="runtime",
-                    category="budget",
-                    handling="returned_to_agent",
-                    cause_operation_id=trace.operation_id,
-                ),
-            )
-        return _append_runtime_tool_result(runtime, tool.name, call_id, _budget_stop_envelope(reason), control)
+            policy = runtime.tool_result_budget_policy
+            remaining = policy.remaining_run_tool_evidence_budget
+            reason = "ToolResultBudgetExhausted"
+            if not runtime.tool_result_budget_exhausted and remaining is not None and remaining >= control.effective_per_call_budget:
+                try:
+                    return await invoke(context, arguments)
+                except (ToolResultProjectionError, ToolResultBudgetExhausted) as exc:
+                    reason = type(exc).__name__
+                except Exception:
+                    policy.cancel_call(control)
+                    runtime.budget_stop_reservations.pop(call_id)
+                    raise
+            runtime.tool_result_budget_exhausted = True
+            if runtime.trace_context is not None:
+                trace = runtime.trace_context.child(call_id)
+                trace.emit(
+                    stage="runtime",
+                    operation="runtime.tool.budget_stopped",
+                    phase="failed",
+                    operation_id=trace.operation_id,
+                    parent_operation_id=trace.parent_operation_id,
+                    outcome="error",
+                    payload={
+                        "tool_name": tool.name,
+                        "budget_failure_type": reason,
+                        "capability_executed": reason == "ToolResultProjectionError",
+                        "remaining_data_budget": policy.remaining_run_tool_evidence_budget,
+                    },
+                    failure=FailureInfo(
+                        error_code="TOOL_RESULT_BUDGET_EXHAUSTED",
+                        origin_stage="runtime",
+                        observed_stage="runtime",
+                        category="budget",
+                        handling="returned_to_agent",
+                        cause_operation_id=trace.operation_id,
+                    ),
+                )
+            return _append_runtime_tool_result(runtime, tool.name, call_id, _budget_stop_envelope(reason), control)
 
     tool.on_invoke_tool = invoke_with_budget
 
@@ -422,12 +424,20 @@ async def _execute_sdk_tool(
                     trace_context=trace_context,
                 )
             else:
-                envelope = runtime_context.capability_registry.invoke(
-                    tool_name,
-                    request,
-                    runtime_context.scope,
-                    trace_context=trace_context,
-                )
+                def _invoke_sync() -> ToolEnvelope:
+                    abort_event = runtime_context.abort_event
+                    is_set = getattr(abort_event, "is_set", None)
+                    if callable(is_set) and bool(is_set()):
+                        raise asyncio.CancelledError()
+                    return runtime_context.capability_registry.invoke(
+                        tool_name,
+                        request,
+                        runtime_context.scope,
+                        trace_context=trace_context,
+                    )
+
+                # 同步本地检索/embedding 工具一律放进工作线程，避免冻结 FastAPI 事件循环与 Stop 响应。
+                envelope = await asyncio.to_thread(_invoke_sync)
         except Exception:
             runtime_context.tool_calls.append(
                 RuntimeToolCall(
@@ -629,7 +639,7 @@ class HybridSearchSDKToolAdapter:
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         effective_maximum, default_limit = _bounded_limit(
             trusted_max_results,
-            default_limit=DEFAULT_LEXICAL_RESULT_LIMIT,
+            default_limit=60,
             max_limit=MAX_LEXICAL_RESULT_LIMIT,
         )
         description = (

@@ -28,11 +28,8 @@ export function useFollowTail(container: Ref<HTMLElement | null>, view?: Ref<obj
     if (!following.value || switching) return
     const element = container.value
     if (!element) return
-    // 等流式文本渲染进 DOM 后再读取高度，避免最后一段被输入区遮住。
-    const owner = view?.value
-    void nextTick(() => {
-      if (following.value && !switching && view?.value === owner) element.scrollTop = element.scrollHeight
-    })
+    // 已由 flush: 'post' 保证 DOM 更新完成，直接单次写入避免多余 nextTick 与重复回流。
+    element.scrollTop = element.scrollHeight
   }
 
   if (view) watch(view, async (current, previous) => {

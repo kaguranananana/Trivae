@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
-from bisect import bisect_left, bisect_right
+import threading
 from collections.abc import Iterator, Sequence
-from heapq import merge
 from pathlib import Path
 from time import perf_counter
 
 from trivae.data.ingestion.qq_forward import ForwardMessageTree, split_forward_message_id
 from trivae.data.model import ChatSession
-from trivae.data.storage.sqlite_forward import FORWARD_CONTENT_PREDICATE
+from trivae.data.storage.sqlite_forward import FORWARD_CONTENT_PREDICATE, read_semantic_change_ranges
 from trivae.data.storage.sqlite_lexical_read import (
     LexicalReadyCacheEntry,
     _connection_data_version,
@@ -26,6 +25,7 @@ from trivae.data.storage.sqlite_lexical_read import (
 from trivae.data.storage.sqlite_lexical_read import (
     read_lexical_hits as _read_lexical_hits,
 )
+from trivae.data.storage.sqlite_pragmas import ThreadLocalReadConnectionPool, configure_sqlite_connection
 from trivae.data.storage.sqlite_read_helpers import (
     ORDER_BY_SQL,
     ORDER_BY_SQL_DESC,
@@ -70,19 +70,41 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def __init__(self, database_path: Path) -> None:
         # 保存 resolved path，execute_sql 为每次 scope 建立隔离 read connection。
         self._database_path = database_path.resolve()
-        self._connection = sqlite3.connect(_readonly_uri(self._database_path), uri=True)
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute("PRAGMA query_only = ON")
-        self._connection.execute("PRAGMA foreign_keys = ON")
-        # 只缓存缺失路径与计数，不缓存消息正文；canonical revision 或派生元数据改变即失效。
+        self._pool = ThreadLocalReadConnectionPool(self._open_readonly_connection)
+        self._pool.get()
+        self._forward_lock = threading.Lock()
         self._forward_inventory: tuple[int, int, tuple[tuple[str, int, str], ...]] | None = None
-        self._lexical_ready_cache: list[LexicalReadyCacheEntry | None] = [None]
-        self._unfiltered_count_cache: tuple[int, int, int | None, int] | None = None
+
+    def _open_readonly_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(_readonly_uri(self._database_path), uri=True, check_same_thread=False)
+        configure_sqlite_connection(conn, readonly=True)
+        return conn
+
+    @property
+    def _connection(self) -> sqlite3.Connection:
+        return self._pool.get()
+
+    @property
+    def _lexical_ready_cache(self) -> list[LexicalReadyCacheEntry | None]:
+        state = self._pool.state()
+        cache: list[LexicalReadyCacheEntry | None] | None = state.get("lexical_ready_cache")
+        if cache is None:
+            cache = [None]
+            state["lexical_ready_cache"] = cache
+        return cache
+
+    @property
+    def _unfiltered_count_cache(self) -> tuple[int, int, int | None, int] | None:
+        return self._pool.state().get("unfiltered_count_cache")
+
+    @_unfiltered_count_cache.setter
+    def _unfiltered_count_cache(self, value: tuple[int, int, int | None, int] | None) -> None:
+        self._pool.state()["unfiltered_count_cache"] = value
 
     def close(self) -> None:
         """释放独立 read connection；Application 负责调用此生命周期方法。"""
 
-        self._connection.close()
+        self._pool.close()
 
     def list_sessions(self) -> tuple[ChatSession, ...]:
         """读取 Canonical Store 中实际存在的 session metadata。"""
@@ -149,6 +171,23 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
                     if cached[0] != dv:
                         self._unfiltered_count_cache = (dv, changes, cached[2], cached[3])
                     return cached[3]
+            try:
+                meta = dict(
+                    self._connection.execute(
+                        """SELECT key, value FROM trivae_derived_meta
+                           WHERE key IN ('canonical_revision', 'canonical_message_count', 'canonical_message_count_revision')"""
+                    ).fetchall()
+                )
+            except sqlite3.OperationalError:
+                meta = {}
+            if (
+                "canonical_message_count" in meta
+                and "canonical_revision" in meta
+                and meta.get("canonical_message_count_revision") == meta.get("canonical_revision")
+            ):
+                total = int(meta["canonical_message_count"])
+                self._unfiltered_count_cache = (dv, changes, rev, total)
+                return total
             row = self._connection.execute("SELECT COUNT(*) AS total FROM messages AS m").fetchone()
             if row is None:
                 raise RetrievalError("Structured count returned no scalar row")
@@ -249,88 +288,7 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     ) -> tuple[tuple[str, int | None, int | None], ...]:
         """用持久旧、新位置与当前消息合并连通段，只扫描受影响时间邻域。"""
 
-        if isinstance(since_revision, bool) or not isinstance(since_revision, int) or since_revision < 0:
-            raise ValueError("since_revision must be non-negative")
-        if isinstance(gap_seconds, bool) or not isinstance(gap_seconds, int) or gap_seconds < 0:
-            raise ValueError("gap_seconds must be non-negative")
-        revision = self.canonical_revision()
-        try:
-            baseline = self._connection.execute(
-                "SELECT value FROM trivae_derived_meta WHERE key = 'semantic_changes_baseline_revision'"
-            ).fetchone()
-            rows = self._connection.execute(
-                "SELECT * FROM canonical_message_changes WHERE revision > ? AND revision <= ? ORDER BY revision",
-                (since_revision, revision),
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            raise RetrievalError(f"Semantic mutation history is unavailable; rebuild the index: {exc}") from exc
-        # 修订必须逐条连续覆盖，旧库迁移水位之前的变更不能作为安全增量输入。
-        if (
-            baseline is None
-            or since_revision < int(baseline["value"])
-            or since_revision > revision
-            or len(rows) != revision - since_revision
-        ):
-            raise RetrievalError("Semantic mutation history does not cover the indexed revision; rebuild the index")
-        dirty: dict[str, set[int]] = {}
-        whole_sessions: set[str] = set()
-        for row in rows:
-            for prefix in ("old", "new"):
-                session = row[f"{prefix}_session_id"]
-                timestamp = row[f"{prefix}_timestamp"]
-                if session is None:
-                    continue
-                if timestamp is None:
-                    whole_sessions.add(str(session))
-                else:
-                    dirty.setdefault(str(session), set()).add(int(timestamp))
-        ranges: list[tuple[str, int | None, int | None]] = []
-        for session in sorted(dirty.keys() | whole_sessions):
-            if session in whole_sessions:
-                ranges.append((session, None, None))
-                continue
-            timestamps = sorted(dirty[session])
-            covered_end: int | None = None
-            for timestamp in timestamps:
-                # 前一连通段已包含此 mutation 时不重复扫描，也不生成重叠发布范围。
-                if covered_end is not None and timestamp <= covered_end:
-                    continue
-                start = self._semantic_connected_boundary(session, timestamp, timestamps, gap_seconds, reverse=True)
-                end = self._semantic_connected_boundary(session, timestamp, timestamps, gap_seconds, reverse=False)
-                ranges.append((session, start, end))
-                covered_end = end
-        # 多条只读语句期间发生写入时，范围不再属于同一个 canonical snapshot。
-        if self.canonical_revision() != revision:
-            raise RetrievalError("Canonical messages changed while reading semantic mutation ranges")
-        return tuple(ranges)
-
-    def _semantic_connected_boundary(
-        self, session_id: str, anchor: int, mutations: list[int], gap_seconds: int, *, reverse: bool
-    ) -> int:
-        """将已删除的旧时间戳作为虚拟连接点，避免删除桥接消息后漏掉原 parent 的另一半。"""
-
-        operator, ordering = ("<=", "DESC") if reverse else (">=", "ASC")
-        cursor = self._connection.execute(
-            f"""SELECT DISTINCT timestamp FROM messages
-                WHERE session_id = ? AND timestamp {operator} ? ORDER BY timestamp {ordering}""",
-            (session_id, anchor),
-        )
-        # 两个有序流共同决定连通性；只读取时间，不读取正文或遍历其他会话。
-        virtual = (
-            reversed(mutations[:bisect_right(mutations, anchor)])
-            if reverse else iter(mutations[bisect_left(mutations, anchor):])
-        )
-        boundary = anchor
-        try:
-            for timestamp in merge((int(row[0]) for row in cursor), virtual, reverse=reverse):
-                # canonical timestamp 使用毫秒；与 chunker 的 gap_seconds × 1000 保持一致。
-                if abs(timestamp - boundary) > gap_seconds * 1000:
-                    break
-                boundary = timestamp
-        finally:
-            # 在连通段边界提前停止后立即释放 SQLite statement。
-            cursor.close()
-        return boundary
+        return read_semantic_change_ranges(self._connection, self.canonical_revision, since_revision, gap_seconds)
 
     def _iter_forward_trees(
         self,
@@ -373,8 +331,9 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         """一次遍历建立轻量覆盖清单，避免每次检索重新解析全库 JSON。"""
 
         revision = self.canonical_revision()
-        if self._forward_inventory is not None and self._forward_inventory[0] == revision:
-            return self._forward_inventory
+        with self._forward_lock:
+            if self._forward_inventory is not None and self._forward_inventory[0] == revision:
+                return self._forward_inventory
         count = 0
         gaps: list[tuple[str, int, str]] = []
         for tree in self._iter_forward_trees(256):
@@ -386,8 +345,10 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         # 版本跨遍历变化意味着无法给出一致覆盖事实，必须让调用方看到失败。
         if self.canonical_revision() != revision:
             raise RetrievalError("Canonical messages changed while reading forward coverage")
-        self._forward_inventory = (revision, count, tuple(gaps))
-        return self._forward_inventory
+        inventory = (revision, count, tuple(gaps))
+        with self._forward_lock:
+            self._forward_inventory = inventory
+        return inventory
 
     def forward_content_gaps(self, scope: ScopeFilters) -> tuple[str, ...]:
         """按当前群和转发时间表达导出缺失，即使查询零命中也不宣称完整覆盖。"""

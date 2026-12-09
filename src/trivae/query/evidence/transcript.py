@@ -12,6 +12,10 @@ from trivae.retrieval.structured import message_sort_key
 
 DetailLevel = Literal["index", "full"]
 INDEX_PREVIEW_CHARS = 120
+TOP_INDEX_PREVIEW_CHARS = 260
+TOP_INDEX_EXPAND_COUNT = 5
+SMALL_INDEX_EXPAND_THRESHOLD = 8
+REPLY_SNIPPET_CHARS = 40
 MIN_DEDUP_CONTENT_CHARS = 60
 
 _TRANSCRIPT_HANDLE_RE = re.compile(r"^\[(?P<handle>m[^\s\]*]+)\*?\]", re.MULTILINE)
@@ -70,6 +74,14 @@ def render_compact_transcript(
             str(pair[0].get("source_id", "")),
         ),
     )
+    by_source_id: dict[str, tuple[str, str]] = {}
+    for entry, item in ordered:
+        sid = str(entry["source_id"])
+        author = _sanitize_inline(item.message.sender_name or item.message.sender_user_id or "unknown") or "unknown"
+        snippet = _clean_content(item.message.normalized_content, single_line=True)
+        if len(snippet) > REPLY_SNIPPET_CHARS:
+            snippet = snippet[: REPLY_SNIPPET_CHARS - 1] + "…"
+        by_source_id[sid] = (author, snippet)
     lines: list[str] = []
     current_group: tuple[str, str] | None = None
     single_line = detail == "index"
@@ -92,7 +104,15 @@ def render_compact_transcript(
             current_group = group
 
         reply_target = entry.get("reply_to_source_id")
-        reply_tag = f" ->{reply_target}" if isinstance(reply_target, str) else ""
+        if isinstance(reply_target, str):
+            parent_meta = by_source_id.get(reply_target)
+            if parent_meta is not None and detail == "full":
+                p_author, p_snip = parent_meta
+                reply_tag = f' ->{reply_target}({p_author}:"{p_snip}")'
+            else:
+                reply_tag = f" ->{reply_target}"
+        else:
+            reply_tag = ""
 
         same_as = entry.get("same_as")
         if isinstance(same_as, str):

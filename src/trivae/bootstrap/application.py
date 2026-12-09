@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
@@ -141,6 +142,7 @@ class TrivaeApplication:
         trace_store: TraceStore | None = None,
         import_diagnostics_reader: SQLiteImportDiagnosticsReader | None = None,
         evaluation_store: EvaluationStore | None = None,
+        evaluation_database_path: Path | None = None,
         evaluation_runner: EvaluationRunner | None = None,
     ) -> None:
         self.store = store
@@ -156,26 +158,65 @@ class TrivaeApplication:
             raise ValueError("conversation_store is required")
         self.conversation_store = conversation_store
         self._trace_store = SQLiteTraceStore(store.database_path) if trace_store is None else trace_store
-        # 导出 facade 与 Trace Store 使用同一数据库相邻目录，保证 CLI 不直接操作文件系统语义。
         self._trace_log_writer = TraceTextLogWriter(store.database_path.parent / "traces")
         self._import_diagnostics_reader = import_diagnostics_reader or SQLiteImportDiagnosticsReader(
             store.database_path
         )
-        self.evaluation_store = evaluation_store or SQLiteEvaluationStore(
-            store.database_path.with_name(f"{store.database_path.stem}.evaluation.sqlite3")
+        self._evaluation_database_path = (
+            evaluation_database_path
+            or store.database_path.with_name(f"{store.database_path.stem}.evaluation.sqlite3")
         )
+        self._evaluation_store = evaluation_store
         self._lexical_index = lexical_index
         self._semantic_index = semantic_index
-        # Runtime 是可注入且惰性创建的，检索-only caller 不需要 provider 配置。
         self._agent_runtime = agent_runtime
         self._query_orchestrator: QueryOrchestrator | None = None
-        self._evaluation_runner = evaluation_runner or EvaluationRunner(
-            query_executor=self.query,
-            trace_reader=self.read_trace,
-            store=self.evaluation_store,
-            database_path=store.database_path,
-        )
+        self._evaluation_runner_instance: EvaluationRunner | None = evaluation_runner
+        self._warmup_started = False
+        self._warmup_lock = threading.Lock()
         self._closed = False
+
+    @property
+    def evaluation_store(self) -> EvaluationStore:
+        """按需打开评测库，避免 Web 启动无谓创建/占用连接。"""
+
+        if self._evaluation_store is None:
+            self._evaluation_store = SQLiteEvaluationStore(self._evaluation_database_path)
+        return self._evaluation_store
+
+    @property
+    def _evaluation_runner(self) -> EvaluationRunner:
+        if self._evaluation_runner_instance is None:
+            self._evaluation_runner_instance = EvaluationRunner(
+                query_executor=self.query, trace_reader=self.read_trace,
+                store=self.evaluation_store, database_path=self.store.database_path,
+            )
+        return self._evaluation_runner_instance
+
+    def warmup_background(self) -> None:
+        """在后台守护线程非阻塞预热 Runtime 与语义嵌入模型，消除首问冷启动卡顿。"""
+
+        with self._warmup_lock:
+            if self._warmup_started or self._closed:
+                return
+            self._warmup_started = True
+
+        def _run() -> None:
+            if not self._closed:
+                try:
+                    self._get_agent_runtime()
+                except Exception:  # noqa: BLE001 - 未配置 provider 交由正常就绪态暴露
+                    pass
+            warmup_fn = getattr(self.semantic_provider, "warmup", None)
+            if not self._closed and callable(warmup_fn) and self._semantic_index is not None:
+                try:
+                    state = self._semantic_index.state()
+                    if state is not None and state.status == "completed":
+                        warmup_fn()
+                except Exception:  # noqa: BLE001 - 预热失败不改变主服务显式错误边界
+                    pass
+
+        threading.Thread(target=_run, name="trivae-warmup", daemon=True).start()
 
     def import_directory(self, raw_directory: Path) -> ImportRunSummary:
         """让 CLI 通过 Application 进入 data ingestion，而不是直接读 Store。"""
@@ -646,8 +687,9 @@ class TrivaeApplication:
                 runtime_event_observer=stream_adapter.handle_runtime_event,
                 abort_event=abort_event,
             )
+            assistant_ordinal: int | None = None
             if result.is_successful:
-                self._commit_successful_turn(
+                assistant_ordinal = self._commit_successful_turn(
                     trace=trace,
                     conversation=conversation,
                     query=request.query,
@@ -658,7 +700,12 @@ class TrivaeApplication:
             else:
                 self._emit_unsuccessful_terminal(trace, result)
                 mark_terminal()
-            return replace(result, conversation_id=conversation.conversation_id, trace_id=trace.trace_id)
+            return replace(
+                result,
+                conversation_id=conversation.conversation_id,
+                trace_id=trace.trace_id,
+                assistant_message_ordinal=assistant_ordinal,
+            )
         except Exception as exc:
             if not terminal_emitted:
                 self._emit_query_exception(trace, exc)
@@ -673,11 +720,7 @@ class TrivaeApplication:
             if getattr(runtime, "supports_answer_calibration", False)
             else None
         )
-        calibrator = (
-            EvidenceAnswerCalibrator(completion=calibration_completion)
-            if callable(calibration_completion)
-            else None
-        )
+        calibrator = EvidenceAnswerCalibrator(calibration_completion) if callable(calibration_completion) else None
         self._query_orchestrator = QueryOrchestrator(
             runtime,
             capability_names=self.capability_registry.names(),
@@ -694,7 +737,7 @@ class TrivaeApplication:
         result: QueryResult,
         process_collector: TurnProcessCollector,
         mark_terminal: Callable[[], None],
-    ) -> None:
+    ) -> int | None:
         artifact = result.answer_artifact
         if artifact is None:
             # QueryResult contract 若出现不一致必须显式暴露，不能伪造持久化成功。
@@ -707,14 +750,23 @@ class TrivaeApplication:
             parent_operation_id="query",
             payload={"conversation_id": conversation.conversation_id},
         )
+        assistant_ordinal: int | None = None
         try:
-            self.conversation_store.commit_turn(
-                conversation.conversation_id,
-                query,
-                artifact,
-                trace_id=trace.trace_id,
-                process_projection=process_collector.to_projection(),
-            )
+            commit_fast = getattr(self.conversation_store, "commit_turn_fast", None)
+            if callable(commit_fast):
+                assistant_ordinal = int(
+                    commit_fast(
+                        conversation.conversation_id, query, artifact,
+                        trace_id=trace.trace_id, process_projection=process_collector.to_projection(),
+                    )
+                )
+            else:
+                committed = self.conversation_store.commit_turn(
+                    conversation.conversation_id, query, artifact,
+                    trace_id=trace.trace_id, process_projection=process_collector.to_projection(),
+                )
+                if committed.messages:
+                    assistant_ordinal = committed.messages[-1].ordinal
         except Exception as exc:
             trace.emit(
                 stage="conversation",
@@ -789,6 +841,7 @@ class TrivaeApplication:
             },
         )
         mark_terminal()
+        return assistant_ordinal
 
     @staticmethod
     def _emit_unsuccessful_terminal(trace: TraceCollector, result: QueryResult) -> None:
@@ -931,7 +984,7 @@ class TrivaeApplication:
                 self.read_repository,
                 self._import_diagnostics_reader,
                 self._trace_store,
-                self.evaluation_store,
+                self._evaluation_store,
                 self.store,
             )
             if callable(fn := getattr(target, "close", None))
@@ -1082,7 +1135,7 @@ def create_application(
     owned_conversation_store = (
         SQLiteConversationStore(database_path) if conversation_store is None else conversation_store
     )
-    owned_evaluation_store = evaluation_store or SQLiteEvaluationStore(
+    resolved_eval_db_path = (
         evaluation_database_path
         or database_path.with_name(f"{database_path.stem}.evaluation.sqlite3")
     )
@@ -1100,5 +1153,6 @@ def create_application(
         conversation_store=owned_conversation_store,
         agent_runtime=resolved_agent_runtime,
         trace_store=trace_store,
-        evaluation_store=owned_evaluation_store,
+        evaluation_store=evaluation_store,
+        evaluation_database_path=resolved_eval_db_path,
     )

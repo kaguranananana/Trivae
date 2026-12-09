@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 
+from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
 from trivae.data.storage.sqlite_read_helpers import (
     PUBLIC_SQL_COLUMNS,
     PUBLIC_SQL_TABLES,
@@ -102,7 +103,9 @@ def execute_readonly_sql(
 
     started = clock()
     connection = sqlite3.connect(_readonly_uri(database_path), uri=True)
-    connection.row_factory = sqlite3.Row
+    configure_sqlite_connection(connection, readonly=True, cache_kb=32_768)
+    # 恢复默认 query_only=OFF 以允许建立 temp scope 表；随后由 authorizer 严格封锁写操作。
+    connection.execute("PRAGMA query_only = OFF")
     state: dict[str, str] = {}
     # 期限覆盖scope物化、statement执行和fetch，不能只限制返回行数或首次execute。
     deadline = started + timeout_seconds
