@@ -194,7 +194,6 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
     <header class="source-pane-header">
       <div class="source-pane-title">
         <h2>消息来源 <span>{{ target.sources.length }}</span></h2>
-        <p>与左侧回答对照查看，浅色为前后群聊上下文</p>
       </div>
       <button
         ref="closeButton"

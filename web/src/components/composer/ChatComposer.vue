@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 输入框：按对话隔离草稿与引用追问，自动增高，中文组字期间不会发送。 */
-import { nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { FollowUpQuote, FollowUpQuoteRequestDTO } from '@/types/contracts'
 
 const props = defineProps<{
@@ -8,6 +8,7 @@ const props = defineProps<{
   busy?: boolean
   running: boolean
   calibrating?: boolean
+  centered?: boolean
   contextKey?: string | object | null
 }>()
 const emit = defineEmits<{
@@ -27,6 +28,15 @@ const quickFollowUps = [
   { label: '看群聊原讨论', prompt: '群里当时围绕这部分具体是怎么讨论的？前后有哪些人的观点或补充？' },
 ]
 
+const statusText = computed(() => {
+  if (props.running) {
+    return props.calibrating ? '初稿已生成，正在核验来源与链接…' : '正在检索与整理…'
+  }
+  if (props.busy) return '正在处理中…'
+  if (pendingQuote.value) return '将顺着引用线索继续查找'
+  return ''
+})
+
 watch(() => props.contextKey, (key, previousKey) => {
   if (previousKey) {
     drafts.set(previousKey, draft.value)
@@ -39,10 +49,14 @@ watch(() => props.contextKey, (key, previousKey) => {
 function resize(): void {
   const element = textarea.value
   if (!element) return
+  if (!draft.value) {
+    element.style.height = ''
+    return
+  }
   element.style.height = 'auto'
   element.style.height = `${Math.min(element.scrollHeight, 200)}px`
 }
-watch(draft, () => { void nextTick(resize) })
+watch([draft, () => props.centered], () => { void nextTick(resize) })
 
 function focus(): void {
   if (!props.disabled) textarea.value?.focus()
@@ -103,7 +117,7 @@ function onKeydown(event: KeyboardEvent): void {
 </script>
 
 <template>
-  <footer class="composer-footer">
+  <footer class="composer-footer" :class="{ 'is-centered': centered }">
     <div class="composer-box" :class="{ 'composer-disabled': disabled }">
       <div v-if="pendingQuote" class="composer-quote" data-testid="composer-quote">
         <div class="composer-quote-row">
@@ -130,9 +144,9 @@ function onKeydown(event: KeyboardEvent): void {
       <textarea
         ref="textarea"
         v-model="draft"
-        rows="1"
+        :rows="centered ? 2 : 1"
         aria-label="输入问题"
-        :placeholder="disabled ? '选择聊天范围后，即可开始提问' : pendingQuote ? '针对上面引用的内容继续追问…' : '向 Trivae 提问…'"
+        :placeholder="disabled ? '选择聊天范围后开始提问' : pendingQuote ? '针对引用内容继续追问…' : '向 Trivae 提问…'"
         :disabled="disabled"
         @input="resize"
         @compositionstart="composing = true"
@@ -140,13 +154,34 @@ function onKeydown(event: KeyboardEvent): void {
         @keydown="onKeydown"
       />
       <div class="composer-toolbar">
-        <span class="composer-context">{{ running ? (calibrating ? '初稿已生成，正在核验来源与链接…' : '正在检索与整理，你可以先写下一条问题') : busy ? '有问题正在处理中，请稍候…' : pendingQuote ? '将顺着引用线索深挖原聊天记录' : '基于聊天记录回答' }}</span>
-        <button v-if="running" class="send-button stop-button" aria-label="停止生成" title="停止生成（Esc）" @click="emit('stop')"><span class="stop-square" /></button>
-        <button v-else class="send-button" aria-label="发送问题" title="发送问题（Enter）" :disabled="disabled || busy || !draft.trim()" @click="submit()">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6" /></svg>
+        <span v-if="statusText" class="composer-context">
+          <span v-if="running" class="composer-live-dot" aria-hidden="true" />
+          {{ statusText }}
+        </span>
+        <button
+          v-if="running"
+          type="button"
+          class="send-button stop-button"
+          aria-label="停止生成"
+          title="停止生成（Esc）"
+          @click="emit('stop')"
+        >
+          <span class="stop-square" />
+        </button>
+        <button
+          v-else
+          type="button"
+          class="send-button"
+          aria-label="发送问题"
+          title="发送问题"
+          :disabled="disabled || busy || !draft.trim()"
+          @click="submit()"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 19V5m-6 6 6-6 6 6" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
         </button>
       </div>
     </div>
-    <div class="composer-hint"><span>Enter 发送 · Shift+Enter 换行</span><span>划选回答内容可引用追问 · 点击角标对照原消息</span></div>
   </footer>
 </template>

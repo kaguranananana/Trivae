@@ -45,6 +45,7 @@ export const useConversationsStore = defineStore('conversations', () => {
   const query = ref('')
   const error = ref('')
   const hasMore = ref(false)
+  const showArchived = ref(false)
   /** 最近一次 refresh 的 navigation selection；rename 后 scoped refresh 复用。 */
   const activeSelection = ref<SelectedSourceScope>(null)
   let generation = 0
@@ -91,7 +92,13 @@ export const useConversationsStore = defineStore('conversations', () => {
     loading.value = true
     activeFetchKind = 'refresh'
     try {
-      const results = await api.conversations(toListSelector(scopeRequest), 100, query.value)
+      const results = await api.conversations(
+        toListSelector(scopeRequest),
+        100,
+        query.value,
+        0,
+        showArchived.value,
+      )
       // race guard：只有仍是最新请求时才提交 response。
       if (requestGeneration !== generation) return
       conversations.value = results
@@ -111,7 +118,7 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   /** 收到 stream.end 摘要后原地置顶更新，0 额外请求、0 闪屏；若列表正在刷新则重拉新快照防回写覆盖。 */
   function upsertSummary(summary: ConversationSummaryDTO): void {
-    if (query.value.trim()) return
+    if (query.value.trim() || Boolean(summary.archived_at) !== showArchived.value) return
     const scopeRequest = compileNavigationScope(activeSelection.value)
     if (!scopeRequest) return
     const matchesAll = scopeRequest.mode === 'all' && summary.scope?.mode === 'all'
@@ -144,7 +151,13 @@ export const useConversationsStore = defineStore('conversations', () => {
     activeFetchKind = 'loadMore'
     error.value = ''
     try {
-      const results = await api.conversations(toListSelector(scopeRequest), 100, query.value, conversations.value.length)
+      const results = await api.conversations(
+        toListSelector(scopeRequest),
+        100,
+        query.value,
+        conversations.value.length,
+        showArchived.value,
+      )
       if (requestGeneration !== generation) return
       const existingIds = new Set(conversations.value.map((item) => item.conversation_id))
       conversations.value.push(...results.filter((item) => !existingIds.has(item.conversation_id)))
@@ -182,6 +195,37 @@ export const useConversationsStore = defineStore('conversations', () => {
     else await refresh(activeSelection.value)
   }
 
+  async function setShowArchived(archived: boolean): Promise<void> {
+    if (showArchived.value === archived) return
+    showArchived.value = archived
+    conversations.value = []
+    loaded.value = false
+    try {
+      await refresh(activeSelection.value, '')
+    } catch {
+      /* 错误由 error 原样展示。 */
+    }
+  }
+
+  async function setArchived(conversationId: string, archived: boolean): Promise<void> {
+    await api.archiveConversation(conversationId, archived)
+    if (activeFetchKind === 'refresh') {
+      await refresh(activeSelection.value)
+      return
+    }
+    if (activeFetchKind === 'loadMore') {
+      generation += 1
+      loading.value = false
+      activeFetchKind = 'none'
+    }
+    // 归档/恢复均会使该条目离开当前视图（常规列表 ↔ 已归档列表），立即移出，零闪烁。
+    if (archived !== showArchived.value) {
+      conversations.value = conversations.value.filter((item) => item.conversation_id !== conversationId)
+    } else {
+      await refresh(activeSelection.value)
+    }
+  }
+
   async function remove(conversationId: string): Promise<void> {
     // 只删除 AI conversation；canonical chat 数据不受影响。
     await api.deleteConversation(conversationId)
@@ -197,5 +241,23 @@ export const useConversationsStore = defineStore('conversations', () => {
     conversations.value = conversations.value.filter((item) => item.conversation_id !== conversationId)
   }
 
-  return { conversations, dateGroups, loaded, loading, activeSelection, query, error, hasMore, refresh, upsertSummary, loadMore, search, rename, remove }
+  return {
+    conversations,
+    dateGroups,
+    loaded,
+    loading,
+    activeSelection,
+    query,
+    error,
+    hasMore,
+    showArchived,
+    refresh,
+    upsertSummary,
+    loadMore,
+    search,
+    setShowArchived,
+    setArchived,
+    rename,
+    remove,
+  }
 })

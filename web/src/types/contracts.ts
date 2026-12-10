@@ -201,6 +201,7 @@ export interface ConversationSummaryDTO {
   message_count: number
   preview: string | null
   scope: ScopeRequest | null
+  archived_at?: string | null
 }
 
 export interface MessageDTO {
@@ -231,6 +232,7 @@ export interface ConversationDTO {
   created_at: string
   updated_at: string
   scope: ScopeRequest | null
+  archived_at?: string | null
   messages: MessageDTO[]
 }
 

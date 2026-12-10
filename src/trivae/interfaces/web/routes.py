@@ -53,8 +53,9 @@ def create_api_router(
         limit: int = 50,
         query: str = "",
         offset: int = Query(default=0, ge=0),
+        archived: bool = False,
     ) -> list[dict[str, object]]:
-        # 列表只接受范围、文本搜索与分页；其他 query params 不被读取，
+        # 列表只接受范围、文本搜索、归档态与分页；其他 query params 不被读取，
         # ExecutionScope 的时间/容量字段无法从列表接口穿透。
         bounded = max(1, min(limit, MAX_CONVERSATION_LIST_LIMIT))
         return conversation_routes.list_conversations(
@@ -64,6 +65,7 @@ def create_api_router(
             limit=bounded,
             query=query,
             offset=offset,
+            archived=archived,
         )
 
     @router.post("/conversations", status_code=201)

@@ -69,6 +69,7 @@ def project_conversation_summary(summary: ConversationSummary) -> dict[str, obje
         "message_count": summary.message_count,
         "preview": summary.preview,
         "scope": project_scope(summary.scope),
+        "archived_at": summary.archived_at,
     }
 
 
@@ -187,6 +188,7 @@ def project_conversation(conversation: Conversation) -> dict[str, object]:
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
         "scope": project_scope(conversation.scope),
+        "archived_at": conversation.archived_at,
         "messages": [project_message(message) for message in conversation.messages],
     }
 

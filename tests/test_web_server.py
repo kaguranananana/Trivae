@@ -565,6 +565,48 @@ class ConversationListSelectorApiTests(unittest.TestCase):
 
         self._run(scenario())
 
+    def test_archive_and_unarchive_conversation_via_http_api(self) -> None:
+        from trivae.capabilities.contracts import ExecutionScope
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                application = create_application(Path(directory) / "archive.sqlite3")
+                try:
+                    c1 = application.create_conversation(ExecutionScope())
+                    c2 = application.create_conversation(ExecutionScope())
+                    app = create_web_app(application, host="127.0.0.1")
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                        # 空 PATCH 显式 422
+                        bad = await client.patch(f"/api/conversations/{c1.conversation_id}", json={})
+                        self.assertEqual(bad.status_code, 422)
+
+                        # 归档 c1：默认列表隐藏，archived=true 可查
+                        arch = await client.patch(f"/api/conversations/{c1.conversation_id}", json={"archived": True})
+                        self.assertEqual(arch.status_code, 200)
+                        self.assertIsNotNone(arch.json()["archived_at"])
+
+                        active = (await client.get("/api/conversations", params={"scope_mode": "all"})).json()
+                        self.assertEqual([item["conversation_id"] for item in active], [c2.conversation_id])
+
+                        archived = (
+                            await client.get("/api/conversations", params={"scope_mode": "all", "archived": "true"})
+                        ).json()
+                        self.assertEqual([item["conversation_id"] for item in archived], [c1.conversation_id])
+
+                        # 取消归档 c1：回到默认列表
+                        unarch = await client.patch(f"/api/conversations/{c1.conversation_id}", json={"archived": False})
+                        self.assertEqual(unarch.status_code, 200)
+                        self.assertIsNone(unarch.json()["archived_at"])
+                        active_after = (await client.get("/api/conversations", params={"scope_mode": "all"})).json()
+                        self.assertEqual(
+                            {item["conversation_id"] for item in active_after},
+                            {c1.conversation_id, c2.conversation_id},
+                        )
+                finally:
+                    await application.aclose()
+
+        self._run(scenario())
+
     def test_forwarded_source_context_includes_outer_group_neighbors_and_quote_followup_hint(self) -> None:
         """转发子消息上下文应带出外层触发群聊邻居；引用追问应将锚点注入 runtime 且不污染落库正文。"""
         from trivae.capabilities.contracts import ExecutionScope

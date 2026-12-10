@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatStore, type ChatItem } from '@/stores/chat'
 import { useConversationsStore } from '@/stores/conversations'
@@ -9,12 +9,40 @@ import AssistantTurn from '@/components/chat/AssistantTurn.vue'
 import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import ChatComposer from '@/components/composer/ChatComposer.vue'
 import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
-import SourceScopeSidebar from '@/components/sidebar/SourceScopeSidebar.vue'
+import ScopeSwitcher from '@/components/sidebar/ScopeSwitcher.vue'
 import { useFollowTail } from '@/composables/useFollowTail'
 import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget } from '@/types/contracts'
 import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
 import { readConversationIdFromUrl, readScopeFromUrl, writeConversationIdToUrl, writeNavigationToUrl } from '@/utils/url'
+
+const LAST_SCOPE_STORAGE_KEY = 'trivae:last-scope'
+
+function readSavedScope(): SelectedSourceScope {
+  try {
+    const raw = window.localStorage.getItem(LAST_SCOPE_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as unknown
+    if (typeof parsed !== 'object' || parsed === null) return null
+    const candidate = parsed as { kind?: unknown; sessionId?: unknown }
+    if (candidate.kind === 'all') return { kind: 'all' }
+    if (candidate.kind === 'session' && typeof candidate.sessionId === 'string' && candidate.sessionId.trim()) {
+      return { kind: 'session', sessionId: candidate.sessionId.trim() }
+    }
+  } catch {
+    // 忽略损坏的本地缓存，回退默认范围。
+  }
+  return null
+}
+
+function saveLastScope(selection: SelectedSourceScope): void {
+  try {
+    if (selection === null) return
+    window.localStorage.setItem(LAST_SCOPE_STORAGE_KEY, JSON.stringify(selection))
+  } catch {
+    // 本地存储不可用时静默忽略。
+  }
+}
 
 const chat = useChatStore()
 const conversationsStore = useConversationsStore()
@@ -25,7 +53,6 @@ const { selectedSourceScope } = storeToRefs(scopeStore)
 const scrollContainer = ref<HTMLElement | null>(null)
 const { following, scrollToBottom, onContentMutated } = useFollowTail(scrollContainer, currentBuffer)
 
-// 仅观察浅层 renderTick 计数器，避免 deep watch 每 token 遍历 40+ 条工具结果树。
 watch(() => currentBuffer.value?.renderTick, () => onContentMutated(), { flush: 'post' })
 
 const readinessText = ref('')
@@ -42,6 +69,39 @@ const navigation = ref<HTMLElement | null>(null)
 const sidebarClose = ref<HTMLButtonElement | null>(null)
 const sidebarToggle = ref<HTMLButtonElement | null>(null)
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
+
+const archivedToast = ref<{ conversationId: string; title: string } | null>(null)
+let archivedToastTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearArchivedToast(): void {
+  if (archivedToastTimer !== null) {
+    clearTimeout(archivedToastTimer)
+    archivedToastTimer = null
+  }
+  archivedToast.value = null
+}
+
+function showArchivedToast(payload: { conversationId: string; title: string }): void {
+  clearArchivedToast()
+  archivedToast.value = payload
+  archivedToastTimer = setTimeout(() => {
+    archivedToast.value = null
+    archivedToastTimer = null
+  }, 4000)
+}
+
+async function undoArchive(): Promise<void> {
+  const toast = archivedToast.value
+  if (!toast) return
+  clearArchivedToast()
+  try {
+    await conversationsStore.setArchived(toast.conversationId, false)
+  } catch (error) {
+    navigationError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+onBeforeUnmount(() => clearArchivedToast())
 
 function precedingQuestion(items: readonly ChatItem[] | undefined, index: number): string | null {
   const prev = items?.[index - 1]
@@ -91,48 +151,55 @@ function expandSidebar(): void {
     sidebarOpen.value = !sidebarOpen.value
     return
   }
-  // 中等桌面宽屏手动展开左导航时，关闭右侧来源分栏以保证正文阅读宽度。
   if (isMediumDesktop.value && activeSourcePanel.value) {
     closeSourcePanel(false)
   }
   sidebarOpen.value = false
 }
+
 const suggestions = [
-  { title: '总结近期讨论', query: '总结最近一周的主要讨论，按主题整理，并标注消息来源。', icon: '◎' },
-  { title: '查找技术方案', query: '最近讨论过哪些技术方案？整理它们的优缺点和适用场景，并提供来源。', icon: '⌕' },
-  { title: '梳理不同观点', query: '找出近期讨论中存在分歧的话题，比较不同观点，并引用原始消息。', icon: '◇' },
+  {
+    title: '近 24 小时有价值的讨论',
+    query: '总结最近 24 小时群里最有价值的讨论，按话题整理关键结论，并标注原消息来源。',
+  },
+  {
+    title: '最近一周的精华讨论',
+    query: '梳理最近一周群里最有价值的讨论和干货，按主题归纳，并附上原消息来源。',
+  },
+  {
+    title: '近期分享的资源与链接',
+    query: '整理最近一周群里分享过哪些有价值的资源、文章、工具或链接，简要说明用途并标注来源。',
+  },
 ]
 
-/** 快捷提问只填入草稿，用户仍可编辑并决定何时发送。 */
+/** 快捷提问只填入草稿，方便微调时间范围后再发送。 */
 function fillSuggestion(query: string): void {
   composer.value?.setDraft(query)
 }
 
-/** 导航完成后收起手机抽屉，待输入框启用再聚焦。 */
 async function focusComposer(): Promise<void> {
   sidebarOpen.value = false
   await nextTick()
   if (!isMobile.value) composer.value?.focus()
 }
 
-/** 手机抽屉打开后把键盘焦点交给关闭按钮，避免停留在被遮住的主区。 */
 watch(sidebarOpen, async (open) => {
   if (open && isMobile.value) {
     await nextTick()
     sidebarClose.value?.focus()
   }
 })
-/** 手动关闭导航才恢复开关焦点，选择范围完成后由输入框接管焦点。 */
+
 function collapseSidebar(): void {
-  // 手机抽屉关闭不改写桌面折叠偏好。
   if (!isMobile.value) sidebarCollapsed.value = true
   closeSidebar()
 }
+
 function closeSidebar(): void {
   sidebarOpen.value = false
   void nextTick(() => sidebarToggle.value?.focus())
 }
-// 手机抽屉是模态导航，Tab 在抽屉的可操作元素之间循环。
+
 onKeyStroke('Tab', (event) => {
   if (!sidebarOpen.value || !isMobile.value) return
   const controls = Array.from(navigation.value?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)') ?? [])
@@ -144,28 +211,36 @@ onKeyStroke('Tab', (event) => {
   }
 })
 
-/**
- * Header 只读摘要：读取当前 buffer 的 immutable scope（包括 legacy null 的
- * 「未标记范围」）；无 buffer 时投影 navigation selection。
- */
 const currentScopeDisplay = computed(() => {
   if (currentBuffer.value) return describeScope(currentBuffer.value.scope, scopeStore.sessions)
   if (selectedSourceScope.value === null) return { label: '未选择范围', title: '未选择范围' }
   return describeScope(scopeStore.scope, scopeStore.sessions)
 })
 
-/** Composer 只在绑定合法 scope 的 buffer 上可用；unselected 与 legacy/未知历史都禁用。 */
 const composerEnabled = computed(() => currentBuffer.value?.scope != null)
 
-/** 当前流式回答是否已进入来源与链接核验阶段。 */
+const isCenteredEmpty = computed(
+  () => currentBuffer.value !== null && currentBuffer.value.items.length === 0 && currentBuffer.value.scope !== null,
+)
+
 const activeCalibrating = computed(
   () =>
     chat.activeStreamRequestId !== null &&
     (currentBuffer.value?.items.some((item) => item.role === 'assistant' && item.status === 'running' && item.calibrating) ?? false),
 )
 
-/** 刷新和前进/后退共用同一恢复路径，不产生新的历史记录。 */
-async function restoreUrl(): Promise<void> {
+/** 解析默认范围：优先上次记住的合法范围，否则落回「全部群聊」。 */
+function resolveDefaultSelection(): SelectedSourceScope {
+  if (!scopeStore.catalogLoaded) return null
+  const saved = readSavedScope()
+  if (saved?.kind === 'session') {
+    const exists = scopeStore.sessions.some((s) => s.session_id === saved.sessionId)
+    if (exists) return saved
+  }
+  return { kind: 'all' }
+}
+
+async function restoreUrl(allowDefault = false): Promise<void> {
   const conversationId = readConversationIdFromUrl()
   if (conversationId) {
     await handleOpen(conversationId, true)
@@ -176,13 +251,15 @@ async function restoreUrl(): Promise<void> {
   closeSourcePanel(false)
   try {
     chat.clearDisplayed()
-    const selection = readScopeFromUrl()
+    let selection = readScopeFromUrl()
+    if (selection === null && allowDefault) {
+      selection = resolveDefaultSelection()
+    }
     scopeStore.select(selection)
     const scope = scopeStore.scope
     if (scope) chat.newChat(scope)
     await conversationsStore.refresh(selection)
   } catch (error) {
-    // URL指向不存在的会话时保留错误和地址，便于用户纠正或后退。
     if (generation === navigationGeneration) navigationError.value = error instanceof Error ? error.message : String(error)
   }
 }
@@ -190,35 +267,32 @@ async function restoreUrl(): Promise<void> {
 onMounted(async () => {
   await scopeStore.load()
   if (scopeStore.catalogError) readinessText.value = `聊天范围加载失败：${scopeStore.catalogError}`
-  await restoreUrl()
+  await restoreUrl(true)
 })
-useEventListener(window, 'popstate', () => { void restoreUrl() })
+useEventListener(window, 'popstate', () => { void restoreUrl(false) })
 
 onKeyStroke('Escape', (event) => {
-  if ((event.target as HTMLElement)?.closest('dialog')) return
+  if (event.defaultPrevented || (event.target as HTMLElement)?.closest('dialog')) return
   if (activeSourcePanel.value) closeSourcePanel(true)
   else if (sidebarOpen.value) closeSidebar()
   else if (chat.activeStreamRequestId) void chat.stopCurrent()
 })
 
 async function handleSend(query: string, accepted: () => void, quote?: FollowUpQuoteRequestDTO): Promise<void> {
-  // 仅阻止当前活跃会话重复提交；其他会话可并发提问。
   if (chat.busy || chat.activeStreamRequestId) return
   await chat.send(
     query,
     scopeStore.scope,
     (summary) => {
-      if (summary && !conversationsStore.query.trim()) {
+      if (summary && !conversationsStore.query.trim() && !conversationsStore.showArchived) {
         conversationsStore.upsertSummary(summary)
         return
       }
-      // 搜索激活或兜底终态时刷新列表，保证新回答匹配搜索词时能进入结果。
       void conversationsStore.refresh(scopeStore.selectedSourceScope).catch((error: unknown) => {
         navigationError.value = error instanceof Error ? error.message : String(error)
       })
     },
     (conversationId) => {
-      // 创建期间可能已切换范围，旧请求不能改写当前URL。
       if (chat.currentBuffer?.conversationId === conversationId) writeConversationIdToUrl(conversationId)
     },
     accepted,
@@ -244,15 +318,16 @@ function dismissError(): void {
   chat.sendingError = null
 }
 
-/** Source Scope 导航切换：先清主区与列表，再加载新范围；不自动打开其最近 conversation。 */
 async function handleScopeSelect(selection: SelectedSourceScope): Promise<void> {
-  if (navigationSelectionsEqual(selectedSourceScope.value, selection)) {
+  saveLastScope(selection)
+  if (navigationSelectionsEqual(selectedSourceScope.value, selection) && !conversationsStore.showArchived) {
     await focusComposer()
     return
   }
   const generation = ++navigationGeneration
   navigationError.value = ''
   closeSourcePanel(false)
+  conversationsStore.showArchived = false
   scopeStore.select(selection)
   chat.clearDisplayed()
   writeNavigationToUrl(null, selection)
@@ -261,7 +336,6 @@ async function handleScopeSelect(selection: SelectedSourceScope): Promise<void> 
   try {
     await conversationsStore.refresh(selection)
   } catch (error) {
-    // 列表失败显式提示；已选择的范围仍可用于创建新对话。
     if (generation === navigationGeneration) navigationError.value = error instanceof Error ? error.message : String(error)
   }
   if (generation === navigationGeneration) await focusComposer()
@@ -276,8 +350,8 @@ async function openConversation(
   const opened = await chat.openConversation(conversationId)
   if (!opened || generation !== navigationGeneration) return false
   if (options?.markInterrupted) chat.markInterrupted(conversationId)
-  // 按 immutable scope 恢复合法导航；legacy null / multi / 未知 session 恢复为 null。
   const restored = scopeStore.restoreFromConversationScope(chat.currentBuffer?.scope ?? null)
+  if (restored !== null) saveLastScope(restored)
   if (!options?.fromHistory) writeNavigationToUrl(conversationId, restored)
   if (!navigationSelectionsEqual(previousSelection, restored)) {
     await conversationsStore.refresh(restored)
@@ -285,7 +359,6 @@ async function openConversation(
   return generation === navigationGeneration
 }
 
-/** 从侧栏打开失败时显示真实错误，保留当前对话供用户继续操作。 */
 async function handleOpen(conversationId: string, fromHistory = false): Promise<void> {
   const generation = navigationGeneration + 1
   navigationError.value = ''
@@ -293,7 +366,6 @@ async function handleOpen(conversationId: string, fromHistory = false): Promise<
   try {
     if (await openConversation(conversationId, { fromHistory })) {
       sidebarOpen.value = false
-      // 历史恢复保持原阅读位置，不主动唤起手机键盘。
       if (!fromHistory) await focusComposer()
     }
   } catch (error) {
@@ -311,70 +383,108 @@ function handleNewChat(): void {
   void focusComposer()
 }
 
-function handleDeleted(conversationId: string): void {
+function resetAfterConversationRemoved(conversationId: string, options: { closeBuffer: boolean }): void {
+  if (chat.currentKey !== conversationId) return
   navigationGeneration += 1
   closeSourcePanel(false)
-  if (chat.currentKey === conversationId) chat.closeBuffer(conversationId)
+  if (options.closeBuffer) chat.closeBuffer(conversationId)
+  else chat.clearDisplayed()
   writeNavigationToUrl(null, selectedSourceScope.value)
   const scope = scopeStore.scope
   if (scope !== null) chat.newChat(scope)
+}
+
+function handleDeleted(conversationId: string): void {
+  resetAfterConversationRemoved(conversationId, { closeBuffer: true })
+}
+
+function handleArchived(payload: { conversationId: string; title: string }): void {
+  // 正在生成的会话归档后保留其后台缓冲区，避免重新打开时丢掉本轮流式状态或错位挂载。
+  const isStreaming = chat.streamingConversationIds.has(payload.conversationId)
+  resetAfterConversationRemoved(payload.conversationId, { closeBuffer: !isStreaming })
+  showArchivedToast(payload)
 }
 </script>
 
 <template>
   <div class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
-    <button v-if="sidebarOpen" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
-    <aside id="chat-navigation" ref="navigation" class="chat-navigation" aria-label="聊天导航" :role="sidebarOpen && isMobile ? 'dialog' : undefined" :aria-modal="sidebarOpen && isMobile ? true : undefined">
+    <button v-if="sidebarOpen" type="button" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
+
+    <aside
+      id="chat-navigation"
+      ref="navigation"
+      class="chat-navigation"
+      aria-label="聊天导航"
+      :role="sidebarOpen && isMobile ? 'dialog' : undefined"
+      :aria-modal="sidebarOpen && isMobile ? true : undefined"
+    >
       <div class="sidebar-brand">
-        <span class="brand-mark" aria-hidden="true">T</span>
-        <span class="font-semibold">Trivae</span>
-        <button ref="sidebarClose" class="icon-button ml-auto" aria-label="收起侧栏" title="收起侧栏" @click="collapseSidebar">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16m7-11-3 3 3 3" /></svg>
+        <span class="brand-wordmark">Trivae</span>
+        <button ref="sidebarClose" type="button" class="icon-button ml-auto" aria-label="收起侧栏" title="收起侧栏" @click="collapseSidebar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <path d="M9 4v16m6-11-3 3 3 3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
         </button>
       </div>
-      <SourceScopeSidebar @select="handleScopeSelect" />
-      <ConversationSidebar @open="handleOpen" @new-chat="handleNewChat" @deleted="handleDeleted" />
-      <div class="sidebar-footer"><span class="status-dot" />本地工作空间<span class="ml-auto">群聊知识助手</span></div>
+      <ConversationSidebar
+        @open="handleOpen"
+        @new-chat="handleNewChat"
+        @deleted="handleDeleted"
+        @archived="handleArchived"
+      />
     </aside>
 
-    <main class="chat-main" :inert="(sidebarOpen && isMobile) || (activeSourcePanel !== null && isNarrowSplit)">
+    <main
+      class="chat-main"
+      :class="{ 'is-empty-stage': isCenteredEmpty }"
+      :inert="(sidebarOpen && isMobile) || (activeSourcePanel !== null && isNarrowSplit)"
+    >
       <header class="chat-header">
-        <button ref="sidebarToggle" class="icon-button sidebar-toggle" aria-label="展开侧栏" aria-controls="chat-navigation" :aria-expanded="isMobile ? sidebarOpen : !effectiveSidebarCollapsed" @click="expandSidebar">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></svg>
+        <button
+          ref="sidebarToggle"
+          type="button"
+          class="icon-button sidebar-toggle"
+          aria-label="展开侧栏"
+          aria-controls="chat-navigation"
+          :aria-expanded="isMobile ? sidebarOpen : !effectiveSidebarCollapsed"
+          @click="expandSidebar"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <path d="M9 4v16" />
+          </svg>
         </button>
-        <div class="header-identity"><span class="font-semibold">Trivae</span><span class="header-subtitle">群聊知识助手</span></div>
-        <button class="scope-chip" data-testid="current-scope" :title="currentScopeDisplay.title" @click="expandSidebar">
-          <span class="status-dot" /><span>{{ currentScopeDisplay.label }}</span><span aria-hidden="true">⌄</span>
-        </button>
+        <span class="header-wordmark">Trivae</span>
+
+        <div class="header-scope-wrap">
+          <ScopeSwitcher
+            :label="currentScopeDisplay.label"
+            :title="currentScopeDisplay.title"
+            @select="handleScopeSelect"
+          />
+        </div>
       </header>
 
       <div ref="scrollContainer" class="chat-scroll">
         <div class="conversation-content" :class="{ 'is-empty': !currentBuffer?.items.length }">
-          <div v-if="readinessText || navigationError || chat.sendingError" class="chat-error flex items-center justify-between gap-2" role="alert">
+          <div v-if="readinessText || navigationError || chat.sendingError" class="chat-error" role="alert">
             <span>{{ readinessText || navigationError || chat.sendingError }}</span>
-            <button type="button" class="shrink-0 rounded px-1.5 py-0.5 text-xs hover:bg-error/15" aria-label="关闭错误提示" @click="dismissError">×</button>
+            <button type="button" class="chat-error-dismiss" aria-label="关闭错误提示" @click="dismissError">×</button>
           </div>
           <div v-if="currentBuffer && currentBuffer.scope === null" class="read-only-hint" data-testid="read-only-hint">
             此对话未标记聊天范围；内容可回放，但不能继续发送。
           </div>
 
-          <div v-if="!currentBuffer" class="welcome" data-testid="unselected-state">
-            <div class="welcome-mark" aria-hidden="true">T</div>
-            <h1>从群聊中，找到答案</h1>
-            <p>总结讨论、查找信息、梳理观点。每个回答都有消息来源可查。</p>
-            <button class="welcome-start" data-testid="welcome-start" @click="handleScopeSelect({ kind: 'all' })">从全部群聊开始 <span aria-hidden="true">→</span></button>
-            <p class="welcome-note">也可以在侧栏选择一个聊天范围</p>
-          </div>
-          <div v-else-if="currentBuffer.items.length === 0 && currentBuffer.scope !== null" class="welcome" data-testid="draft-state">
-            <div class="welcome-mark" aria-hidden="true">T</div>
+          <div v-if="!currentBuffer" class="welcome welcome-fallback" data-testid="unselected-state">
             <h1>今天想了解什么？</h1>
-            <p>基于「{{ currentScopeDisplay.label }}」的聊天记录，为你查找和整理。</p>
-            <div class="suggestions">
-              <button v-for="suggestion in suggestions" :key="suggestion.title" class="suggestion" @click="fillSuggestion(suggestion.query)">
-                <span class="suggestion-icon" aria-hidden="true">{{ suggestion.icon }}</span>
-                <span>{{ suggestion.title }}</span><span class="suggestion-arrow" aria-hidden="true">↗</span>
-              </button>
-            </div>
+            <button type="button" class="welcome-start" data-testid="welcome-start" @click="handleScopeSelect({ kind: 'all' })">
+              进入全部群聊
+            </button>
+          </div>
+
+          <div v-else-if="isCenteredEmpty" class="welcome" data-testid="draft-state">
+            <h1>今天想了解什么？</h1>
           </div>
 
           <template v-for="(item, index) in currentBuffer?.items ?? []" :key="item.id">
@@ -399,13 +509,43 @@ function handleDeleted(conversationId: string): void {
             />
           </template>
         </div>
-        <div v-if="!following" class="follow-tail">
-          <button class="follow-tail-button" aria-label="回到最新消息" @click="scrollToBottom">↓ 回到最新</button>
+
+        <div v-if="!following && !isCenteredEmpty" class="follow-tail">
+          <button type="button" class="follow-tail-button" aria-label="回到最新消息" @click="scrollToBottom">↓ 回到最新</button>
         </div>
       </div>
 
-      <ChatComposer ref="composer" :context-key="currentBuffer" :disabled="!composerEnabled" :busy="chat.busy" :running="chat.activeStreamRequestId !== null" :calibrating="activeCalibrating" @send="handleSend" @stop="chat.stopCurrent()" />
+      <ChatComposer
+        ref="composer"
+        :context-key="currentBuffer"
+        :centered="isCenteredEmpty"
+        :disabled="!composerEnabled"
+        :busy="chat.busy"
+        :running="chat.activeStreamRequestId !== null"
+        :calibrating="activeCalibrating"
+        @send="handleSend"
+        @stop="chat.stopCurrent()"
+      />
+
+      <div v-if="isCenteredEmpty" class="empty-suggestions-wrap">
+        <div class="suggestions">
+          <button
+            v-for="suggestion in suggestions"
+            :key="suggestion.title"
+            type="button"
+            class="suggestion"
+            @click="fillSuggestion(suggestion.query)"
+          >
+            <span>{{ suggestion.title }}</span>
+          </button>
+        </div>
+      </div>
     </main>
+
+    <div v-if="archivedToast" class="undo-toast" role="status" data-testid="archive-toast">
+      <span class="undo-toast-text">已归档「{{ archivedToast.title }}」</span>
+      <button type="button" class="undo-toast-btn" data-testid="undo-archive" @click="undoArchive">撤销</button>
+    </div>
 
     <button
       v-if="activeSourcePanel && isNarrowSplit"

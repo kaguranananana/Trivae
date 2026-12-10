@@ -35,12 +35,17 @@ function detail(summaryDto: ConversationSummaryDTO) {
   return JSON.stringify({ ...summaryDto, messages: [] })
 }
 
-// 输入框现在提供聚焦接口，集成测试使用真实组件验证导航后的启用与聚焦。
 describe('App source scope navigation', () => {
   beforeEach(() => {
-    // 导航现在真实写入历史，测试间隔离URL，刷新恢复测试自行设置目标。
+    const memoryStorage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => memoryStorage.get(key) ?? null,
+      setItem: (key: string, value: string) => { memoryStorage.set(key, value) },
+      removeItem: (key: string) => { memoryStorage.delete(key) },
+      clear: () => { memoryStorage.clear() },
+    })
     window.history.replaceState(null, '', '/')
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
       if (url === '/api/conversations?scope_mode=all&limit=100') {
@@ -48,6 +53,12 @@ describe('App source scope navigation', () => {
       }
       if (url === '/api/conversations?scope_mode=sessions&session_id=s1&limit=100') {
         return new Response(JSON.stringify([scopedSummary]))
+      }
+      if (url === '/api/conversations/conv-s1' && init?.method === 'PATCH') {
+        return new Response(detail(scopedSummary))
+      }
+      if (url === '/api/conversations/conv-all' && init?.method === 'PATCH') {
+        return new Response(detail(allSummary))
       }
       if (url === '/api/conversations/conv-s1') return new Response(detail(scopedSummary))
       if (url === '/api/conversations/conv-all') return new Response(detail(allSummary))
@@ -57,17 +68,42 @@ describe('App source scope navigation', () => {
 
   afterEach(() => vi.unstubAllGlobals())
 
-  it('restores scope drafts on browser history navigation without pushing another entry', async () => {
+  it('defaults to all-chats on initial open so the user can type immediately, and remembers last scope', async () => {
     const pinia = createPinia()
     const wrapper = mount(App, { global: { plugins: [pinia] } })
     await flushPromises()
-    await wrapper.get('[data-testid="welcome-start"]').trigger('click')
+
+    const scopeStore = useScopeStore(pinia)
+    const chat = useChatStore(pinia)
+    expect(scopeStore.selectedSourceScope).toEqual({ kind: 'all' })
+    expect(chat.currentKey).toBe(draftBufferKey({ mode: 'all' }))
+    expect(wrapper.find('[data-testid="draft-state"]').exists()).toBe(true)
+    expect(wrapper.get('textarea').attributes('disabled')).toBeUndefined()
+
+    // 切换到单群后记住偏好，下次重新挂载自动恢复该群
+    await wrapper.get('[data-testid="current-scope"]').trigger('click')
+    await wrapper.get('[data-testid="scope-session-s1"]').trigger('click')
+    await flushPromises()
+    expect(scopeStore.selectedSourceScope).toEqual({ kind: 'session', sessionId: 's1' })
+    wrapper.unmount()
+
+    window.history.replaceState(null, '', '/')
+    const pinia2 = createPinia()
+    const wrapper2 = mount(App, { global: { plugins: [pinia2] } })
+    await flushPromises()
+    expect(useScopeStore(pinia2).selectedSourceScope).toEqual({ kind: 'session', sessionId: 's1' })
+    expect(wrapper2.get('[data-testid="current-scope"]').text()).toContain('产品群')
+    wrapper2.unmount()
+  })
+
+  it('restores scope drafts on browser history navigation without pushing another entry', async () => {
+    const pinia = createPinia()
+    const wrapper = mount(App, { global: { plugins: [pinia] } })
     await flushPromises()
     await wrapper.get('.conversation-link').trigger('click')
     await flushPromises()
     expect(useChatStore(pinia).currentKey).toBe('conv-all')
     const length = window.history.length
-    // 模拟浏览器popstate携带的目标URL；处理程序不得额外pushState。
     window.history.replaceState(null, '', '/?scope=all')
     window.dispatchEvent(new PopStateEvent('popstate'))
     await flushPromises()
@@ -77,7 +113,6 @@ describe('App source scope navigation', () => {
   })
 
   it('keeps the first question when conversation creation fails', async () => {
-    // 走真实 App→Composer→Store，故障只注入正式创建接口。
     const originalFetch = fetch
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input) === '/api/conversations' && init?.method === 'POST') {
@@ -87,8 +122,6 @@ describe('App source scope navigation', () => {
     }))
     const wrapper = mount(App, { global: { plugins: [createPinia()] } })
     await flushPromises()
-    await wrapper.get('[data-testid="welcome-start"]').trigger('click')
-    await flushPromises()
     await wrapper.get('textarea').setValue('不能丢失的长问题')
     await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
     await flushPromises()
@@ -97,14 +130,7 @@ describe('App source scope navigation', () => {
     wrapper.unmount()
   })
 
-  it('starts unselected: no conversation list request, empty state, and disabled composer', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
-      return new Response('{}', { status: 404 })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-
+  it('loads the matching scoped list when switching scopes via the header dropdown', async () => {
     const pinia = createPinia()
     const wrapper = mount(App, {
       global: {
@@ -112,39 +138,16 @@ describe('App source scope navigation', () => {
         stubs: { AssistantTurn: true, ConversationSidebar: true },
       },
     })
-    await flushPromises()
-
-    const scopeStore = useScopeStore(pinia)
-    const chat = useChatStore(pinia)
-    expect(scopeStore.selectedSourceScope).toBeNull()
-    // 未选择范围时绝不请求 conversation 列表，也不自动打开最近项。
-    expect(fetchMock.mock.calls.map((call) => String(call[0])).filter((url) => url.startsWith('/api/conversations')))
-      .toEqual([])
-    expect(chat.currentKey).toBeNull()
-    expect(wrapper.find('[data-testid="unselected-state"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('loads the matching scoped list when selecting all or a single session', async () => {
-    const pinia = createPinia()
-    const wrapper = mount(App, {
-      global: {
-        plugins: [pinia],
-        stubs: { AssistantTurn: true, ConversationSidebar: true },
-      },
-    })
-    await flushPromises()
-
-    await wrapper.get('[data-testid="scope-all"]').trigger('click')
     await flushPromises()
 
     const chat = useChatStore(pinia)
     const scopeStore = useScopeStore(pinia)
     expect(scopeStore.selectedSourceScope).toEqual({ kind: 'all' })
-    expect(chat.currentKey).toBe(draftBufferKey({ mode: 'all' }))
-    expect(chat.currentBuffer?.scope).toEqual({ mode: 'all' })
     expect(wrapper.get('[data-testid="current-scope"]').text()).toContain('全部群聊')
 
+    await wrapper.get('[data-testid="current-scope"]').trigger('click')
+    await wrapper.get('[aria-label="搜索聊天范围"]').setValue('产品')
+    expect(wrapper.find('[data-testid="scope-session-s2"]').exists()).toBe(false)
     await wrapper.get('[data-testid="scope-session-s1"]').trigger('click')
     await flushPromises()
 
@@ -188,20 +191,20 @@ describe('App source scope navigation', () => {
     })
     await flushPromises()
 
+    await wrapper.get('[data-testid="current-scope"]').trigger('click')
     await wrapper.get('[data-testid="scope-session-s1"]').trigger('click')
     await flushPromises()
     const chat = useChatStore(pinia)
 
-    // 直接打开 session A 的历史 conversation 后切到 all：主区必须立即离开旧 buffer。
     await chat.openConversation('conv-s1')
     await flushPromises()
 
+    await wrapper.get('[data-testid="current-scope"]').trigger('click')
     await wrapper.get('[data-testid="scope-all"]').trigger('click')
     await flushPromises()
 
     expect(chat.currentKey).toBe(draftBufferKey({ mode: 'all' }))
     expect(chat.currentBuffer?.scope).toEqual({ mode: 'all' })
-    // 旧 buffer 保留（后台 stream owner 不被破坏），但不再显示。
     expect(chat.buffers['conv-s1']).toBeDefined()
     wrapper.unmount()
   })
@@ -221,7 +224,6 @@ describe('App source scope navigation', () => {
     const scopeStore = useScopeStore(pinia)
     expect(chat.currentKey).toBe('conv-s1')
     expect(scopeStore.selectedSourceScope).toEqual({ kind: 'session', sessionId: 's1' })
-    // detail-first：URL conversation 打开后才请求该 scope 的列表。
     const requestedUrls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map((call) => String(call[0]))
     const listIndex = requestedUrls.indexOf('/api/conversations?scope_mode=sessions&session_id=s1&limit=100')
     const detailIndex = requestedUrls.indexOf('/api/conversations/conv-s1')
@@ -260,26 +262,147 @@ describe('App source scope navigation', () => {
     window.history.replaceState(null, '', '/')
   })
 
-  it('starts from the welcome action and fills suggestions without sending', async () => {
+  it('fills redesigned preset suggestions without sending and omits redundant hint copy', async () => {
     const wrapper = mount(App, { attachTo: document.body, global: { plugins: [createPinia()], stubs: { AssistantTurn: true } } })
     await flushPromises()
-    await wrapper.get('[data-testid="welcome-start"]').trigger('click')
-    await flushPromises()
     expect(wrapper.find('[data-testid="draft-state"]').exists()).toBe(true)
-    expect(document.activeElement).toBe(wrapper.get('textarea').element)
-    await wrapper.findAll('.suggestion')[0]!.trigger('click')
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toContain('最近一周')
-    expect(wrapper.get('textarea').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('本地工作空间')
+    expect(wrapper.text()).not.toContain('划选回答内容可引用追问')
+    expect(wrapper.text()).not.toContain('查找技术方案')
+    const pills = wrapper.findAll('.suggestion')
+    expect(pills).toHaveLength(3)
+    await pills[0]!.trigger('click')
+    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toContain('24 小时')
     const urls = (fetch as ReturnType<typeof vi.fn>).mock.calls.map((call) => String(call[0]))
     expect(urls.some((url) => url.startsWith('/api/query'))).toBe(false)
-    await wrapper.get('[aria-label="搜索聊天范围"]').setValue('研发')
-    expect(wrapper.find('[data-testid="scope-session-s1"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="scope-session-s2"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
-  it('opens split-pane source inspector alongside the answer and supports section quote follow-up', async () => {
+  it('shows undo toast on archive and restores conversation when clicking undo', async () => {
+    const patchCalls: Array<{ url: string; body: unknown }> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
+      if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
+      if (url === '/api/conversations/conv-all' && init?.method === 'PATCH') {
+        patchCalls.push({ url, body: JSON.parse(String(init.body)) })
+        return new Response(detail(allSummary))
+      }
+      if (url === '/api/conversations/conv-all') return new Response(detail(allSummary))
+      return new Response('{}', { status: 404 })
+    }))
+
+    const wrapper = mount(App, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="archive-conv-all"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="archive-toast"]').exists()).toBe(true)
+    // 撤销提示渲染在 <main> 之外，避免移动端侧栏打开时被 main[inert] 阻断点击。
+    expect(wrapper.get('main.chat-main').find('[data-testid="archive-toast"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="undo-archive"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="archive-toast"]').exists()).toBe(false)
+    expect(patchCalls).toEqual([
+      { url: '/api/conversations/conv-all', body: { archived: true } },
+      { url: '/api/conversations/conv-all', body: { archived: false } },
+    ])
+    wrapper.unmount()
+  })
+
+  it('preserves live streaming buffer when archiving mid-stream and does not stop stream on Esc closing scope popover', async () => {
+    let releaseStream!: () => void
+    const streamGate = new Promise<void>((resolve) => { releaseStream = resolve })
+    const stopCalls: string[] = []
+    const existingConv = {
+      ...allSummary,
+      messages: [
+        { message_id: 'u0', ordinal: 0, role: 'user', content: '第一问', created_at: '2026-08-30T08:00:00Z', trace_id: null, process_projection: null },
+        { message_id: 'a0', ordinal: 1, role: 'assistant', content: '第一答', created_at: '2026-08-30T08:00:05Z', trace_id: 'trace-0', process_projection: null, sources: [], limitations: [] },
+      ],
+    }
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
+      if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
+      if (url === '/api/conversations?scope_mode=all&limit=100&archived=true') return new Response(JSON.stringify([allSummary]))
+      if (url === '/api/conversations/conv-all' && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ ...existingConv, archived_at: '2026-08-30T09:00:00Z' }))
+      }
+      if (url === '/api/conversations/conv-all') return new Response(JSON.stringify(existingConv))
+      if (url === '/api/query/stop') {
+        stopCalls.push(url)
+        return new Response(JSON.stringify({ status: 'abort_requested' }))
+      }
+      if (url === '/api/query/stream') {
+        const encoder = new TextEncoder()
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'stream.started', request_id: 'req-live', conversation_id: 'conv-all' })}\n`))
+            await streamGate
+            controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'answer.delta', sequence: 1, content: '第二答' })}\n`))
+            controller.enqueue(encoder.encode(`${JSON.stringify({
+              type: 'stream.end',
+              request_id: 'req-live',
+              status: 'completed',
+              conversation_id: 'conv-all',
+              message_ordinal: 3,
+              conversation_summary: { ...allSummary, archived_at: '2026-08-30T09:00:00Z' },
+              sources: [],
+              limitations: [],
+            })}\n`))
+            controller.close()
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    window.history.replaceState(null, '', '/?conversation_id=conv-all')
+    const pinia = createPinia()
+    const wrapper = mount(App, { attachTo: document.body, global: { plugins: [pinia] } })
+    await flushPromises()
+
+    await wrapper.get('textarea').setValue('第二问')
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    // 生成中打开范围下拉并按 Esc：仅关闭下拉，不得停止生成
+    await wrapper.get('[data-testid="current-scope"]').trigger('click')
+    expect(wrapper.find('.scope-popover').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('.scope-popover').exists()).toBe(false)
+    expect(stopCalls).toHaveLength(0)
+
+    // 生成中归档该对话，留普通列表等流结束：带 archived_at 的结束摘要不得把已归档会话插回普通列表
+    await wrapper.get('[data-testid="archive-conv-all"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="conversation-conv-all"]').exists()).toBe(false)
+
+    releaseStream()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="conversation-conv-all"]').exists()).toBe(false)
+
+    // 再从「已归档」重新打开，「第一答」不被污染且「第二答」挂在「第二问」下
+    await wrapper.get('[data-testid="toggle-archived"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="conversation-conv-all"]').trigger('click')
+    await flushPromises()
+    const items = useChatStore(pinia).buffers['conv-all']?.items ?? []
+    expect(items.map((item) => item.role)).toEqual(['user', 'assistant', 'user', 'assistant'])
+    expect(items[1]!.role === 'assistant' ? items[1]!.answer : '').toBe('第一答')
+    expect(items[2]!.role === 'user' ? items[2]!.content : '').toBe('第二问')
+    expect(items[3]!.role === 'assistant' ? items[3]!.answer : '').toBe('第二答')
+
+    wrapper.unmount()
+    window.history.replaceState(null, '', '/')
+  })
+
+  it('opens split-pane source inspector alongside the answer and supports selection quote follow-up + retry', async () => {
     const streamPayloads: Record<string, unknown>[] = []
+    let callCount = 0
     const convWithAnswer = {
       ...allSummary,
       messages: [
@@ -326,78 +449,6 @@ describe('App source scope navigation', () => {
         }))
       }
       if (url === '/api/query/stream') {
-        streamPayloads.push(JSON.parse(String(init?.body ?? '{}')))
-        return new Response(
-          `${JSON.stringify({ type: 'stream.started', request_id: 'r1', conversation_id: 'conv-all' })}\n${JSON.stringify({ type: 'stream.end', request_id: 'r1', status: 'completed', conversation_id: 'conv-all', sources: [], limitations: [] })}\n`,
-          { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
-        )
-      }
-      return new Response('{}', { status: 404 })
-    }))
-
-    window.history.replaceState(null, '', '/?conversation_id=conv-all')
-    const wrapper = mount(App, { attachTo: document.body, global: { plugins: [createPinia()] } })
-    await flushPromises()
-
-    // 点击行内角标打开右侧分栏（非遮罩 dialog），左右同屏可见。
-    const citeBtn = wrapper.get('button.inline-cite-badge[data-cite-index="1"]')
-    await citeBtn.trigger('click')
-    await flushPromises()
-    expect(wrapper.find('dialog').exists()).toBe(false)
-    expect(wrapper.get('aside.source-pane').text()).toContain('@JoyeBot 问个趋势')
-    expect(wrapper.get('aside.source-pane [data-source-content]').text()).toBe('持久化完整原文')
-
-    // 关闭来源分栏恢复焦点到触发按钮。
-    await wrapper.get('[aria-label="关闭来源面板"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('aside.source-pane').exists()).toBe(false)
-    expect(document.activeElement).toBe(citeBtn.element)
-
-    // 点击「追问此节」填充引用条并随流式请求携带 quote 锚点信息。
-    await wrapper.get('button.block-followup-btn').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-testid="composer-quote"]').text()).toContain('核心主线')
-    await wrapper.findAll('.composer-quote-chip')[0]!.trigger('click')
-    await flushPromises()
-    expect(streamPayloads).toHaveLength(1)
-    expect(streamPayloads[0]).toMatchObject({
-      conversation_id: 'conv-all',
-      quote: {
-        source_message_ordinal: 1,
-        source_indices: [1],
-      },
-    })
-    wrapper.unmount()
-    window.history.replaceState(null, '', '/')
-  })
-
-  it('preserves follow-up quote metadata when retrying a failed quoted turn', async () => {
-    const streamPayloads: Record<string, unknown>[] = []
-    let callCount = 0
-    const longQuote = '长引用内容。'.repeat(70)
-    const convWithAnswer = {
-      ...allSummary,
-      messages: [
-        { message_id: 'u1', ordinal: 0, role: 'user', content: '原问题', created_at: '2026-08-30T08:00:00Z', trace_id: null, process_projection: null },
-        {
-          message_id: 'a1',
-          ordinal: 1,
-          role: 'assistant',
-          content: longQuote,
-          created_at: '2026-08-30T08:00:05Z',
-          trace_id: 'trace-1',
-          process_projection: null,
-          answer_blocks: [{ block_id: 'b1', text: longQuote, source_indices: [1] }],
-          sources: [],
-        },
-      ],
-    }
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
-      if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
-      if (url === '/api/conversations/conv-all') return new Response(JSON.stringify(convWithAnswer))
-      if (url === '/api/query/stream') {
         callCount += 1
         streamPayloads.push(JSON.parse(String(init?.body ?? '{}')))
         const status = callCount === 1 ? 'failed' : 'completed'
@@ -413,11 +464,57 @@ describe('App source scope navigation', () => {
     const wrapper = mount(App, { attachTo: document.body, global: { plugins: [createPinia()] } })
     await flushPromises()
 
-    await wrapper.get('button.block-followup-btn').trigger('click')
+    // 来源面板获焦后按 Esc 仍可正常关闭（即使面板带 role="dialog"）
+    const citeBtn = wrapper.get('button.inline-cite-badge[data-cite-index="1"]')
+    await citeBtn.trigger('click')
     await flushPromises()
+    expect(wrapper.find('aside.source-pane').exists()).toBe(true)
+    const closeSourceBtn = wrapper.get('[aria-label="关闭来源面板"]').element as HTMLButtonElement
+    closeSourceBtn.focus()
+    closeSourceBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('aside.source-pane').exists()).toBe(false)
+
+    // 再次打开并点击关闭按钮恢复焦点到触发按钮
+    await citeBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.get('aside.source-pane').text()).toContain('@JoyeBot 问个趋势')
+    expect(wrapper.get('aside.source-pane [data-source-content]').text()).toBe('持久化完整原文')
+
+    await wrapper.get('[aria-label="关闭来源面板"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('aside.source-pane').exists()).toBe(false)
+    expect(document.activeElement).toBe(citeBtn.element)
+
+    // 静默划词引用追问 + 失败重试保留 quote 元数据
+    const blockEl = wrapper.get('section.answer-block').element
+    const badgeEl = wrapper.get('button.inline-cite-badge[data-cite-index="1"]').element
+    const fakeRange = {
+      commonAncestorContainer: wrapper.get('.answer-blocks').element,
+      intersectsNode: (node: Node) => node === blockEl || node === badgeEl,
+      getBoundingClientRect: () => ({ top: 100, left: 40, width: 120, height: 24 }),
+    } as unknown as Range
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => fakeRange,
+      toString: () => '持久化运行时正在成为底座',
+      removeAllRanges: vi.fn(),
+    } as unknown as Selection)
+
+    await wrapper.get('.answer-blocks').trigger('mouseup')
+    await wrapper.get('button.selection-quote-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="composer-quote"]').text()).toContain('持久化运行时正在成为底座')
+
     await wrapper.findAll('.composer-quote-chip')[0]!.trigger('click')
     await flushPromises()
     expect(streamPayloads).toHaveLength(1)
+    expect(streamPayloads[0]).toMatchObject({
+      conversation_id: 'conv-all',
+      quote: { source_message_ordinal: 1, source_indices: [1] },
+    })
 
     const retryBtn = wrapper.findAll('button').find((b) => b.text() === '重试')
     expect(retryBtn).toBeDefined()
@@ -425,8 +522,8 @@ describe('App source scope navigation', () => {
     await flushPromises()
     expect(streamPayloads).toHaveLength(2)
     expect(streamPayloads[1]?.quote).toEqual(streamPayloads[0]?.quote)
+
     wrapper.unmount()
     window.history.replaceState(null, '', '/')
   })
-
 })

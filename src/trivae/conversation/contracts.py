@@ -215,6 +215,7 @@ class Conversation:
     updated_at: str
     messages: tuple[ConversationMessage, ...] = ()
     scope: ExecutionScope | None = None
+    archived_at: str | None = None
 
     def __post_init__(self) -> None:
         # 聚合自身先校验 identity 和生命周期字段，再校验子消息归属。
@@ -254,6 +255,7 @@ class ConversationSummary:
     scope: ExecutionScope | None
     # 最后一条 message 的 bounded 预览；空 conversation 为 None。
     preview: str | None = None
+    archived_at: str | None = None
 
     def __post_init__(self) -> None:
         # 历史标题来自首个 User query，仍限制长度避免列表被单条输入撑大。
@@ -308,6 +310,7 @@ class ConversationStore(Protocol):
         *,
         query: str = "",
         offset: int = 0,
+        archived: bool = False,
     ) -> tuple[ConversationSummary, ...]:
         """按更新时间读取 bounded history metadata。
 
@@ -317,6 +320,9 @@ class ConversationStore(Protocol):
 
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
         """显式 rename conversation title，不改变消息或 scope。"""
+
+    def set_archived(self, conversation_id: str, archived: bool) -> Conversation:
+        """归档或取消归档 conversation，不改变消息、scope 或 updated_at。"""
 
     def delete_conversation(self, conversation_id: str) -> None:
         """删除 AI conversation 聚合本身；canonical chat 数据不属于该接口。"""

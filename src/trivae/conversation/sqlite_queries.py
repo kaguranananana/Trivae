@@ -66,15 +66,17 @@ def query_conversation_summaries(
     selector: ConversationScopeSelector | None,
     query: str,
     offset: int,
+    archived: bool = False,
     decode_scope: Callable[[object], ExecutionScope | None],
 ) -> tuple[ConversationSummary, ...]:
     """用单条 CTE SQL 替代 3N+1 查询，批量返回最近会话摘要。"""
 
     where_clause, selector_params = scope_identity_predicate(selector)
+    archive_predicate = "archived_at IS NOT NULL" if archived else "archived_at IS NULL"
+    where_clause += (" AND " if where_clause else "WHERE ") + archive_predicate
     trimmed = query.strip()
     if trimmed:
-        conjunction = " AND " if where_clause else "WHERE "
-        where_clause += conjunction + """(
+        where_clause += """ AND (
             instr(lower(coalesce(title_override, '')), lower(?)) > 0
             OR EXISTS (
                 SELECT 1 FROM conversation_messages AS message
@@ -88,7 +90,7 @@ def query_conversation_summaries(
         f"""
         WITH page AS (
             SELECT rowid AS _rowid, conversation_id, created_at, updated_at,
-                   scope_snapshot_json, title_override
+                   scope_snapshot_json, title_override, archived_at
             FROM conversations
             {where_clause}
             ORDER BY updated_at DESC, rowid DESC
@@ -108,6 +110,7 @@ def query_conversation_summaries(
                page.updated_at,
                page.scope_snapshot_json,
                page.title_override,
+               page.archived_at,
                COALESCE(agg.message_count, 0) AS message_count,
                first_u.content AS first_user_content,
                last_m.role AS last_role,
@@ -143,6 +146,7 @@ def query_conversation_summaries(
                 message_count=int(row["message_count"]),
                 scope=decode_scope(row["scope_snapshot_json"]),
                 preview=format_preview(row["last_role"], row["last_content"]),
+                archived_at=row["archived_at"],
             )
         )
     return tuple(summaries)
@@ -166,7 +170,7 @@ def query_single_summary(
             WHERE conversation_id = ?
         )
         SELECT c.conversation_id, c.created_at, c.updated_at,
-               c.scope_snapshot_json, c.title_override,
+               c.scope_snapshot_json, c.title_override, c.archived_at,
                COALESCE(agg.message_count, 0) AS message_count,
                first_u.content AS first_user_content,
                last_m.role AS last_role,
@@ -200,6 +204,7 @@ def query_single_summary(
         message_count=int(row["message_count"]),
         scope=decode_scope(row["scope_snapshot_json"]),
         preview=format_preview(row["last_role"], row["last_content"]),
+        archived_at=row["archived_at"],
     )
 
 

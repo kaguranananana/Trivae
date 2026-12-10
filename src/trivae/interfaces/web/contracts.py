@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope
 from trivae.config.limits import DEFAULT_TRUSTED_RESULT_LIMIT
@@ -65,9 +65,16 @@ class ConversationCreateRequest(BaseModel):
 
 
 class ConversationRenameRequest(BaseModel):
-    """Rename 请求；title 与 Conversation Store 的 bounded 语义一致。"""
+    """更新会话请求：支持 rename title 与 archive/unarchive。"""
 
-    title: str = Field(min_length=1, max_length=120)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    archived: bool | None = None
+
+    @model_validator(mode="after")
+    def _require_update_field(self) -> ConversationRenameRequest:
+        if self.title is None and self.archived is None:
+            raise ValueError("at least one of title or archived must be provided")
+        return self
 
 
 class FollowUpQuoteRequest(BaseModel):

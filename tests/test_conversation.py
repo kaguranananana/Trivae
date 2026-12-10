@@ -15,6 +15,7 @@ from trivae.capabilities.contracts import ExecutionScope
 from trivae.conversation import (
     ConversationError,
     ConversationMessage,
+    ConversationNotFoundError,
     ConversationPersistenceError,
     ConversationScopeSelector,
     SQLiteConversationStore,
@@ -383,6 +384,44 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
             store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
             with self.assertRaises(ConversationPersistenceError):
                 store.list_summaries(10, selector=("qq:a",))  # type: ignore[arg-type]
+            store.close()
+
+    def test_archive_filters_lists_preserves_order_and_unarchives_on_new_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
+            scope = ExecutionScope(allowed_session_ids=("qq:a",))
+            first = store.create_conversation(scope)
+            second = store.create_conversation(scope)
+            original_updated = first.updated_at
+
+            archived = store.set_archived(first.conversation_id, True)
+            self.assertIsNotNone(archived.archived_at)
+            self.assertEqual(archived.updated_at, original_updated)
+
+            selector = ConversationScopeSelector(("qq:a",))
+            active_ids = [s.conversation_id for s in store.list_summaries(10, selector=selector)]
+            archived_ids = [s.conversation_id for s in store.list_summaries(10, selector=selector, archived=True)]
+            self.assertEqual(active_ids, [second.conversation_id])
+            self.assertEqual(archived_ids, [first.conversation_id])
+
+            # 恢复归档后回到活跃列表且不篡改 updated_at
+            restored = store.set_archived(first.conversation_id, False)
+            self.assertIsNone(restored.archived_at)
+            self.assertEqual(restored.updated_at, original_updated)
+            self.assertEqual(
+                {s.conversation_id for s in store.list_summaries(10, selector=selector)},
+                {first.conversation_id, second.conversation_id},
+            )
+
+            # 在已归档会话上落库新轮次（如生成期间被用户归档）不得静默覆盖用户的归档状态
+            store.set_archived(first.conversation_id, True)
+            committed = store.commit_turn(first.conversation_id, "继续追问", _artifact())
+            self.assertIsNotNone(committed.archived_at)
+            self.assertNotIn(first.conversation_id, [s.conversation_id for s in store.list_summaries(10, selector=selector)])
+            self.assertIn(first.conversation_id, [s.conversation_id for s in store.list_summaries(10, selector=selector, archived=True)])
+
+            with self.assertRaises(ConversationNotFoundError):
+                store.set_archived("missing-id", True)
             store.close()
 
 

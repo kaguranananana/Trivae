@@ -83,6 +83,7 @@ def list_conversations(
     limit: int,
     query: str = "",
     offset: int = 0,
+    archived: bool = False,
 ) -> list[dict[str, object]]:
     """当前 scope 的侧栏 conversation 列表（filter → order → limit）。"""
 
@@ -108,7 +109,9 @@ def list_conversations(
                 },
             )
     with _map_conversation_store_errors():
-        summaries = application.list_conversations(limit, selector=selector, query=query, offset=offset)
+        summaries = application.list_conversations(
+            limit, selector=selector, query=query, offset=offset, archived=archived
+        )
     return [project_conversation_summary(summary) for summary in summaries]
 
 
@@ -137,10 +140,16 @@ def rename_conversation(
     conversation_id: str,
     payload: ConversationRenameRequest,
 ) -> dict[str, object]:
-    """Rename 只改 AI conversation title。"""
+    """更新 AI conversation 的 title 与/或 archived 状态。"""
 
     with _map_conversation_store_errors():
-        conversation = application.rename_conversation(conversation_id, payload.title)
+        conversation = None
+        if payload.title is not None:
+            conversation = application.rename_conversation(conversation_id, payload.title)
+        if payload.archived is not None:
+            conversation = application.set_conversation_archived(conversation_id, payload.archived)
+        if conversation is None:
+            conversation = application.read_conversation(conversation_id)
     return project_conversation(conversation)
 
 

@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    scope_snapshot_json TEXT
+    scope_snapshot_json TEXT,
+    archived_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS conversation_messages (
@@ -178,6 +179,7 @@ class SQLiteConversationStore:
         *,
         query: str = "",
         offset: int = 0,
+        archived: bool = False,
     ) -> tuple[ConversationSummary, ...]:
         """用单条 CTE SQL 批量读取最近 conversation 摘要，彻底消除 3N+1 查询风暴。"""
 
@@ -195,6 +197,7 @@ class SQLiteConversationStore:
                 selector=selector,
                 query=query,
                 offset=offset,
+                archived=archived,
                 decode_scope=self._decode_scope,
             )
 
@@ -295,6 +298,22 @@ class SQLiteConversationStore:
                 raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
             return self._load_conversation(normalized_id)
 
+    def set_archived(self, conversation_id: str, archived: bool) -> Conversation:
+        """归档或取消归档 conversation，不改变消息、scope 或 updated_at。"""
+
+        with self._lock:
+            self._ensure_open()
+            normalized_id = self._normalize_identity(conversation_id, "conversation_id")
+            archived_at = utc_now() if archived else None
+            with self._transaction("conversation archive update failed"):
+                cursor = self.connection.execute(
+                    "UPDATE conversations SET archived_at = ? WHERE conversation_id = ?",
+                    (archived_at, normalized_id),
+                )
+            if cursor.rowcount == 0:
+                raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
+            return self._load_conversation(normalized_id)
+
     def delete_conversation(self, conversation_id: str) -> None:
         """只删除 AI conversation 聚合；canonical chat 表不属于本 Store 的 ownership。"""
 
@@ -365,7 +384,7 @@ class SQLiteConversationStore:
         normalized_id = self._normalize_identity(conversation_id, "conversation_id")
         row = self.connection.execute(
             """
-            SELECT conversation_id, created_at, updated_at, scope_snapshot_json
+            SELECT conversation_id, created_at, updated_at, scope_snapshot_json, archived_at
             FROM conversations
             WHERE conversation_id = ?
             """,
@@ -391,13 +410,14 @@ class SQLiteConversationStore:
             updated_at=row["updated_at"],
             messages=messages,
             scope=self._decode_scope(row["scope_snapshot_json"]),
+            archived_at=row["archived_at"],
         )
 
     def _ensure_additive_columns(self) -> None:
         """为旧版 Conversation 表执行 nullable additive migration。"""
 
         migrations = (
-            ("conversations", ("scope_snapshot_json", "title_override")),
+            ("conversations", ("scope_snapshot_json", "title_override", "archived_at")),
             ("conversation_messages", ("trace_id", "process_projection_json")),
         )
         for table, required_columns in migrations:

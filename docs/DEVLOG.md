@@ -4,6 +4,17 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-11 · 前端暖白纸感极简重构与对话归档功能
+
+- **改动落地**：
+  - **暖白纸感视觉与阅读流重构**：重写 [style.css](../web/src/style.css) 与核心页面组件（[App.vue](../web/src/App.vue)、[ChatComposer.vue](../web/src/components/composer/ChatComposer.vue)、[AssistantTurn.vue](../web/src/components/chat/AssistantTurn.vue)、[SourcesBlock.vue](../web/src/components/chat/SourcesBlock.vue)、[SourceSidePanel.vue](../web/src/components/chat/SourceSidePanel.vue)），采用暖宣纸底色 + 亚麻石侧栏 + 深墨正文字体 + 松墨绿点缀；新对话空态改为问候语 + 输入框 + 3 个高频快捷提示胶囊（「近 24 小时有价值的讨论」「最近一周的精华讨论」「近期分享的资源与链接」）居中排布；彻底移除「本地工作空间」「群聊知识助手」「划选回答内容可引用追问」「基于 XXX 的聊天记录」「追问此节」浮标及每轮重复头像标题栏，保留静默划词引用追问。
+  - **顶栏范围下拉与默认即用**：用 [ScopeSwitcher.vue](../web/src/components/sidebar/ScopeSwitcher.vue) 替代原左侧上下割裂的 `SourceScopeSidebar`，支持搜索群聊与一键切换；打开首页自动进入上次选择范围（默认「全部群聊」），不再停留在不可输入的未选空态；侧栏 [ConversationSidebar.vue](../web/src/components/sidebar/ConversationSidebar.vue) 全部留给「新建对话 + 搜索 + 单行标题历史列表 + 底部已归档入口」。
+  - **对话归档端到端闭环**：在 [sqlite.py](../src/trivae/conversation/sqlite.py)、[sqlite_queries.py](../src/trivae/conversation/sqlite_queries.py)、[application.py](../src/trivae/bootstrap/application.py) 及 [routes.py](../src/trivae/interfaces/web/routes.py) 新增 nullable `archived_at` 兼容迁移、`GET /api/conversations?archived=true` 过滤与 `PATCH /api/conversations/{id}` 归档切换；前端支持一键静默归档 + 4 秒悬浮「撤销」提示（置于 `main[inert]` 外以兼容移动端）、`···` 菜单重命名/删除与「已归档」列表查看恢复；同步更新 [browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs) 适配顶栏范围下拉。
+- **审查与验证**：
+  - 经 2 轮 Codex `--deep` 独立审查闭环修复 5 项真实缺陷：生成中归档保留后台流式缓冲且落库不覆盖 `archived_at`、结束摘要携带 `archived_at` 时不回插普通列表、范围下拉与行菜单在 capture 阶段消费 Esc 且不影响侧栏/来源抽屉 Esc 关闭、移动端撤销提示移出 `main[inert]`。
+  - 最终全量验证：`uv run ruff check src tests`、`uv run mypy src`（149 文件）、`uv run pytest`、`pnpm -C web lint`、`pnpm -C web test`（85 passed）、`pnpm -C web build` 与 `.agents/skills/verify-trivae/verify-web.sh`（桌面/移动端 5 张截图逐张看图自审）全部通过。
+- **回滚说明**：`git revert <commit>` 即可回退全部代码；SQLite `archived_at` 为可空新增列，回滚后旧版代码仍可正常读写既有会话数据（仅不再隐藏已归档对话）。
+
 ## 2026-12-11 · 精简 verify-trivae 验收体系并固化看图自审与默认真实模型冒烟
 
 - **改动落地**：

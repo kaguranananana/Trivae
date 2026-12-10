@@ -56,8 +56,9 @@ try {
     if (r.url().startsWith(baseUrl + '/api/')) events.push({ type: 'response', url: new URL(r.url()).pathname, status: r.status() })
   })
 
-  // 1. Desktop initial scope selection
+  // 1. Desktop initial scope selection via header scope popover
   await page.goto(baseUrl, { waitUntil: 'networkidle', timeout: 25000 })
+  await page.getByTestId('current-scope').click()
   await page.getByTestId('scope-session-qq:100').click()
   await page.getByTestId('current-scope').getByText('回复实验').waitFor()
   await assertNoHorizontalOverflow('desktop-empty-scope')

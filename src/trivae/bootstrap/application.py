@@ -383,13 +383,11 @@ class TrivaeApplication:
 
     def create_conversation(self, scope: ExecutionScope | None = None) -> Conversation:
         """通过 Application facade 创建带 trusted scope 的 Conversation。"""
-
         self._ensure_open()
         return self.conversation_store.create_conversation(scope)
 
     def read_conversation(self, conversation_id: str) -> Conversation:
         """读取可 replay 的 User/Assistant 历史及结构化 AnswerArtifact。"""
-
         self._ensure_open()
         return self.conversation_store.get_conversation(conversation_id)
 
@@ -400,25 +398,26 @@ class TrivaeApplication:
         *,
         query: str = "",
         offset: int = 0,
+        archived: bool = False,
     ) -> tuple[ConversationSummary, ...]:
-        """通过 Application facade 读取 bounded conversation history metadata。
-
-        ``selector`` 原样透传给 Conversation Store；scope 匹配逻辑只存在于 Store
-        的 SQL predicate，Application 不复制第二份过滤实现。
-        """
-
+        """读取 bounded conversation history metadata，范围与归档过滤由 Store 在 SQL 层执行。"""
         self._ensure_open()
-        return self.conversation_store.list_summaries(limit, selector=selector, query=query, offset=offset)
+        return self.conversation_store.list_summaries(
+            limit, selector=selector, query=query, offset=offset, archived=archived
+        )
 
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
         """通过 Application facade 显式 rename 一个 AI conversation。"""
-
         self._ensure_open()
         return self.conversation_store.rename_conversation(conversation_id, title)
 
+    def set_conversation_archived(self, conversation_id: str, archived: bool) -> Conversation:
+        """通过 Application facade 归档或恢复一个 AI conversation。"""
+        self._ensure_open()
+        return self.conversation_store.set_archived(conversation_id, archived)
+
     def delete_conversation(self, conversation_id: str) -> None:
         """删除 AI conversation 聚合；canonical chat 数据不受影响。"""
-
         self._ensure_open()
         self.conversation_store.delete_conversation(conversation_id)
 

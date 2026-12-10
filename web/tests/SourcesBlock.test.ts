@@ -57,7 +57,7 @@ describe('SourcesBlock & SourceSidePanel', () => {
     const wrapper = mount(SourcesBlock, { props: { sources: [messageSource, structuredSource], active: false } })
     const btn = wrapper.get('button')
     expect(btn.attributes('aria-expanded')).toBe('false')
-    expect(btn.text()).toContain('查看消息来源 · 2')
+    expect(btn.text()).toContain('来源 · 2')
     await btn.trigger('click')
     expect(wrapper.emitted('open')).toHaveLength(1)
     expect(wrapper.emitted('open')![0]![0]).toBeNull()

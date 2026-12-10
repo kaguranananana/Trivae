@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * 一轮 assistant 回答：
- * 运行中 = timeline 模式，过程块实时出现；完成后收拢为「执行过程」组。
- * 支持点击统一引用角标打开右侧分栏来源，以及划词/分块引用追问。
+ * 运行中 = timeline 模式，过程块实时出现；完成后收拢为极轻的「执行过程」折叠条。
+ * 支持点击统一引用角标打开右侧分栏来源，以及静默划词引用追问。
  */
 import { computed, ref, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
@@ -100,7 +100,6 @@ function segmentDuration(index: number): number {
 }
 
 const trustedUrls = computed(() => {
-  // trusted URL 只来自最终 Source snapshot，不从回答正文、excerpt 或相似文本猜测。
   const urls = new Set<string>()
   for (const source of props.item.sources) {
     for (const url of source.snapshot?.urls ?? []) {
@@ -163,7 +162,7 @@ function handleAnswerClick(event: MouseEvent): void {
   }
 }
 
-// ---------- 划词引用追问浮层 ----------
+// ---------- 划词引用追问浮层（静默可用，不渲染教程提示） ----------
 const selectionPopover = ref<{
   top: number
   left: number
@@ -194,7 +193,6 @@ function extractIndicesFromRange(range: Range): number[] {
     return found
   }
 
-  // 按每个与选区相交的 answer-block 分别提取：该块内命中行内角标时优先取精确角标，否则回退该块绑定来源。
   const blocks = props.item.answerBlocks
   if (blocks?.length) {
     const blockMap = new Map(blocks.map((b) => [b.block_id, b.source_indices]))
@@ -262,20 +260,6 @@ function triggerSelectionQuote(): void {
   selectionPopover.value = null
   window.getSelection()?.removeAllRanges()
   emit('quote-followup', payload)
-}
-
-function quoteSection(block: { text: string; source_indices: number[] }): void {
-  const cleaned = stripInlineCitations(block.text)
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/\*\*/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!cleaned) return
-  emit('quote-followup', {
-    text: cleaned.slice(0, 260),
-    sourceMessageOrdinal: props.item.messageOrdinal,
-    sourceIndices: [...block.source_indices].slice(0, 10),
-  })
 }
 
 useEventListener(document, 'selectionchange', () => {
@@ -385,57 +369,62 @@ const statusLabel = computed(() => {
 
 <template>
   <article ref="turnEl" class="assistant-turn" aria-label="Trivae 的回答">
-    <div class="assistant-identity">
-      <span class="assistant-avatar" aria-hidden="true">T</span>
-      <span>Trivae</span>
-      <span v-if="item.calibrating" class="assistant-working" role="status">正在核验来源与表述…</span>
-      <span v-else-if="isStreaming" class="assistant-working" role="status">正在整理…</span>
+    <div v-if="item.calibrating || (isStreaming && !showAnswer && segments.length === 0)" class="assistant-live-status" role="status">
+      <span class="answer-calibrating-dot" aria-hidden="true" />
+      <span>{{ item.calibrating ? '正在核验来源与表述…' : '正在整理…' }}</span>
     </div>
 
     <template v-for="(segment, index) in segments" :key="`seg-${index}`">
-      <div v-if="segment.type === 'process'">
-        <div
-          class="rounded-xl border border-default bg-elevated/40"
-          :class="{ 'border-error/50': hasProcessSegmentError(segment, (block) => block.kind === 'error') }"
+      <div v-if="segment.type === 'process'" class="process-segment">
+        <button
+          type="button"
+          class="process-trigger"
+          :class="{ 'has-error': hasProcessSegmentError(segment, (block) => block.kind === 'error') }"
+          :aria-expanded="isOpen(index)"
+          @click="toggleSegment(index)"
         >
-          <button
-            class="flex w-full items-center gap-2 px-3 py-2 text-left text-xs"
-            :aria-expanded="isOpen(index)"
-            @click="toggleSegment(index)"
+          <svg
+            class="process-chevron"
+            :class="{ open: isOpen(index) }"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            aria-hidden="true"
           >
-            <span class="font-mono">{{ isOpen(index) ? '▼' : '▶' }}</span>
-            <ProcessHeader
-              :active="isActiveProcessSegment(segments, index, isStreaming)"
-              :blocks="segment.blocks"
-              :duration-ms="segmentDuration(index)"
-            />
-            <span v-if="!isActiveProcessSegment(segments, index, isStreaming)" class="text-dimmed">
-              {{ stepCount(index) }} 步
-            </span>
-          </button>
+            <path d="m6 4.5 4 3.5-4 3.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <ProcessHeader
+            :active="isActiveProcessSegment(segments, index, isStreaming)"
+            :blocks="segment.blocks"
+            :duration-ms="segmentDuration(index)"
+          />
+          <span v-if="!isActiveProcessSegment(segments, index, isStreaming)" class="process-steps-count">
+            {{ stepCount(index) }} 步
+          </span>
+        </button>
 
-          <div v-if="isOpen(index)" class="space-y-1 border-t border-default px-3 py-2">
-            <template v-for="(block, blockIndex) in segment.blocks" :key="blockIndex">
-              <BlockRoute v-if="block.kind === 'route'" :block="block" />
-              <BlockPlan v-else-if="block.kind === 'plan'" :block="block" />
-              <BlockThinking v-else-if="block.kind === 'thinking'" :block="block" />
-              <BlockTool v-else-if="block.kind === 'tool'" :block="block" />
-              <div v-else-if="block.kind === 'narration'" class="rounded-md border border-default/50 px-3 py-2 text-xs text-dimmed">
-                <span class="mb-1 block text-[10px] uppercase tracking-wide">模型说明（非最终回答）</span>
-                <span class="whitespace-pre-wrap">{{ block.text }}</span>
-              </div>
-            </template>
-          </div>
+        <div v-if="isOpen(index)" class="process-steps">
+          <template v-for="(block, blockIndex) in segment.blocks" :key="blockIndex">
+            <BlockRoute v-if="block.kind === 'route'" :block="block" />
+            <BlockPlan v-else-if="block.kind === 'plan'" :block="block" />
+            <BlockThinking v-else-if="block.kind === 'thinking'" :block="block" />
+            <BlockTool v-else-if="block.kind === 'tool'" :block="block" />
+            <div v-else-if="block.kind === 'narration'" class="process-narration">
+              <span class="whitespace-pre-wrap">{{ block.text }}</span>
+            </div>
+          </template>
         </div>
       </div>
+
       <div
         v-else-if="segment.type === 'visible' && segment.block.kind === 'error'"
-        class="mt-2 rounded-md border border-error/40 bg-error/10 px-3 py-2 text-xs text-error"
+        class="turn-error-box"
         role="alert"
       >
         <span class="font-semibold">执行错误</span>
         <span v-if="segment.block.code" class="ml-1 font-mono">[{{ segment.block.code }}]</span>
-        <div v-if="segment.block.message" class="mt-1 text-dimmed">{{ segment.block.message }}</div>
+        <div v-if="segment.block.message" class="mt-1 opacity-85">{{ segment.block.message }}</div>
       </div>
     </template>
 
@@ -452,26 +441,26 @@ const statusLabel = computed(() => {
         :data-block-id="block.block_id"
         class="answer-block"
       >
-        <button
-          v-if="followUpEnabled"
-          type="button"
-          class="block-followup-btn"
-          aria-label="追问此节"
-          title="引用此节继续追问"
-          @click="quoteSection(block)"
-        >
-          追问此节
-        </button>
         <div class="md-body" v-html="block.html" />
         <div v-if="block.trailingSourceIndices.length" class="citation-links" aria-label="本段来源">
-          <span>来源</span><button v-for="index in block.trailingSourceIndices" :key="index" type="button" :aria-label="`查看来源 ${index}`" @click="openSourceInspector(index, $event.currentTarget as HTMLElement)">[{{ index }}]</button>
+          <span>来源</span>
+          <button
+            v-for="index in block.trailingSourceIndices"
+            :key="index"
+            type="button"
+            :aria-label="`查看来源 ${index}`"
+            @click="openSourceInspector(index, $event.currentTarget as HTMLElement)"
+          >
+            [{{ index }}]
+          </button>
         </div>
       </section>
     </div>
+
     <div
       v-else-if="showAnswer"
       ref="answerContainer"
-      class="md-body mt-3"
+      class="md-body answer-streaming-body"
       @click="handleAnswerClick"
       @mouseup="updateSelectionPopover"
     >
@@ -500,39 +489,59 @@ const statusLabel = computed(() => {
       <span>正在核验来源与链接…</span>
     </div>
 
-    <div v-if="statusLabel" class="mt-2 flex items-center gap-3 text-xs text-error">
+    <div v-if="statusLabel" class="turn-status-row">
       <span>
         {{ statusLabel }}
         <span v-if="item.interrupted">（页面刷新导致执行中断）</span>
       </span>
-      <button v-if="canRetry" type="button" class="rounded border border-default px-2 py-0.5 text-default hover:bg-elevated" @click="emit('retry')">重试</button>
-    </div>
-    <div v-if="limitations.length" class="answer-limitations">
-      <span>阅读提示</span><ul><li v-for="limitation in limitations" :key="limitation">{{ limitation }}</li></ul>
+      <button v-if="canRetry" type="button" class="retry-inline-btn" @click="emit('retry')">重试</button>
     </div>
 
-    <SourcesBlock
-      v-if="item.sources.length > 0"
-      :sources="item.sources"
-      :active="activeSourceTurnId === item.id"
-      @open="(index, trigger) => openSourceInspector(index, trigger)"
-    />
-    <div v-if="showAnswer && !isStreaming" class="answer-actions">
-      <button type="button" class="copy-answer" :aria-label="copied ? '已复制回答' : '复制回答'" @click="copyAnswer">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M15 8V4H4v11h4" /></svg>{{ copied ? '已复制' : '复制回答' }}
-      </button>
-      <button
+    <div v-if="limitations.length" class="answer-limitations">
+      <span>阅读提示</span>
+      <ul>
+        <li v-for="limitation in limitations" :key="limitation">{{ limitation }}</li>
+      </ul>
+    </div>
+
+    <div v-if="(showAnswer && !isStreaming) || item.sources.length > 0" class="answer-actions">
+      <SourcesBlock
         v-if="item.sources.length > 0"
-        type="button"
-        class="copy-answer"
-        :disabled="copyingWithSources"
-        :aria-label="copiedWithSources ? '已复制回答和命中的消息' : '复制回答和命中的消息'"
-        @click="copyAnswerWithSources"
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M15 8V4H4v11h4" /></svg>{{ copyingWithSources ? '正在读取消息…' : copiedWithSources ? '已复制回答和消息' : '复制回答和命中的消息' }}
-      </button>
+        :sources="item.sources"
+        :active="activeSourceTurnId === item.id"
+        @open="(index, trigger) => openSourceInspector(index, trigger)"
+      />
+      <template v-if="showAnswer && !isStreaming">
+        <button
+          type="button"
+          class="copy-answer"
+          :aria-label="copied ? '已复制回答' : '复制回答'"
+          @click="copyAnswer"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="8" y="8" width="12" height="12" rx="2" />
+            <path d="M15 8V4H4v11h4" />
+          </svg>
+          <span>{{ copied ? '已复制' : '复制' }}</span>
+        </button>
+        <button
+          v-if="item.sources.length > 0"
+          type="button"
+          class="copy-answer"
+          :disabled="copyingWithSources"
+          :aria-label="copiedWithSources ? '已复制回答和命中的消息' : '复制回答和命中的消息'"
+          @click="copyAnswerWithSources"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="8" y="8" width="12" height="12" rx="2" />
+            <path d="M15 8V4H4v11h4" />
+          </svg>
+          <span>{{ copyingWithSources ? '读取消息中…' : copiedWithSources ? '已复制回答和消息' : '复制含来源' }}</span>
+        </button>
+      </template>
       <span v-if="copyError" class="text-xs text-error" role="alert">{{ copyError }}</span>
     </div>
+
     <TraceFooter v-if="item.traceId" :trace-id="item.traceId" :duration-ms="item.durationMs" :limitations="item.limitations" />
   </article>
 </template>

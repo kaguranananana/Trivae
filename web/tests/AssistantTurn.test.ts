@@ -155,7 +155,7 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     streamWrapper.unmount()
   })
 
-  it('renders multi-block Markdown and supports section quote follow-up with bound source indices', async () => {
+  it('renders multi-block Markdown with inline citations and omits section hover clutter', async () => {
     const item = assistantItem([
       {
         index: 1,
@@ -189,16 +189,7 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     expect(blocks[1]!.get('a').attributes('href')).toBe(trustedUrl)
     expect(blocks[1]!.findAll('button.inline-cite-badge[data-cite-index="1"]')).toHaveLength(3)
     expect(blocks[1]!.find('.citation-links').exists()).toBe(false)
-
-    await blocks[1]!.get('button.block-followup-btn').trigger('click')
-    const quoted = wrapper.emitted('quote-followup')
-    expect(quoted).toHaveLength(1)
-    expect(quoted![0]![0]).toMatchObject({
-      sourceMessageOrdinal: 5,
-      sourceIndices: [1],
-    })
-    expect((quoted![0]![0] as { text: string }).text).toContain('架构与运行层')
-    expect((quoted![0]![0] as { text: string }).text).not.toContain('[[cite:')
+    expect(blocks[1]!.find('button.block-followup-btn').exists()).toBe(false)
     wrapper.unmount()
   })
 
