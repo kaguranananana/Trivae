@@ -265,3 +265,50 @@ def read_semantic_change_ranges(
     if int(get_canonical_revision()) != revision:
         raise RetrievalError("Canonical messages changed while reading semantic mutation ranges")
     return tuple(ranges)
+
+
+def read_append_only_session_min_timestamps(
+    connection: sqlite3.Connection,
+    since_revision: int,
+    current_revision: int,
+) -> dict[str, int] | None:
+    """确认 (since_revision, current_revision] 内全为纯 INSERT 且无日志缺口，并返回各群最小新增时间戳。"""
+
+    if since_revision < 0 or current_revision <= since_revision:
+        return None
+    try:
+        baseline = connection.execute(
+            "SELECT value FROM trivae_derived_meta WHERE key = 'semantic_changes_baseline_revision'"
+        ).fetchone()
+        if baseline is None or since_revision < int(baseline[0]):
+            return None
+        summary = connection.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(
+                       CASE
+                           WHEN old_session_id IS NULL AND old_timestamp IS NULL
+                                AND new_session_id IS NOT NULL AND new_timestamp IS NOT NULL
+                           THEN 1 ELSE 0
+                       END
+                   ) AS pure_inserts
+            FROM canonical_message_changes
+            WHERE revision > ? AND revision <= ?
+            """,
+            (since_revision, current_revision),
+        ).fetchone()
+        expected = current_revision - since_revision
+        if summary is None or int(summary[0]) != expected or int(summary[1] or 0) != expected:
+            return None
+        rows = connection.execute(
+            """
+            SELECT new_session_id, MIN(new_timestamp)
+            FROM canonical_message_changes
+            WHERE revision > ? AND revision <= ?
+            GROUP BY new_session_id
+            """,
+            (since_revision, current_revision),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    return {str(row[0]): int(row[1]) for row in rows}

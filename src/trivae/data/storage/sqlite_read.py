@@ -10,7 +10,11 @@ from time import perf_counter
 
 from trivae.data.ingestion.qq_forward import ForwardMessageTree, split_forward_message_id
 from trivae.data.model import ChatSession
-from trivae.data.storage.sqlite_forward import FORWARD_CONTENT_PREDICATE, read_semantic_change_ranges
+from trivae.data.storage.sqlite_forward import (
+    FORWARD_CONTENT_PREDICATE,
+    read_append_only_session_min_timestamps,
+    read_semantic_change_ranges,
+)
 from trivae.data.storage.sqlite_lexical_read import (
     LexicalReadyCacheEntry,
     _connection_data_version,
@@ -74,6 +78,8 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         self._pool.get()
         self._forward_lock = threading.Lock()
         self._forward_inventory: tuple[int, int, tuple[tuple[str, int, str], ...]] | None = None
+        self._lexical_shared_lock = threading.Lock()
+        self._lexical_shared_fingerprint: list[tuple[object, ...] | None] = [None]
 
     def _open_readonly_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(_readonly_uri(self._database_path), uri=True, check_same_thread=False)
@@ -290,6 +296,11 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
         return read_semantic_change_ranges(self._connection, self.canonical_revision, since_revision, gap_seconds)
 
+    def append_only_session_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
+        """若 (since_revision, current_revision] 全为纯 INSERT，返回各群最小新增时间戳。"""
+
+        return read_append_only_session_min_timestamps(self._connection, since_revision, current_revision)
+
     def _iter_forward_trees(
         self,
         batch_size: int,
@@ -330,21 +341,22 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def _read_forward_inventory(self) -> tuple[int, int, tuple[tuple[str, int, str], ...]]:
         """一次遍历建立轻量覆盖清单，避免每次检索重新解析全库 JSON。"""
 
-        revision = self.canonical_revision()
-        with self._forward_lock:
-            if self._forward_inventory is not None and self._forward_inventory[0] == revision:
-                return self._forward_inventory
-        count = 0
-        gaps: list[tuple[str, int, str]] = []
-        for tree in self._iter_forward_trees(256):
-            count += len(tree.messages)
-            gaps.extend(
-                (tree.root.session_id, tree.root.timestamp, f"{tree.root.internal_message_id}:{path}")
-                for path in tree.root.unexpanded_forward_paths
-            )
-        # 版本跨遍历变化意味着无法给出一致覆盖事实，必须让调用方看到失败。
-        if self.canonical_revision() != revision:
-            raise RetrievalError("Canonical messages changed while reading forward coverage")
+        with _read_snapshot(self._connection):
+            revision = self.canonical_revision()
+            with self._forward_lock:
+                if self._forward_inventory is not None and self._forward_inventory[0] == revision:
+                    return self._forward_inventory
+            count = 0
+            gaps: list[tuple[str, int, str]] = []
+            for tree in self._iter_forward_trees(256):
+                count += len(tree.messages)
+                gaps.extend(
+                    (tree.root.session_id, tree.root.timestamp, f"{tree.root.internal_message_id}:{path}")
+                    for path in tree.root.unexpanded_forward_paths
+                )
+            # 版本跨遍历变化意味着无法给出一致覆盖事实，必须让调用方看到失败。
+            if self.canonical_revision() != revision:
+                raise RetrievalError("Canonical messages changed while reading forward coverage")
         inventory = (revision, count, tuple(gaps))
         with self._forward_lock:
             self._forward_inventory = inventory
@@ -354,13 +366,23 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         """按当前群和转发时间表达导出缺失，即使查询零命中也不宣称完整覆盖。"""
 
         # 缺失正文无法证明发送者或类型，覆盖事实只受已知的外层群聊/时间范围约束。
-        return tuple(
-            locator
-            for session_id, timestamp, locator in self._read_forward_inventory()[2]
-            if (scope.session_ids is None or session_id in scope.session_ids)
-            and (scope.start_timestamp is None or timestamp >= scope.start_timestamp)
-            and (scope.end_timestamp is None or timestamp < scope.end_timestamp)
-        )
+        if (
+            scope.session_ids is not None
+            or scope.start_timestamp is not None
+            or scope.end_timestamp is not None
+        ):
+            gap_scope = ScopeFilters(
+                session_ids=scope.session_ids,
+                start_timestamp=scope.start_timestamp,
+                end_timestamp=scope.end_timestamp,
+            )
+            with _read_snapshot(self._connection):
+                return tuple(
+                    f"{tree.root.internal_message_id}:{path}"
+                    for tree in self._iter_forward_trees(256, gap_scope)
+                    for path in tree.root.unexpanded_forward_paths
+                )
+        return tuple(locator for _session_id, _timestamp, locator in self._read_forward_inventory()[2])
 
     def iter_semantic_messages(
         self, batch_size: int, *, scope: ScopeFilters | None = None
@@ -434,6 +456,8 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             query,
             get_canonical_revision=self.canonical_revision,
             ready_cache=self._lexical_ready_cache,
+            shared_fingerprint=self._lexical_shared_fingerprint,
+            shared_lock=self._lexical_shared_lock,
         )
 
     def read_lexical_hits(self, query: LexicalQuery) -> tuple[MessageHit, ...]:
@@ -445,6 +469,8 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             get_canonical_revision=self.canonical_revision,
             read_message_by_id=self.read_message_by_id,
             ready_cache=self._lexical_ready_cache,
+            shared_fingerprint=self._lexical_shared_fingerprint,
+            shared_lock=self._lexical_shared_lock,
         )
 
     def count_direct_replies_for_messages(

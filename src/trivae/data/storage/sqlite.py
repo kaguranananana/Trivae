@@ -178,6 +178,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_reply
     ON messages(session_id, reply_to_source_message_id, timestamp, seq, internal_message_id);
 CREATE INDEX IF NOT EXISTS idx_message_sources_message
     ON message_sources(internal_message_id);
+-- OneBot 实时入库按 source_id 查最大 record_index 必须走覆盖索引 O(log N)，避免在写事务内全扫百万行。
+CREATE INDEX IF NOT EXISTS idx_message_sources_source_record
+    ON message_sources(source_id, source_record_index);
 CREATE INDEX IF NOT EXISTS idx_import_batches_source
     ON import_batches(source_file, started_at);
 """

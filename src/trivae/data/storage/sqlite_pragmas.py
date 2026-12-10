@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import weakref
@@ -11,6 +12,21 @@ from typing import Any
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 DEFAULT_CACHE_KB = 65_536
 DEFAULT_MMAP_BYTES = 1_073_741_824
+ENV_SQLITE_CACHE_KB = "TRIVAE_SQLITE_CACHE_KB"
+ENV_SQLITE_MMAP_BYTES = "TRIVAE_SQLITE_MMAP_BYTES"
+
+
+def _env_non_negative_cap(name: str, value: int) -> tuple[int, bool]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return value, False
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from exc
+    if parsed < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {parsed}")
+    return min(value, parsed), True
 
 
 def configure_sqlite_connection(
@@ -23,18 +39,21 @@ def configure_sqlite_connection(
 ) -> None:
     """统一配置 SQLite 连接性能与并发 PRAGMA。"""
 
+    effective_cache_kb, cache_overridden = _env_non_negative_cap(ENV_SQLITE_CACHE_KB, int(cache_kb))
+    effective_mmap_bytes, _ = _env_non_negative_cap(ENV_SQLITE_MMAP_BYTES, int(mmap_bytes))
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
     connection.execute("PRAGMA temp_store = MEMORY")
-    if cache_kb > 0:
-        connection.execute(f"PRAGMA cache_size = -{int(cache_kb)}")
+    if effective_cache_kb > 0:
+        connection.execute(f"PRAGMA cache_size = -{effective_cache_kb}")
+    elif cache_overridden:
+        connection.execute("PRAGMA cache_size = 0")
     if readonly:
         connection.execute("PRAGMA query_only = ON")
     else:
         connection.execute("PRAGMA synchronous = NORMAL")
-    if mmap_bytes > 0:
-        connection.execute(f"PRAGMA mmap_size = {int(mmap_bytes)}")
+    connection.execute(f"PRAGMA mmap_size = {max(0, effective_mmap_bytes)}")
 
 
 class _ThreadConnectionHandle:

@@ -444,7 +444,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     repo._connection.set_trace_callback(None)
 
                 self.assertFalse(
-                    any(sql.strip() == "SELECT COUNT(*) AS total FROM messages_fts" for sql in sql_log),
+                    any("SELECT COUNT(*) AS total FROM messages_fts" in sql for sql in sql_log),
                     f"unrelated write should not rescan messages_fts: {sql_log}",
                 )
                 self.assertFalse(
@@ -461,7 +461,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 finally:
                     repo._connection.set_trace_callback(None)
                 self.assertTrue(
-                    any(sql.strip() == "SELECT COUNT(*) AS total FROM messages_fts" for sql in rebuild_sql),
+                    any("SELECT COUNT(*) AS total FROM messages_fts" in sql for sql in rebuild_sql),
                     f"atomic rebuild should re-verify lexical counts: {rebuild_sql}",
                 )
 

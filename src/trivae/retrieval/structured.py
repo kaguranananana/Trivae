@@ -656,6 +656,9 @@ class CanonicalReadRepository(Protocol):
     ) -> tuple[tuple[str, int | None, int | None], ...]:
         """读取旧、新位置连接的闭区间；会话改名以双空时间表示整个会话。"""
 
+    def append_only_session_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
+        """校验给定 revision 差额全为纯 INSERT 并返回各群最小新增时间戳。"""
+
     def forward_content_gaps(self, scope: ScopeFilters) -> tuple[str, ...]:
         """返回当前群聊/转发时间范围内已知缺失节点的 root + path。"""
 

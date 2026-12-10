@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from trivae.data.ingestion.onebot_segments import normalize_onebot_forward_nodes
 from trivae.data.ingestion.qq_export import QQExportParser
 from trivae.data.model import CanonicalMessage
 from trivae.retrieval.structured import ForwardProvenance, MessageProjection, RetrievalError
@@ -131,6 +132,8 @@ def project_forward_tree(
             if not isinstance(data, dict):
                 raise fail(element_path, "data must be an object")
             children = data.get("messages")
+            if children is None and isinstance(data.get("content"), list):
+                children = normalize_onebot_forward_nodes(data.get("content"))
             # QCE 未展开时 messages 为空或缺失；只表达缺失，不猜测 preview 的完整性。
             if children is None or children == []:
                 missing.append(element_path)
