@@ -883,6 +883,99 @@ class ConversationListSelectorApiTests(unittest.TestCase):
 
         self._run(scenario())
 
+    def test_system_status_and_onebot_qrcode_contracts(self) -> None:
+        from datetime import datetime
+        from unittest.mock import patch
+
+        from trivae.digest.contracts import TIMEZONE
+        from trivae.interfaces.web.system_status import SystemStatusConfig
+
+        # 拒绝非回环 health URL 与非法容器名。
+        with self.assertRaises(ValueError):
+            SystemStatusConfig(onebot_health_url="http://example.com:8711/healthz")
+        with self.assertRaises(ValueError):
+            SystemStatusConfig(qr_docker_container="napcat; rm -rf /")
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                raw = root / "raw"
+                raw.mkdir()
+                now_ms = int(datetime.now(TIMEZONE).timestamp() * 1000)
+                yesterday_ms = now_ms - 36 * 3_600_000
+                write_export(
+                    raw,
+                    "status(900).json",
+                    [
+                        make_message("old-1", 1, yesterday_ms, "昨天消息"),
+                        make_message("today-1", 2, now_ms - 10_000, "今天第一条消息"),
+                        make_message("today-2", 3, now_ms - 5_000, "今天第二条消息"),
+                    ],
+                    chat_name="状态测试群",
+                    peer_uid=None,
+                    version="5.5.64",
+                )
+                qr_file = root / "qrcode.png"
+                png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                qr_file.write_bytes(png_bytes)
+
+                application = create_application(root / "canonical.sqlite3")
+                try:
+                    application.import_directory(raw)
+                    config = SystemStatusConfig(
+                        onebot_health_url="http://127.0.0.1:8711/healthz",
+                        qr_path=qr_file,
+                    )
+                    app = create_web_app(application, host="127.0.0.1", system_status_config=config)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                        # 离线态：返回今日新增 2 条、qr_available=True，并允许读取二维码 PNG。
+                        offline_payload = {"configured": True, "status": "offline", "ws_connections": 0, "inserted": 2}
+                        with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=offline_payload), \
+                             patch("trivae.interfaces.web.routes.probe_onebot_health", return_value=offline_payload):
+                            status_resp = await client.get("/api/system/status")
+                            self.assertEqual(status_resp.status_code, 200)
+                            body = status_resp.json()
+                            self.assertEqual(body["database"]["message_count"], 3)
+                            self.assertEqual(body["database"]["today_message_count"], 2)
+                            self.assertEqual(body["database"]["latest_message_timestamp_ms"], now_ms - 5_000)
+                            self.assertEqual(body["onebot"]["status"], "offline")
+                            self.assertTrue(body["onebot"]["qr_available"])
+
+                            qr_resp = await client.get("/api/system/onebot-qrcode")
+                            self.assertEqual(qr_resp.status_code, 200)
+                            self.assertEqual(qr_resp.headers["content-type"], "image/png")
+                            self.assertEqual(qr_resp.headers["cache-control"], "no-store")
+                            self.assertTrue(qr_resp.headers.get("x-qr-updated-at", "").isdigit())
+                            self.assertEqual(qr_resp.content, png_bytes)
+
+                        # 在线态：qr_available=False，请求二维码返回 409 ONEBOT_ALREADY_ONLINE。
+                        online_payload = {"configured": True, "status": "online", "ws_connections": 1, "inserted": 5}
+                        with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=online_payload), \
+                             patch("trivae.interfaces.web.routes.probe_onebot_health", return_value=online_payload):
+                            status_resp = await client.get("/api/system/status")
+                            self.assertEqual(status_resp.status_code, 200)
+                            self.assertEqual(status_resp.json()["onebot"]["status"], "online")
+                            self.assertFalse(status_resp.json()["onebot"]["qr_available"])
+
+                            qr_resp = await client.get("/api/system/onebot-qrcode")
+                            self.assertEqual(qr_resp.status_code, 409)
+                            self.assertEqual(qr_resp.json()["detail"]["error_code"], "ONEBOT_ALREADY_ONLINE")
+
+                    # 非回环直接监听时必须禁用二维码读取入口（防止无反向代理鉴权暴露登录二维码）。
+                    remote_app = create_web_app(application, host="0.0.0.0", system_status_config=config)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=remote_app), base_url="http://test") as client:
+                        with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=offline_payload):
+                            status_resp = await client.get("/api/system/status")
+                            self.assertEqual(status_resp.status_code, 200)
+                            self.assertFalse(status_resp.json()["onebot"]["qr_available"])
+                        qr_resp = await client.get("/api/system/onebot-qrcode")
+                        self.assertEqual(qr_resp.status_code, 403)
+                        self.assertEqual(qr_resp.json()["detail"]["error_code"], "QR_LOCAL_ONLY")
+                finally:
+                    await application.aclose()
+
+        self._run(scenario())
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

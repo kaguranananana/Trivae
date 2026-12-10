@@ -21,6 +21,7 @@ from agents.testing import ModelStep, ScriptedModel, assistant_message, function
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.interfaces.web.server import create_web_app
+from trivae.interfaces.web.system_status import SystemStatusConfig
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
 
@@ -93,7 +94,7 @@ async def serve(root: Path, port: int, invalid_citation: bool) -> None:
             model=scripted_model(invalid_citation),
             max_turns=4,
         )
-        app = create_web_app(application, host="127.0.0.1")
+        app = create_web_app(application, host="127.0.0.1", system_status_config=SystemStatusConfig())
         server = uvicorn.Server(
             uvicorn.Config(
                 app,

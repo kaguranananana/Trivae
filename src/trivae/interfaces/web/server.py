@@ -23,6 +23,7 @@ from trivae.config.dotenv import load_environment_file
 
 from .routes import create_api_router
 from .streaming import QueryStopRegistry
+from .system_status import SystemStatusConfig
 
 DEFAULT_WEB_HOST = "127.0.0.1"
 DEFAULT_WEB_PORT = 8710
@@ -57,6 +58,7 @@ def create_web_app(
     *,
     host: str = DEFAULT_WEB_HOST,
     enable_warmup: bool = False,
+    system_status_config: SystemStatusConfig | None = None,
 ) -> FastAPI:
     """构造 FastAPI app：API 路由 + 可选 SPA 静态托管与后台预热。"""
 
@@ -80,7 +82,14 @@ def create_web_app(
             response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
         return response
 
-    app.include_router(create_api_router(application, registry=registry, allow_reveal=allow_reveal))
+    app.include_router(
+        create_api_router(
+            application,
+            registry=registry,
+            allow_reveal=allow_reveal,
+            system_status_config=system_status_config,
+        )
+    )
     dist = _resolve_dist_directory()
     if dist is not None:
         app.mount("/", StaticFiles(directory=dist, html=True), name="web")

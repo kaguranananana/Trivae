@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -23,6 +24,14 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from trivae.config.dotenv import DotenvError, load_environment_file
 from trivae.data.ingestion.onebot import OneBotIngestOutcome, OneBotIngestService
 from trivae.data.model import IngestionError, RecordValidationError
+from trivae.interfaces.onebot_backfill import (
+    OneBotBackfillSettings,
+    OneBotBackfillSummary,
+    OneBotWsActionClient,
+    backfill_allowed_groups,
+    capture_group_baselines,
+)
+from trivae.interfaces.onebot_monitor import configure_onebot_check_health_parser, run_onebot_check_health
 from trivae.interfaces.onebot_reply import OneBotPrivateReplyHandler
 
 DEFAULT_ONEBOT_HOST = "127.0.0.1"
@@ -59,7 +68,16 @@ class _ReceiverCounters:
             "replied": 0,
             "errors": 0,
             "ws_connections": 0,
+            "backfill_runs": 0,
+            "backfill_inserted": 0,
         }
+        self._timestamps: dict[str, int | None] = {
+            "last_connected_at": None,
+            "last_disconnected_at": None,
+            "last_backfill_at": None,
+            "last_heartbeat_at": None,
+        }
+        self._bot_online: bool | None = None
 
     def record_outcome(self, outcome: OneBotIngestOutcome) -> None:
         with self._lock:
@@ -73,13 +91,38 @@ class _ReceiverCounters:
         with self._lock:
             self._counts["errors"] += 1
 
+    def record_backfill(self, summary: OneBotBackfillSummary) -> None:
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._counts["backfill_runs"] += 1
+            self._counts["backfill_inserted"] += summary.inserted
+            self._timestamps["last_backfill_at"] = now_ms
+
+    def record_heartbeat(self, online: bool | None) -> bool:
+        """记录心跳中的 QQ 在线态；若由离线转为在线则返回 True。"""
+
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            was_offline = self._bot_online is False
+            self._timestamps["last_heartbeat_at"] = now_ms
+            if online is not None:
+                self._bot_online = online
+            return was_offline and online is True
+
     def add_ws(self, delta: int) -> None:
+        now_ms = int(time.time() * 1000)
         with self._lock:
             self._counts["ws_connections"] = max(0, self._counts["ws_connections"] + delta)
+            if delta > 0:
+                self._timestamps["last_connected_at"] = now_ms
+            elif delta < 0:
+                self._timestamps["last_disconnected_at"] = now_ms
+                if self._counts["ws_connections"] == 0:
+                    self._bot_online = None
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._counts)
+            return {**self._counts, **self._timestamps, "bot_online": self._bot_online}
 
 
 def _extract_bearer_token(authorization: str | None) -> str:
@@ -125,6 +168,7 @@ def create_onebot_app(
     *,
     token: str,
     private_reply_handler: OneBotPrivateReplyHandler | None = None,
+    backfill_settings: OneBotBackfillSettings | None = None,
 ) -> FastAPI:
     """构造 OneBot 11 接收端 FastAPI app（支持 Reverse WS 与 HTTP POST）。"""
 
@@ -133,6 +177,12 @@ def create_onebot_app(
         raise ValueError("OneBot access token must be a non-empty string")
 
     counters = _ReceiverCounters()
+    resolved_backfill = (
+        backfill_settings
+        if backfill_settings is not None
+        else OneBotBackfillSettings.from_environment()
+    )
+    backfill_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -192,6 +242,36 @@ def create_onebot_app(
             async with ws_send_lock:
                 await websocket.send_text(json.dumps(action_payload, ensure_ascii=False))
 
+        action_client = OneBotWsActionClient(_send_ws_action)
+
+        async def _run_reconnect_backfill(baselines: dict[str, int | None]) -> None:
+            if backfill_lock.locked():
+                return
+            async with backfill_lock:
+                try:
+                    summary = await backfill_allowed_groups(
+                        service, action_client, resolved_backfill,
+                        baseline_timestamps=baselines, on_outcome=counters.record_outcome,
+                    )
+                    if summary.groups_checked > 0:
+                        counters.record_backfill(summary)
+                        logger.info(
+                            "ONEBOT_BACKFILL_DONE groups=%d inserted=%d duplicate=%d errors=%d",
+                            summary.groups_checked, summary.inserted, summary.duplicate, summary.errors,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 补漏异常不得断开实时 WS
+                    counters.record_error()
+                    logger.warning("ONEBOT_BACKFILL_FAILED error=%s", type(exc).__name__)
+
+        backfill_task: asyncio.Task[None] | None = None
+        offline_baselines: dict[str, int | None] | None = None
+        if resolved_backfill.enabled and service.allowed_group_ids:
+            # 在消费首条实时消息前拍下各群基线水位，避免新消息抬高水位跳过离线缺口。
+            initial_baselines = await asyncio.to_thread(capture_group_baselines, service)
+            backfill_task = asyncio.create_task(_run_reconnect_backfill(initial_baselines))
+
         logger.info("ONEBOT_WS_CONNECTED")
         try:
             while True:
@@ -206,9 +286,20 @@ def create_onebot_app(
                     counters.record_error()
                     logger.warning("ONEBOT_WS_INVALID_SHAPE")
                     continue
-                # 忽略 OneBot 主动调用响应帧（带 echo 字段）。
                 if "echo" in payload and "post_type" not in payload:
+                    action_client.resolve_response(payload)
                     continue
+                if payload.get("post_type") == "meta_event" and payload.get("meta_event_type") == "heartbeat":
+                    status_obj = payload.get("status")
+                    hb_online = status_obj.get("online") if isinstance(status_obj, dict) else None
+                    parsed_online = hb_online if isinstance(hb_online, bool) else None
+                    if parsed_online is False and offline_baselines is None and resolved_backfill.enabled and service.allowed_group_ids:
+                        offline_baselines = await asyncio.to_thread(capture_group_baselines, service)
+                    if counters.record_heartbeat(parsed_online) and resolved_backfill.enabled and service.allowed_group_ids:
+                        hb_baselines = offline_baselines if offline_baselines is not None else await asyncio.to_thread(capture_group_baselines, service)
+                        offline_baselines = None
+                        if backfill_task is None or backfill_task.done():
+                            backfill_task = asyncio.create_task(_run_reconnect_backfill(hb_baselines))
                 if private_reply_handler is not None and private_reply_handler.schedule_reply(
                     payload,
                     _send_ws_action,
@@ -237,6 +328,9 @@ def create_onebot_app(
         except WebSocketDisconnect:
             logger.info("ONEBOT_WS_DISCONNECTED")
         finally:
+            action_client.cancel_all()
+            if backfill_task is not None and not backfill_task.done():
+                backfill_task.cancel()
             counters.add_ws(-1)
 
     return app
@@ -303,6 +397,7 @@ def configure_onebot_parser(subparsers: Any) -> None:
         default=None,
         help="Optional dotenv path; defaults to .env in the current directory when present",
     )
+    configure_onebot_check_health_parser(sub)
 
 
 def run_onebot_server(settings: OneBotServerSettings) -> int:
@@ -345,6 +440,8 @@ def run_onebot_server(settings: OneBotServerSettings) -> int:
 def run_onebot_command(args: argparse.Namespace) -> int:
     """执行 ``trivae onebot`` CLI 子命令。"""
 
+    if args.onebot_command == "check-health":
+        return run_onebot_check_health(args)
     if args.onebot_command != "serve":
         print(f"Error: unsupported onebot command: {args.onebot_command}")
         return 1

@@ -1003,6 +1003,361 @@ class OneBotIngestionTests(unittest.TestCase):
                 service.close()
                 repo.close()
 
+    def test_ws_reconnect_backfills_missed_group_messages_and_deduplicates(self) -> None:
+        import time
+        from typing import Any
+
+        from starlette.testclient import TestClient
+
+        from trivae.interfaces.onebot_backfill import OneBotBackfillSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "canonical.sqlite3"
+            base_sec = int(time.time()) - 300
+            with OneBotIngestService(db_path, allowed_group_ids=("831907794",)) as service:
+                # 断线前数据库已有的一条旧消息。
+                first = service.ingest_event(
+                    {
+                        "post_type": "message",
+                        "message_type": "group",
+                        "self_id": 888888,
+                        "group_id": 831907794,
+                        "user_id": 10001,
+                        "time": base_sec,
+                        "message_id": 9001,
+                        "message_seq": 10,
+                        "sender": {"user_id": 10001, "nickname": "Alice"},
+                        "message": [{"type": "text", "data": {"text": "断线前已有消息"}}],
+                    }
+                )
+                self.assertEqual(first.status, "inserted")
+                SQLiteLexicalIndex(db_path).rebuild()
+
+                app = create_onebot_app(
+                    service,
+                    token="backfill-secret",
+                    backfill_settings=OneBotBackfillSettings(
+                        enabled=True,
+                        initial_delay_seconds=0.0,
+                        page_size=2,
+                        max_messages_per_group=10,
+                        max_lookback_hours=48,
+                        overlap_seconds=60,
+                        page_delay_seconds=0.0,
+                        action_timeout_seconds=5.0,
+                    ),
+                )
+
+                # 模拟 NapCat 在 WS 重连后响应两页 get_group_msg_history（跨页去重 + 命中已有消息后停止）。
+                page_1 = [
+                    {
+                        "group_id": 831907794,
+                        "user_id": 10002,
+                        "time": base_sec + 200,
+                        "message_id": 9003,
+                        "message_seq": 12,
+                        "sender": {"user_id": 10002, "nickname": "Bob"},
+                        "message": [{"type": "text", "data": {"text": "离线期间漏掉消息B"}}],
+                    },
+                    {
+                        "group_id": 831907794,
+                        "user_id": 10002,
+                        "time": base_sec + 100,
+                        "message_id": 9002,
+                        "message_seq": 11,
+                        "sender": {"user_id": 10002, "nickname": "Bob"},
+                        "message": [{"type": "text", "data": {"text": "离线期间漏掉消息A"}}],
+                    },
+                ]
+                page_2 = [
+                    {
+                        "group_id": 831907794,
+                        "user_id": 10001,
+                        "time": base_sec - 120,
+                        "message_id": 9000,
+                        "message_seq": 9,
+                        "sender": {"user_id": 10001, "nickname": "Alice"},
+                        "message": [{"type": "text", "data": {"text": "更早历史边界消息"}}],
+                    },
+                    {
+                        "group_id": 831907794,
+                        "user_id": 10001,
+                        "time": base_sec,
+                        "message_id": 9001,
+                        "message_seq": 10,
+                        "sender": {"user_id": 10001, "nickname": "Alice"},
+                        "message": [{"type": "text", "data": {"text": "断线前已有消息"}}],
+                    },
+                ]
+
+                with TestClient(app) as client:
+                    with client.websocket_connect("/onebot/v11/ws?access_token=backfill-secret") as ws:
+                        # 抢在补采收到历史之前先推送一条最新实时消息，验证它不会抬高重连前的基线水位。
+                        ws.send_json(
+                            {
+                                "post_type": "message",
+                                "message_type": "group",
+                                "self_id": 888888,
+                                "group_id": 831907794,
+                                "user_id": 10002,
+                                "time": base_sec + 280,
+                                "message_id": 9004,
+                                "message_seq": 13,
+                                "sender": {"user_id": 10002, "nickname": "Bob"},
+                                "message": [{"type": "text", "data": {"text": "重连后实时到达消息"}}],
+                            }
+                        )
+                        req1 = ws.receive_json()
+                        self.assertEqual(req1["action"], "get_group_msg_history")
+                        self.assertEqual(req1["params"]["group_id"], "831907794")
+                        self.assertNotIn("message_seq", req1["params"])
+                        ws.send_json({"status": "ok", "retcode": 0, "echo": req1["echo"], "data": {"messages": page_1}})
+
+                        req2 = ws.receive_json()
+                        self.assertEqual(req2["action"], "get_group_msg_history")
+                        self.assertEqual(req2["params"]["message_seq"], "9002")
+                        self.assertIs(req2["params"]["reverse_order"], True)
+                        ws.send_json({"status": "ok", "retcode": 0, "echo": req2["echo"], "data": {"messages": page_2}})
+
+                        # 等待后台补录写完并核对 /healthz 计数器。
+                        deadline = time.monotonic() + 5.0
+                        health: dict[str, Any] = {}
+                        while time.monotonic() < deadline:
+                            health = client.get("/healthz").json()
+                            if health.get("backfill_runs", 0) >= 1:
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(health["backfill_runs"], 1)
+                        self.assertEqual(health["backfill_inserted"], 2)
+                        self.assertIsNotNone(health["last_backfill_at"])
+
+                        # 发送 QQ 已离线但 WS 仍连接的心跳，验证 /healthz 准确标记 bot_online=False。
+                        ws.send_json(
+                            {
+                                "post_type": "meta_event",
+                                "meta_event_type": "heartbeat",
+                                "status": {"online": False, "good": False},
+                            }
+                        )
+                        hb_deadline = time.monotonic() + 5.0
+                        while time.monotonic() < hb_deadline:
+                            health = client.get("/healthz").json()
+                            if health.get("bot_online") is False:
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(health["ws_connections"], 1)
+                        self.assertIs(health["bot_online"], False)
+
+                        # 同 WS 恢复场景：离线心跳冻结水位后，即便实时消息先于在线心跳到达，也不应跳过离线期间漏收的消息。
+                        ws.send_json(
+                            {
+                                "post_type": "message",
+                                "message_type": "group",
+                                "self_id": 888888,
+                                "group_id": 831907794,
+                                "user_id": 10002,
+                                "time": base_sec + 600,
+                                "message_id": 9006,
+                                "message_seq": 15,
+                                "sender": {"user_id": 10002, "nickname": "Bob"},
+                                "message": [{"type": "text", "data": {"text": "恢复瞬间抢先到达实时消息"}}],
+                            }
+                        )
+                        ws.send_json(
+                            {
+                                "post_type": "meta_event",
+                                "meta_event_type": "heartbeat",
+                                "status": {"online": True, "good": True},
+                            }
+                        )
+                        req3 = ws.receive_json()
+                        self.assertEqual(req3["action"], "get_group_msg_history")
+                        ws.send_json(
+                            {
+                                "status": "ok",
+                                "retcode": 0,
+                                "echo": req3["echo"],
+                                "data": {
+                                    "messages": [
+                                        {
+                                            "group_id": 831907794,
+                                            "user_id": 10002,
+                                            "time": base_sec + 400,
+                                            "message_id": 9005,
+                                            "message_seq": 14,
+                                            "sender": {"user_id": 10002, "nickname": "Bob"},
+                                            "message": [{"type": "text", "data": {"text": "同连接离线漏收消息"}}],
+                                        },
+                                        {
+                                            "group_id": 831907794,
+                                            "user_id": 10002,
+                                            "time": base_sec + 200,
+                                            "message_id": 9003,
+                                            "message_seq": 12,
+                                            "sender": {"user_id": 10002, "nickname": "Bob"},
+                                            "message": [{"type": "text", "data": {"text": "离线期间漏掉消息B"}}],
+                                        },
+                                    ]
+                                },
+                            }
+                        )
+                        hb_rec_deadline = time.monotonic() + 5.0
+                        while time.monotonic() < hb_rec_deadline:
+                            health = client.get("/healthz").json()
+                            if health.get("backfill_runs", 0) >= 2:
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(health["backfill_runs"], 2)
+                        self.assertEqual(health["backfill_inserted"], 3)
+
+            repo = SQLiteCanonicalReadRepository(db_path)
+            try:
+                hits_a = repo.read_lexical_hits(LexicalQuery(keyword="漏掉消息A", session_ids=("qq:831907794",), limit=5))
+                hits_b = repo.read_lexical_hits(LexicalQuery(keyword="漏掉消息B", session_ids=("qq:831907794",), limit=5))
+                hits_c = repo.read_lexical_hits(LexicalQuery(keyword="同连接离线漏收消息", session_ids=("qq:831907794",), limit=5))
+                self.assertEqual(len(hits_a), 1)
+                self.assertEqual(len(hits_b), 1)
+                self.assertEqual(len(hits_c), 1)
+            finally:
+                repo.close()
+
+    def test_backfill_new_group_respects_max_lookback_hours(self) -> None:
+        import asyncio
+        import time
+
+        from trivae.interfaces.onebot_backfill import (
+            OneBotBackfillSettings,
+            OneBotWsActionClient,
+            backfill_allowed_groups,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "canonical.sqlite3"
+            now_sec = int(time.time())
+            with OneBotIngestService(db_path, allowed_group_ids=("831907794",)) as service:
+
+                async def scenario() -> None:
+                    client_holder: list[OneBotWsActionClient] = []
+
+                    async def fake_send(payload: dict[str, object]) -> None:
+                        client_holder[0].resolve_response(
+                            {
+                                "status": "ok",
+                                "retcode": 0,
+                                "echo": payload["echo"],
+                                "data": {
+                                    "messages": [
+                                        {
+                                            "group_id": 831907794,
+                                            "user_id": 10001,
+                                            "time": now_sec - 72 * 3600,
+                                            "message_id": 9100,
+                                            "sender": {"user_id": 10001, "nickname": "Old"},
+                                            "message": [{"type": "text", "data": {"text": "72小时前旧消息"}}],
+                                        },
+                                        {
+                                            "group_id": 831907794,
+                                            "user_id": 10002,
+                                            "time": now_sec - 3600,
+                                            "message_id": 9101,
+                                            "sender": {"user_id": 10002, "nickname": "New"},
+                                            "message": [{"type": "text", "data": {"text": "1小时前新消息"}}],
+                                        },
+                                    ]
+                                },
+                            }
+                        )
+
+                    action_client = OneBotWsActionClient(fake_send)
+                    client_holder.append(action_client)
+                    summary = await backfill_allowed_groups(
+                        service,
+                        action_client,
+                        OneBotBackfillSettings(
+                            enabled=True,
+                            initial_delay_seconds=0.0,
+                            max_lookback_hours=48,
+                            page_delay_seconds=0.0,
+                        ),
+                        now_ms_fn=lambda: now_sec * 1000,
+                    )
+                    self.assertEqual(summary.inserted, 1)
+
+                asyncio.run(scenario())
+
+    def test_onebot_monitor_debounce_alert_and_recovery_mail(self) -> None:
+        from datetime import datetime, timedelta
+
+        from trivae.digest.contracts import TIMEZONE
+        from trivae.interfaces.onebot_monitor import OneBotMonitorSettings, check_onebot_health_and_notify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "monitor-state.json"
+            mail_env = Path(tmp) / ".env.alert"
+            mail_env.write_text(
+                "\n".join(
+                    [
+                        "TRIVAE_SMTP_HOST=smtp.qq.com",
+                        "TRIVAE_SMTP_PORT=465",
+                        "TRIVAE_SMTP_USERNAME=sender@qq.com",
+                        "TRIVAE_SMTP_PASSWORD=secret-auth-code",
+                        "TRIVAE_MAIL_FROM=sender@qq.com",
+                        "TRIVAE_MAIL_TO=2813288477@qq.com",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            settings = OneBotMonitorSettings(
+                health_url="http://127.0.0.1:8711/healthz",
+                state_file=state_file,
+                offline_minutes=15,
+                mail_env_file=mail_env,
+                webui_url="http://47.117.164.61:8888",
+            )
+            sent: list[tuple[str, str, str]] = []
+
+            def fake_send(mail_settings: object, *, subject: str, text: str, document: str) -> str:
+                sent.append((str(getattr(mail_settings, "recipient")), subject, text))
+                return f"<msg-{len(sent)}@qq.com>"
+
+            t0 = datetime(2026, 12, 11, 1, 0, 0, tzinfo=TIMEZONE)
+
+            def offline_probe(_url: str) -> dict[str, object]:
+                return {"status": "offline", "ws_connections": 0, "inserted": 649}
+
+            def online_probe(_url: str) -> dict[str, object]:
+                return {"status": "online", "ws_connections": 1, "backfill_inserted": 5}
+
+            # 首次发现离线 -> 等待阈值，不发信。
+            r1 = check_onebot_health_and_notify(settings, now=t0, probe_fn=offline_probe, send_mail_fn=fake_send)
+            self.assertEqual(r1.action, "waiting_threshold")
+            self.assertEqual(len(sent), 0)
+
+            # 持续离线 16 分钟 -> 发一次告警邮件。
+            r2 = check_onebot_health_and_notify(
+                settings, now=t0 + timedelta(minutes=16), probe_fn=offline_probe, send_mail_fn=fake_send
+            )
+            self.assertEqual(r2.action, "alert_sent")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], "2813288477@qq.com")
+            self.assertIn("http://47.117.164.61:8888", sent[0][2])
+
+            # 持续离线 30 分钟 -> 防抖不重复发送。
+            r3 = check_onebot_health_and_notify(
+                settings, now=t0 + timedelta(minutes=30), probe_fn=offline_probe, send_mail_fn=fake_send
+            )
+            self.assertEqual(r3.action, "already_alerted")
+            self.assertEqual(len(sent), 1)
+
+            # 重新上线 -> 发一封恢复通知并重置状态。
+            r4 = check_onebot_health_and_notify(
+                settings, now=t0 + timedelta(minutes=35), probe_fn=online_probe, send_mail_fn=fake_send
+            )
+            self.assertEqual(r4.action, "recovery_sent")
+            self.assertEqual(len(sent), 2)
+            self.assertIn("已重新上线", sent[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()

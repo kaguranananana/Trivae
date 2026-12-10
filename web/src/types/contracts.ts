@@ -23,6 +23,43 @@ export interface ReadinessDTO {
   provider: { status: string; provider?: string | null; model?: string | null }
 }
 
+export interface SystemStatusDTO {
+  checked_at_ms: number
+  today_start_ms: number
+  database: {
+    status: string
+    session_count: number | null
+    message_count: number | null
+    today_message_count: number | null
+    latest_message_timestamp_ms: number | null
+  }
+  semantic: {
+    status: string
+    canonical_message_count: number | null
+    indexed_message_count: number | null
+    lag_messages: number | null
+    last_error: string | null
+  } | null
+  provider: {
+    status: string
+    provider?: string | null
+    model?: string | null
+  }
+  onebot: {
+    configured: boolean
+    status: 'online' | 'offline' | 'unreachable' | 'unconfigured'
+    ws_connections: number
+    qr_available: boolean
+    inserted?: number
+    errors?: number
+    backfill_inserted?: number
+    last_backfill_at?: number | null
+    last_connected_at?: number | null
+    last_disconnected_at?: number | null
+    error?: string
+  }
+}
+
 /** 子消息在当前群转发记录中的位置；original_timestamp 与外层转发时间分开。 */
 export interface ForwardProvenanceDTO {
   root_message_id: string

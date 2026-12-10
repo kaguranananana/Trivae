@@ -11,6 +11,7 @@ import type {
   SourceMessagesResponseDTO,
   StreamEnvelope,
   StreamEvent,
+  SystemStatusDTO,
 } from '@/types/contracts'
 
 export interface StreamHandlers {
@@ -46,6 +47,8 @@ async function request<T>(input: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   readiness: () => request<ReadinessDTO>('/api/readiness'),
+
+  systemStatus: () => request<SystemStatusDTO>('/api/system/status'),
 
   sessions: () => request<SessionDTO[]>('/api/source-sessions'),
 

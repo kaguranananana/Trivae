@@ -56,13 +56,19 @@ try {
     if (r.url().startsWith(baseUrl + '/api/')) events.push({ type: 'response', url: new URL(r.url()).pathname, status: r.status() })
   })
 
-  // 1. Desktop initial scope selection via header scope popover
+  // 1. Desktop initial scope selection via header scope popover & system status popover check
   await page.goto(baseUrl, { waitUntil: 'networkidle', timeout: 25000 })
   await page.getByTestId('current-scope').click()
   await page.getByTestId('scope-session-qq:100').click()
   await page.getByTestId('current-scope').getByText('回复实验').waitFor()
   await assertNoHorizontalOverflow('desktop-empty-scope')
   await capture('01-empty-scope.png')
+  await page.getByTestId('system-status-trigger').click()
+  await page.getByTestId('system-status-popover').waitFor({ timeout: 5000 })
+  await assertNoHorizontalOverflow('desktop-status-popover')
+  await capture('01b-status-popover.png')
+  await page.keyboard.press('Escape')
+  await page.getByTestId('system-status-popover').waitFor({ state: 'hidden' })
 
   // 2. Desktop query & answer render
   await page.getByRole('textbox', { name: '输入问题' }).fill('这个项目有没有实际使用反馈？')

@@ -194,6 +194,25 @@ class OneBotIngestService:
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         self.close()
 
+    @property
+    def allowed_group_ids(self) -> frozenset[str] | None:
+        """返回当前配置的白名单群号（未限制时为 None）。"""
+
+        return self._allowed_group_ids
+
+    def latest_group_timestamp_ms(self, group_id: str) -> int | None:
+        """读取指定群在 Canonical Store 中的最新消息时间戳（毫秒）。"""
+
+        session_id = f"{ONEBOT_PLATFORM}:{group_id}"
+        with self._lock:
+            row = self._store.connection.execute(
+                "SELECT MAX(timestamp) AS latest_ts FROM messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None or row["latest_ts"] is None:
+            return None
+        return int(row["latest_ts"])
+
     def ingest_event(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:
         """处理单条 OneBot 11 事件：群消息写入 Canonical Store 并增量同步词法索引。"""
 

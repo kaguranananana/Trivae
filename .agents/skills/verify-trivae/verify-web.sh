@@ -37,8 +37,9 @@ elif [[ $# -gt 0 ]]; then
 else
     set --
 fi
-# Never read the project dotenv file or real chat data. No external LLM requests.
+# Never read the project dotenv file, real chat data, or host OneBot/QR config. No external LLM requests.
 env -u OPENAI_API_KEY -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY \
+    -u TRIVAE_ONEBOT_HEALTH_URL -u TRIVAE_ONEBOT_QR_PATH -u TRIVAE_ONEBOT_QR_DOCKER_CONTAINER \
     uv run --offline --no-sync --no-env-file python \
     .agents/skills/verify-trivae/scripts/fixture_server.py --scratch "$scratch" --port "$port" "$@" \
     > "$evidence/server.log" 2>&1 &

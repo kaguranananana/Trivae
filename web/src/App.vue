@@ -10,8 +10,9 @@ import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import ChatComposer from '@/components/composer/ChatComposer.vue'
 import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
 import ScopeSwitcher from '@/components/sidebar/ScopeSwitcher.vue'
+import SystemStatusBar from '@/components/sidebar/SystemStatusBar.vue'
 import { useFollowTail } from '@/composables/useFollowTail'
-import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget } from '@/types/contracts'
+import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget, SystemStatusDTO } from '@/types/contracts'
 import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
 import { readConversationIdFromUrl, readScopeFromUrl, writeConversationIdToUrl, writeNavigationToUrl } from '@/utils/url'
@@ -69,6 +70,17 @@ const navigation = ref<HTMLElement | null>(null)
 const sidebarClose = ref<HTMLButtonElement | null>(null)
 const sidebarToggle = ref<HTMLButtonElement | null>(null)
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
+const systemStatusBar = ref<InstanceType<typeof SystemStatusBar> | null>(null)
+const systemStatus = ref<SystemStatusDTO | null>(null)
+
+const onebotOfflineAlert = computed(() => {
+  const state = systemStatus.value?.onebot.status
+  return state === 'offline' || state === 'unreachable'
+})
+
+function openSystemStatusPanel(): void {
+  systemStatusBar.value?.openPanel()
+}
 
 const archivedToast = ref<{ conversationId: string; title: string } | null>(null)
 let archivedToastTimer: ReturnType<typeof setTimeout> | null = null
@@ -433,6 +445,7 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
         @deleted="handleDeleted"
         @archived="handleArchived"
       />
+      <SystemStatusBar ref="systemStatusBar" @status-change="systemStatus = $event" />
     </aside>
 
     <main
@@ -463,6 +476,16 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
             :title="currentScopeDisplay.title"
             @select="handleScopeSelect"
           />
+          <button
+            v-if="onebotOfflineAlert"
+            type="button"
+            class="header-offline-pill"
+            data-testid="header-offline-pill"
+            @click="openSystemStatusPanel"
+          >
+            <span class="system-dot offline" aria-hidden="true" />
+            <span>{{ systemStatus?.onebot.qr_available ? '采集断开 · 扫码' : '采集已断开' }}</span>
+          </button>
         </div>
       </header>
 

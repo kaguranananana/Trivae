@@ -4,6 +4,21 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-11 · WebUI 实时运行状态条、断线扫码、掉线邮件告警与重连自动补漏
+
+- **需求背景**：云端运行 NapCat + `trivae-onebot` 时，此前无法在 WebUI 直观看到实时采集是否在线、今日新增条数及最近入库时间，QQ 小号掉线后难以免 SSH 扫码重连，且断线空窗期会漏收群消息。
+- **改动落地**：
+  - **后端状态聚合与安全扫码 API**：新增 [system_status.py](../src/trivae/interfaces/web/system_status.py) 并接入 [routes.py](../src/trivae/interfaces/web/routes.py) 与 [server.py](../src/trivae/interfaces/web/server.py)，提供 `GET /api/system/status`（复用时间索引返回 `today_message_count`、`latest_message_timestamp_ms`、语义滞后条数及本机回环 OneBot `/healthz` 探活）与 `GET /api/system/onebot-qrcode`（支持本机路径或只读 Docker 容器 PNG，校验 PNG 魔数与 ≤2MB，在线态返回 `409 ONEBOT_ALREADY_ONLINE`，非回环监听返回 `403 QR_LOCAL_ONLY`）。
+  - **OneBot 重连自动补漏与心跳在线态追踪**：新增 [onebot_backfill.py](../src/trivae/interfaces/onebot_backfill.py) 并在 [onebot.py](../src/trivae/data/ingestion/onebot.py) / [onebot_cli.py](../src/trivae/interfaces/onebot_cli.py) 接入 Reverse WS `echo` 响应路由与 `meta_event` 心跳 `bot_online` 状态追踪；WS 建连前与同连接首次收到离线心跳时冻结各群基线水位 `capture_group_baselines`，通过 NapCat `get_group_msg_history`（向前翻页 `reverse_order=True`、`parse_mult_msg=True`、受控回溯上限 48h / 每群 500 条）自动补录离线空窗期消息并同步增量 FTS5。
+  - **掉线防抖邮件告警**：新增 [onebot_monitor.py](../src/trivae/interfaces/onebot_monitor.py) 并注册 `trivae onebot check-health` 子命令，直接复用 [mail.py](../src/trivae/digest/mail.py) SMTP 通道，支持持续断线阈值防抖（默认 15 分钟仅发一次告警，上线后发恢复通知并重置状态）。
+  - **WebUI 左下角状态条与扫码弹层**：新增 [SystemStatusBar.vue](../web/src/components/sidebar/SystemStatusBar.vue) 并接入 [App.vue](../web/src/App.vue)、[client.ts](../web/src/api/client.ts)、[contracts.ts](../web/src/types/contracts.ts) 与 [style.css](../web/src/style.css)，融入暖杂志风侧栏底部；在线显示实时状态与今日新增，断线时侧栏与顶栏同步高亮提醒，点开弹层查看 4 项运行状态与最新二维码（5 秒自动检测重连上线）；同步在 [verify-web.sh](../.agents/skills/verify-trivae/verify-web.sh)、[fixture_server.py](../.agents/skills/verify-trivae/scripts/fixture_server.py) 与 [browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs) 隔离宿主 `TRIVAE_ONEBOT_*` 配置并补充状态弹窗截图校验。
+  - **云端自动部署（`47.117.164.61`）**：备份至 `/opt/trivae/.backup-20261211/` 后同步最新 `src/` 与暖杂志风 `web/dist/`；配置 `trivae-web.service.d/status.conf`（回环探活 + `napcat` 容器只读二维码）、写入 600 权限 `/opt/trivae/.env.alert`（收件 `2813288477@qq.com`）并启用每 5 分钟巡检 `trivae-onebot-monitor.timer`；重启 `trivae-onebot` / `trivae-web`（全程不重启 `napcat` 容器）。
+- **验证与审查**：
+  - 离线校验：`uv run ruff check src tests`、`uv run mypy src`（152 文件）、全量 `uv run pytest -q`（**917 passed, 1 skipped**，后补测定向 38 passed 含 `test_repo_guardrails.py`）、`pnpm -C web test`（**88 passed**）、`pnpm -C web build` 与 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，6 张桌面/移动端/弹窗截图看图自审打磨中文索引文案与日期格式）全绿退出 `0`。
+  - 经 2 轮独立 Codex `--deep` 审查闭环修复 7 项问题：非回环禁用二维码端点（`403 QR_LOCAL_ONLY`）、WS 建连前与同连接离线心跳冻结补采水位防实时消息竞态、NapCat 翻页方向修正为 `reverse_order=True`、心跳 `status.online=false` 离线感知并保持 `ignored` 契约、新群首次补采严守 `max_lookback_hours`、`verify-web.sh` 隔离宿主 OneBot 环境变量。
+  - 云端实机验收：`trivae-onebot` 重连即触发真实自动补漏（`ONEBOT_BACKFILL_DONE groups=6 inserted=3 duplicate=17 errors=0`）；`/api/system/status` 返回 `today_message_count=451`、`onebot.status="online"`、`bot_online=true`、`backfill_inserted=3`；`/api/system/onebot-qrcode` 在线态返回 `409 ONEBOT_ALREADY_ONLINE`；阿里云直连 `smtp.qq.com:465` 登录认证 `250 OK`；`trivae-onebot-monitor.timer` 已激活；公网 `:8888` Basic Auth 正常返回 `401`。
+- **回滚说明**：代码层执行 `git revert <commit>`；云端可停用 `systemctl disable --now trivae-onebot-monitor.timer`、移除 `/etc/systemd/system/trivae-web.service.d/status.conf` 与 `/opt/trivae/.env.alert`、从 `/opt/trivae/.backup-20261211/` 还原 `src/` 与 `web/dist/` 后 `systemctl daemon-reload && systemctl restart trivae-onebot trivae-web`。已通过自动补漏提交至 `trivae.sqlite3` 的合法历史消息（`source_id LIKE 'onebot11:qq:%'`）属于真实群聊增量记录，代码回退后会继续保留且与 FTS5 保持一致，无需删除。
+
 ## 2026-12-11 · 前端暖白纸感极简重构与对话归档功能
 
 - **改动落地**：
