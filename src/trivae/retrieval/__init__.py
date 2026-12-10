@@ -11,6 +11,7 @@ from trivae.retrieval.identity import (
 from trivae.retrieval.lexical import LexicalRetrieval
 from trivae.retrieval.semantic import (
     EmbeddingModelIdentity,
+    OpenAICompatibleEmbeddingProvider,
     SemanticBuildStats,
     SemanticChunk,
     SemanticChunkConfig,
@@ -26,6 +27,7 @@ from trivae.retrieval.semantic import (
     SemanticRetrievalResult,
     SentenceTransformerEmbeddingProvider,
     SQLiteSemanticIndex,
+    create_embedding_provider,
 )
 from trivae.retrieval.sql import (
     MAX_SQL_RESULT_ROWS,
@@ -87,6 +89,7 @@ __all__ = [
     "RetrievalMetadata",
     "RetrievalResult",
     "EmbeddingModelIdentity",
+    "OpenAICompatibleEmbeddingProvider",
     "SemanticBuildStats",
     "SemanticChunk",
     "SemanticChunkRange",
@@ -102,6 +105,7 @@ __all__ = [
     "SemanticRetrievalResult",
     "SentenceTransformerEmbeddingProvider",
     "SQLiteSemanticIndex",
+    "create_embedding_provider",
     "StructuredAggregateResult",
     "StructuredMessageResult",
     "StructuredRetrieval",

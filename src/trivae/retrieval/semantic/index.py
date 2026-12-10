@@ -872,6 +872,15 @@ class SQLiteSemanticIndex:
             raise SemanticIndexStorageError("semantic vector contains a non-finite value")
         return vector
 
+    def session_max_end_timestamps(self, session_ids: Sequence[str]) -> dict[str, int]:
+        if not session_ids:
+            return {}
+        placeholders = ",".join("?" for _ in session_ids)
+        sql = f"SELECT session_id, MAX(end_timestamp) FROM semantic_chunks WHERE session_id IN ({placeholders}) GROUP BY session_id"
+        with self._storage_errors("failed to read semantic chunk session max end_timestamp"):
+            rows = self._read_connection().execute(sql, tuple(session_ids)).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows if row[1] is not None}
+
     @staticmethod
     def _pack_vector(vector: Sequence[float]) -> bytes:
         """使用 sqlite-vec 要求的 little-endian float32 二进制表示，不生成 hash。"""

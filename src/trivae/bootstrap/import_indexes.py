@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import closing
 from pathlib import Path
 
+from trivae.config.dotenv import load_environment_file
 from trivae.data.ingestion.auto_import_contracts import IndexKind, IndexWork
 from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.retrieval.semantic.builder import SemanticIndexBuilder
 from trivae.retrieval.semantic.contracts import EmbeddingProvider
-from trivae.retrieval.semantic.embedding import SentenceTransformerEmbeddingProvider
+from trivae.retrieval.semantic.embedding_api import create_embedding_provider
 from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 
 logger = logging.getLogger(__name__)
@@ -36,8 +38,13 @@ class LocalImportIndexUpdater:
             logger.info("Import lexical index completed: %s", stats)
             return
 
-        # 模型仅在真的有语义索引待办时装配，不影响空目录或纯重复执行。
-        provider = self.semantic_provider or SentenceTransformerEmbeddingProvider()
+        # 模型仅在真的有语义索引待办时装配，不影响空目录或纯重复执行；同时读取 .env 以与 CLI/Web 保持一致。
+        if self.semantic_provider is not None:
+            provider = self.semantic_provider
+        else:
+            merged_env = dict(os.environ)
+            load_environment_file(None, environ=merged_env)
+            provider = create_embedding_provider(merged_env)
         with (
             closing(SQLiteCanonicalReadRepository(self.database_path)) as repository,
             closing(SQLiteSemanticIndex(self.semantic_path)) as semantic,

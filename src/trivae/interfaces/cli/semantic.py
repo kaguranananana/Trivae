@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 
 import trivae.interfaces.cli as _cli
 from trivae.bootstrap.application import TrivaeApplication
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope, SemanticSearchInput
+from trivae.config.dotenv import DotenvError
 from trivae.interfaces.cli.evaluation import _write_json_projection
 from trivae.retrieval.semantic.contracts import (
     SemanticError,
     SemanticIndexStatusReport,
     SemanticRetrievalResult,
 )
+from trivae.retrieval.semantic.embedding_api import create_embedding_provider
 from trivae.retrieval.structured import RetrievalError
 
 
@@ -124,13 +127,20 @@ def _run_semantic_command(args: argparse.Namespace) -> int:
     """semantic CLI 只通过 Application facade 操作独立 derived index。"""
 
     try:
+        merged_env = dict(os.environ)
+        _cli.load_environment_file(None, environ=merged_env)
+        semantic_provider = create_embedding_provider(merged_env)
         with _cli.create_application(
             args.database,
             semantic_index_path=args.semantic_index,
+            semantic_provider=semantic_provider,
         ) as application:
             rebuild: dict[str, object] | None = None
             integrity: dict[str, object] | None = None
-            if args.semantic_command == "rebuild":
+            if args.semantic_command == "update":
+                rebuild = application.update_semantic_index().to_dict()
+                integrity = application.validate_semantic_index().to_dict()
+            elif args.semantic_command == "rebuild":
                 # 续建必须由用户显式选择；默认 rebuild 仍然清空并重建派生索引。
                 rebuild = application.rebuild_semantic_index(resume=args.resume).to_dict()
                 integrity = application.validate_semantic_index().to_dict()
@@ -143,9 +153,9 @@ def _run_semantic_command(args: argparse.Namespace) -> int:
             if args.semantic_command == "status":
                 _write_json_projection(status_projection, None)
                 return 0
-            if args.semantic_command == "rebuild":
+            if args.semantic_command in ("update", "rebuild"):
                 _write_json_projection(
-                    {"rebuild": rebuild, "integrity": integrity, "status": status_projection},
+                    {args.semantic_command: rebuild, "integrity": integrity, "status": status_projection},
                     None,
                 )
                 return 0 if integrity is not None and integrity["status"] == "valid" else 1
@@ -162,7 +172,7 @@ def _run_semantic_command(args: argparse.Namespace) -> int:
                     None,
                 )
                 return 0 if smoke["tool_status"] in ("ok", "partial") else 1
-    except (CapabilityContractError, SemanticError, RetrievalError) as exc:
+    except (CapabilityContractError, DotenvError, SemanticError, RetrievalError) as exc:
         print(
             json.dumps(
                 {

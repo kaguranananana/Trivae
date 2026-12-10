@@ -643,3 +643,6 @@ class SemanticIndexStore(Protocol):
         end_timestamp: int | None = None,
     ) -> tuple[SemanticIndexCandidate, ...]:
         """只返回向量候选与范围元数据，不把它们伪装成 canonical message。"""
+
+    def session_max_end_timestamps(self, session_ids: Sequence[str]) -> dict[str, int]:
+        """返回给定 session 已索引 chunk 的最大 end_timestamp，供热尾追加边界校验。"""

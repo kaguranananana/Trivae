@@ -103,11 +103,29 @@ class SemanticRetrieval:
             raise SemanticIndexUnavailable("semantic index has no vector chunks")
 
         canonical_count = self.repository.count_messages(MessageQuery(limit=1))
-        if canonical_count != state.canonical_message_count:
-            raise SemanticIndexStale("canonical message count changed; rebuild semantic index")
         canonical_revision = self.repository.canonical_revision()
-        if canonical_revision != state.canonical_revision:
-            raise SemanticIndexStale("canonical message content changed; rebuild semantic index")
+        lag_message_count = canonical_count - state.canonical_message_count
+        lag_revisions = canonical_revision - state.canonical_revision
+        lagging_tail = False
+        if lag_message_count != 0 or lag_revisions != 0:
+            # 仅当变更全部是严格晚于已索引 chunk 尾端的纯追加 INSERT 时，才允许热尾容忍；
+            # 任何原地修改、删行、转发补齐或向旧时间段补录迟到消息都必须显式判 stale。
+            if lag_message_count <= 0 or lag_revisions != lag_message_count:
+                raise SemanticIndexStale("canonical message content changed; rebuild semantic index")
+            min_new_timestamps = self.repository.append_only_session_min_timestamps(
+                state.canonical_revision,
+                canonical_revision,
+            )
+            if not min_new_timestamps:
+                raise SemanticIndexStale("canonical changes are not pure appends; rebuild semantic index")
+            indexed_max_timestamps = self.store.session_max_end_timestamps(tuple(min_new_timestamps))
+            for session_id, min_new_ts in min_new_timestamps.items():
+                indexed_max_ts = indexed_max_timestamps.get(session_id)
+                if indexed_max_ts is not None and min_new_ts <= indexed_max_ts:
+                    raise SemanticIndexStale(
+                        "canonical messages were inserted inside an indexed time range; rebuild semantic index"
+                    )
+            lagging_tail = True
 
         limit = query.limit
         if limit is None:
@@ -226,8 +244,18 @@ class SemanticRetrieval:
         # 空 messages 是源文件的信息缺口，不能因本次没有命中就宣称检索覆盖完整。
         missing_forward_nodes = self.repository.forward_content_gaps(query)
         pool_exhausted = len(candidates) >= candidate_pool
-        partial = state.status == "partial" or pool_exhausted or expansion.partial or bool(missing_forward_nodes)
+        partial = (
+            state.status == "partial"
+            or lagging_tail
+            or pool_exhausted
+            or expansion.partial
+            or bool(missing_forward_nodes)
+        )
         truncated = pool_exhausted or expansion.truncated
+        known_gaps = (
+            *(("semantic_index_lagging_tail",) if lagging_tail else ()),
+            *(("unexpanded_forward_content",) if missing_forward_nodes else ()),
+        )
         latency_ms = (perf_counter() - started) * 1000
         return SemanticRetrievalResult(
             query=query,
@@ -245,7 +273,7 @@ class SemanticRetrieval:
                     if state.status == "partial"
                     else "canonical_plus_semantic_index"
                 ),
-                known_gaps=("unexpanded_forward_content",) if missing_forward_nodes else (),
+                known_gaps=known_gaps,
             ),
             partial=partial,
             truncated=truncated,
@@ -259,6 +287,10 @@ class SemanticRetrieval:
                     "canonical_message_count": canonical_count,
                     "indexed_message_count": state.indexed_message_count,
                     "canonical_revision": canonical_revision,
+                    "semantic_index_lagging": lagging_tail,
+                    "semantic_indexed_revision": state.canonical_revision,
+                    "semantic_lag_message_count": lag_message_count,
+                    "semantic_lag_revisions": lag_revisions,
                     "forwarded_message_count": state.forwarded_message_count,
                     "indexed_forwarded_message_count": state.indexed_forwarded_message_count,
                     "indexed_chunk_count": state.chunk_count,
@@ -281,7 +313,7 @@ class SemanticRetrieval:
                     "context_source_budget": MAX_AUTOMATIC_CONTEXT_SOURCE_HITS,
                     "known_gaps": (
                         *(("ann_candidate_pool",) if pool_exhausted else ()),
-                        *(("unexpanded_forward_content",) if missing_forward_nodes else ()),
+                        *known_gaps,
                     ),
                     "unexpanded_forward_node_count": len(missing_forward_nodes),
                     "unexpanded_forward_nodes": missing_forward_nodes[:20],

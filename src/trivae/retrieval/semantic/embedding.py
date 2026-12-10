@@ -1,4 +1,4 @@
-"""Python local Embedding provider for the v1 semantic retrieval baseline."""
+"""Python local Embedding provider for the semantic retrieval baseline."""
 
 from __future__ import annotations
 
@@ -23,6 +23,74 @@ DEFAULT_QUERY_INSTRUCTION = (
     "Given a chat history search query, retrieve relevant conversation messages that answer the query"
 )
 _DEFAULT_MPS_CACHE_RELEASE_INTERVAL = 16
+
+
+def _normalize_texts(texts: Sequence[str], name: str) -> tuple[str, ...]:
+    """拒绝空文本，避免向量数量与 canonical child 数量发生隐式错位。"""
+
+    normalized = tuple(text.strip() if isinstance(text, str) else "" for text in texts)
+    if any(not text for text in normalized):
+        raise SemanticEmbeddingError(f"embedding {name} contains empty text")
+    return normalized
+
+
+def _format_query_text(query_instruction: str, text: str) -> str:
+    return f"Instruct: {query_instruction}\nQuery: {text}"
+
+
+def _validate_vectors(
+    encoded: object,
+    *,
+    expected_count: int,
+    dimension: int,
+    normalized: bool,
+) -> tuple[tuple[float, ...], ...]:
+    """逐向量校验 count、dimension、finite 和 normalized contract。"""
+
+    to_list = getattr(encoded, "tolist", None)
+    value = to_list() if callable(to_list) else encoded
+    if expected_count == 1 and isinstance(value, Sequence) and value and isinstance(value[0], (int, float)):
+        rows: list[object] = [value]
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        rows = list(value)
+    else:
+        raise SemanticEmbeddingError("embedding output is not a sequence")
+    if len(rows) != expected_count:
+        raise SemanticEmbeddingError(
+            f"embedding output count mismatch: expected {expected_count}, got {len(rows)}"
+        )
+
+    vectors: list[tuple[float, ...]] = []
+    for row in rows:
+        row_to_list = getattr(row, "tolist", None)
+        row_value = row_to_list() if callable(row_to_list) else row
+        if not isinstance(row_value, Sequence) or isinstance(row_value, (str, bytes)):
+            raise SemanticEmbeddingError("embedding row is not a numeric sequence")
+        try:
+            vector = tuple(float(item) for item in row_value)
+        except (TypeError, ValueError) as exc:
+            raise SemanticEmbeddingError("embedding row contains a non-numeric value") from exc
+        if len(vector) != dimension:
+            raise SemanticEmbeddingError(
+                f"embedding dimension mismatch: expected {dimension}, got {len(vector)}"
+            )
+        if any(not math.isfinite(item) for item in vector):
+            raise SemanticEmbeddingError("embedding row contains a non-finite value")
+        if normalized:
+            # Qwen3 的 Normalize 模块可能在 bfloat16/fp16 输出下留下约 1e-3 的范数误差；
+            # 在转换为 Python float 后再次做一次确定性 float64 归一化，确保写入 vec0 的
+            # 实际向量满足 identity，而不是用放宽阈值掩盖“normalized”语义漂移。
+            norm = math.sqrt(sum(item * item for item in vector))
+            if norm <= 0.0 or not math.isfinite(norm):
+                raise SemanticEmbeddingError("embedding row has an invalid normalization norm")
+            vector = tuple(item / norm for item in vector)
+            normalized_norm = math.sqrt(sum(item * item for item in vector))
+            if abs(normalized_norm - 1.0) > 1e-6:
+                raise SemanticEmbeddingError(
+                    f"embedding row could not be normalized: norm={normalized_norm:.6f}"
+                )
+        vectors.append(vector)
+    return tuple(vectors)
 
 
 class SentenceTransformerEmbeddingProvider:
@@ -92,11 +160,16 @@ class SentenceTransformerEmbeddingProvider:
     def embed_documents(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
         """对 document 原文编码；document 不添加 query instruction。"""
 
-        normalized_texts = self._normalize_texts(texts, "documents")
+        normalized_texts = _normalize_texts(texts, "documents")
         if not normalized_texts:
             return ()
         encoded = self._encode(normalized_texts)
-        vectors = self._validate_vectors(encoded, len(normalized_texts))
+        vectors = _validate_vectors(
+            encoded,
+            expected_count=len(normalized_texts),
+            dimension=self._identity.dimension,
+            normalized=self._identity.normalized,
+        )
         self._document_batch_count += 1
         if self._document_batch_count % self._mps_cache_release_interval == 0:
             self._release_mps_cache()
@@ -105,10 +178,15 @@ class SentenceTransformerEmbeddingProvider:
     def embed_query(self, text: str) -> tuple[float, ...]:
         """只给 query 添加 Qwen3 retrieval instruction，并返回单个向量。"""
 
-        normalized_texts = self._normalize_texts((text,), "query")
-        instructed = f"Instruct: {self.identity.query_instruction}\nQuery: {normalized_texts[0]}"
+        normalized_texts = _normalize_texts((text,), "query")
+        instructed = _format_query_text(self.identity.query_instruction, normalized_texts[0])
         encoded = self._encode((instructed,))
-        vectors = self._validate_vectors(encoded, 1)
+        vectors = _validate_vectors(
+            encoded,
+            expected_count=1,
+            dimension=self._identity.dimension,
+            normalized=self._identity.normalized,
+        )
         self._release_mps_cache()
         return vectors[0]
 
@@ -171,60 +249,3 @@ class SentenceTransformerEmbeddingProvider:
             raise SemanticEmbeddingError(
                 f"embedding encode failed: {type(exc).__name__}: {exc}"
             ) from exc
-
-    @staticmethod
-    def _normalize_texts(texts: Sequence[str], name: str) -> tuple[str, ...]:
-        """拒绝空文本，避免向量数量与 canonical child 数量发生隐式错位。"""
-
-        normalized = tuple(text.strip() if isinstance(text, str) else "" for text in texts)
-        if any(not text for text in normalized):
-            raise SemanticEmbeddingError(f"embedding {name} contains empty text")
-        return normalized
-
-    def _validate_vectors(self, encoded: object, expected_count: int) -> tuple[tuple[float, ...], ...]:
-        """逐向量校验 count、dimension、finite 和 normalized contract。"""
-
-        to_list = getattr(encoded, "tolist", None)
-        value = to_list() if callable(to_list) else encoded
-        if expected_count == 1 and isinstance(value, Sequence) and value and isinstance(value[0], (int, float)):
-            rows: list[object] = [value]
-        elif isinstance(value, Sequence):
-            rows = list(value)
-        else:
-            raise SemanticEmbeddingError("embedding output is not a sequence")
-        if len(rows) != expected_count:
-            raise SemanticEmbeddingError(
-                f"embedding output count mismatch: expected {expected_count}, got {len(rows)}"
-            )
-
-        vectors: list[tuple[float, ...]] = []
-        for row in rows:
-            row_to_list = getattr(row, "tolist", None)
-            row_value = row_to_list() if callable(row_to_list) else row
-            if not isinstance(row_value, Sequence) or isinstance(row_value, (str, bytes)):
-                raise SemanticEmbeddingError("embedding row is not a numeric sequence")
-            try:
-                vector = tuple(float(item) for item in row_value)
-            except (TypeError, ValueError) as exc:
-                raise SemanticEmbeddingError("embedding row contains a non-numeric value") from exc
-            if len(vector) != self.identity.dimension:
-                raise SemanticEmbeddingError(
-                    f"embedding dimension mismatch: expected {self.identity.dimension}, got {len(vector)}"
-                )
-            if any(not math.isfinite(item) for item in vector):
-                raise SemanticEmbeddingError("embedding row contains a non-finite value")
-            if self.identity.normalized:
-                # Qwen3 的 Normalize 模块可能在 bfloat16 输出下留下约 1e-3 的范数误差；
-                # 在转换为 Python float 后再次做一次确定性 float64 归一化，确保写入 vec0 的
-                # 实际向量满足 identity，而不是用放宽阈值掩盖“normalized”语义漂移。
-                norm = math.sqrt(sum(item * item for item in vector))
-                if norm <= 0.0 or not math.isfinite(norm):
-                    raise SemanticEmbeddingError("embedding row has an invalid normalization norm")
-                vector = tuple(item / norm for item in vector)
-                normalized_norm = math.sqrt(sum(item * item for item in vector))
-                if abs(normalized_norm - 1.0) > 1e-6:
-                    raise SemanticEmbeddingError(
-                        f"embedding row could not be normalized: norm={normalized_norm:.6f}"
-                    )
-            vectors.append(vector)
-        return tuple(vectors)

@@ -208,6 +208,10 @@ class HybridRetrieval:
             "rrf_k": RRF_K,
             "fused_unique_candidates": total_fused,
         }
+        if sem_result.metadata.details.get("semantic_index_lagging"):
+            details["semantic_index_lagging"] = True
+            details["semantic_indexed_revision"] = sem_result.metadata.details.get("semantic_indexed_revision")
+            details["semantic_lag_message_count"] = sem_result.metadata.details.get("semantic_lag_message_count")
         if query.resolved_time_range is not None:
             details["resolved_time_range"] = dict(query.resolved_time_range)
 

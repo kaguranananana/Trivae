@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import httpx
 
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
@@ -22,6 +25,10 @@ from trivae.retrieval.semantic.contracts import (
     SemanticRetrievalResult,
 )
 from trivae.retrieval.semantic.embedding import SentenceTransformerEmbeddingProvider
+from trivae.retrieval.semantic.embedding_api import (
+    OpenAICompatibleEmbeddingProvider,
+    create_embedding_provider,
+)
 
 
 class _DeterministicProvider:
@@ -489,17 +496,101 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(provider.query_texts, [])
 
                 application.rebuild_semantic_index()
+                application.rebuild_lexical_index()
                 write_export(
                     raw,
                     "semantic-followup(100).json",
-                    [make_message("m3", 3, 1_768_435_200_000 + 3 * 60 * 60 * 1000, "new data " + "detail " * 30)],
+                    [make_message("m3", 3, 1_768_435_200_000 + 3 * 60 * 60 * 1000, "budget hot tail live detail")],
                     chat_name="Semantic Fixture",
                     peer_uid=None,
                     version="5.5.64",
                 )
                 application.import_directory(raw)
-                stale = application.invoke_tool("semantic_search", request, scope)
-                self.assertEqual(stale.error.code, "SEMANTIC_INDEX_STALE")
+                application.rebuild_lexical_index()
+
+                # 追加新消息形成的热尾滞后允许继续召回历史向量，但必须显式标为 partial + lagging_tail。
+                lagging = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(lagging.status, "partial")
+                self.assertIsNone(lagging.error)
+                assert isinstance(lagging.data, SemanticRetrievalResult)
+                self.assertEqual(lagging.data.coverage.status, "partial")
+                self.assertIn("semantic_index_lagging_tail", lagging.data.coverage.known_gaps)
+                self.assertTrue(lagging.data.metadata.details["semantic_index_lagging"])
+                self.assertEqual(lagging.data.metadata.details["semantic_lag_message_count"], 1)
+
+                # hybrid_search 同时融合历史向量与实时 FTS5，新消息 m3 也能立即命中。
+                from trivae.capabilities.contracts import HybridSearchInput
+                from trivae.retrieval.hybrid import HybridRetrievalResult
+
+                hybrid = application.invoke_tool(
+                    "hybrid_search",
+                    HybridSearchInput(query="budget", keyword="hot tail", session_ids=("qq:100",), limit=5),
+                    ExecutionScope(allowed_session_ids=("qq:100",), max_results=5),
+                )
+                self.assertEqual(hybrid.status, "partial")
+                self.assertIsNone(hybrid.error)
+                assert isinstance(hybrid.data, HybridRetrievalResult)
+                self.assertIn("semantic_index_lagging_tail", hybrid.data.coverage.known_gaps)
+                self.assertTrue(hybrid.data.metadata.details["semantic_index_lagging"])
+                self.assertIn("qq:100:m3", hybrid.data.primary_message_ids)
+
+                # 增量更新后恢复完全同步；但原地篡改或删行回退依然必须显式报 SEMANTIC_INDEX_STALE。
+                application.update_semantic_index()
+                synced = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(synced.status, "ok")
+                assert isinstance(synced.data, SemanticRetrievalResult)
+                self.assertFalse(synced.data.metadata.details["semantic_index_lagging"])
+
+                application.store.connection.execute(
+                    "UPDATE messages SET content_text = 'mutated budget text' WHERE internal_message_id = 'qq:100:m1'"
+                )
+                application.store.connection.commit()
+                mutated = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(mutated.error.code, "SEMANTIC_INDEX_STALE")
+
+                # 修改旧消息后再追加新消息（净增 1 条），也不能掩盖旧消息变更。
+                pre_mutate_rev = application.semantic_index_status().indexed_canonical_revision
+                assert pre_mutate_rev is not None
+                write_export(
+                    raw,
+                    "semantic-after-mutate(100).json",
+                    [make_message("m4", 4, 1_768_435_200_000 + 4 * 60 * 60 * 1000, "append after mutate " + "x " * 20)],
+                    chat_name="Semantic Fixture",
+                    peer_uid=None,
+                    version="5.5.64",
+                )
+                application.import_directory(raw)
+                self.assertIsNone(
+                    application.read_repository.append_only_session_min_timestamps(
+                        pre_mutate_rev,
+                        application.read_repository.canonical_revision(),
+                    )
+                )
+                mutated_then_append = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(mutated_then_append.error.code, "SEMANTIC_INDEX_STALE")
+
+                # 重新同步后，向已索引区间 [m1, m4] 中间补录迟到消息必须判 stale，避免范围恢复报错。
+                application.rebuild_semantic_index()
+                write_export(
+                    raw,
+                    "semantic-late-backfill(100).json",
+                    [make_message("m_mid", 2, 1_768_435_200_000 + 30 * 60 * 1000, "late backfill inside range")],
+                    chat_name="Semantic Fixture",
+                    peer_uid=None,
+                    version="5.5.64",
+                )
+                application.import_directory(raw)
+                late_backfill = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(late_backfill.error.code, "SEMANTIC_INDEX_STALE")
+
+                application.rebuild_semantic_index()
+                for tbl in ("message_sources", "message_variants", "messages"):
+                    application.store.connection.execute(
+                        f"DELETE FROM {tbl} WHERE internal_message_id = 'qq:100:m4'"
+                    )
+                application.store.connection.commit()
+                shrank = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(shrank.error.code, "SEMANTIC_INDEX_STALE")
 
     def test_semantic_filters_top_k_and_partial_coverage_are_explicit(self) -> None:
         """验证 session/time/sender/type filter、bounded pool 和 partial 状态都可观察。"""
@@ -627,6 +718,201 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertIn("budget", transcript)
                 self.assertIn("实际用过", transcript)
                 self.assertIn("->m1-1", transcript)
+
+    def test_openai_compatible_provider_batches_orders_normalizes_and_instructs_query(self) -> None:
+        """OpenAI 兼容 HTTP provider 应按 batch 请求、按 index 还原顺序并仅给 query 加 instruction。"""
+
+        seen_requests: list[tuple[str, str | None, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_requests.append((str(request.url), request.headers.get("authorization"), body))
+            inputs = body["input"]
+            if len(inputs) == 2:
+                # 故意逆序返回 index，验证按 index 稳定重排与 float64 归一化。
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"index": 1, "embedding": [0.0, 2.0, 0.0]},
+                            {"index": 0, "embedding": [3.0, 4.0, 0.0]},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.0, 0.0, 5.0]}]})
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            provider = OpenAICompatibleEmbeddingProvider(
+                base_url="https://api.example.test/v1/",
+                api_key="sk-secret-test-token",
+                model="Qwen/Qwen3-Embedding-0.6B",
+                dimension=3,
+                batch_size=2,
+                client=client,
+            )
+            docs = provider.embed_documents(("first", "second", "third"))
+            query = provider.embed_query("find me")
+
+        self.assertEqual(len(seen_requests), 3)
+        self.assertEqual(seen_requests[0][0], "https://api.example.test/v1/embeddings")
+        self.assertEqual(seen_requests[0][1], "Bearer sk-secret-test-token")
+        self.assertEqual(seen_requests[0][2]["input"], ["first", "second"])
+        self.assertEqual(seen_requests[1][2]["input"], ["third"])
+        self.assertTrue(str(seen_requests[2][2]["input"][0]).startswith("Instruct: "))
+        self.assertIn("Query: find me", str(seen_requests[2][2]["input"][0]))
+        self.assertAlmostEqual(docs[0][0], 0.6, places=6)
+        self.assertAlmostEqual(docs[0][1], 0.8, places=6)
+        self.assertAlmostEqual(docs[1][1], 1.0, places=6)
+        self.assertAlmostEqual(docs[2][2], 1.0, places=6)
+        self.assertAlmostEqual(query[2], 1.0, places=6)
+        self.assertNotIn("sk-secret-test-token", json.dumps(provider.identity.to_dict()))
+
+    def test_openai_compatible_provider_redacts_http_error_body_and_rejects_bad_indices(self) -> None:
+        """HTTP 报错只保留状态码与白名单错误码，不得泄露 api_key 或回显群聊文本，且拒绝非法 index。"""
+
+        def error_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                422,
+                json={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "batch_too_large",
+                        "message": "rejected input: secret group chat content and sk-must-not-leak",
+                    }
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(error_handler)) as client:
+            provider = OpenAICompatibleEmbeddingProvider(
+                base_url="https://api.example.test/v1",
+                api_key="sk-must-not-leak",
+                dimension=3,
+                client=client,
+            )
+            with self.assertRaises(SemanticEmbeddingError) as caught:
+                provider.embed_query("secret group chat content")
+        message = str(caught.exception)
+        self.assertIn("HTTP 422", message)
+        self.assertIn("type=invalid_request_error", message)
+        self.assertIn("code=batch_too_large", message)
+        self.assertNotIn("sk-must-not-leak", message)
+        self.assertNotIn("secret group chat content", message)
+
+        def bad_index_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": 0, "embedding": [1.0, 0.0, 0.0]},
+                        {"index": 0, "embedding": [0.0, 1.0, 0.0]},
+                    ]
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(bad_index_handler)) as client:
+            provider = OpenAICompatibleEmbeddingProvider(
+                base_url="https://api.example.test/v1",
+                api_key="sk-test",
+                dimension=3,
+                client=client,
+            )
+            with self.assertRaises(SemanticEmbeddingError):
+                provider.embed_documents(("a", "b"))
+
+    def test_import_index_updater_loads_dotenv_for_remote_embedding_provider(self) -> None:
+        """LocalImportIndexUpdater 在有语义待办时应读取 .env，与 CLI/Web 选出一致的 Embedding provider。"""
+
+        import os
+
+        from trivae.bootstrap.import_indexes import create_import_index_updater
+        from trivae.data.ingestion.auto_import_contracts import IndexWork
+
+        captured_providers: list[object] = []
+
+        class _FakeBuilder:
+            def __init__(self, _repo: object, _sem: object, provider: object, **_kwargs: object) -> None:
+                captured_providers.append(provider)
+
+            def update(self) -> SimpleNamespace:
+                return SimpleNamespace(to_dict=lambda: {"status": "completed"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "db.sqlite3"
+            (root / ".env").write_text(
+                "TRIVAE_EMBEDDING_PROVIDER=openai-compatible\n"
+                "TRIVAE_EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1\n"
+                "TRIVAE_EMBEDDING_KEY=sk-import-once-test\n",
+                encoding="utf-8",
+            )
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with (
+                    patch.dict(os.environ, {}, clear=False),
+                    patch("trivae.bootstrap.import_indexes.SemanticIndexBuilder", _FakeBuilder),
+                    patch("trivae.bootstrap.import_indexes.SQLiteCanonicalReadRepository"),
+                    patch("trivae.bootstrap.import_indexes.SQLiteSemanticIndex"),
+                ):
+                    os.environ.pop("TRIVAE_EMBEDDING_PROVIDER", None)
+                    os.environ.pop("TRIVAE_EMBEDDING_BASE_URL", None)
+                    os.environ.pop("TRIVAE_EMBEDDING_KEY", None)
+                    updater = create_import_index_updater(db_path)
+                    updater.update(
+                        "semantic",
+                        (
+                            IndexWork(
+                                batch_id="b-1",
+                                index_kind="semantic",
+                                source_file="f.json",
+                                source_id=None,
+                                session_id=None,
+                                inserted_count=1,
+                                status="pending",
+                                attempts=0,
+                                last_error=None,
+                            ),
+                        ),
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+        self.assertEqual(len(captured_providers), 1)
+        self.assertIsInstance(captured_providers[0], OpenAICompatibleEmbeddingProvider)
+
+    def test_create_embedding_provider_selects_and_validates_env_config(self) -> None:
+        """环境变量工厂默认返回本地 provider，显式开启 API 时强制校验必填项。"""
+
+        default_provider = create_embedding_provider({})
+        self.assertIsInstance(default_provider, SentenceTransformerEmbeddingProvider)
+
+        api_provider = create_embedding_provider(
+            {
+                "TRIVAE_EMBEDDING_PROVIDER": "openai-compatible",
+                "TRIVAE_EMBEDDING_BASE_URL": "https://api.siliconflow.cn/v1",
+                "TRIVAE_EMBEDDING_KEY": "sk-test",
+                "TRIVAE_EMBEDDING_IDENTITY_PROVIDER": "sentence-transformers",
+                "TRIVAE_EMBEDDING_BATCH_SIZE": "16",
+            }
+        )
+        self.assertIsInstance(api_provider, OpenAICompatibleEmbeddingProvider)
+        self.assertEqual(api_provider.identity.provider, "sentence-transformers")
+        self.assertEqual(api_provider.identity.model, "Qwen/Qwen3-Embedding-0.6B")
+        self.assertEqual(api_provider.document_batch_size, 16)
+
+        for bad_env in (
+            {"TRIVAE_EMBEDDING_PROVIDER": "unknown"},
+            {"TRIVAE_EMBEDDING_PROVIDER": "openai-compatible", "TRIVAE_EMBEDDING_KEY": "sk-test"},
+            {"TRIVAE_EMBEDDING_PROVIDER": "openai-compatible", "TRIVAE_EMBEDDING_BASE_URL": "https://api.example.test/v1"},
+            {
+                "TRIVAE_EMBEDDING_PROVIDER": "openai-compatible",
+                "TRIVAE_EMBEDDING_BASE_URL": "https://api.example.test/v1",
+                "TRIVAE_EMBEDDING_KEY": "sk-test",
+                "TRIVAE_EMBEDDING_BATCH_SIZE": "0",
+            },
+        ):
+            with self.assertRaises(SemanticEmbeddingError):
+                create_embedding_provider(bad_env)
 
 
 if __name__ == "__main__":

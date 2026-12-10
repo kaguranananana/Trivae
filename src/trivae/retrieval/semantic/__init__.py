@@ -21,6 +21,10 @@ from trivae.retrieval.semantic.contracts import (
     SemanticRetrievalResult,
 )
 from trivae.retrieval.semantic.embedding import SentenceTransformerEmbeddingProvider
+from trivae.retrieval.semantic.embedding_api import (
+    OpenAICompatibleEmbeddingProvider,
+    create_embedding_provider,
+)
 from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 
@@ -28,7 +32,9 @@ __all__ = [
     "DEFAULT_SEMANTIC_CHUNK_CONFIG",
     "SEMANTIC_CHUNKER_VERSION",
     "EmbeddingModelIdentity",
+    "OpenAICompatibleEmbeddingProvider",
     "SentenceTransformerEmbeddingProvider",
+    "create_embedding_provider",
     "SemanticBuildStats",
     "SemanticChunk",
     "SemanticChunkRange",
