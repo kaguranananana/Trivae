@@ -74,6 +74,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from trivae.interfaces.auth_cli import run_auth_command
 
         return run_auth_command(args)
+    if args.command == "onebot":
+        from trivae.interfaces.onebot_cli import run_onebot_command
+
+        return run_onebot_command(args)
     if args.command == "web":
         return _run_web_command(args)
     if args.command == "eval":

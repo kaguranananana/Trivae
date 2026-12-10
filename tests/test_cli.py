@@ -31,6 +31,8 @@ class CliTests(unittest.TestCase):
 
         smoke = parser.parse_args(["semantic", "smoke", "--query", "框架为什么难维护", "--session-id", "qq:100", "--limit", "3", "--rebuild"])
         self.assertEqual((smoke.semantic_command, smoke.session_id, smoke.limit, smoke.rebuild), ("smoke", ["qq:100"], 3, True))
+        sem_update = parser.parse_args(["semantic", "update", "--database", "custom.sqlite3"])
+        self.assertEqual((sem_update.command, sem_update.semantic_command, sem_update.database), ("semantic", "update", Path("custom.sqlite3")))
 
         exported = parser.parse_args(["trace", "export", "trace-1", "--database", "custom.sqlite3", "--output", "trace.log", "--view", "raw", "--context", "full"])
         self.assertEqual(

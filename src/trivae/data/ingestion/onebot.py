@@ -1,0 +1,407 @@
+"""OneBot 11 实时群消息归一化与 SQLite 入库适配器。
+
+只处理标准 OneBot 11 事件语义，不绑定 NapCat / Lagrange / LLOneBot 等具体协议端；
+与 QQChatExporter 历史导入共用同一个 Canonical Store 与词法增量水位。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from trivae.data.ingestion.onebot_segments import (
+    ONEBOT_MESSAGE_ID_PREFIX,
+    POSITIVE_INT_RE,
+    normalize_segments,
+    optional_non_negative_int,
+    optional_text,
+    require_message_id,
+    require_positive_id,
+    require_timestamp_ms,
+)
+from trivae.data.ingestion.qq_export import QQExportParser
+from trivae.data.model import (
+    CanonicalMessage,
+    ChatSession,
+    RecordValidationError,
+    SourceDescriptor,
+)
+from trivae.data.storage.sqlite import SQLiteCanonicalStore
+from trivae.data.storage.sqlite_lexical import (
+    sync_lexical_enriched_forward_message,
+    sync_lexical_inserted_message,
+    sync_lexical_metadata_revision,
+)
+
+ONEBOT_ADAPTER = "onebot11"
+ONEBOT_FORMAT_VERSION = "11"
+ONEBOT_PLATFORM = "qq"
+
+
+@dataclass(frozen=True)
+class OneBotIngestOutcome:
+    """单条 OneBot 11 事件的处理结果。"""
+
+    status: Literal["inserted", "duplicate", "conflict", "recalled", "ignored"]
+    reason: str | None = None
+    session_id: str | None = None
+    internal_message_id: str | None = None
+    lexical_synced: bool = False
+
+
+@dataclass(frozen=True)
+class _ResolvedSender:
+    user_id: str
+    platform_user_id: str | None
+    remark: str | None
+
+
+def normalize_onebot_group_event(
+    event: Mapping[str, Any],
+    *,
+    record_index: int,
+    resolved_sender: _ResolvedSender | None = None,
+) -> tuple[SourceDescriptor, ChatSession, CanonicalMessage, str | None]:
+    """将单条 OneBot 11 群消息事件归一化为 Canonical Model。
+
+    返回值第 4 项为事件显式携带的群名（缺失时为 None，避免覆盖历史已知群名）。
+    """
+
+    group_id = require_positive_id(event.get("group_id"), "group_id")
+    sender_uin = require_positive_id(event.get("user_id"), "user_id")
+    self_uin = optional_text(event.get("self_id"))
+    timestamp_ms = require_timestamp_ms(event.get("time"))
+    raw_message_id = require_message_id(event.get("message_id"))
+    seq = optional_non_negative_int(event.get("message_seq"))
+
+    explicit_group_name = optional_text(event.get("group_name"))
+    chat_name_for_insert = explicit_group_name or group_id
+
+    sender_obj = event.get("sender")
+    if sender_obj is not None and not isinstance(sender_obj, Mapping):
+        raise RecordValidationError("OneBot event.sender must be an object")
+    sender_map: Mapping[str, Any] = sender_obj if isinstance(sender_obj, Mapping) else {}
+    sender_nickname = optional_text(sender_map.get("nickname"))
+    sender_group_card = optional_text(sender_map.get("card"))
+    sender_name = sender_group_card or sender_nickname or sender_uin
+
+    if resolved_sender is not None:
+        sender_user_id = resolved_sender.user_id
+        sender_platform_id = resolved_sender.platform_user_id
+        sender_remark = resolved_sender.remark
+    else:
+        sender_user_id = f"{ONEBOT_PLATFORM}:uin:{sender_uin}"
+        sender_platform_id = None
+        sender_remark = None
+
+    elements, content_text, reply_target = normalize_segments(
+        event.get("message"),
+        event.get("raw_message"),
+    )
+    message_type = QQExportParser._canonical_message_type({"system": False}, elements)
+
+    source_id = f"{ONEBOT_ADAPTER}:{ONEBOT_PLATFORM}:{group_id}"
+    source = SourceDescriptor(
+        source_id=source_id,
+        file_name=f"{ONEBOT_ADAPTER}://{ONEBOT_PLATFORM}/{group_id}",
+        adapter=ONEBOT_ADAPTER,
+        format_version=ONEBOT_FORMAT_VERSION,
+        platform=ONEBOT_PLATFORM,
+        external_chat_id=group_id,
+        chat_name=chat_name_for_insert,
+        chat_type="group",
+        self_uid=None,
+        self_uin=self_uin,
+    )
+    session = ChatSession(
+        platform=ONEBOT_PLATFORM,
+        external_chat_id=group_id,
+        name=chat_name_for_insert,
+        chat_type="group",
+        self_uid=None,
+        self_uin=self_uin,
+    )
+
+    source_message_id = f"{ONEBOT_MESSAGE_ID_PREFIX}{raw_message_id}"
+    internal_message_id = f"{session.session_id}:{source_message_id}"
+    content_payload = {"text": content_text, "elements": elements}
+    content_json = json.dumps(content_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    raw_payload_json = json.dumps(dict(event), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    message = CanonicalMessage(
+        internal_message_id=internal_message_id,
+        session_id=session.session_id,
+        platform=ONEBOT_PLATFORM,
+        source_message_id=source_message_id,
+        fallback_identity_key=None,
+        seq=seq,
+        timestamp=timestamp_ms,
+        message_type=message_type,
+        content_text=content_text,
+        content_json=content_json,
+        raw_payload_json=raw_payload_json,
+        sender_user_id=sender_user_id,
+        sender_platform_id=sender_platform_id,
+        sender_uin=sender_uin,
+        sender_name=sender_name,
+        sender_nickname=sender_nickname,
+        sender_group_card=sender_group_card,
+        sender_remark=sender_remark,
+        reply_to_source_message_id=reply_target,
+        recalled=False,
+        system=False,
+        canonical_source_id=source_id,
+        canonical_source_record_index=record_index,
+    )
+    return source, session, message, explicit_group_name
+
+
+class OneBotIngestService:
+    """线程安全的 OneBot 11 实时事件入库服务。"""
+
+    def __init__(
+        self,
+        database_path: Path,
+        *,
+        allowed_group_ids: Collection[str] | None = None,
+    ) -> None:
+        normalized_groups: frozenset[str] | None = None
+        if allowed_group_ids is not None:
+            parsed: set[str] = set()
+            for raw_group_id in allowed_group_ids:
+                candidate = str(raw_group_id).strip()
+                if not POSITIVE_INT_RE.fullmatch(candidate):
+                    raise ValueError(f"Invalid OneBot group ID in allowlist: {raw_group_id!r}")
+                parsed.add(candidate)
+            if not parsed:
+                raise ValueError("OneBot allowed_group_ids cannot be empty when explicitly configured")
+            normalized_groups = frozenset(parsed)
+        self._store = SQLiteCanonicalStore(database_path)
+        self._allowed_group_ids = normalized_groups
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            self._store.close()
+
+    def __enter__(self) -> OneBotIngestService:
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
+    def ingest_event(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:
+        """处理单条 OneBot 11 事件：群消息写入 Canonical Store 并增量同步词法索引。"""
+
+        if not isinstance(event, Mapping):
+            raise RecordValidationError("OneBot event must be a JSON object")
+
+        post_type = event.get("post_type")
+        if post_type in {"message", "message_sent"}:
+            if event.get("message_type") != "group":
+                return OneBotIngestOutcome(status="ignored", reason=f"message_type:{event.get('message_type')}")
+            return self._ingest_group_message(event)
+
+        if post_type == "notice" and event.get("notice_type") == "group_recall":
+            return self._ingest_group_recall(event)
+
+        return OneBotIngestOutcome(status="ignored", reason=f"post_type:{post_type}")
+
+    def _is_group_allowed(self, group_id: str) -> bool:
+        return self._allowed_group_ids is None or group_id in self._allowed_group_ids
+
+    def _current_revision(self) -> int:
+        row = self._store.connection.execute(
+            "SELECT value FROM trivae_derived_meta WHERE key = 'canonical_revision'"
+        ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def _resolve_existing_sender(
+        self,
+        sender_uin: str,
+        *,
+        session_id: str,
+        source_message_id: str,
+    ) -> _ResolvedSender | None:
+        """按已落库消息与 QQ 号确定性复用 users 身份。
+
+        - 若同一 `(session_id, source_message_id)` 已按相同 QQ 号入库，原样重投固定沿用原身份，
+          不因后续补采新增 `qq:uid:*` 或 `qq:uin:*` 记录而触发假 `conflict`。
+        - 新消息优先复用已有 `qq:uid:*`（与 QCE `uid` 优先口径一致），避免拆裂历史成员。
+        """
+
+        existing_msg = self._store.connection.execute(
+            """
+            SELECT m.sender_user_id, m.sender_platform_id, COALESCE(u.remark, m.sender_remark) AS remark
+            FROM messages AS m
+            LEFT JOIN users AS u ON u.user_id = m.sender_user_id
+            WHERE m.session_id = ? AND m.source_message_id = ? AND m.sender_uin = ?
+            LIMIT 1
+            """,
+            (session_id, source_message_id, sender_uin),
+        ).fetchone()
+        if existing_msg is not None and existing_msg["sender_user_id"] is not None:
+            raw_msg_platform_id = (
+                None if existing_msg["sender_platform_id"] is None else str(existing_msg["sender_platform_id"])
+            )
+            return _ResolvedSender(
+                user_id=str(existing_msg["sender_user_id"]),
+                platform_user_id=raw_msg_platform_id,
+                remark=None if existing_msg["remark"] is None else str(existing_msg["remark"]),
+            )
+
+        row = self._store.connection.execute(
+            """
+            SELECT user_id, platform_user_id, remark
+            FROM users
+            WHERE platform = ? AND platform_uin = ?
+            ORDER BY CASE
+                WHEN user_id LIKE 'qq:uid:%' THEN 0
+                ELSE 1
+            END ASC, user_id ASC
+            LIMIT 1
+            """,
+            (ONEBOT_PLATFORM, sender_uin),
+        ).fetchone()
+        if row is None:
+            return None
+        raw_platform_id = None if row["platform_user_id"] is None else str(row["platform_user_id"])
+        # SQLiteCanonicalStore 为无 uid 的用户写入合成 key `uin:<uin>`，消息投影中 sender_platform_id 仍应为 None。
+        platform_user_id = None if raw_platform_id is None or raw_platform_id.startswith("uin:") else raw_platform_id
+        return _ResolvedSender(
+            user_id=str(row["user_id"]),
+            platform_user_id=platform_user_id,
+            remark=None if row["remark"] is None else str(row["remark"]),
+        )
+
+    def _next_source_record_index(self, source_id: str) -> int:
+        row = self._store.connection.execute(
+            "SELECT COALESCE(MAX(source_record_index), -1) + 1 FROM message_sources WHERE source_id = ?",
+            (source_id,),
+        ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def _ingest_group_message(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:
+        group_id = require_positive_id(event.get("group_id"), "group_id")
+        if not self._is_group_allowed(group_id):
+            return OneBotIngestOutcome(
+                status="ignored",
+                reason="group_not_allowed",
+                session_id=f"{ONEBOT_PLATFORM}:{group_id}",
+            )
+        sender_uin = require_positive_id(event.get("user_id"), "user_id")
+        raw_message_id = require_message_id(event.get("message_id"))
+        session_id = f"{ONEBOT_PLATFORM}:{group_id}"
+        source_message_id = f"{ONEBOT_MESSAGE_ID_PREFIX}{raw_message_id}"
+        source_id = f"{ONEBOT_ADAPTER}:{ONEBOT_PLATFORM}:{group_id}"
+
+        with self._lock:
+            self._store.connection.execute("BEGIN IMMEDIATE")
+            try:
+                revision_before = self._current_revision()
+                resolved_sender = self._resolve_existing_sender(
+                    sender_uin,
+                    session_id=session_id,
+                    source_message_id=source_message_id,
+                )
+                record_index = self._next_source_record_index(source_id)
+                source, session, message, explicit_group_name = normalize_onebot_group_event(
+                    event,
+                    record_index=record_index,
+                    resolved_sender=resolved_sender,
+                )
+                self._store.upsert_source(source)
+                self._store.upsert_session(source, session)
+                self._store.observe_message_metadata(message, chat_name=explicit_group_name)
+                result = self._store.write_message(message)
+                lexical_synced = False
+                if result.inserted:
+                    lexical_synced = sync_lexical_inserted_message(
+                        self._store.connection,
+                        message,
+                        revision_before=revision_before,
+                    )
+                elif result.enriched:
+                    lexical_synced = sync_lexical_enriched_forward_message(
+                        self._store.connection,
+                        message,
+                        revision_before=revision_before,
+                    )
+                elif self._current_revision() != revision_before:
+                    # 仅群名变更推进 canonical_revision 且未修改消息正文时同步词法水位。
+                    lexical_synced = sync_lexical_metadata_revision(
+                        self._store.connection,
+                        revision_before=revision_before,
+                    )
+                self._store.commit()
+            except Exception:
+                self._store.rollback()
+                raise
+
+        if result.inserted:
+            status: Literal["inserted", "duplicate", "conflict"] = "inserted"
+        elif result.conflict:
+            status = "conflict"
+        else:
+            status = "duplicate"
+        return OneBotIngestOutcome(
+            status=status,
+            session_id=session.session_id,
+            internal_message_id=message.internal_message_id,
+            lexical_synced=lexical_synced,
+        )
+
+    def _ingest_group_recall(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:
+        group_id = require_positive_id(event.get("group_id"), "group_id")
+        if not self._is_group_allowed(group_id):
+            return OneBotIngestOutcome(
+                status="ignored",
+                reason="group_not_allowed",
+                session_id=f"{ONEBOT_PLATFORM}:{group_id}",
+            )
+        raw_message_id = require_message_id(event.get("message_id"))
+        session_id = f"{ONEBOT_PLATFORM}:{group_id}"
+        source_message_id = f"{ONEBOT_MESSAGE_ID_PREFIX}{raw_message_id}"
+        internal_message_id = f"{session_id}:{source_message_id}"
+
+        with self._lock:
+            self._store.connection.execute("BEGIN IMMEDIATE")
+            try:
+                revision_before = self._current_revision()
+                cursor = self._store.connection.execute(
+                    """
+                    UPDATE messages
+                    SET recalled = 1
+                    WHERE session_id = ? AND source_message_id = ? AND recalled = 0
+                    """,
+                    (session_id, source_message_id),
+                )
+                updated = cursor.rowcount > 0
+                lexical_synced = False
+                if updated:
+                    lexical_synced = sync_lexical_metadata_revision(
+                        self._store.connection,
+                        revision_before=revision_before,
+                    )
+                self._store.commit()
+            except Exception:
+                self._store.rollback()
+                raise
+
+        if not updated:
+            return OneBotIngestOutcome(
+                status="ignored",
+                reason="recall_target_not_found",
+                session_id=session_id,
+                internal_message_id=internal_message_id,
+            )
+        return OneBotIngestOutcome(
+            status="recalled",
+            session_id=session_id,
+            internal_message_id=internal_message_id,
+            lexical_synced=lexical_synced,
+        )
