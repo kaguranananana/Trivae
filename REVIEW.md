@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | **Low（低风险）** | `docs/`（非契约文档）、`README.md`、注释/文案修正、纯单测补充（不改生产代码）、局部无行为变化整理 | 跑通对应验证命令后，可直接提交推送 |
 | **Medium（中风险）** | `src/trivae/` 常规模块（`conversation/`、`digest/`、`interfaces/`、`observability/`、`query/`、`retrieval/`、`capabilities/`）、`web/`、`scripts/` | 验证命令全绿 + **Codex 审查（最多 2 轮：1 主审 + 1 复检）** → 主 Agent 自主闭环收敛后直接提交推送，交付附人话版方案总结、验证输出与回滚说明 |
-| **High（高风险）** | `src/trivae/auth/`、`src/trivae/data/`、`src/trivae/evaluation/`、`src/trivae/config/`、`config/models.yaml`、`.github/workflows/`、`AGENTS.md`、`REVIEW.md`、`.codex/`、`.agents/` | 验证命令全绿 + **Codex 深度审查（`--deep`，最多 2 轮：1 主审 + 1 复检）** → 主 Agent 自主闭环收敛后直接提交推送，交付附人话版方案总结、改动范围、验证输出与回滚说明（仅在涉及不可逆线上数据操作、外部付费或重大产品方向变更时暂停询问用户） |
+| **High（高风险）** | `src/trivae/auth/`、`src/trivae/data/`、`src/trivae/evaluation/`、`src/trivae/config/`、`config/models.yaml`、`.github/workflows/`、`AGENTS.md`、`REVIEW.md`、`.codex/`、`.agents/` | 验证命令全绿 + **Codex 深度审查（`--deep`，最多 2 轮：1 主审 + 1 复检）** → 主 Agent 自主闭环收敛后直接提交推送，交付附人话版方案总结、改动范围、验证输出与回滚说明（单条 `verify-agent.sh` 冒烟已默认授权，仅在涉及不可逆线上数据操作、大批量外部付费评测或重大产品方向变更时暂停询问用户） |
 
 ## 3. 跳过路径（无需审查）
 

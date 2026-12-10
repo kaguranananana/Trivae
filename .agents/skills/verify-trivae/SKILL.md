@@ -1,68 +1,41 @@
 ---
 name: verify-trivae
-description: "Trivae 真实功能验收：需要用户视角、浏览器操作或真实模型工具决策证据时使用。提供隔离 Chrome→Vue→FastAPI→SDK→SQLite 的零 LLM 浏览器 E2E，以及显式付费、有限轮次的真实 Agent Smoke。普通 pytest 由 Codex 按改动选择；原固定回归脚本按需保留。"
+description: "Trivae 端到端真实验收：改前端/Web 时必跑真实 Chrome 浏览器 E2E 并逐张看图自审修正；改查询/Prompt/工具/模型/校准链路时直接跑真实大模型有限轮次冒烟测试（无需询问用户）。两个入口均运行在隔离合成数据上，不替代常规 pytest。"
 ---
 
-# Verify Trivae：按需的真实功能验收
+# Verify Trivae：浏览器看图自审 + 真实大模型冒烟
 
-**职责不是替 Codex 重跑已有 pytest。** 优先从本次变更识别无法由现有单元/集成测试覆盖的用户行为，再选择下述入口。单 Agent 操作，不并行派发子 Agent；验证失败必须保留证据并报告。代码、测试和运行事实优先于 Feature Map。
+本 Skill 只负责常规单测覆盖不到的**两类真实端到端闭环**（不要重复教怎么跑 `pytest`/`ruff`/`mypy`）。
 
-## 选择入口（默认不自动运行昂贵流程）
-
-| 任务改动 | 适当验证 | 是否真实 LLM |
-| --- | --- | --- |
-| 普通后端逻辑、数据库契约 | Codex 自行挑选/补充相关 pytest；必要时全量 pytest、Ruff、Mypy | 否 |
-| Vue UI、浏览器状态、流式答案、来源弹窗或前后端集成 | **`verify-web.sh`**：真实 Chrome + 正式静态 Vue + FastAPI HTTP + SQLite + SDK 模型替身 | **否** |
-| Prompt、工具描述、Agent 自主决策、模型兼容行为 | **`verify-agent.sh --run`**：仅在用户明确允许真实调用/成本时运行单 Case | **是** |
-| 检索、答案质量的量化对照 | 复用既有 Evaluation / Benchmark / 冻结 Snapshot，不由本 Skill 重建 | 视实验而定 |
-| 核心查询链路固定回归 | 原 `verify.sh`，按需选择，不代替本次改动的验收 | 否 |
-
-新功能先明确具体可观察的验收结果，缺少对应测试就补最小断言。**固定测试全绿不代表新功能正常，浏览器 E2E 通过也不代表真实模型能自主选择工具。** 改动扩展到新用户入口时，才按需扩展功能地图或脚本；不需要每个修复都修改本 Skill。
-
-## A. 浏览器 E2E（推荐的新增能力）
-
-前提：Mac 装有 Google Chrome；`pnpm -C web install --frozen-lockfile`；已准备 `uv sync --locked --inexact --extra dev`。Playwright 使用 `web` 中锁定的 `playwright-core` 及本机 Chrome，不下载另一套浏览器，也不调用任何 LLM。
-
-在仓库根目录运行：
+## 1. Web 浏览器 E2E + 看图自审（改 `web/` 或前后端交互时必跑）
 
 ```bash
 .agents/skills/verify-trivae/verify-web.sh
 ```
 
-脚本自动：创建临时 QQ 导出与独立 SQLite → 用 **真实 Trivae Application、SDK Tool、Finalizer、Trace** 启动本机 FastAPI → 构建 Vue 静态前端 → Chrome 访问真实 HTTP 服务 → 选择「回复实验」群聊、提问 → 验证带来源的回答、弹窗、源消息原文回读与持久化 Trace → 截图、记录 HTTP 及 JS 错误 → 停服务、删除临时数据库。
+脚本自动用隔离合成群聊启动本机 FastAPI + 正式构建的 Vue 静态前端 + 本机真实 Chrome（仅替身模型，零 LLM 费用），走完「选群 → 输入提问 → 渲染带来源回答 → 点开右侧分栏回读原文 → 校验不遮挡与 Trace 落库 → 切换移动端窄屏复验」，并输出 5 张截图（`SCREENSHOT:` 行）：
 
-只替换不可控的**模型决策边界**：`ScriptedModel` 固定词法检索、补读远距离回复和带引用答案。**不 mock 前端 fetch，不替换后端 API，完全不读取用户真实群聊数据。** 这是浏览器/服务/检索/引用的真实 E2E，不证明真实 LLM 自主使用工具或语义排名质量。
+- `01-empty-scope.png` / `02-answer-desktop.png` / `03-source-split-desktop.png`（桌面 `1280×850`）
+- `04-answer-mobile.png` / `05-source-mobile.png`（移动端 `390×844`）
 
-验证断言本身的负例（预期非零退出码）：
+**视觉自审闭环（必须执行）：**
+1. 跑完后用读图工具逐张查看本次产出的全部截图（不要只看退出码）。
+2. 检查排版层次、对齐间距、文字截断、元素遮挡、窄屏挤压与可读性。
+3. 发现任何视觉或交互问题，直接修改代码、重跑 `verify-web.sh` 并复看新截图，确认无误再交付。
+4. 改动引用校验或脚本断言时，可用 `.agents/skills/verify-trivae/verify-web.sh --negative-control` 验证伪造引用必然失败（预期非零退出码）。
 
-```bash
-.agents/skills/verify-trivae/verify-web.sh --negative-control
-```
-
-负例让隔离 ScriptedModel 提供无效引用，浏览器必须无法找到预期来源，测试失败。**不要让正常模式在负例中“通过”；也不要改产品逻辑来制造失败。** 运行结果保存在 `data/evaluation/verify-trivae/browser.*/`，含 `browser.log`、截图、`network-and-errors.json`、`server.log`、`build.log`。每次先报告实际命令与退出码，不从旧截图推断本次成功。
-
-## B. 真实 Agent Smoke（严格显式、有限费用）
-
-默认执行 `verify-agent.sh` **只输出使用说明，绝不调用 Provider**。必须有用户明确授权费用，并单独传入 API-compatible 模型的配置：
+## 2. 真实大模型冒烟（改查询/Prompt/工具/模型/校准链路时直接跑，无需询问用户）
 
 ```bash
-TRIVAE_VERIFY_ALLOW_SPEND=YES TRIVAE_VERIFY_API_KEY=... TRIVAE_VERIFY_BASE_URL=https://provider.example/v1 TRIVAE_VERIFY_PROVIDER=deepseek TRIVAE_VERIFY_MODEL=example-model .agents/skills/verify-trivae/verify-agent.sh --run
+.agents/skills/verify-trivae/verify-agent.sh
+# 需要指定其他已配置 profile 时：
+.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash
 ```
 
-该入口只使用本脚本创建的合成群聊，真实模型自行选择检索/补读工具，验证是否引用实际使用反馈原消息；限制 4 个模型轮次、2 个工具轮次、单轮最多 1200 输出 token，Provider SDK 重试禁用。120 秒超时。**这些只是调用量上限，不是金额上限**；输入 Token、Provider 价格按实际产生。结果只记录工具名称、引用的消息 ID、Trace ID 和状态，不记录密钥或私人语料。该 smoke 未在没有许可的情况下实跑，不得声称已验证真实 Provider。
+- 默认复用本机 `.env` / `config/models.yaml` / OAuth 已配置的查询模型，在**临时隔离合成群聊**上跑 1 条有限轮次真实查询（≤6 模型轮次、≤4 工具轮次、120s 超时），验证真实模型自主调用工具并引用目标原消息。
+- 已获用户默认授权，每次涉及 Agent/查询/模型链路改动直接执行，**不要停下来询问是否允许调用真实模型**。
 
-## C. 旧有确定性回归（保留但不作为 Skill 的主要价值）
+## 隔离与汇报底线
 
-```bash
-.agents/skills/verify-trivae/verify.sh
-```
-
-原脚本复用核心确定性 pytest 用例、Seed Case 格式检查、CLI 探测与清理，结果在 `data/evaluation/verify-trivae/run.*/`。它不会生成新测试，不运行完整 Benchmark 或真实 LLM。改动检索、上下文、引用、Evaluation 合同时可作为额外快速检查；不能据此声称 UI / Agent 效果正常。各功能覆盖详见 [功能地图](features/README.md)。
-
-## 验收与证据原则
-
-1. 先检查本次代码差异、真实入口及具体验收目标；不要只运行固定脚本便宣布完成。
-2. 最低成本验证优先：现有单元/集成测试 → 需要时浏览器 E2E → 用户同意后真实模型 E2E → 实验性 Benchmark。
-3. 报告哪些真实路径被操作、检查了哪些最终可见结果、运行命令/退出码/截图/Trace、哪些路径仍未验。避免把测试替身说成真实模型。
-4. 完整 Browser E2E 和真实 Provider Smoke 都只使用独立的合成数据。不要启动连接真实数据的服务，不要泄漏本机 `.env`，不修改 Benchmark 主库或正式冻结 Snapshot。
-5. 不为一次简单任务默认安装多 Agent 框架或触发全部验证；仅在覆盖面确实变化时更新 [功能地图](features/README.md)。
+- 严禁触碰真实群聊数据库或打印任何密钥；所有证据留在 `data/evaluation/verify-trivae/`（已 gitignore）。
+- 汇报必须给出实际执行的命令、退出码、截图自审发现与修正（如有）或真实模型 `model_name`/`tools`/`trace_id`；不把 `verify-web.sh` 的替身结果说成真实模型验证。

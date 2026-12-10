@@ -13,7 +13,7 @@
 - **2026-12-08 Prompt Cache 前缀稳定性优化**：冻结主 Agent 静态 `SYSTEM_PROMPT`、`plan_guidance` 后置、每轮动态预算/终态提示通过 `call_model_input_filter` 尾部临时注入、收尾轮保留 `tools`/`tool_choice` 前缀并由运行时硬拦截，同时重排 Calibration 与 Planner 静态前缀。离线验证 `ruff`、`mypy`（139 文件）与 `pytest`（**881 passed, 1 skipped**）通过；6 题 `deepseek-flash` 隔离 APFS 工作库实测 Runtime 主循环缓存命中率由 `14.6% → 47.8%`（全链路 `13.1% → 40.6%`），未命中全价输入 Token `-55.9%`。
 - **2026-12-07 答案质量联动升级**：落地提前预算收尾与无损投影压缩、双向回复链上游原消息自动补全、高信噪比 Prompt 重构及独立证据核验校准阶段（含 DeepSeek `json_object` 偶发纯空白终态确定性恢复），并登记 `gpt-6.2-sol` 裁判 profile。6 道高缺陷代表题实测（`gpt-6.2-sol` 离线裁判，provisional）交付率 `5/6 → 6/6`，配对 5 题 `evidence_grounding` `2.20 → 3.20`、`epistemic_calibration` `2.20 → 3.00`，中等缺陷 `23 → 7`（-69.6%），换位盲比一致胜负 `3:0`（2 组位置不一致）。
 - **2026-12-06 代码库瘦身（Wave 1–9）**：移除已退役的 TUI、CLI 交互聊天（`trivae chat`）、`research/`、`opencode-go`、`feedback`、`prompt_screening`、`langsmith_sync`、`suite_maintenance`、旧评测子系统及 53 个历史实验脚本，并等价压缩 `evaluation/`、`query/evidence/`、`observability/` 主干；Web UI、导入检索、邮件晚报、`RuleRouter` + `SoftPlanner`、`gpt-plus` OAuth 及 `eval@v2` + `eval-rubric-v3` 体系完整保留。前端验证 **67 passed** + 构建通过。
-- **2026-11-09 浏览器 E2E**：[verify-trivae](../.agents/skills/verify-trivae/SKILL.md) 的 Chrome → Vue → FastAPI → SDK → SQLite 正向场景通过，伪造引用负例按预期失败（固定模型决策）。真实模型 Smoke 入口尚未实跑。
+- **2026-12-11 浏览器 E2E 与真实模型冒烟**：精简后的 [verify-trivae](../.agents/skills/verify-trivae/SKILL.md) 仅保留两类不可替代的隔离端到端闭环——`verify-web.sh`（Chrome 桌面 + 移动端 5 态截图、无横向溢出与分栏防遮挡断言，正向通过、伪造引用负例按预期失败，配合读图视觉自审）与 `verify-agent.sh`（默认复用本机配置模型、无需额外授权确认，`gpt-6.2-sol` 与 `deepseek-flash` 在合成语料上均自主检索+补读回复并绑定 `qq:100:reply` 通过）。
 - **答案质量边界**：检索受查询范围、分页与预算限制；引用校验与独立校准可收紧证据归属与边界表达，但语义支持度仍需评审。缺少广泛人工裁决的代表性 Benchmark，已有实验仅支持各自实验条件下的结论。
 - **部署与输入边界**：Web 面向本机使用，无公网多用户认证或租户隔离；模型调用会把相关输入发给配置的 Provider；媒体保留结构与来源，当前未做 OCR 或语音转写。
 

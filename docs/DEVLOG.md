@@ -4,6 +4,18 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-11 · 精简 verify-trivae 验收体系并固化看图自审与默认真实模型冒烟
+
+- **改动落地**：
+  - **删除冗余脚本与静态地图**：移除与常规 `pytest` 重复的 `verify.sh` 及 8 份静态手写 `features/*.md` 清单，重写 [.agents/skills/verify-trivae/SKILL.md](../.agents/skills/verify-trivae/SKILL.md) 聚焦两类不可替代的真实端到端闭环。
+  - **浏览器 E2E 多态/双视口截图与看图自审**：升级 [browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs)，补齐桌面（`1280×850`）与移动端（`390×844`）无横向溢出断言、移动端来源抽屉（`role="dialog"`）回读验证及 5 张关键态截图输出，在 [AGENTS.md](../AGENTS.md) 固化“改 `web/` 必跑 `verify-web.sh` 并逐张读图自审修正”闭环。
+  - **真实大模型冒烟开箱即用**：重构 [verify-agent.sh](../.agents/skills/verify-trivae/verify-agent.sh) 与 [real_agent_smoke.py](../.agents/skills/verify-trivae/scripts/real_agent_smoke.py)，移除人工授权门禁与硬编码 `deepseek` 限制，默认复用本机 `.env` / `config/models.yaml` / OAuth 查询模型（可选 `--model <profile>`）在隔离合成库上跑有限轮次冒烟（≤6 模型轮次、≤4 工具轮次、清除实验性 `run_tool_evidence_budget` 覆盖以免未知 context window 模型触发 `ToolResultBudgetError`，并修正原提问的悬空指代）；同步 [AGENTS.md](../AGENTS.md)、[REVIEW.md](../REVIEW.md) 与 [PROJECT_STATUS.md](PROJECT_STATUS.md)（用户明确本次跳过 `codex-review`）。
+- **验证输出**：
+  - `.agents/skills/verify-trivae/verify-web.sh` 退出 `0`（`BROWSER_E2E_PASS`，5 张桌面/移动端截图逐张看图自审无遮挡、无溢出）；`verify-web.sh --negative-control` 按预期失败（退出 `1`）。
+  - `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`13.8s`，`tools=["lexical_search", "get_message_context"]`，`trace-760f586ec21e4e30b85021e5fb09a7d2`）与 `--model deepseek-flash`（`7.0s`，`trace-5d0027c70e074bf78aa9dd65e4e15158`）均退出 `0` 并绑定 `qq:100:reply`。
+  - `uv run ruff check src tests`、`uv run mypy src`（149 文件）与 `uv run pytest -q tests/test_repo_guardrails.py`（3 passed）均退出 `0`。
+- **回滚说明**：单提交 `git revert <commit>` 即可完整恢复原 `verify-trivae` 文件与 `AGENTS.md`/`REVIEW.md` 条文，无运行时数据或 schema 影响。
+
 ## 2026-12-10 · 公网 Basic Auth 反代与阿里云 2C2G 线上慢查询/失败根因修复
 
 - **问题根因**（源自阿里云 `47.117.164.61` 实机提问 `trace-7d1f2d57e2e54a22a6a94f66bc554c85`，耗时 `197s` 并以 `TRUSTED_METADATA_UNAVAILABLE` 失败）：
@@ -191,7 +203,7 @@
 - 按 7 条模块泳道对全仓测试与历史夹具完成审计瘦身，并在 [AGENTS.md](../AGENTS.md) 增补「测试纪律」（单 Owner 测试文件 + 禁 `TestCase` 继承复用、一次性实验脚本不进默认 CI、禁止留存无回归引用的大快照夹具）：
   - **后端测试与夹具**：`tests/test_*.py` `101 → 70`（-31 文件），`test_*` 声明 `1,098 → 788`（-28.2%），pytest 用例 `1,429 → 1,031`（-27.9%）；清理 `tests/fixtures/` 历史 Prompt/Replay 快照 `-8,281` 行（保留被回归引用的 `archify-low-r2-artifact.json`）；拆断 `StructuredRetrievalTests → LexicalRetrievalTests → CapabilityContractTests` 继承链消除 38 次重复执行；修复 8 处失效/宽泛测试断言（含 `test_evaluation.py` 复用 dict 掩盖后置断言、`test_evidence.py` 截断边界与压缩 Token/provenance 对照、`test_chatgpt_auth.py` 宽泛正则等）。
   - **前端测试与死代码**：`web/tests/` `13 → 12` 文件、`80 → 67` 用例（耗时 `2.46s → 0.99s`），清理 [processSegments.ts](../web/src/components/chat/processSegments.ts) 与 [AssistantTurn.vue](../web/src/components/chat/AssistantTurn.vue) 中恒为 `false` 的死参数 `isText` 及 `hasLaterFoldable`。
-  - **解锁清理零调用生产缝隙**（净 `-120` 行）：[review.py](../src/trivae/evaluation/review.py)（`JudgeAdapter`/`run_judge`/`add_operational_diff`）、[quality.py](../src/trivae/evaluation/quality.py)（`FAILURE_LABELS`）、[search_messages.py](../src/trivae/capabilities/search_messages.py)（3 个死静态方法）、[application.py](../src/trivae/bootstrap/application.py)（`retrieve_messages`/`aggregate_messages`）、[settings.py](../src/trivae/config/settings.py)（`DeepSeekSettings` 别名）及 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 3 个仅测试重导出；同步更新 [verify.sh](../.agents/skills/verify-trivae/verify.sh)、`scripts/run_prompt_screening.py`（后于 Wave 6 移除）与相关文档节点引用。
+  - **解锁清理零调用生产缝隙**（净 `-120` 行）：[review.py](../src/trivae/evaluation/review.py)（`JudgeAdapter`/`run_judge`/`add_operational_diff`）、[quality.py](../src/trivae/evaluation/quality.py)（`FAILURE_LABELS`）、[search_messages.py](../src/trivae/capabilities/search_messages.py)（3 个死静态方法）、[application.py](../src/trivae/bootstrap/application.py)（`retrieve_messages`/`aggregate_messages`）、[settings.py](../src/trivae/config/settings.py)（`DeepSeekSettings` 别名）及 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 3 个仅测试重导出；同步更新 `verify.sh`、`scripts/run_prompt_screening.py`（后于 Wave 6 移除）与相关文档节点引用。
 - 审查与验证：经 3 轮独立上下文 Codex `--deep` 审查收敛至 **`0 Important`**（首轮拦截并修复 `verify.sh` / `run_prompt_screening.py` 节点、恢复受版本控制的 Gate 2 `benchmark/freeze.py` 与 V1 五轴 `parse_review_v1`、补强 HTTP 429 终态 Trace、多源日期绑定、压缩等价性、Planner 逐路径调用与 `SourcesBlock` 跨实例隔离）；5/5 变异抽检全部 KILLED。
   - `uv run ruff check src tests scripts/run_prompt_screening.py`（退出 0）、`uv run mypy src`（168 文件，退出 0）、`pnpm -C web test && pnpm -C web build`（12 文件 / 67 passed / 构建通过，退出 0）。
   - 分支覆盖率：`83.17% → 83.24% (+0.07 pp)` 语句、`69.02% → 69.01% (-0.01 pp)` 分支、`79.38% → 79.43% (+0.05 pp)` 综合，168 个源码文件无一出现 `> 0.5 pp` 语句回撤；无覆盖率全量 `uv run pytest -q` **1030 passed, 1 skipped in 35.62s**（`real 37.01s`，较基线 `44.50s` 提速 16.8%）。

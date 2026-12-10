@@ -1,6 +1,6 @@
 /**
  * Real Chrome -> built Vue UI -> localhost FastAPI -> production Application query
- * -> deterministic SDK model -> SQLite -> citation and canonical source drilldown.
+ * -> deterministic SDK model -> SQLite -> citation, source drilldown, Trace & multi-viewport screenshots.
  * All browser traffic must stay on the isolated localhost test server.
  */
 import assert from 'node:assert/strict'
@@ -18,13 +18,33 @@ assert(baseUrl && evidenceDir && chromePath, 'Usage: browser_e2e.mjs BASE_URL EV
 assert.match(baseUrl, /^http:\/\/127\.0\.0\.1:\d+$/, 'Only local fixture server is permitted')
 assert(existsSync(chromePath), 'Chrome executable is unavailable')
 mkdirSync(evidenceDir, { recursive: true })
+
 const events = []
+const screenshots = []
 let browser
 let page
+
+async function capture(name) {
+  const filePath = join(evidenceDir, name)
+  await page.screenshot({ path: filePath, fullPage: true })
+  screenshots.push(filePath)
+}
+
+async function assertNoHorizontalOverflow(label) {
+  const { scrollWidth, innerWidth } = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }))
+  assert(
+    scrollWidth <= innerWidth + 1,
+    `Horizontal overflow detected in ${label}: scrollWidth=${scrollWidth} > innerWidth=${innerWidth}`,
+  )
+}
+
 try {
   browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ['--no-first-run'] })
   const context = await browser.newContext({ viewport: { width: 1280, height: 850 }, serviceWorkers: 'block' })
-  // A local smoke must not fetch fonts, analytics or other external network resources.
+  // Local smoke must not fetch external fonts, analytics, or network resources.
   await context.route('**/*', route => {
     if (new URL(route.request().url()).origin !== baseUrl) return route.abort('blockedbyclient')
     return route.continue()
@@ -35,16 +55,25 @@ try {
   page.on('response', r => {
     if (r.url().startsWith(baseUrl + '/api/')) events.push({ type: 'response', url: new URL(r.url()).pathname, status: r.status() })
   })
+
+  // 1. Desktop initial scope selection
   await page.goto(baseUrl, { waitUntil: 'networkidle', timeout: 25000 })
   await page.getByTestId('scope-session-qq:100').click()
   await page.getByTestId('current-scope').getByText('回复实验').waitFor()
+  await assertNoHorizontalOverflow('desktop-empty-scope')
+  await capture('01-empty-scope.png')
+
+  // 2. Desktop query & answer render
   await page.getByRole('textbox', { name: '输入问题' }).fill('这个项目有没有实际使用反馈？')
   await page.getByRole('button', { name: '发送问题' }).click()
   const answer = page.locator('article.assistant-turn')
   await answer.waitFor({ timeout: 25000 })
-  // Deliberately assert provenance in the visible browser, not only API status.
   await answer.getByRole('button', { name: /来源 · 1/ }).waitFor({ timeout: 10000 })
   assert.match(await answer.innerText(), /有人实际用过并推荐这个项目/)
+  await assertNoHorizontalOverflow('desktop-answer')
+  await capture('02-answer-desktop.png')
+
+  // 3. Desktop split-pane source viewer & non-overlap check
   await answer.getByRole('button', { name: /来源 · 1/ }).click()
   const sourcePane = page.getByRole('complementary', { name: '回答的消息来源' })
   await sourcePane.waitFor({ timeout: 10000 })
@@ -53,12 +82,12 @@ try {
   const answerBox = await answer.boundingBox()
   const paneBox = await sourcePane.boundingBox()
   assert(answerBox && paneBox && answerBox.x + answerBox.width <= paneBox.x + 1, 'Split-pane source viewer must not overlap the main answer')
-  await page.screenshot({ path: join(evidenceDir, 'source-open.png'), fullPage: true })
+  await assertNoHorizontalOverflow('desktop-source-split')
+  await capture('03-source-split-desktop.png')
   await sourcePane.getByRole('button', { name: /关闭来源面板/ }).click()
   await sourcePane.waitFor({ state: 'hidden' })
-  assert(!events.some(e => e.type === 'pageerror'), 'Browser raised an unhandled JavaScript error')
 
-  // Verify real backend persistence and Trace; not mocked fetch responses.
+  // 4. Verify real backend persistence and Trace (not mocked fetch)
   const conversationId = new URL(page.url()).searchParams.get('conversation_id')
   assert(conversationId, 'URL must retain the created conversation')
   const response = await context.request.get(baseUrl + '/api/conversations/' + encodeURIComponent(conversationId))
@@ -70,8 +99,22 @@ try {
   const trace = await context.request.get(baseUrl + '/api/traces/' + encodeURIComponent(saved.trace_id))
   assert.equal(trace.status(), 200, 'Trace must be readable through production API')
 
-  await page.screenshot({ path: join(evidenceDir, 'browser-success.png'), fullPage: true })
-  console.log('BROWSER_E2E_PASS: real Chrome / Vue / FastAPI / SQLite / SDK / citations / source drilldown / Trace')
+  // 5. Mobile viewport layout & source drawer check
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForTimeout(200)
+  await assertNoHorizontalOverflow('mobile-answer')
+  await capture('04-answer-mobile.png')
+
+  await answer.getByRole('button', { name: /来源 · 1/ }).click()
+  const mobileSourceDialog = page.getByRole('dialog', { name: '回答的消息来源' })
+  await mobileSourceDialog.waitFor({ timeout: 10000 })
+  await mobileSourceDialog.locator('[data-source-content]').getByText('实际用过，值得推荐').waitFor({ timeout: 12000 })
+  await assertNoHorizontalOverflow('mobile-source-drawer')
+  await capture('05-source-mobile.png')
+
+  assert(!events.some(e => e.type === 'pageerror'), 'Browser raised an unhandled JavaScript error')
+  for (const shot of screenshots) console.log('SCREENSHOT:', shot)
+  console.log('BROWSER_E2E_PASS: Chrome / Vue / FastAPI / SQLite / citations / source panel / Trace / desktop+mobile')
 } catch (error) {
   if (page) await page.screenshot({ path: join(evidenceDir, 'browser-failure.png'), fullPage: true }).catch(() => {})
   console.error('BROWSER_E2E_FAIL:', error?.stack ?? error)
