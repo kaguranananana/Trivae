@@ -15,13 +15,14 @@ from trivae.query.runtime.model_completion import complete_json, completion_reco
 
 def test_repository_model_catalog_has_independent_query_agent_and_judge_defaults():
     catalog = load_model_catalog()
-    assert catalog.select("query").profile_id == "deepseek-flash"
-    assert catalog.select("query").auth_env == "DEEPSEEK_API_KEY"
-    assert catalog.select("agent").profile_id == "deepseek-flash"
+    assert catalog.select("query").profile_id == "gpt-6.2-sol"
+    assert catalog.select("query").auth_type == "chatgpt_oauth"
+    assert catalog.select("query").reasoning_effort == "medium"
+    assert catalog.select("agent").profile_id == "gpt-6.2-sol"
+    assert catalog.select("agent").auth_type == "chatgpt_oauth"
     assert catalog.select("judge").profile_id == "gpt-plus"
     assert catalog.select("judge").auth_type == "chatgpt_oauth"
     assert catalog.select("judge").reasoning_effort == "medium"
-    assert catalog.select("agent").auth_env == "DEEPSEEK_API_KEY"
 
 
 def test_named_api_profile_uses_its_secret_env_and_ignores_legacy_model_identity():

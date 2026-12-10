@@ -24,8 +24,8 @@ models:
       type: chatgpt_oauth
 
 defaults:
-  query: deepseek-flash
+  query: gpt-6.2-sol
 
 evaluation:
-  agent: deepseek-flash
+  agent: gpt-6.2-sol
   judge: gpt-plus

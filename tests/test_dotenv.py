@@ -117,16 +117,17 @@ class DotenvTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text(
-                "DEEPSEEK_API_KEY=from-file\nTRIVAE_MODEL_API_KEY=from-file\nTRIVAE_MODEL_NAME=from-file\n",
+                "TRIVAE_MODEL_ID=deepseek-flash\nDEEPSEEK_API_KEY=from-file\nTRIVAE_MODEL_API_KEY=from-file\nTRIVAE_MODEL_NAME=from-file\n",
                 encoding="utf-8",
             )
             with _working_directory(root), patch.dict(
                 os.environ, {"DEEPSEEK_API_KEY": "from-process"}, clear=True
             ):
                 settings = load_settings()
-                self.assertEqual(settings.model_profile, "deepseek-flash")
-                self.assertEqual(settings.model_name, "deepseek-flash")
-                self.assertEqual(settings.api_key, "from-process")
+                self.assertEqual(settings.model_profile, "gpt-6.2-sol")
+                self.assertEqual(settings.model_name, "gpt-6.2-sol")
+                deepseek_settings = load_settings(model_id="deepseek-flash")
+                self.assertEqual(deepseek_settings.api_key, "from-process")
 
 
 if __name__ == "__main__":

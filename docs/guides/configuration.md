@@ -10,10 +10,10 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 
 | 用途 | 仓库默认 profile | 当前登记身份 |
 | --- | --- | --- |
-| 普通查询 | `defaults.query` → `deepseek-flash` | DeepSeek API key，`deepseek-flash` |
-| Evaluation Agent | `evaluation.agent` → `deepseek-flash` | DeepSeek API key，`deepseek-flash` |
+| 普通查询 | `defaults.query` → `gpt-6.2-sol` | ChatGPT OAuth，`gpt-6.2-sol`，medium |
+| Evaluation Agent | `evaluation.agent` → `gpt-6.2-sol` | ChatGPT OAuth，`gpt-6.2-sol`，medium |
 | 离线 Judge | `evaluation.judge` → `gpt-plus` | ChatGPT OAuth，`gpt-6.1-sol`，medium |
-| 可选离线 Judge / OAuth | `gpt-6.2-sol`（显式指定） | ChatGPT OAuth，`gpt-6.2-sol`，medium |
+| 可选 API Key | `deepseek-flash`（显式指定） | DeepSeek API key，`deepseek-flash` |
 
 配置解析顺序如下：
 
@@ -32,7 +32,7 @@ DEEPSEEK_API_KEY=<你的DeepSeek_API_key>
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `TRIVAE_MODEL_ID` | `config/models.yaml` 的 `defaults.query`（`deepseek-flash`） | 普通查询选择已登记的 profile |
+| `TRIVAE_MODEL_ID` | `config/models.yaml` 的 `defaults.query`（`gpt-6.2-sol`） | 普通查询选择已登记的 profile |
 | `TRIVAE_MODELS_CONFIG` | `config/models.yaml` | 替换模型 profile 注册表文件 |
 | `TRIVAE_MAX_TURNS` | `8` | SDK 执行轮数上限 |
 | `TRIVAE_MAX_TOOL_ROUNDS` | `6` | 工具轮数上限，材料足够时可提前完成 |
