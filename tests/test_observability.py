@@ -557,6 +557,69 @@ class ObservabilityTests(unittest.TestCase):
             self.assertEqual(diagnostics.batches[0].errors[0].record_index, 3)
             application.close()
 
+    def test_trace_store_decouples_from_canonical_lock_and_reads_legacy_traces(self) -> None:
+        import os
+        import sqlite3
+        from unittest.mock import patch
+
+        from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
+        from trivae.observability.sqlite import default_trace_database_path
+
+        with tempfile.TemporaryDirectory() as directory:
+            canonical_path = Path(directory) / "trivae.sqlite3"
+            # 先在旧同库结构中写入一条历史 trace。
+            legacy_store = SQLiteTraceStore(canonical_path)
+            legacy_collector = TraceCollector(legacy_store, trace_id="trace-legacy", request_id="req-legacy")
+            legacy_collector.emit(stage="query", operation="query.received", phase="started", operation_id="query")
+            legacy_collector.emit(stage="query", operation="query.completed", phase="completed", operation_id="query", outcome="ok")
+            legacy_store.close()
+
+            # 伴生 TraceStore 保留完整主库文件名（避免 chat.sqlite3 与 chat.db 撞库），且不与主库写锁冲突。
+            self.assertNotEqual(
+                default_trace_database_path(Path(directory) / "chat.sqlite3"),
+                default_trace_database_path(Path(directory) / "chat.db"),
+            )
+            decoupled = SQLiteTraceStore.for_canonical_database(canonical_path)
+            self.assertEqual(decoupled.database_path, default_trace_database_path(canonical_path))
+            blocker = sqlite3.connect(str(canonical_path))
+            try:
+                blocker.execute("BEGIN IMMEDIATE")
+                collector = TraceCollector(decoupled, trace_id="trace-new", request_id="req-new")
+                collector.emit(stage="query", operation="query.received", phase="started", operation_id="query")
+                collector.emit(stage="query", operation="query.completed", phase="completed", operation_id="query", outcome="ok")
+                self.assertEqual(decoupled.read_trace("trace-new").trace_id, "trace-new")
+            finally:
+                blocker.rollback()
+                blocker.close()
+
+            # 历史同库 trace 仍可通过只读兼容路径读出。
+            self.assertEqual(decoupled.read_trace("trace-legacy").trace_id, "trace-legacy")
+            decoupled.close()
+
+            # 验证 SQLite 内存上限环境变量（含显式 0）生效且非法值显式报错。
+            with patch.dict(os.environ, {"TRIVAE_SQLITE_CACHE_KB": "8192", "TRIVAE_SQLITE_MMAP_BYTES": "0"}):
+                probe = sqlite3.connect(":memory:")
+                try:
+                    configure_sqlite_connection(probe)
+                    self.assertEqual(probe.execute("PRAGMA cache_size").fetchone()[0], -8192)
+                finally:
+                    probe.close()
+            with patch.dict(os.environ, {"TRIVAE_SQLITE_CACHE_KB": "0", "TRIVAE_SQLITE_MMAP_BYTES": "0"}):
+                probe_zero = sqlite3.connect(str(Path(directory) / "pragma-zero.sqlite3"))
+                try:
+                    configure_sqlite_connection(probe_zero)
+                    self.assertEqual(probe_zero.execute("PRAGMA cache_size").fetchone()[0], 0)
+                    self.assertEqual(probe_zero.execute("PRAGMA mmap_size").fetchone()[0], 0)
+                finally:
+                    probe_zero.close()
+            with patch.dict(os.environ, {"TRIVAE_SQLITE_MMAP_BYTES": "invalid"}):
+                probe = sqlite3.connect(":memory:")
+                try:
+                    with self.assertRaises(ValueError):
+                        configure_sqlite_connection(probe)
+                finally:
+                    probe.close()
+
 
 if __name__ == "__main__":
     unittest.main()

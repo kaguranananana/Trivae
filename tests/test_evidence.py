@@ -1920,6 +1920,53 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         final_artifact = finalize_answer(patched_json, run_id="run-current", tool_results=(record,), scope=scope)
         self.assertEqual(final_artifact.content_blocks[1].text, artifact.content_blocks[1].text)
 
+    def test_empty_canonical_excerpt_hydrates_deterministic_placeholder_instead_of_crashing(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        unexpanded_forward = replace(
+            _message(internal_message_id="qq:100:fwd-empty", content=""),
+            message_type="forward",
+            unexpanded_forward_paths=("content.elements[0]",),
+        )
+        empty_onebot = _message(internal_message_id="qq:100:empty-msg", content="")
+        record = ToolResultRecord(
+            run_id="run-current",
+            tool_call_id="run-current/tool-call/1",
+            tool_result_id="run-current/tool-call/1/result",
+            tool_name="get_recent_messages",
+            status="ok",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",)},
+            message_items=(
+                ToolMessageItem("message/qq:100:fwd-empty", unexpanded_forward),
+                ToolMessageItem("message/qq:100:empty-msg", empty_onebot),
+            ),
+        )
+        raw = json.dumps(
+            {
+                "claims": [
+                    {
+                        "text": "群里发过一条未展开转发 [m1-1]，还有一条空消息 [m1-2]。",
+                        "limitations": [],
+                    }
+                ],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        artifact = finalize_answer(
+            raw,
+            run_id="run-current",
+            tool_results=(record,),
+            scope=scope,
+        )
+        excerpts = [
+            src.reference.snapshot.excerpt
+            for item in artifact.evidence_items
+            for src in item.sources
+            if isinstance(src.reference, MessageSource) and src.reference.snapshot is not None
+        ]
+        self.assertEqual(excerpts, ["[未展开合并转发]", "[空消息]"])
+
 
 if __name__ == "__main__":
     unittest.main()

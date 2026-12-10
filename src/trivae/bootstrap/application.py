@@ -110,7 +110,7 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexStale,
     SemanticIndexStatusReport,
 )
-from trivae.retrieval.semantic.embedding import SentenceTransformerEmbeddingProvider
+from trivae.retrieval.semantic.embedding_api import create_embedding_provider
 from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 from trivae.retrieval.structured import (
@@ -157,7 +157,7 @@ class TrivaeApplication:
         if conversation_store is None:
             raise ValueError("conversation_store is required")
         self.conversation_store = conversation_store
-        self._trace_store = SQLiteTraceStore(store.database_path) if trace_store is None else trace_store
+        self._trace_store = SQLiteTraceStore.for_canonical_database(store.database_path) if trace_store is None else trace_store
         self._trace_log_writer = TraceTextLogWriter(store.database_path.parent / "traces")
         self._import_diagnostics_reader = import_diagnostics_reader or SQLiteImportDiagnosticsReader(
             store.database_path
@@ -288,6 +288,13 @@ class TrivaeApplication:
         if self._semantic_builder is None:
             raise RuntimeError("semantic index builder is not configured")
         return self._semantic_builder.rebuild(resume=resume)
+
+    def update_semantic_index(self) -> SemanticBuildStats:
+        """增量更新 semantic index，仅重算变更连通段并复用其余向量。"""
+        self._ensure_open()
+        if self._semantic_builder is None:
+            raise RuntimeError("semantic index builder is not configured")
+        return self._semantic_builder.update()
 
     def semantic_index_status(self) -> SemanticIndexStatusReport:
         """返回当前 provider/chunker 与 derived index 的可运维状态。"""
@@ -1093,7 +1100,7 @@ def create_application(
     lexical_retrieval = LexicalRetrieval(read_repository)
     search_capability = SearchMessagesCapability(lexical_retrieval)
     lexical_capability = LexicalSearchCapability(lexical_retrieval)
-    owned_semantic_provider = semantic_provider or SentenceTransformerEmbeddingProvider()
+    owned_semantic_provider = semantic_provider or create_embedding_provider()
     if semantic_index is None:
         owned_semantic_index = SQLiteSemanticIndex(resolved_semantic_path)
     else:

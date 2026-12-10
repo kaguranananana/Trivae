@@ -321,6 +321,18 @@ def _scope_allows_message(message: MessageProjection, scope: ExecutionScope) -> 
     return scope.end_timestamp is None or message.timestamp < scope.end_timestamp
 
 
+def _fallback_empty_excerpt(message: MessageProjection) -> str:
+    """为无文本正文的合法 Canonical 消息生成确定性只读摘要，避免单条空/未展开消息炸毁整篇回答。"""
+
+    if message.unexpanded_forward_paths:
+        return "[未展开合并转发]"
+    if message.recalled:
+        return "[已撤回消息]"
+    if message.message_type and message.message_type != "text":
+        return f"[{message.message_type}]"
+    return "[空消息]"
+
+
 def _hydrate_snapshot(
     message: MessageProjection,
     *,
@@ -334,8 +346,9 @@ def _hydrate_snapshot(
     content = message.normalized_content
     truncated = content_truncated or len(content) > MAX_SAFE_EXCERPT_CHARS
     excerpt = content[: MAX_SAFE_EXCERPT_CHARS - 1] + "…" if truncated else content
-    if not excerpt:
-        raise _model_error("TRUSTED_METADATA_UNAVAILABLE", "canonical message excerpt is empty")
+    if not excerpt.strip():
+        excerpt = _fallback_empty_excerpt(message)
+        truncated = False
     return MessageDisplaySnapshot(
         session_display=message.session_display,
         author_display=message.sender_name or message.sender_user_id,

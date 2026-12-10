@@ -124,19 +124,36 @@ def _failure_from_json(value: object) -> FailureInfo | None:
         raise TraceStoreError("trace failure JSON does not match FailureInfo") from exc
 
 
+def default_trace_database_path(canonical_database_path: Path) -> Path:
+    """将运行期 Trace 独立到伴生 SQLite 文件，避免与消息写入争抢同一把 SQLite 写锁。"""
+
+    return canonical_database_path.with_name(f"{canonical_database_path.name}.traces.sqlite3")
+
+
 class SQLiteTraceStore(TraceStore):
     """拥有独立 SQLite connection 的 append-only Trace Store。"""
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(self, database_path: Path, *, legacy_database_path: Path | None = None) -> None:
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
+        self._legacy_database_path = legacy_database_path
         self._lock = threading.RLock()
         self.connection = sqlite3.connect(str(database_path), check_same_thread=False)
         configure_sqlite_connection(self.connection, readonly=False, cache_kb=16_384, mmap_bytes=0)
+        self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.executescript(TRACE_SCHEMA_SQL)
         self.connection.commit()
         self._text_log_writer = TraceTextLogWriter(database_path.parent / "traces")
         self._closed = False
+
+    @classmethod
+    def for_canonical_database(cls, canonical_database_path: Path) -> SQLiteTraceStore:
+        """为规范化消息库构造伴生 TraceStore，并保留对历史同库 Trace 的只读兼容。"""
+
+        return cls(
+            default_trace_database_path(canonical_database_path),
+            legacy_database_path=canonical_database_path,
+        )
 
     @contextmanager
     def _write_tx(self, error_message: str) -> Iterator[None]:
@@ -199,20 +216,11 @@ class SQLiteTraceStore(TraceStore):
     def read_trace(self, trace_id: str) -> StoredTrace:
         with self._lock:
             self._ensure_open()
-            cols = ", ".join((*_EVENT_COLUMNS, "payload_json", "limitations_json", "failure_json"))
-            try:
-                trace_row = self.connection.execute(
-                    "SELECT trace_id, request_id, profile, started_at, terminal_at, terminal_outcome FROM traces WHERE trace_id = ?",
-                    (trace_id,),
-                ).fetchone()
-                if trace_row is None:
-                    raise TraceStoreError(f"trace not found: {trace_id}")
-                event_rows = self.connection.execute(
-                    f"SELECT {cols} FROM trace_events WHERE trace_id = ? ORDER BY sequence ASC",
-                    (trace_id,),
-                ).fetchall()
-            except sqlite3.Error as exc:
-                raise TraceStoreError("trace read failed") from exc
+            trace_row, event_rows = self._query_trace_rows(self.connection, trace_id)
+        if trace_row is None and self._legacy_database_path is not None:
+            trace_row, event_rows = self._read_legacy_trace_rows(trace_id)
+        if trace_row is None:
+            raise TraceStoreError(f"trace not found: {trace_id}")
 
         if (profile := trace_row["profile"]) not in ("normal", "debug"):
             raise TraceStoreError("trace row contains an invalid profile")
@@ -225,6 +233,48 @@ class SQLiteTraceStore(TraceStore):
             terminal_outcome=trace_row["terminal_outcome"],
             events=tuple(self._event_from_row(row, request_id=trace_row["request_id"]) for row in event_rows),
         )
+
+    @staticmethod
+    def _query_trace_rows(
+        connection: sqlite3.Connection,
+        trace_id: str,
+    ) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
+        cols = ", ".join((*_EVENT_COLUMNS, "payload_json", "limitations_json", "failure_json"))
+        try:
+            trace_row = connection.execute(
+                "SELECT trace_id, request_id, profile, started_at, terminal_at, terminal_outcome FROM traces WHERE trace_id = ?",
+                (trace_id,),
+            ).fetchone()
+            if trace_row is None:
+                return None, []
+            event_rows = connection.execute(
+                f"SELECT {cols} FROM trace_events WHERE trace_id = ? ORDER BY sequence ASC",
+                (trace_id,),
+            ).fetchall()
+            return trace_row, event_rows
+        except sqlite3.Error as exc:
+            raise TraceStoreError("trace read failed") from exc
+
+    def _read_legacy_trace_rows(self, trace_id: str) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
+        legacy = self._legacy_database_path
+        if legacy is None or legacy == self.database_path or not legacy.is_file():
+            return None, []
+        uri = f"file:{quote(str(legacy.resolve()), safe='/')}?mode=ro"
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(uri, uri=True)
+            configure_sqlite_connection(connection, readonly=True, cache_kb=4_096, mmap_bytes=0)
+            has_table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'"
+            ).fetchone()
+            if has_table is None:
+                return None, []
+            return self._query_trace_rows(connection, trace_id)
+        except sqlite3.Error as exc:
+            raise TraceStoreError("legacy trace read failed") from exc
+        finally:
+            if connection is not None:
+                connection.close()
 
     @staticmethod
     def _event_from_row(row: sqlite3.Row, *, request_id: str) -> NormalizedQueryEvent:
