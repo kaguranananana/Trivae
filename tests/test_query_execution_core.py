@@ -640,7 +640,8 @@ class AnswerCalibrationTests(unittest.TestCase):
             "TRIVAE_MODEL_API_KEY": "sk-test",
             "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com",
         }
-        self.assertTrue(load_settings(base_env).answer_calibration_enabled)
+        self.assertFalse(load_settings(base_env).answer_calibration_enabled)
+        self.assertTrue(load_settings({**base_env, "TRIVAE_ANSWER_CALIBRATION_ENABLED": "true"}).answer_calibration_enabled)
         self.assertFalse(load_settings({**base_env, "TRIVAE_ANSWER_CALIBRATION_ENABLED": "false"}).answer_calibration_enabled)
         with self.assertRaises(SettingsError):
             load_settings({**base_env, "TRIVAE_ANSWER_CALIBRATION_ENABLED": "maybe"})
@@ -673,10 +674,110 @@ class AnswerCalibrationTests(unittest.TestCase):
         draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
         prior = (ModelContextMessage("user", "本次查询的参考时间为 2026-10-28T12:00:00+08:00。请以此解释问题中的相对时间。"),)
         pack, _, _, _, _ = build_calibration_evidence_pack(draft_fin.artifact, (record,), prior_context=prior)
-        self.assertIn("+08:00 (UTC ", pack)
+        self.assertIn("+08:00", pack)
+        self.assertNotIn("(UTC ", pack)
+        # 即使历史上下文包含非北京时区偏移，证据包也必须稳定使用北京时间 +08:00。
+        other_tz_prior = (ModelContextMessage("user", "Reference time 2026-10-28T12:00:00-05:00"),)
+        other_tz_pack, _, _, _, _ = build_calibration_evidence_pack(
+            draft_fin.artifact, (record,), prior_context=other_tz_prior
+        )
+        self.assertIn("+08:00", other_tz_pack)
+        self.assertNotIn("-05:00", other_tz_pack)
         recovery = build_empty_output_recovery_prompt("ChatGPT 重连怎么办", prior, (record,))
-        self.assertIn("+08:00 (UTC ", recovery)
+        self.assertIn("+08:00", recovery)
+        self.assertNotIn("(UTC ", recovery)
         self.assertIn("[m1-2]", recovery)
+
+        # 验证空白恢复的零结果分支也投影北京时间窗（保留毫秒精度），不把 UTC 时间窗或 UTC 指令发给模型。
+        from trivae.capabilities.contracts import ToolEnvelope
+        from trivae.query.evidence import build_tool_result_record
+        from trivae.retrieval.structured import (
+            Coverage,
+            RecentMessagesQuery,
+            RetrievalMetadata,
+            StructuredMessageResult,
+        )
+
+        empty_start = 1_796_918_400_000  # 2026-12-11 00:00:00.000 北京时间 (2026-12-10T16:00:00.000Z)
+        empty_end = 1_796_922_000_000  # 2026-12-11 01:00:00.000 北京时间 (2026-12-10T17:00:00.000Z)
+        empty_recent = StructuredMessageResult(
+            query=RecentMessagesQuery(
+                session_ids=("qq:100",),
+                start_timestamp=empty_start,
+                end_timestamp=empty_end,
+                limit=20,
+            ),
+            strategy="recent",
+            messages=(),
+            total_hits=0,
+            returned_count=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(
+                filters={"session_ids": ["qq:100"]},
+                ordering="timestamp DESC",
+                latency_ms=1.0,
+                details={
+                    "resolved_time_range": {
+                        "kind": "absolute",
+                        "anchor": "request",
+                        "resolved_start_timestamp": empty_start,
+                        "resolved_end_timestamp": empty_end,
+                        "resolved_start_utc": "2026-12-10T16:00:00.000Z",
+                        "resolved_end_utc": "2026-12-10T17:00:00.000Z",
+                        "resolved_interval_utc": "[2026-12-10T16:00:00.000Z, 2026-12-10T17:00:00.000Z)",
+                    }
+                },
+            ),
+        )
+        empty_record = build_tool_result_record(
+            run_id="run-empty-bj",
+            tool_call_id="run-empty-bj/tool-call/1",
+            tool_result_id="run-empty-bj/tool-call/1/result",
+            tool_name="get_recent_messages",
+            envelope=ToolEnvelope("ok", empty_recent, {}, None),
+            scope=scope,
+        )
+        zero_recovery = build_empty_output_recovery_prompt("11日凌晨零点到一点有人发言吗？", (), (empty_record,))
+        self.assertIn("2026-12-11 00:00:00.000", zero_recovery)
+        self.assertIn("(北京时间)", zero_recovery)
+        self.assertNotIn("resolved_interval_utc", zero_recovery)
+        self.assertNotIn("only cite a UTC time range", zero_recovery)
+
+        # resolved_time_range=None（如空库相对查询找不到锚点但有显式起止边界）仍必须投影北京时间边界。
+        null_range_recent = StructuredMessageResult(
+            query=RecentMessagesQuery(
+                session_ids=("qq:100",),
+                start_timestamp=empty_start,
+                end_timestamp=empty_end,
+                limit=20,
+            ),
+            strategy="recent",
+            messages=(),
+            total_hits=0,
+            returned_count=0,
+            coverage=Coverage("complete", "canonical_store"),
+            partial=False,
+            truncated=False,
+            metadata=RetrievalMetadata(
+                filters={"session_ids": ["qq:100"]},
+                ordering="timestamp DESC",
+                latency_ms=1.0,
+                details={"resolved_time_range": None},
+            ),
+        )
+        null_range_record = build_tool_result_record(
+            run_id="run-empty-null-rtr",
+            tool_call_id="run-empty-null-rtr/tool-call/1",
+            tool_result_id="run-empty-null-rtr/tool-call/1/result",
+            tool_name="get_recent_messages",
+            envelope=ToolEnvelope("ok", null_range_recent, {}, None),
+            scope=scope,
+        )
+        null_range_recovery = build_empty_output_recovery_prompt("11日凌晨零点到一点有人发言吗？", (), (null_range_record,))
+        self.assertIn("2026-12-11 00:00:00.000", null_range_recovery)
+        self.assertIn("2026-12-11 01:00:00.000", null_range_recovery)
 
     def test_calibration_preserves_paginated_tail_slice_handle_and_content(self) -> None:
         """长消息先后读过长首段和短尾页时，校准必须保留草稿引用的尾页句柄与尾页正文，绝不改绑到首段。"""
@@ -1168,6 +1269,22 @@ class AnswerCalibrationTests(unittest.TestCase):
         attempts = failed_event.provider_observation.get("transport_attempts")
         assert isinstance(attempts, list) and attempts
         self.assertEqual(attempts[-1].get("error_code"), "invalid_api_key")
+
+        # 1b. 关闭二次校准（默认 False）时，真实 Provider Runtime 仍保留纯空白终态恢复能力。
+        from trivae.config.settings import ModelSettings
+
+        cal_off_settings = ModelSettings(
+            api_key="sk-test",
+            base_url="https://api.deepseek.com",
+            provider="deepseek",
+            model_name="deepseek-flash",
+            max_turns=4,
+            answer_calibration_enabled=False,
+        )
+        cal_off_runtime = OpenAIAgentsRuntimeAdapter(registry, settings=cal_off_settings)
+        self.assertFalse(cal_off_runtime.supports_answer_calibration)
+        self.assertTrue(cal_off_runtime._supports_provider_completion)
+        asyncio.run(cal_off_runtime.aclose())
 
         # 2. 单条超过 28KB 的 SQL 结构化行不得借首条豁免突破预算：校准标 cited_complete=False，空白恢复亦不放行超限行。
         big_sql = SQLQueryResult(

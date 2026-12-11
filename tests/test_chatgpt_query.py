@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -49,10 +50,14 @@ def application_with_message(root: Path):
     return application
 
 
-async def install_runtime(application, handler):
+async def install_runtime(application, handler, *, answer_calibration_enabled: bool = False):
     """走生产 Provider 构造路径，只把 HTTP 连接替换成 MockTransport。"""
 
-    runtime = OpenAIAgentsRuntimeAdapter(application.capability_registry, settings=settings(), chatgpt_auth=FakeAuth())
+    runtime = OpenAIAgentsRuntimeAdapter(
+        application.capability_registry,
+        settings=replace(settings(), answer_calibration_enabled=answer_calibration_enabled),
+        chatgpt_auth=FakeAuth(),
+    )
     await runtime._model._client.aclose()
     runtime._model._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     application._agent_runtime = runtime
@@ -168,7 +173,7 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
 
     async def run():
         application = application_with_message(tmp_path)
-        runtime = await install_runtime(application, handler)
+        runtime = await install_runtime(application, handler, answer_calibration_enabled=True)
         events = []
         try:
             scope = ExecutionScope(allowed_session_ids=("qq:100",), max_results=5)
@@ -266,7 +271,7 @@ def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp
 
     async def run():
         application = application_with_message(tmp_path)
-        runtime = await install_runtime(application, handler)
+        runtime = await install_runtime(application, handler, answer_calibration_enabled=True)
         try:
             result = await application.query(
                 QueryRequest(
@@ -307,7 +312,7 @@ def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path):
 
     async def run():
         application = application_with_message(tmp_path)
-        runtime = await install_runtime(application, handler)
+        runtime = await install_runtime(application, handler, answer_calibration_enabled=True)
         budget = ProviderCallBudget(8, total_ledger=tmp_path / "total.json", total_maximum=8)
         runtime._model._client.event_hooks["request"].append(budget.before_request)
         try:

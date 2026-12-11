@@ -11,6 +11,7 @@ from trivae.query.evidence.types import _URL_PATTERN
 MAX_FORWARD_CHARS = 12000
 MAX_FORWARD_NODE_CHARS = 900
 MAX_FORWARD_ANSWER_NODES = 20
+MAX_SHORT_GROUP_TEXT_CHARS = 120
 DEFAULT_BOT_NICKNAME = "Trivae"
 TRUNCATED_SUFFIX = "\n\n（内容较长已截断）"
 
@@ -247,6 +248,12 @@ def split_forward_answer_chunks(
         tail_text += TRUNCATED_SUFFIX
     kept.append(tail_text)
     return kept
+
+
+def is_short_plain_reply(formatted_text: str) -> bool:
+    """判断纯文本回复是否适合作为群聊普通短消息直接发送（避免单句拒答或短提示包成转发卡片）。"""
+
+    return bool(formatted_text) and "\n" not in formatted_text and len(formatted_text) <= MAX_SHORT_GROUP_TEXT_CHARS
 
 
 def build_forward_nodes(

@@ -158,7 +158,7 @@ onMounted(() => {
           <label class="admin-field">
             <span>独立证据核验校准（Calibration）</span>
             <select v-model="calibrationMode">
-              <option value="default">沿用环境变量默认（开启）</option>
+              <option value="default">沿用环境变量默认（默认关闭）</option>
               <option value="on">强制开启</option>
               <option value="off">强制关闭（更低延迟与 Token 消耗）</option>
             </select>

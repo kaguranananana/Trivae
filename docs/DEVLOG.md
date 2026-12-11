@@ -4,6 +4,19 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-11 · 统一北京时间呈现、通用化去“评测腔” Prompt、默认关闭二次 Calibration 与 QQ 群短句直发
+
+- **需求背景**：云端真实 Trace 暴露出四类体验问题——无关挑衅提问（如「乐子吧你是」）未拒答并泄露系统 Prompt 与硬编码 `JoyeBot` 设定、回答频繁输出 `UTC` 时间、`SYSTEM_PROMPT` 过严排斥非技术事件/闲聊总结且叠满“评测腔”免责话术、以及每次查询默认额外跑 1.5–2.8s 的二次大模型校准（Calibration）。按第一性原理统一核心，不给 QQ 通道打补丁。
+- **改动落地**：
+  - **面向模型统一北京时间（UTC+8）**：在 [contracts.py](../src/trivae/capabilities/contracts.py) 新增 `BEIJING_TIMEZONE` 与 `format_timestamp_beijing(include_ms=...)`；更新 [transcript.py](../src/trivae/query/evidence/transcript.py)（紧凑聊天记录头改为 `=== <session> | <YYYY-MM-DD> 北京时间 ===`，`project_resolved_time_range_for_model` 保留毫秒精度投影时间窗且保持翻页 `next_cursor` 校验令牌原样）、[calibration_evidence.py](../src/trivae/query/calibration_evidence.py)（证据包与空白恢复统一固定使用北京时间，涵盖 `resolved_time_range=None` 的起止边界投影）与 [conversation.py](../src/trivae/interfaces/web/conversation.py)（划词追问锚点时间）。
+  - **精简统一 `SYSTEM_PROMPT`**：更新 [prompt.py](../src/trivae/query/runtime/prompt.py)，增加明确的范围拒答与禁止泄露系统提示词/内部规则约束；去掉硬编码 `JoyeBot` 与“非技术闲聊一刀切丢弃”规定，改为按提问意图自适应（技术/资源提炼干货、开放时间概览如实总结事件与讨论脉络）并默认北京时间自然表达；同步微调 `CALIBRATION_AUDIT_PROMPT`。
+  - **默认关闭二次 Calibration（保留空白恢复与后台热切换）**：在 [settings.py](../src/trivae/config/settings.py) 将 `TRIVAE_ANSWER_CALIBRATION_ENABLED` 默认值改为 `false`；在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 将 DeepSeek 纯空白终态恢复解耦至 `_supports_provider_completion`，不受校准关闭影响；同步更新 [AdminModelsTab.vue](../web/src/components/admin/AdminModelsTab.vue)、[PROJECT_STATUS.md](PROJECT_STATUS.md)、[configuration.md](guides/configuration.md) 与 [overview.md](architecture/overview.md)。
+  - **QQ 群薄展示层短句直发**：在 [onebot_text.py](../src/trivae/interfaces/onebot_text.py) 新增 `is_short_plain_reply`（单行且 ≤120 字），在 [onebot_group_reply.py](../src/trivae/interfaces/onebot_group_reply.py) 对简短拒答/短回复直接发送 `send_group_msg`（`@提问者`），多行或长总结继续走 `send_group_forward_msg` 合并转发卡片；同步更新 [test_evidence.py](../tests/test_evidence.py)、[test_forward_evidence.py](../tests/test_forward_evidence.py)、[test_query_execution_core.py](../tests/test_query_execution_core.py)、[test_chatgpt_query.py](../tests/test_chatgpt_query.py) 与 [test_onebot_ingestion.py](../tests/test_onebot_ingestion.py)。
+- **验证与审查**：
+  - 经 2 轮独立 Codex `--deep` 审查闭环修复 3 项真问题：① `project_resolved_time_range_for_model` 保留毫秒精度避免 `[start, end)` 排他上界遗漏最新消息；② `build_empty_output_recovery_prompt` 与 `calibration_evidence.py` 统一投影北京时间并移除历史非北京偏移改写；③ 补齐 `resolved_time_range=None` 空库边界的北京时间投影，同步 `overview.md` 架构图标签。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、全量 `uv run pytest -q`（**932 passed, 1 skipped**，退出 `0`）、`pnpm -C web test && pnpm -C web build`（**90 passed** + 构建通过，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张桌面/移动端截图逐张看图自审通过，退出 `0`）、`.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`10.9s`，`trace-c877e2f386c645bf8b5580fc6baede73`，退出 `0`）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`3.4s`，`trace-9f60ae8051234b02879c539fe305d214`，退出 `0`），以及 `deepseek-flash` 隔离库真实拒答冒烟（「乐子吧你是」→ `0` 次工具调用、无 Prompt 泄露、单句礼貌拒答且命中 `is_short_plain_reply=True`）。
+- **回滚说明**：单提交执行 `git revert <commit>` 并重跑 `pnpm -C web build` 即可完整回滚，无数据库 schema 变更；仅需恢复二次校准时可在 `/admin` 模型配置中切换为「强制开启」或设置 `TRIVAE_ANSWER_CALIBRATION_ENABLED=true`。
+
 ## 2026-12-11 · 统一管理后台（/admin）：动态模型热切换、分群权限与防刷护栏、Trace 思考/工具监控与运维面板
 
 - **需求背景**：此前模型切换、群聊采集白名单、群聊 `@小号` 回复开关与私聊白名单均写死在启动环境变量中需重启服务生效，群聊权限不支持“仅自己 / 指定白名单 / 全员”细粒度控制，且缺少统一翻查 Web 与 QQ 全部查询思考过程/工具调用、分群入库滞后及手动触发补采/索引更新的管理后台。

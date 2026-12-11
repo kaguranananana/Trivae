@@ -1833,7 +1833,7 @@ class OneBotIngestionTests(unittest.TestCase):
 
                     self.assertTrue(first_cancelled.wait(timeout=2.0))
 
-                    # 重连后同群立刻再次 @ 提问：不得被判忙碌或冷却，应正常收到合并转发。
+                    # 重连后同群立刻再次 @ 提问：短单句回复直接走 send_group_msg 并 @ 提问者（不包转发卡片）。
                     with client.websocket_connect(f"/onebot/v11/ws?access_token={token}") as ws2:
                         ws2.send_text(
                             json.dumps(
@@ -1853,10 +1853,13 @@ class OneBotIngestionTests(unittest.TestCase):
                             )
                         )
                         outbound = json.loads(ws2.receive_text())
-                        self.assertEqual(outbound["action"], "send_group_forward_msg")
+                        self.assertEqual(outbound["action"], "send_group_msg")
                         self.assertEqual(
-                            outbound["params"]["messages"][0]["data"]["content"][0]["data"]["text"],
-                            "重连后回答：重连后提问",
+                            outbound["params"]["message"],
+                            [
+                                {"type": "at", "data": {"qq": "10002"}},
+                                {"type": "text", "data": {"text": " 重连后回答：重连后提问"}},
+                            ],
                         )
                         ws2.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
 
@@ -1871,6 +1874,11 @@ class OneBotIngestionTests(unittest.TestCase):
     def test_split_forward_answer_chunks_splits_headings_and_long_paragraphs(self) -> None:
         from trivae.interfaces.onebot_group_reply import split_forward_answer_chunks
         from trivae.interfaces.onebot_reply import format_qq_plain_text
+        from trivae.interfaces.onebot_text import is_short_plain_reply
+
+        self.assertTrue(is_short_plain_reply("我只负责检索和总结群聊记录，你可以问我最近聊了什么。"))
+        self.assertFalse(is_short_plain_reply("第一行\n第二行"))
+        self.assertFalse(is_short_plain_reply("很" * 121))
 
         long_para = "甲" * 120 + "\n\n" + "乙" * 120
         chunks = split_forward_answer_chunks(

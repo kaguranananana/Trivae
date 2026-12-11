@@ -14,7 +14,7 @@ from tests.test_evidence import _message
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope, GetMessageContextInput
-from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_utc
+from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_beijing
 from trivae.conversation import (
     SQLiteConversationStore,
     deserialize_answer_artifact,
@@ -156,8 +156,8 @@ def test_semantic_literal_source_survives_model_budget_after_late_timestamp(toke
     transcript = projected["data"]["transcript"]
     assert child.normalized_content in transcript
     assert "情感锚点" in transcript
-    assert format_timestamp_utc(child.timestamp)[11:19] in transcript
-    assert f"fwd orig={format_timestamp_utc(child.forward.original_timestamp)}" in transcript
+    assert format_timestamp_beijing(child.timestamp)[11:19] in transcript
+    assert f"fwd orig={format_timestamp_beijing(child.forward.original_timestamp)}" in transcript
 
 
 def _answer(*sources):
@@ -189,9 +189,9 @@ def test_model_projection_and_finalization_preserve_forward_provenance(semantic)
 
     assert "[m1-1*]" in transcript
     assert "内部作者" in transcript
-    assert format_timestamp_utc(10_000)[:10] in transcript
-    assert format_timestamp_utc(10_000)[11:19] in transcript
-    assert f"fwd orig={format_timestamp_utc(1_000)}" in transcript
+    assert format_timestamp_beijing(10_000)[:10] in transcript
+    assert format_timestamp_beijing(10_000)[11:19] in transcript
+    assert f"fwd orig={format_timestamp_beijing(1_000)}" in transcript
     artifact = finalize_answer(_answer("m1-1"), run_id=record.run_id, tool_results=(record,), scope=scope)
     reference = artifact.evidence_items[0].sources[0].reference
     assert isinstance(reference, MessageSource)

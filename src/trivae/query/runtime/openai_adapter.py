@@ -417,7 +417,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 and not final_output.strip()
                 and context is not None
                 and context.tool_results
-                and self.supports_answer_calibration
+                and (self._supports_provider_completion or self.supports_answer_calibration)
                 and not state.aborted
                 and not self._abort_is_set(abort_event)
             ):
@@ -955,13 +955,20 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         )
 
     @property
-    def supports_answer_calibration(self) -> bool:
-        """真实 Provider Runtime 且未显式关闭校准开关时支持答案核验校准。"""
+    def _supports_provider_completion(self) -> bool:
+        """真实 Provider Runtime 未关闭时支持无工具确定性补全（如空白终态恢复）。"""
 
-        if self._closed:
+        return not self._closed and (
+            isinstance(self._model, ChatGPTResponsesModel) or self._provider_client is not None
+        )
+
+    @property
+    def supports_answer_calibration(self) -> bool:
+        """真实 Provider Runtime 且显式开启校准开关时支持二次答案核验校准。"""
+
+        if not self._supports_provider_completion:
             return False
-        enabled = True if self._runtime_settings is None else self._runtime_settings.answer_calibration_enabled
-        return enabled and (isinstance(self._model, ChatGPTResponsesModel) or self._provider_client is not None)
+        return False if self._runtime_settings is None else self._runtime_settings.answer_calibration_enabled
 
     async def complete_calibration_text_with_observation(self, prompt: str) -> CompletionResult:
         """使用与最终答案一致的输出预算执行无工具证据核验校准。"""

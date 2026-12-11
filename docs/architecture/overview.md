@@ -22,7 +22,7 @@ flowchart TB
     Tools --> Index
     Query -->|校验 Runtime 最终候选| Evidence[Evidence / Citation Finalizer]
     Evidence -->|关闭校准或无需校准| Artifact[AnswerArtifact]
-    Evidence -->|默认开启且满足条件| Calibration[Evidence Calibration Pass]
+    Evidence -->|显式开启且满足条件| Calibration[Evidence Calibration Pass]
     Calibration -->|重走 Finalizer 严格校验，失败则保留初版| Artifact
     Artifact -->|Application 原子提交| Conversation[(Conversation Store)]
     App -->|回答与过程事件| Client[客户端展示]

@@ -26,10 +26,12 @@ from trivae.interfaces.onebot_reply import (
     MAX_FORWARD_CHARS,
     build_forward_nodes,
     coerce_positive_id,
+    format_qq_plain_text,
     parse_positive_id_set,
     run_trivae_query,
     split_forward_answer_chunks,
 )
+from trivae.interfaces.onebot_text import is_short_plain_reply
 
 logger = logging.getLogger(__name__)
 
@@ -361,16 +363,31 @@ class OneBotGroupReplyHandler:
                     )
                 reply_text = "查询暂时出错，请稍后再试。"
 
-            nodes = build_group_forward_nodes(
-                answer=reply_text,
-                bot_user_id=request.self_id,
-                bot_nickname=self._bot_nickname,
-            )
+            plain_text = format_qq_plain_text(reply_text)
+            use_plain_msg = is_short_plain_reply(plain_text)
+            nodes: list[dict[str, Any]] = []
             try:
-                await action_client.call_action(
-                    "send_group_forward_msg",
-                    {"group_id": int(request.group_id), "messages": nodes},
-                )
+                if use_plain_msg:
+                    await action_client.call_action(
+                        "send_group_msg",
+                        {
+                            "group_id": int(request.group_id),
+                            "message": [
+                                {"type": "at", "data": {"qq": request.user_id}},
+                                {"type": "text", "data": {"text": f" {plain_text}"}},
+                            ],
+                        },
+                    )
+                else:
+                    nodes = build_group_forward_nodes(
+                        answer=reply_text,
+                        bot_user_id=request.self_id,
+                        bot_nickname=self._bot_nickname,
+                    )
+                    await action_client.call_action(
+                        "send_group_forward_msg",
+                        {"group_id": int(request.group_id), "messages": nodes},
+                    )
                 sent_ok = True
             except asyncio.CancelledError:
                 raise
@@ -389,11 +406,12 @@ class OneBotGroupReplyHandler:
                 if on_replied is not None:
                     on_replied()
                 logger.info(
-                    "ONEBOT_GROUP_REPLIED group_id=%s user_id=%s nodes=%d chars=%d",
+                    "ONEBOT_GROUP_REPLIED group_id=%s user_id=%s mode=%s nodes=%d chars=%d",
                     request.group_id,
                     request.user_id,
+                    "plain" if use_plain_msg else "forward",
                     len(nodes),
-                    len(reply_text),
+                    len(plain_text if use_plain_msg else reply_text),
                 )
         finally:
             if sent_ok:

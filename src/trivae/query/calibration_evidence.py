@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
-from trivae.capabilities.contracts import format_timestamp_utc
+from trivae.capabilities.contracts import BEIJING_TIMEZONE, format_timestamp_beijing
 from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import (
     AnswerArtifact,
@@ -27,6 +26,7 @@ from trivae.query.evidence.inline_citations import (
     artifact_index_to_handle_map,
     restore_inline_citation_handles,
 )
+from trivae.query.evidence.transcript import project_resolved_time_range_for_model
 from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
 from trivae.retrieval.structured import MessageProjection, message_sort_key
 
@@ -35,7 +35,6 @@ _MAX_OTHER_HITS = 15
 _NEIGHBOR_WINDOW = 3
 _MAX_SNIPPET_CHARS = 160
 _MAX_MESSAGE_CHARS = 900
-_TZ_OFFSET_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?([+-])(\d{2}):(\d{2})")
 
 _ReplyKey = tuple[str, str | None, str | None, str]
 _EntryKey = tuple[str, str]
@@ -66,27 +65,30 @@ def _truncate_text(text: str, limit: int) -> str:
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
-def _detect_reference_timezone(prior_context: tuple[object, ...]) -> tuple[timezone, str] | None:
-    """从参考时间上下文中提取显式时区偏移（如 +08:00），避免模型把 UTC 误写成当地日期。"""
-    for msg in prior_context:
-        content = getattr(msg, "content", None)
-        if not isinstance(content, str) or (match := _TZ_OFFSET_PATTERN.search(content)) is None:
+def _format_message_time(timestamp_ms: int) -> str:
+    local_dt = datetime.fromtimestamp(timestamp_ms / 1000, tz=BEIJING_TIMEZONE)
+    return f"{local_dt.strftime('%Y-%m-%d %H:%M')}+08:00"
+
+
+def _project_query_scope_for_model(scope_snapshot: Mapping[str, object]) -> dict[str, object]:
+    """将空白恢复提示中的查询范围统一投影为北京时间，避免向模型暴露 UTC 时间窗或翻页令牌。"""
+
+    projected: dict[str, object] = {}
+    for key, value in scope_snapshot.items():
+        if key == "resolved_time_range" and isinstance(value, Mapping):
+            projected[key] = project_resolved_time_range_for_model(value)
+        elif key in {"next_cursor", "anchor_utc", "resolved_start_utc", "resolved_end_utc", "resolved_interval_utc"}:
             continue
-        sign, hh, mm = match.groups()
-        hours, minutes = int(hh), int(mm)
-        if hours <= 23 and minutes <= 59:
-            delta = timedelta(hours=hours, minutes=minutes)
-            return timezone(-delta if sign == "-" else delta), f"{sign}{hh}:{mm}"
-    return None
-
-
-def _format_message_time(timestamp_ms: int, ref_tz: tuple[timezone, str] | None) -> str:
-    utc_text = format_timestamp_utc(timestamp_ms)
-    if ref_tz is None:
-        return utc_text
-    tz, label = ref_tz
-    local_dt = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).astimezone(tz)
-    return f"{local_dt.strftime('%Y-%m-%d %H:%M')}{label} (UTC {utc_text})"
+        else:
+            projected[key] = value
+    if not isinstance(projected.get("resolved_time_range"), Mapping):
+        start_ts = scope_snapshot.get("start_timestamp")
+        end_ts = scope_snapshot.get("end_timestamp")
+        if isinstance(start_ts, int) and not isinstance(start_ts, bool):
+            projected["start_time_beijing"] = format_timestamp_beijing(start_ts, include_ms=True)
+        if isinstance(end_ts, int) and not isinstance(end_ts, bool):
+            projected["end_time_beijing"] = format_timestamp_beijing(end_ts, include_ms=True)
+    return projected
 
 
 def _index_tool_results(tool_results: tuple[ToolResultRecord, ...]) -> _EvidenceIndex:
@@ -137,7 +139,6 @@ def _format_evidence_line(
     entry_key: _EntryKey,
     *,
     cited_keys: set[_EntryKey],
-    ref_tz: tuple[timezone, str] | None,
 ) -> str:
     handle, item = index.by_entry_key[entry_key]
     msg = item.message
@@ -148,12 +149,12 @@ def _format_evidence_line(
     if item.content_offset > 0:
         tags.append(f"PAGE_OFFSET={item.content_offset}")
     if msg.forward is not None:
-        orig_utc = (
-            format_timestamp_utc(msg.forward.original_timestamp)
+        orig_time = (
+            format_timestamp_beijing(msg.forward.original_timestamp)
             if msg.forward.original_timestamp is not None
             else "unknown"
         )
-        tags.append(f"FORWARDED orig_utc={orig_utc}")
+        tags.append(f"FORWARDED orig={orig_time}")
     raw_content = msg.normalized_content.replace("\r\n", "\n").strip()
     # 已引用消息保留完整正文（含 8,000 字分页），仅对非引用上下文做 900 字截断，且任何截断均明确标注 TRUNCATED。
     shortened = not is_cited and len(raw_content) > _MAX_MESSAGE_CHARS
@@ -171,7 +172,7 @@ def _format_evidence_line(
         else:
             reply_info = f" | reply_to_unfetched={msg.reply_to_source_message_id}"
     header = (
-        f"[{handle}] {_format_message_time(msg.timestamp, ref_tz)} | session={session} | "
+        f"[{handle}] {_format_message_time(msg.timestamp)} | session={session} | "
         f"author={author} | {' '.join(tags)}{reply_info}"
     )
     return f"{header}\n{display_content}"
@@ -183,7 +184,6 @@ def _render_evidence_sections(
     *,
     cited_keys: set[_EntryKey],
     cited_struct_keys: set[tuple[str, str, str]],
-    ref_tz: tuple[timezone, str] | None,
     max_bytes: int,
 ) -> tuple[str, int, int, bool]:
     """按「全部已引用（消息 + 结构化）优先，再装未引用上下文」组装证据包，并回报已引用项是否完整装入。"""
@@ -224,7 +224,7 @@ def _render_evidence_sections(
             slice_id = (item.message.internal_message_id, item.content_offset)
             if not is_cited and slice_id in seen_slices:
                 continue
-            rendered = _format_evidence_line(index, entry_key, cited_keys=cited_keys, ref_tz=ref_tz)
+            rendered = _format_evidence_line(index, entry_key, cited_keys=cited_keys)
             size = len(rendered.encode("utf-8")) + 2
             if used_bytes + size > max_bytes:
                 if is_cited:
@@ -253,7 +253,7 @@ def _render_evidence_sections(
     if selected:
         sections.append(
             "### Retrieved Chat Messages (Chronological by Session)\n"
-            + "\n\n".join(_format_evidence_line(index, ek, cited_keys=cited_keys, ref_tz=ref_tz) for ek in selected)
+            + "\n\n".join(_format_evidence_line(index, ek, cited_keys=cited_keys) for ek in selected)
         )
     if struct_lines:
         sections.append("### Retrieved Structured Results\n" + "\n".join(struct_lines))
@@ -382,7 +382,6 @@ def build_calibration_evidence_pack(
         (cited_keys, parent_keys, neighbor_keys, other_hit_keys),
         cited_keys=cited_set,
         cited_struct_keys=cited_struct_keys,
-        ref_tz=_detect_reference_timezone(prior_context),
         max_bytes=max_bytes,
     )
     return pack, _draft_claims_payload(artifact, index), msg_count, struct_count, cited_complete
@@ -420,7 +419,7 @@ def build_empty_output_recovery_prompt(
             {
                 "tool": r.tool_name,
                 "status": r.status,
-                "query_scope": dict(r.query_scope_snapshot),
+                "query_scope": _project_query_scope_for_model(r.query_scope_snapshot),
                 "limitations": list(r.limitations),
             }
             for r in tool_results
@@ -429,7 +428,7 @@ def build_empty_output_recovery_prompt(
             shape = '{"kind":"no_result","summary":"<state plainly what was searched based ONLY on Tool Execution Facts below, without claiming unverified emptiness or inventing timestamps/filters>","limitations":["<bounded caveats>"]}'
             rule = (
                 "Host-verified no_result eligibility: allowed. Report strictly what Tool Execution Facts actually executed: "
-                "only cite a UTC time range if query_scope explicitly contains concrete start/end bounds (never invent timestamps for an empty archive or null bounds); "
+                "only cite a Beijing Time (UTC+8) range if query_scope explicitly contains concrete start/end bounds (never output UTC timestamps; never invent timestamps for an empty archive or null bounds); "
                 "if any keyword, sender, or message_type filter was applied, preserve those exact filters and do NOT claim the entire time window had no messages; "
                 "if an unfiltered time window had zero messages (even with an auxiliary SQL count), do NOT invent non-existent keywords or filters. "
                 "Return ONLY this no_result JSON object with no positive topic claims."
@@ -451,14 +450,14 @@ def build_empty_output_recovery_prompt(
         (hit_keys, ctx_keys),
         cited_keys=set(),
         cited_struct_keys=set(),
-        ref_tz=_detect_reference_timezone(prior_context),
         max_bytes=max_bytes,
     )
     return (
-        "Synthesize a well-grounded, strictly calibrated final answer JSON for the user's question using ONLY the retrieved Trivae evidence below.\n"
+        "Synthesize a well-grounded final answer JSON for the user's question using ONLY the retrieved Trivae evidence below.\n"
         "Return ONLY one valid JSON object starting immediately with `{` (no markdown fences, no commentary):\n"
         '{"claims":[{"text":"... [m1-1]","limitations":[]}],"limitations":[]}\n'
-        "Rules: lead with a clear takeaway; attribute personal opinions accurately without overgeneralizing into consensus; "
+        "Rules: lead with a clear takeaway; express all dates and times in Beijing Time (UTC+8) and never output UTC timestamps; "
+        "attribute personal opinions accurately without overgeneralizing into consensus; "
         "separate bot/forwarded posts from human firsthand experience; never cite messages replying to an unrelated topic; "
         "cite 1..20 verbatim handles per claim inline as `[mN-K]`/`[sN-K]` (optional `sources` array only needed for extra non-inline handles).\n\n"
         f"## User Question\n{query}\n\n## Reference / Prior Context\n{_prior_context_text(prior_context)}\n\n## Retrieved Evidence\n{evidence_text}\n"

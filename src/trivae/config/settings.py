@@ -50,7 +50,7 @@ class ModelSettings:
     run_tool_evidence_cap: int = DEFAULT_RUN_TOOL_EVIDENCE_CAP
     run_tool_evidence_budget: int | None = None
     chatgpt_reasoning_effort: str | None = None
-    answer_calibration_enabled: bool = True
+    answer_calibration_enabled: bool = False
     model_profile: str | None = None
     auth_mode: str | None = None
     api_key_env: str | None = None
@@ -268,7 +268,7 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
         DEFAULT_RUN_TOOL_EVIDENCE_CAP,
     )
     run_tool_evidence_budget = _optional_positive_integer(values, "TRIVAE_RUN_TOOL_EVIDENCE_BUDGET")
-    answer_calibration_enabled = _boolean_flag(values, "TRIVAE_ANSWER_CALIBRATION_ENABLED", default=True)
+    answer_calibration_enabled = _boolean_flag(values, "TRIVAE_ANSWER_CALIBRATION_ENABLED", default=False)
 
     return ModelSettings(
         api_key=api_key,

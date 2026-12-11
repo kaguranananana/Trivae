@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from trivae.capabilities.contracts import format_timestamp_utc
+from trivae.capabilities.contracts import format_timestamp_beijing
 from trivae.query.evidence.tool_records import ToolMessageItem
 from trivae.retrieval.structured import message_sort_key
 
@@ -90,8 +90,8 @@ def render_compact_transcript(
         msg = item.message
         sid = str(entry["source_id"])
         marker = "*" if item.is_hit else ""
-        utc = format_timestamp_utc(msg.timestamp)
-        date_part, time_part = utc[:10], utc[11:19]
+        beijing = format_timestamp_beijing(msg.timestamp)
+        date_part, time_part = beijing[:10], beijing[11:19]
         display = _sanitize_inline(msg.session_display or msg.session_id)
         group = (msg.session_id, date_part)
         if group != current_group:
@@ -100,7 +100,7 @@ def render_compact_transcript(
                 if len(display_to_session_ids.get(display, ())) > 1
                 else display
             )
-            lines.append(f"=== {header_session} | {date_part} UTC ===")
+            lines.append(f"=== {header_session} | {date_part} 北京时间 ===")
             current_group = group
 
         reply_target = entry.get("reply_to_source_id")
@@ -127,7 +127,7 @@ def render_compact_transcript(
             parts.append(f"->{reply_target}")
         if msg.forward is not None:
             orig = (
-                format_timestamp_utc(msg.forward.original_timestamp)
+                format_timestamp_beijing(msg.forward.original_timestamp)
                 if msg.forward.original_timestamp is not None
                 else "unknown"
             )
@@ -165,6 +165,38 @@ def render_compact_transcript(
     return "\n".join(lines)
 
 
+def project_resolved_time_range_for_model(raw: object) -> object:
+    """将面向模型的已解析时间窗投影为北京时间展示，保留毫秒精度与底层边界语义。"""
+
+    if not isinstance(raw, Mapping):
+        return raw
+    projected: dict[str, object] = {}
+    for key, value in raw.items():
+        if key in {"anchor_utc", "resolved_start_utc", "resolved_end_utc", "resolved_interval_utc"}:
+            continue
+        projected[key] = value
+    anchor_ts = raw.get("anchor_timestamp")
+    start_ts = raw.get("resolved_start_timestamp")
+    end_ts = raw.get("resolved_end_timestamp")
+    if isinstance(anchor_ts, int) and not isinstance(anchor_ts, bool):
+        projected["anchor_time"] = format_timestamp_beijing(anchor_ts, include_ms=True)
+    if isinstance(start_ts, int) and not isinstance(start_ts, bool):
+        projected["resolved_start_time"] = format_timestamp_beijing(start_ts, include_ms=True)
+    if isinstance(end_ts, int) and not isinstance(end_ts, bool):
+        projected["resolved_end_time"] = format_timestamp_beijing(end_ts, include_ms=True)
+    if (
+        isinstance(start_ts, int)
+        and not isinstance(start_ts, bool)
+        and isinstance(end_ts, int)
+        and not isinstance(end_ts, bool)
+    ):
+        projected["resolved_interval"] = (
+            f"[{format_timestamp_beijing(start_ts, include_ms=True)}, "
+            f"{format_timestamp_beijing(end_ts, include_ms=True)}) (北京时间)"
+        )
+    return projected
+
+
 def build_compact_message_data(
     canonical_data: Mapping[str, Any],
     *,
@@ -198,6 +230,8 @@ def build_compact_message_data(
         details = metadata.get("details")
         if isinstance(details, Mapping):
             kept = {k: v for k, v in details.items() if k in _KEEP_META_DETAIL_KEYS and v is not None}
+            if "resolved_time_range" in kept:
+                kept["resolved_time_range"] = project_resolved_time_range_for_model(kept["resolved_time_range"])
             if kept:
                 out.update(kept)
 
@@ -205,7 +239,7 @@ def build_compact_message_data(
     if isinstance(query, Mapping) and "resolved_time_range" in query and "resolved_time_range" not in out:
         rtr = query.get("resolved_time_range")
         if rtr is not None:
-            out["resolved_time_range"] = rtr
+            out["resolved_time_range"] = project_resolved_time_range_for_model(rtr)
 
     out["transcript"] = transcript
     return out

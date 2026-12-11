@@ -45,7 +45,7 @@ DEEPSEEK_API_KEY=<你的DeepSeek_API_key>
 | `TRIVAE_RUN_TOOL_EVIDENCE_PERCENT` | `25` | 单次 Run 证据池占 context 的百分比 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_CAP` | `256000` | 单次 Run 证据池预算上限 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_BUDGET` | 未配置 | 显式覆盖单次 Run 的证据池预算 |
-| `TRIVAE_ANSWER_CALIBRATION_ENABLED` | `true` | 开启独立证据核验校准阶段与 DeepSeek 纯空白终态确定性恢复；设为 `false` 可关闭 |
+| `TRIVAE_ANSWER_CALIBRATION_ENABLED` | `false` | 可选开启独立二次证据核验校准阶段（设为 `true` 开启；DeepSeek 纯空白终态恢复默认独立生效） |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。
 

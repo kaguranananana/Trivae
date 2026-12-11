@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Mapping, Sequence, TypeGuard
 
 from trivae.config.limits import (
@@ -132,6 +132,9 @@ def _metadata_dict(metadata: RetrievalMetadata) -> dict[str, object]:
     }
 
 
+BEIJING_TIMEZONE = timezone(timedelta(hours=8))
+
+
 def format_timestamp_utc(timestamp: int) -> str:
     """把 canonical 整数毫秒格式化为唯一的 UTC ISO-8601 文本。"""
 
@@ -140,6 +143,15 @@ def format_timestamp_utc(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp / 1_000, tz=timezone.utc).isoformat(
         timespec="milliseconds"
     ).replace("+00:00", "Z")
+
+
+def format_timestamp_beijing(timestamp: int, *, include_ms: bool = False) -> str:
+    """把 canonical 整数毫秒格式化为北京时间（UTC+8）可读文本。"""
+    if not _is_strict_int(timestamp):
+        raise CapabilityContractError("canonical timestamp must be an integer")
+    dt = datetime.fromtimestamp(timestamp / 1_000, tz=BEIJING_TIMEZONE)
+    base = dt.strftime("%Y-%m-%d %H:%M:%S")
+    return f"{base}.{dt.microsecond // 1_000:03d}" if include_ms else base
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,7 @@ from agents.testing import ModelStep, ScriptedModel, assistant_message, function
 from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope
-from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_utc
+from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_beijing
 from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import (
     MAX_FIELD_CHARS,
@@ -345,10 +345,12 @@ class EvidenceContractTests(unittest.TestCase):
         serialized = json.dumps(projected, ensure_ascii=False)
         transcript = projected["data"]["transcript"]
         self.assertIn("[m1-1*]", transcript)
-        self.assertIn(format_timestamp_utc(hit.timestamp)[11:19], transcript)
+        self.assertIn("北京时间 ===", transcript)
+        self.assertNotIn(" UTC ===", transcript)
+        self.assertIn(format_timestamp_beijing(hit.timestamp)[11:19], transcript)
         self.assertIn(hit.sender_name, transcript)
         self.assertIn("[m1-2]", transcript)
-        self.assertIn(format_timestamp_utc(expanded.timestamp)[11:19], transcript)
+        self.assertIn(format_timestamp_beijing(expanded.timestamp)[11:19], transcript)
         self.assertNotIn("internal_message_id", serialized)
         self.assertNotIn("run-expanded/tool-call/1", serialized)
         self.assertNotIn("message_sources", projected["provenance"])
@@ -362,6 +364,54 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertIn("[m1-1*]", trimmed_transcript)
         self.assertIn("len=", trimmed_transcript)
         self.assertIn(hit.sender_name, trimmed_transcript)
+
+        from trivae.query.evidence.transcript import build_compact_message_data
+
+        compact_window = build_compact_message_data(
+            {
+                "strategy": "recent",
+                "metadata": {
+                    "details": {
+                        "resolved_time_range": {
+                            "kind": "relative",
+                            "amount": 1,
+                            "unit": "day",
+                            "anchor": "archive_latest",
+                            "anchor_timestamp": 1_765_360_800_000,
+                            "resolved_start_timestamp": 1_765_274_400_000,
+                            "resolved_end_timestamp": 1_765_360_800_001,
+                            "anchor_utc": "2025-12-10T10:00:00.000Z",
+                            "resolved_start_utc": "2025-12-09T10:00:00.000Z",
+                            "resolved_end_utc": "2025-12-10T10:00:00.001Z",
+                            "resolved_interval_utc": "[2025-12-09T10:00:00.000Z, 2025-12-10T10:00:00.001Z)",
+                        },
+                        "next_cursor": {
+                            "resolved_time_range": {
+                                "resolved_start_utc": "2025-12-09T10:00:00.000Z",
+                            }
+                        },
+                    }
+                },
+            },
+            transcript=transcript,
+            detail="full",
+            visible_count=2,
+        )
+        rtr = compact_window["resolved_time_range"]
+        self.assertNotIn("resolved_start_utc", rtr)
+        self.assertEqual(rtr["resolved_start_time"], format_timestamp_beijing(1_765_274_400_000, include_ms=True))
+        self.assertEqual(rtr["resolved_end_time"], format_timestamp_beijing(1_765_360_800_001, include_ms=True))
+        self.assertTrue(rtr["resolved_end_time"].endswith(".001"))
+        self.assertEqual(
+            rtr["resolved_interval"],
+            f"[{format_timestamp_beijing(1_765_274_400_000, include_ms=True)}, "
+            f"{format_timestamp_beijing(1_765_360_800_001, include_ms=True)}) (北京时间)",
+        )
+        # 翻页 next_cursor 作为 Host 校验令牌必须保持原样不改字段。
+        self.assertEqual(
+            compact_window["next_cursor"]["resolved_time_range"]["resolved_start_utc"],
+            "2025-12-09T10:00:00.000Z",
+        )
 
     def test_semantic_projection_preserves_core_and_omits_context(self) -> None:
         """semantic range 核心是命中，邻近消息只能作为可省略 context。"""
@@ -432,7 +482,7 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertIn("[m1-2*]", transcript)
         self.assertGreater(shown, 2)
         self.assertLess(shown, len(messages))
-        self.assertIn(format_timestamp_utc(messages[0].timestamp)[11:19], transcript)
+        self.assertIn(format_timestamp_beijing(messages[0].timestamp)[11:19], transcript)
         self.assertIn(messages[0].sender_name, transcript)
         self.assertEqual(projected["model_projection"]["omitted_context_messages"], len(messages) - shown)
         self.assertTrue(projected["model_projection"]["truncated"])

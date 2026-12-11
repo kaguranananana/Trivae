@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from trivae.bootstrap.application import TrivaeApplication
-from trivae.capabilities.contracts import ExecutionScope, format_timestamp_utc
+from trivae.capabilities.contracts import ExecutionScope, format_timestamp_beijing
 from trivae.capabilities.scope import scope_filters
 from trivae.conversation.contracts import (
     ConversationError,
@@ -345,7 +345,7 @@ def build_follow_up_exploration_hint(
                 continue
             snap = ref.snapshot
             author = snap.author_display if snap and snap.author_display else "unknown"
-            ts_text = format_timestamp_utc(snap.timestamp_ms) if snap is not None else "unknown-time"
+            ts_text = format_timestamp_beijing(snap.timestamp_ms) if snap is not None else "unknown-time"
             has_platform_id = bool(snap is not None and snap.source_message_id)
             reply_note = "replies supported" if has_platform_id else "no platform id; do not set include_replies=true"
             line = f'- message_id="{ref.internal_message_id}" ({author}, {ts_text}; {reply_note})'
