@@ -4,6 +4,18 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-11 · OneBot 11 群聊 @小号 合并转发问答
+
+- **需求背景**：支持在白名单 QQ 群内由任意成员 `@小号` 提问，限定仅检索当前群记录并以 Joye Bot 风格的 QQ 合并转发卡片返回最终回答（去除行内 `[[cite:N]]` 标记，不额外附带引用消息节点）。
+- **改动落地**：
+  - 新增 [onebot_group_reply.py](../src/trivae/interfaces/onebot_group_reply.py)（`OneBotGroupReplyHandler`、`split_forward_answer_chunks`、`build_group_forward_nodes`）：识别标准消息段与 CQ 码中的 `@小号`（排除 `@全体成员`、空提问与机器人自身），保持消息正常入库并跳过重复重放；限定 `ExecutionScope(allowed_session_ids=("qq:<group_id>",))` 且仅开放消息检索能力（屏蔽会读取跨群全局备注/活跃时间的 `find_members`/`get_schema`/`execute_sql`）；按 Markdown 标题与段落将清理 `[[cite:N]]` 后的纯最终回答切分为 `send_group_forward_msg` 节点（首条为提问者原问题，后续为 `Trivae` 回答气泡）；支持同群单并发锁、15 秒成功发卡冷却及 WS 断连即时取消在途任务。
+  - 更新 [onebot_reply.py](../src/trivae/interfaces/onebot_reply.py) 与 [onebot_cli.py](../src/trivae/interfaces/onebot_cli.py)：复用 `strip_injected_inline_citations`（同步清理私聊回答中的 `[[cite:N]]`）与共享白名单解析；新增 `--reply-group-id` / `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 独立群回复白名单；在 Reverse WS 回执路由后让出一次事件循环避免回执与断连同 tick 竞态丢失计数，断连时取消绑定在旧连接上的在途群查询。
+  - 补充 [test_onebot_ingestion.py](../tests/test_onebot_ingestion.py) 6 项测试覆盖 `@小号` 触发与入库、CQ 码、范围与工具白名单隔离、`[[cite:N]]` 清理、并发/冷却/发卡失败、WS 断连重连及 CLI/环境变量解析。
+- **验证与审查**：
+  - 经 2 轮独立 Codex 审查闭环修复 3 项问题：群聊查询收紧工具白名单防跨群 `users.remark`/`last_seen_timestamp` 泄漏、WS 断连按连接取消在途任务并立即释放同群锁且仅成功发卡进冷却、WS `echo` 回执后 `await asyncio.sleep(0)` 防回执与断连紧邻到达丢失 `replied` 计数。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（153 文件，退出 `0`）、`uv run pytest -q`（**924 passed, 1 skipped**，退出 `0`）。实际 NapCat 群内发卡效果待部署并配置 `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 后在真实群聊验证。
+- **回滚说明**：移除 `--reply-group-id` / `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 并重启 OneBot 服务可立即关闭群聊回复；代码层执行 `git revert <commit>` 即可完整回滚，无数据库 schema 变更。
+
 ## 2026-12-11 · WebUI 实时运行状态条、断线扫码、掉线邮件告警与重连自动补漏
 
 - **需求背景**：云端运行 NapCat + `trivae-onebot` 时，此前无法在 WebUI 直观看到实时采集是否在线、今日新增条数及最近入库时间，QQ 小号掉线后难以免 SSH 扫码重连，且断线空窗期会漏收群消息。

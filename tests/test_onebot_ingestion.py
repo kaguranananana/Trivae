@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -1357,6 +1358,460 @@ class OneBotIngestionTests(unittest.TestCase):
             self.assertEqual(r4.action, "recovery_sent")
             self.assertEqual(len(sent), 2)
             self.assertIn("已重新上线", sent[1][1])
+
+    def test_group_mention_reply_sends_merged_forward_and_still_ingests_message(self) -> None:
+        from trivae.interfaces.onebot_backfill import OneBotBackfillSettings
+        from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
+
+        token = "group-reply-token"
+        seen_calls: list[tuple[str, str]] = []
+
+        async def fake_runner(group_id: str, question: str) -> str:
+            seen_calls.append((group_id, question))
+            return (
+                "今天群里主要讨论了 2 个主题 [[cite:1]]：\n\n"
+                "### 1. 本地部署\n"
+                "- 推荐参考 https://example.com/guide [[cite:2]]\n\n"
+                "### 2. 性能调优\n"
+                "- 开启 WAL 与覆盖索引 [[cite:3]]。"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "group_reply.sqlite3"
+            handler = OneBotGroupReplyHandler(
+                allowed_group_ids={"831907794"},
+                query_runner=fake_runner,
+                cooldown_seconds=0.0,
+            )
+            try:
+                with OneBotIngestService(db_path, allowed_group_ids=("831907794", "999999")) as service:
+                    app = create_onebot_app(
+                        service,
+                        token=token,
+                        group_reply_handler=handler,
+                        backfill_settings=OneBotBackfillSettings(enabled=False),
+                    )
+                    client = TestClient(app)
+
+                    with client.websocket_connect(f"/onebot/v11/ws?access_token={token}") as ws:
+                        # 1. 非回复白名单群 @小号：仅入库不回复。
+                        ws.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "group",
+                                    "self_id": 2529876084,
+                                    "group_id": 999999,
+                                    "user_id": 10001,
+                                    "time": 1765336100,
+                                    "message_id": 2001,
+                                    "message": [
+                                        {"type": "at", "data": {"qq": "2529876084"}},
+                                        {"type": "text", "data": {"text": " 不在回复白名单的群"}},
+                                    ],
+                                }
+                            )
+                        )
+                        # 2. 白名单群里的 @全体成员、自己发的消息、空 @小号：均不回复。
+                        for msg_id, uid, segs in (
+                            (
+                                2002,
+                                10002,
+                                [{"type": "at", "data": {"qq": "all"}}, {"type": "text", "data": {"text": " 全体通知"}}],
+                            ),
+                            (
+                                2003,
+                                2529876084,
+                                [{"type": "at", "data": {"qq": "2529876084"}}, {"type": "text", "data": {"text": " 自己"}}],
+                            ),
+                            (
+                                2004,
+                                10003,
+                                [{"type": "at", "data": {"qq": "2529876084"}}, {"type": "text", "data": {"text": "   "}}],
+                            ),
+                        ):
+                            ws.send_text(
+                                json.dumps(
+                                    {
+                                        "post_type": "message",
+                                        "message_type": "group",
+                                        "self_id": 2529876084,
+                                        "group_id": 831907794,
+                                        "user_id": uid,
+                                        "time": 1765336100 + msg_id,
+                                        "message_id": msg_id,
+                                        "message": segs,
+                                    }
+                                )
+                            )
+
+                        # 3. 白名单群内任意成员 @小号（含同时 @他人）：先正常入库，再发合并转发卡片。
+                        mention_event = {
+                            "post_type": "message",
+                            "message_type": "group",
+                            "self_id": 2529876084,
+                            "group_id": 831907794,
+                            "user_id": 345678,
+                            "time": 1765336200,
+                            "message_id": 2005,
+                            "sender": {"user_id": 345678, "nickname": "原昵称", "card": "群名片张三"},
+                            "message": [
+                                {"type": "at", "data": {"qq": "2529876084"}},
+                                {"type": "text", "data": {"text": " 帮我看下 "}},
+                                {"type": "at", "data": {"qq": "77777", "name": "李四"}},
+                                {"type": "text", "data": {"text": " 今天聊了啥"}},
+                            ],
+                        }
+                        ws.send_text(json.dumps(mention_event))
+                        outbound = json.loads(ws.receive_text())
+                        self.assertEqual(outbound["action"], "send_group_forward_msg")
+                        self.assertEqual(outbound["params"]["group_id"], 831907794)
+                        nodes = outbound["params"]["messages"]
+                        self.assertEqual(len(nodes), 4)
+                        self.assertEqual(nodes[0]["type"], "node")
+                        self.assertEqual(nodes[0]["data"]["user_id"], "345678")
+                        self.assertEqual(nodes[0]["data"]["nickname"], "群名片张三")
+                        self.assertEqual(
+                            nodes[0]["data"]["content"],
+                            [{"type": "text", "data": {"text": "帮我看下 @李四 今天聊了啥"}}],
+                        )
+                        answer_texts = [node["data"]["content"][0]["data"]["text"] for node in nodes[1:]]
+                        self.assertEqual(answer_texts[0], "今天群里主要讨论了 2 个主题：")
+                        self.assertIn("https://example.com/guide", answer_texts[1])
+                        self.assertEqual(answer_texts[2], "### 2. 性能调优\n- 开启 WAL 与覆盖索引。")
+                        for node in nodes[1:]:
+                            self.assertEqual(node["data"]["user_id"], "2529876084")
+                            self.assertEqual(node["data"]["nickname"], "Trivae")
+                            self.assertNotIn("[[cite:", node["data"]["content"][0]["data"]["text"])
+
+                        ws.send_text(json.dumps({"status": "ok", "retcode": 0, "data": {"message_id": 999}, "echo": outbound["echo"]}))
+
+                        # 4. 重放相同 message_id（duplicate）：不重复触发查询。
+                        ws.send_text(json.dumps(mention_event))
+                        # 5. CQ 码字符串形式的 @小号 同样可命中。
+                        ws.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "group",
+                                    "self_id": 2529876084,
+                                    "group_id": 831907794,
+                                    "user_id": 345679,
+                                    "time": 1765336210,
+                                    "message_id": 2006,
+                                    "sender": {"user_id": 345679, "nickname": "王五"},
+                                    "message": "[CQ:at,qq=2529876084] 总结本周链接",
+                                }
+                            )
+                        )
+                        outbound2 = json.loads(ws.receive_text())
+                        self.assertEqual(outbound2["action"], "send_group_forward_msg")
+                        self.assertEqual(
+                            outbound2["params"]["messages"][0]["data"]["content"][0]["data"]["text"],
+                            "总结本周链接",
+                        )
+                        ws.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound2["echo"]}))
+
+                    health = client.get("/healthz").json()
+                    self.assertEqual(health["replied"], 2)
+                    self.assertEqual(health["inserted"], 6)
+                    self.assertEqual(health["duplicate"], 1)
+                    self.assertEqual(
+                        seen_calls,
+                        [
+                            ("831907794", "帮我看下 @李四 今天聊了啥"),
+                            ("831907794", "总结本周链接"),
+                        ],
+                    )
+            finally:
+                handler.close()
+
+    def test_group_reply_isolates_execution_scope_to_current_group_and_strips_citations(self) -> None:
+        from types import SimpleNamespace
+
+        from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
+        from trivae.interfaces.onebot_reply import format_query_result
+        from trivae.query.contracts import QueryRequest
+
+        captured_requests: list[QueryRequest] = []
+
+        class _FakeSemStatus:
+            def __init__(self, status: str) -> None:
+                self.status = status
+
+        class _FakeApp:
+            def __init__(self) -> None:
+                self.sem_status = "ready"
+
+            def semantic_index_status(self) -> _FakeSemStatus:
+                return _FakeSemStatus(self.sem_status)
+
+            async def query(self, request: QueryRequest) -> object:
+                captured_requests.append(request)
+                return SimpleNamespace(
+                    final_answer="结论如下 [[cite:1]]：详见 https://example.com/a?x=1 [[cite:2]]。",
+                    finalization_error=None,
+                )
+
+            def close(self) -> None:
+                return None
+
+        fake_app = _FakeApp()
+        handler = OneBotGroupReplyHandler(allowed_group_ids={"831907794"}, database_path=Path("unused.sqlite3"))
+        handler._application = fake_app  # type: ignore[assignment]
+        try:
+            answer = asyncio.run(handler._run_query("831907794", "最近有啥推荐"))
+            self.assertEqual(len(captured_requests), 1)
+            self.assertEqual(captured_requests[0].scope.allowed_session_ids, ("qq:831907794",))
+            self.assertEqual(
+                captured_requests[0].available_capabilities,
+                ("lexical_search", "semantic_search", "hybrid_search", "get_recent_messages", "get_message_context"),
+            )
+            for forbidden in ("find_members", "get_schema", "execute_sql"):
+                self.assertNotIn(forbidden, captured_requests[0].available_capabilities)
+            self.assertEqual(answer, "结论如下：详见 https://example.com/a?x=1。")
+
+            fake_app.sem_status = "missing"
+            asyncio.run(handler._run_query("831907794", "仅词法查询"))
+            self.assertEqual(
+                captured_requests[1].available_capabilities,
+                ("lexical_search", "get_recent_messages", "get_message_context"),
+            )
+            self.assertEqual(
+                format_query_result(
+                    SimpleNamespace(final_answer="私聊回答 [[cite:4]]。", finalization_error=None),  # type: ignore[arg-type]
+                ),
+                "私聊回答。",
+            )
+        finally:
+            handler.close()
+
+    def test_group_reply_enforces_concurrency_cooldown_and_action_failure_accounting(self) -> None:
+        from trivae.interfaces.onebot_backfill import OneBotWsActionClient
+        from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
+
+        async def _scenario() -> None:
+            release = asyncio.Event()
+            started = asyncio.Event()
+            sent_actions: list[dict[str, object]] = []
+            replied = 0
+            errors = 0
+
+            async def fake_runner(group_id: str, question: str) -> str:
+                if group_id == "831907794":
+                    started.set()
+                    await release.wait()
+                return f"{group_id}:{question}"
+
+            async def send_action(payload: dict[str, object]) -> None:
+                sent_actions.append(payload)
+                echo = str(payload["echo"])
+                params = payload["params"]
+                assert isinstance(params, dict)
+                if params["group_id"] == 831907794:
+                    client.resolve_response({"status": "ok", "retcode": 0, "echo": echo})
+                else:
+                    client.resolve_response({"status": "failed", "retcode": 1200, "wording": "risk control", "echo": echo})
+
+            client = OneBotWsActionClient(send_action)
+            handler = OneBotGroupReplyHandler(
+                allowed_group_ids={"831907794", "777888"},
+                query_runner=fake_runner,
+                cooldown_seconds=60.0,
+            )
+
+            def _event(group_id: int, user_id: int, text: str) -> dict[str, object]:
+                return {
+                    "post_type": "message",
+                    "message_type": "group",
+                    "self_id": 2529876084,
+                    "group_id": group_id,
+                    "user_id": user_id,
+                    "message": [
+                        {"type": "at", "data": {"qq": "2529876084"}},
+                        {"type": "text", "data": {"text": f" {text}"}},
+                    ],
+                }
+
+            def _on_replied() -> None:
+                nonlocal replied
+                replied += 1
+
+            def _on_error() -> None:
+                nonlocal errors
+                errors += 1
+
+            try:
+                self.assertTrue(handler.schedule_reply(_event(831907794, 1001, "第一问"), client, on_replied=_on_replied, on_error=_on_error))
+                await started.wait()
+                # 同群并发 @ 必须静默拒绝。
+                self.assertFalse(handler.schedule_reply(_event(831907794, 1002, "并发第二问"), client, on_replied=_on_replied, on_error=_on_error))
+                # 另一个白名单群不受阻塞；本次模拟 NapCat 发送失败，计入 errors 而非 replied。
+                self.assertTrue(handler.schedule_reply(_event(777888, 1003, "另一群提问"), client, on_replied=_on_replied, on_error=_on_error))
+                release.set()
+                await asyncio.gather(*list(handler._tasks))
+                # 831907794 刚发送成功，仍在 60s 冷却期内 -> 跳过。
+                self.assertFalse(handler.schedule_reply(_event(831907794, 1004, "冷却期内提问"), client, on_replied=_on_replied, on_error=_on_error))
+                # 777888 上一次发卡失败，不应被误锁进冷却期。
+                self.assertTrue(handler.schedule_reply(_event(777888, 1005, "失败后重试"), client, on_replied=_on_replied, on_error=_on_error))
+                await asyncio.gather(*list(handler._tasks))
+                self.assertEqual(len(sent_actions), 3)
+                self.assertEqual(replied, 1)
+                self.assertEqual(errors, 2)
+            finally:
+                handler.close()
+
+        asyncio.run(_scenario())
+
+    def test_group_reply_ws_disconnect_cancels_in_flight_and_unblocks_reconnect(self) -> None:
+        import threading
+
+        from trivae.interfaces.onebot_backfill import OneBotBackfillSettings
+        from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
+
+        token = "group-disconnect-token"
+        first_started = threading.Event()
+        first_cancelled = threading.Event()
+        call_count = 0
+
+        async def fake_runner(_group_id: str, question: str) -> str:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                first_started.set()
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    first_cancelled.set()
+                    raise
+            return f"重连后回答：{question}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "group_disconnect.sqlite3"
+            handler = OneBotGroupReplyHandler(
+                allowed_group_ids={"831907794"},
+                query_runner=fake_runner,
+                cooldown_seconds=60.0,
+            )
+            try:
+                with OneBotIngestService(db_path, allowed_group_ids=("831907794",)) as service:
+                    app = create_onebot_app(
+                        service,
+                        token=token,
+                        group_reply_handler=handler,
+                        backfill_settings=OneBotBackfillSettings(enabled=False),
+                    )
+                    client = TestClient(app)
+
+                    # 第一条连接在查询进行中直接断开，必须立即取消在途任务并释放群锁且不进冷却期。
+                    with client.websocket_connect(f"/onebot/v11/ws?access_token={token}") as ws1:
+                        ws1.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "group",
+                                    "self_id": 2529876084,
+                                    "group_id": 831907794,
+                                    "user_id": 10001,
+                                    "time": 1765336300,
+                                    "message_id": 3001,
+                                    "message": [
+                                        {"type": "at", "data": {"qq": "2529876084"}},
+                                        {"type": "text", "data": {"text": " 断线前提问"}},
+                                    ],
+                                }
+                            )
+                        )
+                        self.assertTrue(first_started.wait(timeout=2.0))
+
+                    self.assertTrue(first_cancelled.wait(timeout=2.0))
+
+                    # 重连后同群立刻再次 @ 提问：不得被判忙碌或冷却，应正常收到合并转发。
+                    with client.websocket_connect(f"/onebot/v11/ws?access_token={token}") as ws2:
+                        ws2.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "group",
+                                    "self_id": 2529876084,
+                                    "group_id": 831907794,
+                                    "user_id": 10002,
+                                    "time": 1765336310,
+                                    "message_id": 3002,
+                                    "message": [
+                                        {"type": "at", "data": {"qq": "2529876084"}},
+                                        {"type": "text", "data": {"text": " 重连后提问"}},
+                                    ],
+                                }
+                            )
+                        )
+                        outbound = json.loads(ws2.receive_text())
+                        self.assertEqual(outbound["action"], "send_group_forward_msg")
+                        self.assertEqual(
+                            outbound["params"]["messages"][1]["data"]["content"][0]["data"]["text"],
+                            "重连后回答：重连后提问",
+                        )
+                        ws2.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
+
+                    # 成功回执后立刻断连，已发出的卡片仍须计入 replied 并写入冷却期。
+                    health = client.get("/healthz").json()
+                    self.assertEqual(health["replied"], 1)
+                    self.assertEqual(health["errors"], 0)
+                    self.assertIn("831907794", handler._last_reply_monotonic)
+            finally:
+                handler.close()
+
+    def test_split_forward_answer_chunks_splits_headings_and_long_paragraphs(self) -> None:
+        from trivae.interfaces.onebot_group_reply import split_forward_answer_chunks
+
+        long_para = "甲" * 120 + "\n\n" + "乙" * 120
+        chunks = split_forward_answer_chunks(
+            f"总览 [[cite:1]]\n\n### 第一节\n{long_para}\n\n### 第二节\n收尾",
+            max_node_chars=150,
+            max_nodes=5,
+        )
+        self.assertEqual(chunks[0], "总览")
+        self.assertTrue(all(len(chunk) <= 150 for chunk in chunks))
+        self.assertTrue(all("[[cite:" not in chunk for chunk in chunks))
+        self.assertEqual(chunks[-1], "### 第二节\n收尾")
+
+        capped = split_forward_answer_chunks(
+            "\n\n".join(f"### 第 {idx} 节\n内容 {idx}" for idx in range(1, 8)),
+            max_node_chars=80,
+            max_nodes=3,
+        )
+        self.assertEqual(len(capped), 3)
+        self.assertTrue(capped[-1].endswith("（内容较长已截断）"))
+
+    def test_cli_parses_reply_group_ids_from_flag_and_env(self) -> None:
+        from trivae.interfaces.cli.parser import build_parser
+        from trivae.interfaces.onebot_cli import OneBotServerSettings, run_onebot_command
+
+        parser = build_parser()
+        captured: list[OneBotServerSettings] = []
+
+        def fake_run_server(settings: OneBotServerSettings) -> int:
+            captured.append(settings)
+            return 0
+
+        with patch("trivae.interfaces.onebot_cli.run_onebot_server", side_effect=fake_run_server):
+            with patch.dict(
+                os.environ,
+                {"TRIVAE_ONEBOT_TOKEN": "tok", "TRIVAE_ONEBOT_REPLY_GROUP_IDS": "831907794,777888"},
+                clear=True,
+            ):
+                args = parser.parse_args(["onebot", "serve"])
+                self.assertEqual(run_onebot_command(args), 0)
+                self.assertEqual(captured[-1].reply_group_ids, frozenset({"831907794", "777888"}))
+
+            with patch.dict(os.environ, {"TRIVAE_ONEBOT_TOKEN": "tok"}, clear=True):
+                args = parser.parse_args(["onebot", "serve", "--reply-group-id", "123456"])
+                self.assertEqual(run_onebot_command(args), 0)
+                self.assertEqual(captured[-1].reply_group_ids, frozenset({"123456"}))
+
+            with patch.dict(os.environ, {"TRIVAE_ONEBOT_TOKEN": "tok", "TRIVAE_ONEBOT_REPLY_GROUP_IDS": "abc"}, clear=True):
+                args = parser.parse_args(["onebot", "serve"])
+                self.assertEqual(run_onebot_command(args), 1)
 
 
 if __name__ == "__main__":

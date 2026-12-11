@@ -9,7 +9,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -31,15 +30,16 @@ from trivae.interfaces.onebot_backfill import (
     backfill_allowed_groups,
     capture_group_baselines,
 )
+from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
 from trivae.interfaces.onebot_monitor import configure_onebot_check_health_parser, run_onebot_check_health
-from trivae.interfaces.onebot_reply import OneBotPrivateReplyHandler
+from trivae.interfaces.onebot_reply import OneBotPrivateReplyHandler, parse_id_allowlist
 
 DEFAULT_ONEBOT_HOST = "127.0.0.1"
 DEFAULT_ONEBOT_PORT = 8711
 ENV_ONEBOT_TOKEN = "TRIVAE_ONEBOT_TOKEN"
 ENV_ONEBOT_GROUP_IDS = "TRIVAE_ONEBOT_GROUP_IDS"
 ENV_ONEBOT_REPLY_PRIVATE_USER_IDS = "TRIVAE_ONEBOT_REPLY_PRIVATE_USER_IDS"
-_POSITIVE_GROUP_ID_RE = re.compile(r"[1-9]\d*")
+ENV_ONEBOT_REPLY_GROUP_IDS = "TRIVAE_ONEBOT_REPLY_GROUP_IDS"
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ class OneBotServerSettings:
     port: int = DEFAULT_ONEBOT_PORT
     allowed_group_ids: frozenset[str] | None = None
     reply_private_user_ids: frozenset[str] | None = None
+    reply_group_ids: frozenset[str] | None = None
 
 
 class _ReceiverCounters:
@@ -168,6 +169,7 @@ def create_onebot_app(
     *,
     token: str,
     private_reply_handler: OneBotPrivateReplyHandler | None = None,
+    group_reply_handler: OneBotGroupReplyHandler | None = None,
     backfill_settings: OneBotBackfillSettings | None = None,
 ) -> FastAPI:
     """构造 OneBot 11 接收端 FastAPI app（支持 Reverse WS 与 HTTP POST）。"""
@@ -287,7 +289,8 @@ def create_onebot_app(
                     logger.warning("ONEBOT_WS_INVALID_SHAPE")
                     continue
                 if "echo" in payload and "post_type" not in payload:
-                    action_client.resolve_response(payload)
+                    if action_client.resolve_response(payload):
+                        await asyncio.sleep(0)
                     continue
                 if payload.get("post_type") == "meta_event" and payload.get("meta_event_type") == "heartbeat":
                     status_obj = payload.get("status")
@@ -325,41 +328,24 @@ def create_onebot_app(
                         outcome.session_id,
                         outcome.lexical_synced,
                     )
+                if group_reply_handler is not None and outcome.status != "duplicate":
+                    group_reply_handler.schedule_reply(
+                        payload,
+                        action_client,
+                        on_replied=counters.record_replied,
+                        on_error=counters.record_error,
+                    )
         except WebSocketDisconnect:
             logger.info("ONEBOT_WS_DISCONNECTED")
         finally:
+            if group_reply_handler is not None:
+                group_reply_handler.cancel_for_client(action_client)
             action_client.cancel_all()
             if backfill_task is not None and not backfill_task.done():
                 backfill_task.cancel()
             counters.add_ws(-1)
 
     return app
-
-
-def _parse_id_allowlist(
-    cli_values: list[str] | None,
-    env_value: str | None,
-    *,
-    cli_flag: str,
-    env_name: str,
-    label: str,
-) -> frozenset[str] | None:
-    if cli_values is None and env_value is None:
-        return None
-    raw_items: list[str] = []
-    source_name = cli_flag if cli_values is not None else env_name
-    if cli_values is not None:
-        for item in cli_values:
-            raw_items.extend(part.strip() for part in item.split(","))
-    elif env_value is not None:
-        raw_items.extend(part.strip() for part in env_value.split(","))
-    non_empty = [item for item in raw_items if item]
-    if not non_empty:
-        raise ValueError(f"{source_name} was explicitly set but contains no valid {label}")
-    for item in non_empty:
-        if not _POSITIVE_GROUP_ID_RE.fullmatch(item):
-            raise ValueError(f"Invalid {label} in {source_name}: {item!r}")
-    return frozenset(non_empty)
 
 
 def configure_onebot_parser(subparsers: Any) -> None:
@@ -371,11 +357,7 @@ def configure_onebot_parser(subparsers: Any) -> None:
     serve.add_argument("--database", type=Path, default=Path("data/trivae.sqlite3"), help="SQLite Canonical Store path")
     serve.add_argument("--host", default=DEFAULT_ONEBOT_HOST, help="Bind host (use 0.0.0.0 for Docker NapCat)")
     serve.add_argument("--port", type=int, default=DEFAULT_ONEBOT_PORT, help="Bind port (default: 8711)")
-    serve.add_argument(
-        "--token",
-        default=None,
-        help=f"Required OneBot access token (falls back to {ENV_ONEBOT_TOKEN})",
-    )
+    serve.add_argument("--token", default=None, help=f"Required OneBot access token (falls back to {ENV_ONEBOT_TOKEN})")
     serve.add_argument(
         "--group-id",
         action="append",
@@ -386,10 +368,13 @@ def configure_onebot_parser(subparsers: Any) -> None:
         "--reply-private-user-id",
         action="append",
         default=None,
-        help=(
-            "Optional QQ user ID allowlist for private-chat Q&A replies "
-            f"(falls back to {ENV_ONEBOT_REPLY_PRIVATE_USER_IDS})"
-        ),
+        help=f"Optional QQ user ID allowlist for private-chat replies (falls back to {ENV_ONEBOT_REPLY_PRIVATE_USER_IDS})",
+    )
+    serve.add_argument(
+        "--reply-group-id",
+        action="append",
+        default=None,
+        help=f"Optional QQ group ID allowlist for @bot merged-forward replies (falls back to {ENV_ONEBOT_REPLY_GROUP_IDS})",
     )
     serve.add_argument(
         "--env-file",
@@ -408,32 +393,35 @@ def run_onebot_server(settings: OneBotServerSettings) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     group_summary = sorted(settings.allowed_group_ids) if settings.allowed_group_ids else "all"
     reply_users = sorted(settings.reply_private_user_ids) if settings.reply_private_user_ids else "disabled"
+    reply_groups = sorted(settings.reply_group_ids) if settings.reply_group_ids else "disabled"
     logger.info(
-        "ONEBOT_SERVER_STARTING host=%s port=%s db=%s groups=%s reply_private_users=%s",
-        settings.host,
-        settings.port,
-        settings.database_path,
-        group_summary,
-        reply_users,
+        "ONEBOT_SERVER_STARTING host=%s port=%s db=%s groups=%s reply_private_users=%s reply_groups=%s",
+        settings.host, settings.port, settings.database_path, group_summary, reply_users, reply_groups,
     )
     reply_handler = (
-        OneBotPrivateReplyHandler(
-            allowed_user_ids=settings.reply_private_user_ids,
-            database_path=settings.database_path,
-        )
+        OneBotPrivateReplyHandler(allowed_user_ids=settings.reply_private_user_ids, database_path=settings.database_path)
         if settings.reply_private_user_ids
         else None
     )
+    group_reply_handler = (
+        OneBotGroupReplyHandler(allowed_group_ids=settings.reply_group_ids, database_path=settings.database_path)
+        if settings.reply_group_ids
+        else None
+    )
     try:
-        with OneBotIngestService(
-            settings.database_path,
-            allowed_group_ids=settings.allowed_group_ids,
-        ) as service:
-            app = create_onebot_app(service, token=settings.token, private_reply_handler=reply_handler)
+        with OneBotIngestService(settings.database_path, allowed_group_ids=settings.allowed_group_ids) as service:
+            app = create_onebot_app(
+                service,
+                token=settings.token,
+                private_reply_handler=reply_handler,
+                group_reply_handler=group_reply_handler,
+            )
             uvicorn.run(app, host=settings.host, port=settings.port, log_level="warning")
     finally:
         if reply_handler is not None:
             reply_handler.close()
+        if group_reply_handler is not None:
+            group_reply_handler.close()
     return 0
 
 
@@ -451,19 +439,26 @@ def run_onebot_command(args: argparse.Namespace) -> int:
         if not token:
             print(f"Error: OneBot access token is required (--token or {ENV_ONEBOT_TOKEN}).")
             return 1
-        allowed_group_ids = _parse_id_allowlist(
+        allowed_group_ids = parse_id_allowlist(
             args.group_id,
             os.environ.get(ENV_ONEBOT_GROUP_IDS),
             cli_flag="--group-id",
             env_name=ENV_ONEBOT_GROUP_IDS,
             label="QQ group IDs",
         )
-        reply_private_user_ids = _parse_id_allowlist(
+        reply_private_user_ids = parse_id_allowlist(
             args.reply_private_user_id,
             os.environ.get(ENV_ONEBOT_REPLY_PRIVATE_USER_IDS),
             cli_flag="--reply-private-user-id",
             env_name=ENV_ONEBOT_REPLY_PRIVATE_USER_IDS,
             label="QQ user IDs",
+        )
+        reply_group_ids = parse_id_allowlist(
+            args.reply_group_id,
+            os.environ.get(ENV_ONEBOT_REPLY_GROUP_IDS),
+            cli_flag="--reply-group-id",
+            env_name=ENV_ONEBOT_REPLY_GROUP_IDS,
+            label="QQ group IDs",
         )
         return run_onebot_server(
             OneBotServerSettings(
@@ -473,6 +468,7 @@ def run_onebot_command(args: argparse.Namespace) -> int:
                 port=args.port,
                 allowed_group_ids=allowed_group_ids,
                 reply_private_user_ids=reply_private_user_ids,
+                reply_group_ids=reply_group_ids,
             )
         )
     except KeyboardInterrupt:

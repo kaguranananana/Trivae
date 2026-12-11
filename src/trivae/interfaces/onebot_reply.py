@@ -1,4 +1,4 @@
-"""OneBot 11 私聊问答回复执行器（仅面向显式白名单用户，不触发群聊发言）。"""
+"""OneBot 11 私聊问答回复执行器与共享问答辅助函数。"""
 
 from __future__ import annotations
 
@@ -13,11 +13,13 @@ from trivae.bootstrap.application import TrivaeApplication, create_application
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.data.ingestion.onebot_segments import POSITIVE_INT_RE, normalize_segments
 from trivae.query.contracts import QueryRequest, QueryResult
+from trivae.query.evidence.inline_citations import strip_injected_inline_citations
 
 logger = logging.getLogger(__name__)
 
 MAX_QQ_REPLY_CHARS = 2500
 DEFAULT_REPLY_TIMEOUT_SECONDS = 120.0
+TRUNCATED_SUFFIX = "\n\n（内容较长已截断）"
 _LEXICAL_ONLY_CAPABILITIES = (
     "lexical_search",
     "get_recent_messages",
@@ -31,20 +33,97 @@ SendActionFn = Callable[[dict[str, Any]], Awaitable[None]]
 QueryRunnerFn = Callable[[str], Awaitable[str]]
 
 
+def parse_id_allowlist(
+    cli_values: list[str] | None,
+    env_value: str | None,
+    *,
+    cli_flag: str,
+    env_name: str,
+    label: str,
+) -> frozenset[str] | None:
+    """解析 CLI 或环境变量中的逗号分隔正整数 QQ/群号白名单。"""
+
+    if cli_values is None and env_value is None:
+        return None
+    raw_items: list[str] = []
+    source_name = cli_flag if cli_values is not None else env_name
+    if cli_values is not None:
+        for item in cli_values:
+            raw_items.extend(part.strip() for part in item.split(","))
+    elif env_value is not None:
+        raw_items.extend(part.strip() for part in env_value.split(","))
+    non_empty = [item for item in raw_items if item]
+    if not non_empty:
+        raise ValueError(f"{source_name} was explicitly set but contains no valid {label}")
+    for item in non_empty:
+        if not POSITIVE_INT_RE.fullmatch(item):
+            raise ValueError(f"Invalid {label} in {source_name}: {item!r}")
+    return frozenset(non_empty)
+
+
+def parse_positive_id_set(raw_ids: Collection[str], *, label: str) -> frozenset[str]:
+    parsed: set[str] = set()
+    for raw_id in raw_ids:
+        candidate = str(raw_id).strip()
+        if not POSITIVE_INT_RE.fullmatch(candidate):
+            raise ValueError(f"Invalid {label}: {raw_id!r}")
+        parsed.add(candidate)
+    if not parsed:
+        raise ValueError(f"{label} allowlist cannot be empty")
+    return frozenset(parsed)
+
+
+def coerce_positive_id(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    candidate = str(value).strip()
+    if POSITIVE_INT_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
 def _extract_private_question(event: Mapping[str, Any]) -> str:
     _, text, _ = normalize_segments(event.get("message"), event.get("raw_message"))
     return text.strip()
 
 
-def _format_query_result(result: QueryResult) -> str:
-    answer = (result.final_answer or "").strip()
+def format_query_result(result: QueryResult, *, max_chars: int = MAX_QQ_REPLY_CHARS) -> str:
+    """提取纯最终回答并去除行内 `[[cite:N]]` 标记，按上限安全截断。"""
+
+    answer = strip_injected_inline_citations(result.final_answer or "").strip()
     if not answer:
         if result.finalization_error is not None:
             return f"查询未生成可交付答案（{result.finalization_error.code}），可以换个问法再试。"
         return "这次没有查到足够信息，可以补充一下关键词或时间范围再问我。"
-    if len(answer) > MAX_QQ_REPLY_CHARS:
-        return answer[: MAX_QQ_REPLY_CHARS - 20].rstrip() + "\n\n（内容较长已截断）"
+    if len(answer) > max_chars:
+        cutoff = max(1, max_chars - len(TRUNCATED_SUFFIX))
+        return answer[:cutoff].rstrip() + TRUNCATED_SUFFIX
     return answer
+
+
+async def run_trivae_query(
+    application: TrivaeApplication,
+    question: str,
+    *,
+    allowed_session_ids: tuple[str, ...] | None,
+    max_chars: int,
+    full_capabilities: tuple[str, ...] = QueryRequest.available_capabilities,
+    lexical_only_capabilities: tuple[str, ...] = _LEXICAL_ONLY_CAPABILITIES,
+) -> str:
+    capabilities = full_capabilities
+    try:
+        sem_status = application.semantic_index_status()
+        if sem_status.status in ("missing", "failed", "building"):
+            capabilities = lexical_only_capabilities
+    except Exception:
+        capabilities = lexical_only_capabilities
+    request = QueryRequest(
+        query=question,
+        scope=ExecutionScope(allowed_session_ids=allowed_session_ids),
+        available_capabilities=capabilities,
+    )
+    result = await application.query(request)
+    return format_query_result(result, max_chars=max_chars)
 
 
 class OneBotPrivateReplyHandler:
@@ -58,18 +137,10 @@ class OneBotPrivateReplyHandler:
         query_runner: QueryRunnerFn | None = None,
         timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
     ) -> None:
-        parsed: set[str] = set()
-        for raw_uid in allowed_user_ids:
-            candidate = str(raw_uid).strip()
-            if not POSITIVE_INT_RE.fullmatch(candidate):
-                raise ValueError(f"Invalid QQ user ID in private reply allowlist: {raw_uid!r}")
-            parsed.add(candidate)
-        if not parsed:
-            raise ValueError("Private reply allowlist cannot be empty")
         if database_path is None and query_runner is None:
             raise ValueError("Either database_path or query_runner must be provided")
 
-        self.allowed_user_ids: frozenset[str] = frozenset(parsed)
+        self.allowed_user_ids = parse_positive_id_set(allowed_user_ids, label="QQ user ID in private reply allowlist")
         self._database_path = database_path
         self._query_runner = query_runner
         self._timeout_seconds = timeout_seconds
@@ -96,11 +167,8 @@ class OneBotPrivateReplyHandler:
 
         if event.get("post_type") != "message" or event.get("message_type") != "private":
             return None
-        raw_user_id = event.get("user_id")
-        if isinstance(raw_user_id, bool) or raw_user_id is None:
-            return None
-        user_id = str(raw_user_id).strip()
-        if user_id not in self.allowed_user_ids:
+        user_id = coerce_positive_id(event.get("user_id"))
+        if user_id is None or user_id not in self.allowed_user_ids:
             return None
         if event.get("self_id") is not None and str(event.get("self_id")).strip() == user_id:
             return None
@@ -142,21 +210,12 @@ class OneBotPrivateReplyHandler:
     async def _run_query(self, question: str) -> str:
         if self._query_runner is not None:
             return await self._query_runner(question)
-        application = self._ensure_application()
-        capabilities = QueryRequest.available_capabilities
-        try:
-            sem_status = application.semantic_index_status()
-            if sem_status.status in ("missing", "failed", "building"):
-                capabilities = _LEXICAL_ONLY_CAPABILITIES
-        except Exception:
-            capabilities = _LEXICAL_ONLY_CAPABILITIES
-        request = QueryRequest(
-            query=question,
-            scope=ExecutionScope(allowed_session_ids=None),
-            available_capabilities=capabilities,
+        return await run_trivae_query(
+            self._ensure_application(),
+            question,
+            allowed_session_ids=None,
+            max_chars=MAX_QQ_REPLY_CHARS,
         )
-        result = await application.query(request)
-        return _format_query_result(result)
 
     async def _handle_private_query(
         self,
