@@ -651,7 +651,7 @@ class OneBotIngestionTests(unittest.TestCase):
 
         async def fake_runner(question: str) -> str:
             seen_questions.append(question)
-            return f"已检索到关于「{question}」的结论"
+            return f"已检索到关于「{question}」的结论 [[cite:1]]：\n\n### 要点\n- 第一条结论 [[cite:2]]"
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "private_reply.sqlite3"
@@ -679,7 +679,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 }
                             )
                         )
-                        # 白名单用户私聊触发查询并通过同一 WS 发回 send_private_msg。
+                        # 白名单用户私聊触发查询并通过同一 WS 发回 send_private_forward_msg 合并转发卡片。
                         ws.send_text(
                             json.dumps(
                                 {
@@ -689,22 +689,139 @@ class OneBotIngestionTests(unittest.TestCase):
                                     "user_id": 10086,
                                     "time": 1765336005,
                                     "message_id": 1002,
+                                    "sender": {"user_id": 10086, "nickname": "主人"},
                                     "message": [{"type": "text", "data": {"text": "小奶龙群今天聊了啥"}}],
                                 }
                             )
                         )
                         outbound = json.loads(ws.receive_text())
-                        self.assertEqual(outbound["action"], "send_private_msg")
+                        self.assertEqual(outbound["action"], "send_private_forward_msg")
                         self.assertEqual(outbound["params"]["user_id"], 10086)
+                        nodes = outbound["params"]["messages"]
+                        self.assertEqual(len(nodes), 3)
+                        self.assertEqual(nodes[0]["type"], "node")
+                        self.assertEqual(nodes[0]["data"]["user_id"], "10086")
+                        self.assertEqual(nodes[0]["data"]["nickname"], "主人")
                         self.assertEqual(
-                            outbound["params"]["message"],
-                            [{"type": "text", "data": {"text": "已检索到关于「小奶龙群今天聊了啥」的结论"}}],
+                            nodes[0]["data"]["content"],
+                            [{"type": "text", "data": {"text": "小奶龙群今天聊了啥"}}],
                         )
+                        self.assertEqual(nodes[1]["data"]["user_id"], "2529876084")
+                        self.assertEqual(nodes[1]["data"]["nickname"], "Trivae")
+                        self.assertEqual(
+                            nodes[1]["data"]["content"],
+                            [{"type": "text", "data": {"text": "已检索到关于「小奶龙群今天聊了啥」的结论："}}],
+                        )
+                        self.assertEqual(
+                            nodes[2]["data"]["content"],
+                            [{"type": "text", "data": {"text": "### 要点\n- 第一条结论"}}],
+                        )
+                        ws.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
 
                     health = client.get("/healthz").json()
                     self.assertEqual(health["replied"], 1)
                     self.assertEqual(health["ignored"], 1)
                     self.assertEqual(seen_questions, ["小奶龙群今天聊了啥"])
+            finally:
+                handler.close()
+
+    def test_private_chat_reply_notifies_busy_and_unblocks_after_ws_disconnect(self) -> None:
+        import threading
+
+        from trivae.interfaces.onebot_backfill import OneBotBackfillSettings
+
+        token = "private-disconnect-token"
+        first_started = threading.Event()
+        first_cancelled = threading.Event()
+        call_count = 0
+
+        async def fake_runner(question: str) -> str:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                first_started.set()
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    first_cancelled.set()
+                    raise
+            return f"重连后私聊回答：{question}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "private_disconnect.sqlite3"
+            handler = OneBotPrivateReplyHandler(allowed_user_ids={"10086"}, query_runner=fake_runner)
+            try:
+                with OneBotIngestService(db_path) as service:
+                    app = create_onebot_app(
+                        service,
+                        token=token,
+                        private_reply_handler=handler,
+                        backfill_settings=OneBotBackfillSettings(enabled=False),
+                    )
+                    client = TestClient(app)
+
+                    with client.websocket_connect(f"/onebot/v11/ws?access_token={token}") as ws1:
+                        ws1.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "private",
+                                    "self_id": 2529876084,
+                                    "user_id": 10086,
+                                    "time": 1765336010,
+                                    "message_id": 1010,
+                                    "message": [{"type": "text", "data": {"text": "第一条慢查询"}}],
+                                }
+                            )
+                        )
+                        self.assertTrue(first_started.wait(timeout=2.0))
+                        # 查询中连发第二条：收到简短忙碌提示，不触发二次查询。
+                        ws1.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "private",
+                                    "self_id": 2529876084,
+                                    "user_id": 10086,
+                                    "time": 1765336011,
+                                    "message_id": 1011,
+                                    "message": [{"type": "text", "data": {"text": "第二条"}}],
+                                }
+                            )
+                        )
+                        busy = json.loads(ws1.receive_text())
+                        self.assertEqual(busy["action"], "send_private_msg")
+                        self.assertIn("上一条还在查", busy["params"]["message"][0]["data"]["text"])
+                        ws1.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": busy["echo"]}))
+
+                    self.assertTrue(first_cancelled.wait(timeout=2.0))
+
+                    # 重连后立即提问应正常收到合并转发，不再被旧连接锁死。
+                    with client.websocket_connect(f"/onebot/v11/ws?access_token={token}") as ws2:
+                        ws2.send_text(
+                            json.dumps(
+                                {
+                                    "post_type": "message",
+                                    "message_type": "private",
+                                    "self_id": 2529876084,
+                                    "user_id": 10086,
+                                    "time": 1765336020,
+                                    "message_id": 1012,
+                                    "message": [{"type": "text", "data": {"text": "重连后提问"}}],
+                                }
+                            )
+                        )
+                        outbound = json.loads(ws2.receive_text())
+                        self.assertEqual(outbound["action"], "send_private_forward_msg")
+                        self.assertEqual(
+                            outbound["params"]["messages"][1]["data"]["content"][0]["data"]["text"],
+                            "重连后私聊回答：重连后提问",
+                        )
+                        ws2.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
+
+                    health = client.get("/healthz").json()
+                    self.assertEqual(health["replied"], 1)
+                    self.assertEqual(health["errors"], 0)
             finally:
                 handler.close()
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -20,23 +19,20 @@ from trivae.data.ingestion.onebot_segments import (
 )
 from trivae.interfaces.onebot_backfill import OneBotWsActionClient, OneBotWsActionError
 from trivae.interfaces.onebot_reply import (
+    DEFAULT_BOT_NICKNAME,
     DEFAULT_REPLY_TIMEOUT_SECONDS,
-    TRUNCATED_SUFFIX,
+    MAX_FORWARD_CHARS,
+    build_forward_nodes,
     coerce_positive_id,
     parse_positive_id_set,
     run_trivae_query,
+    split_forward_answer_chunks,
 )
-from trivae.query.evidence.inline_citations import strip_injected_inline_citations
 
 logger = logging.getLogger(__name__)
 
-MAX_GROUP_FORWARD_CHARS = 12000
-MAX_FORWARD_NODE_CHARS = 900
-MAX_FORWARD_QUESTION_CHARS = 500
-MAX_FORWARD_ANSWER_NODES = 19
+MAX_GROUP_FORWARD_CHARS = MAX_FORWARD_CHARS
 DEFAULT_GROUP_COOLDOWN_SECONDS = 15.0
-DEFAULT_BOT_NICKNAME = "Trivae"
-_HEADING_SPLIT_RE = re.compile(r"\n+(?=#{1,3}\s+)")
 # 群聊公开问答仅开放严格按 session_id 隔离的消息检索能力，屏蔽可能读取跨群全局备注/活跃时间的成员与 SQL 工具。
 _GROUP_FULL_CAPABILITIES = (
     "lexical_search",
@@ -52,6 +48,13 @@ _GROUP_LEXICAL_ONLY_CAPABILITIES = (
 )
 
 GroupQueryRunnerFn = Callable[[str, str], Awaitable[str]]
+build_group_forward_nodes = build_forward_nodes
+__all__ = [
+    "GroupMentionRequest",
+    "OneBotGroupReplyHandler",
+    "build_group_forward_nodes",
+    "split_forward_answer_chunks",
+]
 
 
 @dataclass(frozen=True)
@@ -63,105 +66,6 @@ class GroupMentionRequest:
     self_id: str
     asker_name: str
     question: str
-
-
-def _pack_units(units: list[str], *, separator: str, limit: int) -> list[str]:
-    chunks: list[str] = []
-    current = ""
-    for unit in units:
-        if len(unit) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            if separator == "\n\n" and "\n" in unit:
-                chunks.extend(_pack_units(unit.split("\n"), separator="\n", limit=limit))
-            else:
-                chunks.extend(unit[i : i + limit] for i in range(0, len(unit), limit))
-            continue
-        candidate = f"{current}{separator}{unit}" if current else unit
-        if len(candidate) <= limit:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-            current = unit
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def split_forward_answer_chunks(
-    answer: str,
-    *,
-    max_node_chars: int = MAX_FORWARD_NODE_CHARS,
-    max_nodes: int = MAX_FORWARD_ANSWER_NODES,
-) -> list[str]:
-    """将最终回答按标题与段落切分为适合 QQ 合并转发阅读的气泡分段（去除引用角标）。"""
-
-    cleaned = strip_injected_inline_citations(answer).replace("\r\n", "\n").strip()
-    if not cleaned:
-        return ["这次没有查到足够信息，可以补充一下关键词或时间范围再问我。"]
-    if len(cleaned) > MAX_GROUP_FORWARD_CHARS:
-        cutoff = max(1, MAX_GROUP_FORWARD_CHARS - len(TRUNCATED_SUFFIX))
-        cleaned = cleaned[:cutoff].rstrip() + TRUNCATED_SUFFIX
-
-    sections = [part.strip() for part in _HEADING_SPLIT_RE.split(cleaned) if part.strip()]
-    chunks: list[str] = []
-    for section in sections:
-        if len(section) <= max_node_chars:
-            chunks.append(section)
-        else:
-            paragraphs = [p.strip() for p in re.split(r"\n{2,}", section) if p.strip()]
-            chunks.extend(_pack_units(paragraphs, separator="\n\n", limit=max_node_chars))
-
-    if len(chunks) <= max_nodes:
-        return chunks
-    kept = chunks[: max_nodes - 1]
-    overflow_tail = chunks[max_nodes - 1]
-    cutoff = max(1, max_node_chars - len(TRUNCATED_SUFFIX))
-    tail_text = overflow_tail[:cutoff].rstrip()
-    if not tail_text.endswith(TRUNCATED_SUFFIX.strip()):
-        tail_text += TRUNCATED_SUFFIX
-    kept.append(tail_text)
-    return kept
-
-
-def build_group_forward_nodes(
-    *,
-    question: str,
-    answer: str,
-    asker_user_id: str,
-    asker_name: str,
-    bot_user_id: str,
-    bot_nickname: str = DEFAULT_BOT_NICKNAME,
-) -> list[dict[str, Any]]:
-    """构造 OneBot 11 / NapCat `send_group_forward_msg` 所需的 `node` 列表（仅展示问题与最终回答）。"""
-
-    question_text = question.strip()
-    if len(question_text) > MAX_FORWARD_QUESTION_CHARS:
-        question_text = question_text[: MAX_FORWARD_QUESTION_CHARS - 1].rstrip() + "…"
-    nodes: list[dict[str, Any]] = [
-        {
-            "type": "node",
-            "data": {
-                "user_id": asker_user_id,
-                "nickname": asker_name,
-                "content": [{"type": "text", "data": {"text": question_text}}],
-            },
-        }
-    ]
-    for chunk in split_forward_answer_chunks(answer):
-        nodes.append(
-            {
-                "type": "node",
-                "data": {
-                    "user_id": bot_user_id,
-                    "nickname": bot_nickname,
-                    "content": [{"type": "text", "data": {"text": chunk}}],
-                },
-            }
-        )
-    return nodes
 
 
 class OneBotGroupReplyHandler:

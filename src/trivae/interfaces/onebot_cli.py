@@ -305,7 +305,7 @@ def create_onebot_app(
                             backfill_task = asyncio.create_task(_run_reconnect_backfill(hb_baselines))
                 if private_reply_handler is not None and private_reply_handler.schedule_reply(
                     payload,
-                    _send_ws_action,
+                    action_client,
                     on_replied=counters.record_replied,
                     on_error=counters.record_error,
                 ):
@@ -338,6 +338,8 @@ def create_onebot_app(
         except WebSocketDisconnect:
             logger.info("ONEBOT_WS_DISCONNECTED")
         finally:
+            if private_reply_handler is not None:
+                private_reply_handler.cancel_for_client(action_client)
             if group_reply_handler is not None:
                 group_reply_handler.cancel_for_client(action_client)
             action_client.cancel_all()
