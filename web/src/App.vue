@@ -467,7 +467,10 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
       :aria-modal="sidebarOpen && isMobile ? true : undefined"
     >
       <div class="sidebar-brand">
-        <span class="brand-wordmark">Trivae</span>
+        <span class="brand-lockup">
+          <img src="/favicon.svg" alt="" aria-hidden="true" class="brand-icon" />
+          <span class="brand-wordmark">Trivae</span>
+        </span>
         <button
           type="button"
           class="sidebar-admin-btn"
@@ -513,7 +516,10 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
             <path d="M9 4v16" />
           </svg>
         </button>
-        <span class="header-wordmark">Trivae</span>
+        <span class="header-wordmark">
+          <img src="/favicon.svg" alt="" aria-hidden="true" class="header-brand-icon" />
+          <span>Trivae</span>
+        </span>
 
         <div class="header-scope-wrap">
           <ScopeSwitcher

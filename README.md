@@ -1,6 +1,8 @@
-# Trivae
-
-> **让群聊历史变得可搜索、可追溯。**
+<div align="center">
+  <img src="docs/assets/trivae-icon.svg" alt="Trivae" width="68" height="68" />
+  <h1>Trivae</h1>
+  <p><strong>让群聊历史变得可搜索、可追溯。</strong></p>
+</div>
 
 Trivae 是一个面向 **QQ 群聊历史** 的本地优先智能检索工具。导入聊天记录后，你可以直接用自然语言找回曾经分享的资源、梳理一段时间内的讨论，或追查分散在多条消息中的信息。回答会尽量关联可复核的原始消息，而不只是给出一段没有依据的总结。
 

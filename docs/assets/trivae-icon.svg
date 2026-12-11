@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="trivae-bg" x1="8" y1="6" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#cc6849"/>
+      <stop offset="55%" stop-color="#bc5a3c"/>
+      <stop offset="100%" stop-color="#9e472d"/>
+    </linearGradient>
+    <linearGradient id="trivae-bookmark" x1="39" y1="4" x2="50" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#faf8f4"/>
+      <stop offset="100%" stop-color="#f0e7dc"/>
+    </linearGradient>
+  </defs>
+  <path d="M17 8.5 H47 Q59 8.5 59 20.5 V37 Q59 49 47 49 H23.5 C19.2 49 14.8 53.8 11 56.4 C9.6 57.3 8.1 56.2 8.7 54.6 C9.8 51.6 10.3 48.6 9.8 46.2 C6.9 44.1 5 40.8 5 36.8 V20.5 Q5 8.5 17 8.5 Z" fill="url(#trivae-bg)"/>
+  <path d="M17 9.25 H47 Q58.25 9.25 58.25 20.5 V37 Q58.25 48.25 47 48.25 H23.5 C18.9 48.25 14.5 53.1 10.6 55.75 C9.9 56.2 9.2 55.65 9.45 54.85 C10.6 51.7 11.1 48.5 10.5 45.8 C7.5 43.8 5.75 40.6 5.75 36.8 V20.5 Q5.75 9.25 17 9.25 Z" stroke="#faf8f4" stroke-opacity="0.16" stroke-width="1.5"/>
+  <path d="M39 7.2 Q39 4.5 41.7 4.5 H48.3 Q51 4.5 51 7.2 V24.5 C51 25.6 49.7 26.2 48.9 25.5 L45 22.1 L41.1 25.5 C40.3 26.2 39 25.6 39 24.5 Z" fill="url(#trivae-bookmark)" stroke="#9e472d" stroke-opacity="0.34" stroke-width="1.2"/>
+  <rect x="14.5" y="18.2" width="18.5" height="4.2" rx="2.1" fill="#e5b6a6"/>
+  <rect x="14.5" y="27.2" width="3.8" height="12.8" rx="1.9" fill="#faf8f4"/>
+  <rect x="21.8" y="27.5" width="27.5" height="4.5" rx="2.25" fill="#faf8f4"/>
+  <rect x="21.8" y="35.3" width="19.5" height="4.2" rx="2.1" fill="#f3d7cd"/>
+</svg>

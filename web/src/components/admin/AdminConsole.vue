@@ -79,7 +79,8 @@ onMounted(() => {
   <div class="admin-shell" data-testid="admin-console">
     <aside class="admin-sidebar" aria-label="管理后台导航">
       <div class="admin-brand-row">
-        <div>
+        <div class="admin-brand-main">
+          <img src="/favicon.svg" alt="" aria-hidden="true" class="brand-icon" />
           <span class="brand-wordmark">Trivae</span>
           <span class="admin-badge">管理后台</span>
         </div>
