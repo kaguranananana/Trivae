@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Iterator, Literal, Mapping, Protocol, Sequence
@@ -603,31 +604,15 @@ class CanonicalReadRepository(Protocol):
     def read_lexical_hits(self, query: LexicalQuery) -> tuple[MessageHit, ...]:
         """读取有界 lexical hits，并从 canonical 表 hydrate projection。"""
 
-    def read_message_context(
-        self,
-        session_id: str,
-        internal_message_id: str,
-        before: int,
-        after: int,
-    ) -> tuple[MessageProjection, ...]:
+    def read_message_context(self, session_id: str, internal_message_id: str, before: int, after: int) -> tuple[MessageProjection, ...]:
         """读取同 session 的 bounded surrounding context。"""
 
     def read_message_context_scoped(
-        self,
-        session_id: str,
-        internal_message_id: str,
-        before: int,
-        after: int,
-        scope: ScopeFilters,
+        self, session_id: str, internal_message_id: str, before: int, after: int, scope: ScopeFilters,
     ) -> tuple[MessageProjection, ...]:
         """读取 trusted Scope 内的同 session surrounding context。"""
 
-    def read_message_replies_scoped(
-        self,
-        anchor: MessageProjection,
-        scope: ScopeFilters,
-        limit: int,
-    ) -> tuple[MessageProjection, ...]:
+    def read_message_replies_scoped(self, anchor: MessageProjection, scope: ScopeFilters, limit: int) -> tuple[MessageProjection, ...]:
         """按明确回复关系读取同会话、同转发容器内的 bounded 回复。"""
 
     def read_message_replies_for_anchors(
@@ -648,6 +633,9 @@ class CanonicalReadRepository(Protocol):
     def count_forwarded_messages(self) -> int:
         """统计可恢复子消息，不改变普通群消息统计口径。"""
 
+    def read_snapshot(self) -> AbstractContextManager[None]:
+        """在只读连接上固定单次已提交快照，使多次读取共享同一 canonical_revision。"""
+
     def canonical_revision(self) -> int:
         """读取持久化的 canonical 变更版本，索引不得缓存该事实。"""
 
@@ -658,6 +646,9 @@ class CanonicalReadRepository(Protocol):
 
     def append_only_session_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
         """校验给定 revision 差额全为纯 INSERT 并返回各群最小新增时间戳。"""
+
+    def session_change_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
+        """无日志缺口且无整群改名时，返回各群受影响（含旧/新位置）的最小时间戳。"""
 
     def forward_content_gaps(self, scope: ScopeFilters) -> tuple[str, ...]:
         """返回当前群聊/转发时间范围内已知缺失节点的 root + path。"""

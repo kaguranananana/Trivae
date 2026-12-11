@@ -85,11 +85,14 @@ const onebotDetailText = computed(() => {
 const semanticDetailText = computed(() => {
   const sem = status.value?.semantic
   if (!sem || sem.status === 'missing') return '词法实时 · 未建立向量索引'
-  if (sem.status === 'ready') return '词法实时 · 向量已同步'
+  if (sem.status === 'completed') return '词法实时 · 向量已同步'
+  if (sem.status === 'building') return '词法实时 · 向量构建中'
   if (sem.lag_messages && sem.lag_messages > 0) {
-    return `词法实时 · 向量滞后 ${sem.lag_messages.toLocaleString('zh-CN')} 条`
+    const base = `词法实时 · 向量滞后 ${sem.lag_messages.toLocaleString('zh-CN')} 条`
+    return sem.last_error ? `${base}（上次更新失败）` : base
   }
-  if (sem.status === 'stale') return '词法实时 · 向量待同步'
+  if (sem.status === 'stale') return sem.last_error ? '词法实时 · 向量更新失败' : '词法实时 · 向量待同步'
+  if (sem.status === 'failed') return '词法实时 · 向量更新异常'
   return '词法实时 · 向量需重建'
 })
 

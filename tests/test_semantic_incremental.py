@@ -18,6 +18,7 @@ from trivae.retrieval.semantic.chunking import SemanticChunkConfig, SemanticChun
 from trivae.retrieval.semantic.contracts import SemanticEmbeddingError, SemanticIndexStale, SemanticQuery
 from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 from trivae.retrieval.semantic.retrieval import SemanticRetrieval
+from trivae.retrieval.structured import MessageQuery
 
 CONFIG = SemanticChunkConfig(
     parent_gap_seconds=20, parent_max_messages=5,
@@ -177,14 +178,23 @@ def test_failed_update_rolls_back_and_restarts_without_full_recompute(tmp_path: 
                 with pytest.raises(KeyboardInterrupt):
                     current.update()
         else:
-            class ChangingProvider(_ResumeProvider):
+            # 模拟未提供快照隔离的 repository：在嵌入完成后提交前发生 revision 漂移时仍必须回滚保护。
+            orig_revision = current.repository.canonical_revision
+            drifted = {"active": False}
+
+            class TriggerDriftProvider(_ResumeProvider):
                 def embed_documents(self, texts):
-                    with sqlite3.connect(database) as connection:
-                        connection.execute("UPDATE messages SET content_text='情感锚点并发变更' WHERE source_message_id='m3'")
+                    drifted["active"] = True
                     return super().embed_documents(texts)
-            current.provider = ChangingProvider()
-            with pytest.raises(SemanticIndexStale, match='changed during'):
-                current.update()
+
+            current.provider = TriggerDriftProvider()
+            with patch.object(
+                current.repository,
+                'canonical_revision',
+                side_effect=lambda: orig_revision() + (1 if drifted["active"] else 0),
+            ):
+                with pytest.raises(SemanticIndexStale, match='changed during'):
+                    current.update()
         assert rows(current.store) == previous
         assert current.store.state().canonical_revision == revision
         assert current.store.state().last_error
@@ -195,6 +205,89 @@ def test_failed_update_rolls_back_and_restarts_without_full_recompute(tmp_path: 
         assert stats.build_mode == 'incremental'
         assert stats.reused_chunk_count > stats.embedding_count
         assert_full_equivalent(application, tmp_path, current)
+
+
+def test_incremental_update_commits_pinned_snapshot_under_concurrent_writes(tmp_path: Path) -> None:
+    """OneBot 等并发写入推进主库时，增量更新应在 WAL 固定快照上原子推进而不被反复打断。"""
+
+    database = tmp_path / 'app.sqlite3'
+    with create_application(database, semantic_provider=_ResumeProvider()) as application:
+        import_messages(application, tmp_path, messages(0, 12) + messages(100, 12))
+        current = builder(application)
+        current.update()
+        import_messages(application, tmp_path, messages(12, 4), 'batch1.json')
+        pinned_revision = application.read_repository.canonical_revision()
+        pinned_count = application.read_repository.count_messages(MessageQuery(limit=1))
+        concurrent_done = {"done": False}
+
+        class ConcurrentWriterProvider(_ResumeProvider):
+            def embed_documents(self, texts):
+                if not concurrent_done["done"]:
+                    concurrent_done["done"] = True
+                    # 模拟嵌入计算期间另一个进程（如 OneBot）同时写入新消息和撤回旧消息。
+                    import_messages(application, tmp_path, messages(16, 2), 'live.json')
+                    with sqlite3.connect(database) as connection:
+                        connection.execute("UPDATE messages SET content_text='并发修改正文' WHERE source_message_id='m3'")
+                return super().embed_documents(texts)
+
+        current.provider = ConcurrentWriterProvider()
+        stats = current.update()
+        assert concurrent_done["done"] is True
+        assert stats.build_mode == 'incremental'
+        assert stats.canonical_message_count == pinned_count
+        state_after_first = current.store.state()
+        assert state_after_first is not None
+        assert state_after_first.status == 'completed'
+        assert state_after_first.last_error is None
+        assert state_after_first.canonical_revision == pinned_revision
+        # 并发修改的正文绝不能混入 pinned_revision 这一版快照。
+        assert all('并发修改正文' not in text for text in current.provider.documents)
+
+        # 下一轮增量自然消费并发期间新增与修改的消息，最终与全量重建完全等价。
+        current.provider = _ResumeProvider()
+        follow = current.update()
+        assert follow.build_mode == 'incremental'
+        assert follow.canonical_message_count == pinned_count + 2
+        assert_full_equivalent(application, tmp_path, current)
+
+
+def test_cli_semantic_update_validates_pinned_snapshot_under_concurrent_writes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI `trivae semantic update` 在并发写入下应以 0 退出并如实分离本轮校验与实时滞后。"""
+
+    from trivae.interfaces.cli import main as cli_main
+
+    database = tmp_path / 'app.sqlite3'
+    with create_application(database, semantic_provider=_ResumeProvider()) as application:
+        import_messages(application, tmp_path, messages(0, 12) + messages(100, 12))
+        application.update_semantic_index()
+        import_messages(application, tmp_path, messages(12, 4), 'batch1.json')
+        pinned_revision = application.read_repository.canonical_revision()
+        pinned_count = application.read_repository.count_messages(MessageQuery(limit=1))
+
+    fired = {"done": False}
+
+    class CliConcurrentProvider(_ResumeProvider):
+        def embed_documents(self, texts):
+            if not fired["done"]:
+                fired["done"] = True
+                with create_application(database, semantic_provider=_ResumeProvider()) as live_writer:
+                    import_messages(live_writer, tmp_path, messages(16, 2), 'live.json')
+            return super().embed_documents(texts)
+
+    with patch('trivae.interfaces.cli.semantic.create_embedding_provider', return_value=CliConcurrentProvider()):
+        exit_code = cli_main(['semantic', 'update', '--database', str(database)])
+
+    assert exit_code == 0
+    assert fired["done"] is True
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["update"]["build_mode"] == "incremental"
+    assert payload["update"]["canonical_message_count"] == pinned_count
+    assert payload["integrity"]["status"] == "valid"
+    assert payload["status"]["indexed_canonical_revision"] == pinned_revision
+    assert payload["status"]["canonical_revision"] > pinned_revision
+    assert payload["status"]["canonical_message_count"] == pinned_count + 2
 
 
 def test_model_and_chunker_changes_require_full_rebuild(tmp_path: Path) -> None:

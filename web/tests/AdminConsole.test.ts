@@ -38,11 +38,12 @@ const mockOverview = {
       latest_message_timestamp_ms: 1765411100000,
     },
     semantic: {
-      status: 'ready',
+      status: 'completed' as const,
       canonical_message_count: 1200,
       indexed_message_count: 1200,
       lag_messages: 0,
       last_error: null,
+      updated_at: 1765410600000,
     },
     provider: { status: 'ready', provider: 'deepseek', model: 'deepseek-flash' },
     onebot: {
@@ -288,5 +289,60 @@ describe('AdminConsole', () => {
     await wrapper.find('[data-testid="admin-nav-logs"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('NapCat 已连接')
+  })
+
+  it('displays truthful semantic sync status and external timer last_error', async () => {
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+
+    // 1. completed 状态必须显示「已同步」与「索引更新」，而不是「未建立」或「最近入库」
+    const syncedWrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(syncedWrapper.text()).toContain('已同步')
+    expect(syncedWrapper.text()).toContain('索引更新')
+    expect(syncedWrapper.text()).toContain('最近入库')
+
+    // 2. 外部定时任务失败写入 semantic.last_error 时，总览页必须显式暴露失败状态与报错文本
+    vi.mocked(adminApi.overview).mockResolvedValueOnce({
+      ...mockOverview,
+      system: {
+        ...mockOverview.system,
+        semantic: {
+          status: 'stale',
+          canonical_message_count: 1500,
+          indexed_message_count: 1200,
+          lag_messages: 300,
+          last_error: 'SemanticIndexStale: canonical messages changed during semantic incremental update',
+          updated_at: 1765410600000,
+        },
+      },
+    })
+    const errWrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(errWrapper.text()).toContain('滞后 300')
+    expect(errWrapper.text()).toContain('上次更新失败')
+    expect(errWrapper.text()).toContain('canonical messages changed during semantic incremental update')
+
+    // 3. 外部全量构建中（status=building，哪怕同时存在实时消息滞后）不可误标为「最近同步于」或「索引更新」
+    vi.mocked(adminApi.overview).mockResolvedValueOnce({
+      ...mockOverview,
+      system: {
+        ...mockOverview.system,
+        semantic: {
+          status: 'building',
+          canonical_message_count: 1500,
+          indexed_message_count: 1000,
+          lag_messages: 500,
+          last_error: null,
+          updated_at: 1765410600000,
+        },
+      },
+    })
+    const buildingWrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(buildingWrapper.text()).toContain('构建中')
+    expect(buildingWrapper.text()).toContain('构建进度更新')
+    expect(buildingWrapper.text()).toContain('外部构建执行中（最近进度')
+    expect(buildingWrapper.text()).not.toContain('最近同步于')
+    expect(buildingWrapper.text()).not.toContain('索引更新')
   })
 })

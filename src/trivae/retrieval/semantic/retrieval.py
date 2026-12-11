@@ -102,30 +102,31 @@ class SemanticRetrieval:
         if state.chunk_count <= 0:
             raise SemanticIndexUnavailable("semantic index has no vector chunks")
 
-        canonical_count = self.repository.count_messages(MessageQuery(limit=1))
-        canonical_revision = self.repository.canonical_revision()
-        lag_message_count = canonical_count - state.canonical_message_count
-        lag_revisions = canonical_revision - state.canonical_revision
-        lagging_tail = False
-        if lag_message_count != 0 or lag_revisions != 0:
-            # 仅当变更全部是严格晚于已索引 chunk 尾端的纯追加 INSERT 时，才允许热尾容忍；
-            # 任何原地修改、删行、转发补齐或向旧时间段补录迟到消息都必须显式判 stale。
-            if lag_message_count <= 0 or lag_revisions != lag_message_count:
-                raise SemanticIndexStale("canonical message content changed; rebuild semantic index")
-            min_new_timestamps = self.repository.append_only_session_min_timestamps(
-                state.canonical_revision,
-                canonical_revision,
-            )
-            if not min_new_timestamps:
-                raise SemanticIndexStale("canonical changes are not pure appends; rebuild semantic index")
-            indexed_max_timestamps = self.store.session_max_end_timestamps(tuple(min_new_timestamps))
-            for session_id, min_new_ts in min_new_timestamps.items():
-                indexed_max_ts = indexed_max_timestamps.get(session_id)
-                if indexed_max_ts is not None and min_new_ts <= indexed_max_ts:
-                    raise SemanticIndexStale(
-                        "canonical messages were inserted inside an indexed time range; rebuild semantic index"
-                    )
-            lagging_tail = True
+        with self.repository.read_snapshot():
+            canonical_count = self.repository.count_messages(MessageQuery(limit=1))
+            canonical_revision = self.repository.canonical_revision()
+            lag_message_count = canonical_count - state.canonical_message_count
+            lag_revisions = canonical_revision - state.canonical_revision
+            lagging_tail = False
+            if lag_message_count != 0 or lag_revisions != 0:
+                # 仅当所有变更（含新消息入库、热尾撤回/更新）的旧/新时间戳都严格晚于各群已索引尾端时，
+                # 已索引 chunk 才完全未受污染，允许热尾容忍；任何影响已索引区间的改/删/迟到补录或整群改名必须判 stale。
+                if lag_message_count < 0 or lag_revisions <= 0:
+                    raise SemanticIndexStale("canonical message content changed; rebuild semantic index")
+                min_affected_timestamps = self.repository.session_change_min_timestamps(
+                    state.canonical_revision,
+                    canonical_revision,
+                )
+                if not min_affected_timestamps:
+                    raise SemanticIndexStale("canonical message content changed; rebuild semantic index")
+                indexed_max_timestamps = self.store.session_max_end_timestamps(tuple(min_affected_timestamps))
+                for session_id, min_affected_ts in min_affected_timestamps.items():
+                    indexed_max_ts = indexed_max_timestamps.get(session_id)
+                    if indexed_max_ts is not None and min_affected_ts <= indexed_max_ts:
+                        raise SemanticIndexStale(
+                            "canonical messages changed inside an indexed time range; rebuild semantic index"
+                        )
+                lagging_tail = True
 
         limit = query.limit
         if limit is None:

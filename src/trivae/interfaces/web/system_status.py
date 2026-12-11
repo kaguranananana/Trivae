@@ -182,6 +182,7 @@ def collect_system_status(
             "indexed_message_count": indexed,
             "lag_messages": lag,
             "last_error": readiness.semantic.last_error,
+            "updated_at": readiness.semantic.updated_at,
         }
 
     if config.onebot_health_url is None:

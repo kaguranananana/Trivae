@@ -339,12 +339,13 @@ class SemanticIndexStatusReport:
                 canonical_revision=canonical_revision,
             )
         status: SemanticIndexAvailability = state.status
-        if state.identity.serialized != configured_identity.serialized:
-            status = "stale"
-        elif state.canonical_message_count != canonical_message_count:
-            status = "stale"
-        elif state.canonical_revision != canonical_revision:
-            status = "stale"
+        if state.status != "building":
+            if state.identity.serialized != configured_identity.serialized:
+                status = "stale"
+            elif state.canonical_message_count != canonical_message_count:
+                status = "stale"
+            elif state.canonical_revision != canonical_revision:
+                status = "stale"
         return cls(
             status=status,
             configured_identity=configured_identity,

@@ -225,33 +225,55 @@ onBeforeUnmount(() => {
           +{{ (overview.system.database.today_message_count ?? 0).toLocaleString('zh-CN') }}
         </div>
         <div class="admin-kpi-meta">
-          总计 {{ (overview.system.database.message_count ?? 0).toLocaleString('zh-CN') }} 条 · {{ overview.system.database.session_count ?? 0 }} 群
+          最近入库 {{ formatTime(overview.system.database.latest_message_timestamp_ms) }} · 共 {{ (overview.system.database.message_count ?? 0).toLocaleString('zh-CN') }} 条 · {{ overview.system.database.session_count ?? 0 }} 群
         </div>
       </article>
 
       <article class="admin-kpi-card">
         <div class="admin-kpi-label">向量索引状态</div>
-        <div class="admin-kpi-value">
+        <div
+          class="admin-kpi-value"
+          :class="{
+            'is-danger': Boolean(overview.system.semantic?.last_error) || overview.system.semantic?.status === 'failed',
+            'is-accent': !overview.semantic_job.running && overview.system.semantic?.status === 'completed' && !overview.system.semantic?.last_error,
+          }"
+        >
           {{
             overview.semantic_job.running
               ? '更新中…'
-              : overview.system.semantic?.status === 'ready'
-                ? '已同步'
-                : overview.system.semantic?.lag_messages
-                  ? `滞后 ${overview.system.semantic.lag_messages}`
-                  : overview.system.semantic?.status === 'missing'
-                    ? '未建立'
-                    : overview.system.semantic?.status === 'stale'
-                      ? '待同步'
-                      : overview.system.semantic?.status === 'building'
-                        ? '构建中'
+              : overview.system.semantic?.status === 'building'
+                ? '构建中'
+                : overview.system.semantic?.status === 'completed'
+                  ? '已同步'
+                  : overview.system.semantic?.lag_messages
+                    ? `滞后 ${overview.system.semantic.lag_messages.toLocaleString('zh-CN')}`
+                    : overview.system.semantic?.status === 'missing'
+                      ? '未建立'
+                      : overview.system.semantic?.status === 'stale'
+                        ? '待同步'
                         : overview.system.semantic?.status === 'failed'
                           ? '异常'
-                          : '未建立'
+                          : overview.system.semantic?.status === 'partial'
+                            ? '部分完成'
+                            : '未建立'
           }}
         </div>
-        <div class="admin-kpi-meta">
-          最近入库 {{ formatTime(overview.system.database.latest_message_timestamp_ms) }}
+        <div class="admin-kpi-meta" :title="overview.system.semantic?.last_error || undefined">
+          <template v-if="overview.system.semantic?.last_error">
+            上次更新失败 · {{ formatTime(overview.system.semantic.updated_at) }}
+          </template>
+          <template v-else-if="overview.system.semantic?.status === 'building'">
+            构建进度更新 {{ formatTime(overview.system.semantic.updated_at) }}
+          </template>
+          <template v-else-if="overview.system.semantic?.status === 'failed'">
+            更新异常 · {{ formatTime(overview.system.semantic.updated_at) }}
+          </template>
+          <template v-else-if="overview.system.semantic?.updated_at && overview.system.semantic.status !== 'missing'">
+            索引更新 {{ formatTime(overview.system.semantic.updated_at) }}
+          </template>
+          <template v-else>
+            尚未建立向量索引
+          </template>
         </div>
       </article>
 
@@ -353,11 +375,20 @@ onBeforeUnmount(() => {
             <dt>向量增量任务</dt>
             <dd>
               <template v-if="overview.semantic_job.running">后台更新执行中…</template>
-              <template v-else-if="overview.semantic_job.last_error">
-                <span class="is-danger">{{ overview.semantic_job.last_error }}</span>
+              <template v-else-if="overview.system.semantic?.status === 'building'">
+                外部构建执行中（最近进度 {{ formatTime(overview.system.semantic.updated_at) }}）
+              </template>
+              <template v-else-if="overview.semantic_job.last_error || overview.system.semantic?.last_error">
+                <span class="is-danger">{{ overview.semantic_job.last_error || overview.system.semantic?.last_error }}</span>
+              </template>
+              <template v-else-if="overview.system.semantic?.status === 'failed'">
+                <span class="is-danger">上次构建异常（{{ formatTime(overview.system.semantic.updated_at) }}）</span>
               </template>
               <template v-else-if="overview.semantic_job.last_finished_at_ms">
                 上次完成于 {{ formatTime(overview.semantic_job.last_finished_at_ms) }}
+              </template>
+              <template v-else-if="overview.system.semantic?.updated_at && overview.system.semantic.status !== 'missing'">
+                最近同步于 {{ formatTime(overview.system.semantic.updated_at) }}
               </template>
               <template v-else>空闲（由定时任务或手动触发）</template>
             </dd>

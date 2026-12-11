@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 from time import perf_counter
 
@@ -14,6 +15,7 @@ from trivae.data.storage.sqlite_forward import (
     FORWARD_CONTENT_PREDICATE,
     read_append_only_session_min_timestamps,
     read_semantic_change_ranges,
+    read_session_change_min_timestamps,
 )
 from trivae.data.storage.sqlite_lexical_read import (
     LexicalReadyCacheEntry,
@@ -276,6 +278,11 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         # 不查询 forwarded_messages 正文；由 root 的原始 JSON 逐条恢复并核对 occurrence。
         return next((message for message in tree.messages if message.internal_message_id == internal_message_id), None)
 
+    def read_snapshot(self) -> AbstractContextManager[None]:
+        """在当前线程只读连接上开启可重入 WAL 快照事务，隔离并发写入。"""
+
+        return _read_snapshot(self._connection)
+
     def canonical_revision(self) -> int:
         """动态读取单调版本，索引不能接受缺少变更追踪的数据库。"""
 
@@ -300,6 +307,11 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         """若 (since_revision, current_revision] 全为纯 INSERT，返回各群最小新增时间戳。"""
 
         return read_append_only_session_min_timestamps(self._connection, since_revision, current_revision)
+
+    def session_change_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
+        """若 (since_revision, current_revision] 无缺口且无整群改名，返回各群受影响的最小时间戳。"""
+
+        return read_session_change_min_timestamps(self._connection, since_revision, current_revision)
 
     def _iter_forward_trees(
         self,

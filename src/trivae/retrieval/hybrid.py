@@ -11,7 +11,11 @@ from typing import Literal
 from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT, MAX_LEXICAL_RESULT_LIMIT, MAX_SEMANTIC_RESULT_LIMIT
 from trivae.retrieval.context import ContextExpander
 from trivae.retrieval.lexical import LexicalRetrieval
-from trivae.retrieval.semantic.contracts import SemanticQuery
+from trivae.retrieval.semantic.contracts import (
+    SemanticIndexStale,
+    SemanticIndexUnavailable,
+    SemanticQuery,
+)
 from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 from trivae.retrieval.structured import (
     Coverage,
@@ -139,25 +143,33 @@ class HybridRetrieval:
             **scope_kwargs,  # type: ignore[arg-type]
         )
         # 利用线程隔离只读连接池，真正并行执行 FTS5 词法与 Dense 语义召回。
+        semantic_error: SemanticIndexStale | SemanticIndexUnavailable | None = None
         with ThreadPoolExecutor(max_workers=2) as executor:
             lex_future = executor.submit(self.lexical_retrieval.search, lex_query)
             sem_future = executor.submit(self.semantic_retrieval.search, sem_query)
             lex_result = lex_future.result()
-            sem_result = sem_future.result()
+            try:
+                sem_result = sem_future.result()
+            except (SemanticIndexStale, SemanticIndexUnavailable) as exc:
+                sem_result = None
+                semantic_error = exc
 
         messages_by_id: dict[str, MessageProjection] = {}
+        lex_hits_by_id: dict[str, MessageHit] = {}
         lex_ranks: dict[str, int] = {}
         for rank, hit in enumerate(lex_result.hits, start=1):
             mid = hit.message.internal_message_id
             messages_by_id.setdefault(mid, hit.message)
+            lex_hits_by_id.setdefault(mid, hit)
             lex_ranks.setdefault(mid, rank)
 
-        sem_by_id = {m.internal_message_id: m for m in sem_result.expanded_messages}
         sem_ranks: dict[str, int] = {}
-        for rank, mid in enumerate(sem_result.primary_message_ids, start=1):
-            if mid in sem_by_id:
-                messages_by_id.setdefault(mid, sem_by_id[mid])
-                sem_ranks.setdefault(mid, rank)
+        if sem_result is not None:
+            sem_by_id = {m.internal_message_id: m for m in sem_result.expanded_messages}
+            for rank, mid in enumerate(sem_result.primary_message_ids, start=1):
+                if mid in sem_by_id:
+                    messages_by_id.setdefault(mid, sem_by_id[mid])
+                    sem_ranks.setdefault(mid, rank)
 
         fused: list[tuple[float, tuple[object, ...], str]] = []
         for mid, message in messages_by_id.items():
@@ -171,7 +183,9 @@ class HybridRetrieval:
 
         selected = fused[: query.limit]
         hits = tuple(
-            MessageHit(
+            lex_hits_by_id[mid]
+            if semantic_error is not None and mid in lex_hits_by_id
+            else MessageHit(
                 message=messages_by_id[mid],
                 matched_terms=lex_result.query.terms if mid in lex_ranks else (),
                 score=round(-neg_score, 6),
@@ -197,10 +211,26 @@ class HybridRetrieval:
             exp_partial, exp_truncated = False, False
 
         total_fused = len(fused)
-        truncated = total_fused > len(hits) or lex_result.truncated or sem_result.truncated or exp_truncated
-        partial = truncated or lex_result.partial or sem_result.partial or exp_partial
-        known_gaps = tuple(dict.fromkeys((*lex_result.coverage.known_gaps, *sem_result.coverage.known_gaps)))
+        sem_truncated = False if sem_result is None else sem_result.truncated
+        sem_partial = True if semantic_error is not None else (False if sem_result is None else sem_result.partial)
+        truncated = total_fused > len(hits) or lex_result.truncated or sem_truncated or exp_truncated
+        partial = truncated or lex_result.partial or sem_partial or exp_partial
+        sem_gaps: tuple[str, ...]
+        if semantic_error is not None:
+            sem_gaps = (
+                "semantic_index_stale"
+                if isinstance(semantic_error, SemanticIndexStale)
+                else "semantic_index_unavailable",
+            )
+        else:
+            sem_gaps = () if sem_result is None else sem_result.coverage.known_gaps
+        known_gaps = tuple(dict.fromkeys((*lex_result.coverage.known_gaps, *sem_gaps)))
         coverage_status: Literal["complete", "partial"] = "partial" if partial else "complete"
+        coverage_basis = (
+            "canonical_plus_lexical_index"
+            if semantic_error is not None
+            else "canonical_plus_lexical_and_semantic_index"
+        )
         details: dict[str, object] = {
             "lexical_total_hits": lex_result.total_hits,
             "lexical_candidates": len(lex_ranks),
@@ -208,7 +238,11 @@ class HybridRetrieval:
             "rrf_k": RRF_K,
             "fused_unique_candidates": total_fused,
         }
-        if sem_result.metadata.details.get("semantic_index_lagging"):
+        if semantic_error is not None:
+            details["semantic_degraded"] = True
+            details["semantic_error_code"] = semantic_error.error_code
+            details["semantic_error_message"] = str(semantic_error)
+        elif sem_result is not None and sem_result.metadata.details.get("semantic_index_lagging"):
             details["semantic_index_lagging"] = True
             details["semantic_indexed_revision"] = sem_result.metadata.details.get("semantic_indexed_revision")
             details["semantic_lag_message_count"] = sem_result.metadata.details.get("semantic_lag_message_count")
@@ -228,14 +262,18 @@ class HybridRetrieval:
             semantic_hit_count=len(sem_ranks),
             coverage=Coverage(
                 status=coverage_status,
-                basis="canonical_plus_lexical_and_semantic_index",
+                basis=coverage_basis,
                 known_gaps=known_gaps,
             ),
             partial=partial,
             truncated=truncated,
             metadata=RetrievalMetadata(
                 filters=query.to_dict(),
-                ordering="rrf(fts5_bm25, cosine_similarity) DESC",
+                ordering=(
+                    "fts5_bm25 (semantic_degraded)"
+                    if semantic_error is not None
+                    else "rrf(fts5_bm25, cosine_similarity) DESC"
+                ),
                 latency_ms=(perf_counter() - started) * 1000,
                 details=details,
             ),

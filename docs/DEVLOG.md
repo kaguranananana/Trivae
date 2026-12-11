@@ -4,6 +4,18 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-11 · 增量向量索引 WAL 快照隔离、热尾撤回容忍、`hybrid_search` 显式降级与 `/admin` 索引状态纠偏
+
+- **需求背景**：云端实时 Trace（`trace-8004d43ce5c944beba92e646e5971562`）与 `trivae-semantic-update.service` 日志暴露出四项根因：① 7×24 实时 OneBot 写入导致 2 分钟 CPU 增量向量更新每次都因 `canonical_revision` 推进而回滚失败（连续 5 次退出码 1）；② 仅发生在未索引热尾的新消息撤回（`UPDATE recalled=1`）因 `lag_revisions != lag_message_count` 击穿 `lagging_tail` 容忍；③ `hybrid_search` 在语义路报 `SEMANTIC_INDEX_STALE`/`NOT_READY` 时直接抛错丢弃已算出的 FTS5 词法结果；④ `/admin` 总览卡片把主库「最近入库」放进「向量索引状态」卡片、隐藏外部定时任务 `last_error`，且前后端状态枚举漂移（前端判断 `'ready'` 而后端返回 `'completed'`）。
+- **改动落地**：
+  - **WAL 只读快照隔离与 CLI 同快照校验**：将可重入 `read_snapshot` 下沉至 [sqlite_pragmas.py](../src/trivae/data/storage/sqlite_pragmas.py) 供 [sqlite_lexical_read.py](../src/trivae/data/storage/sqlite_lexical_read.py)、[sqlite_forward.py](../src/trivae/data/storage/sqlite_forward.py) 与 [sqlite_read.py](../src/trivae/data/storage/sqlite_read.py) 共用，并在 [structured.py](../src/trivae/retrieval/structured.py) 与 [application.py](../src/trivae/bootstrap/application.py) 暴露 `read_snapshot()`；[builder.py](../src/trivae/retrieval/semantic/builder.py) 的 `update()` 与 [semantic.py](../src/trivae/interfaces/cli/semantic.py) 的 `trivae semantic update` 共享同一 WAL 只读快照，允许 OneBot 并发写入同时把索引原子推进并校验到固定快照水位，再于快照外读取实时 `status`。
+  - **精确热尾不变量与 `hybrid_search` 显式降级**：在 [sqlite_forward.py](../src/trivae/data/storage/sqlite_forward.py) 新增 `read_session_change_min_timestamps`，[retrieval.py](../src/trivae/retrieval/semantic/retrieval.py) 在快照内校验所有变更（含新消息撤回）的旧/新时间戳均严格晚于各群已索引尾端且无整群改名；[hybrid.py](../src/trivae/retrieval/hybrid.py) 在语义路抛 `SemanticIndexStale`/`SemanticIndexUnavailable` 时保留 FTS5 词法结果并显式标为 `partial` + `known_gaps` + `semantic_degraded`（`semantic_search` 仍保持显式报错不静默降级）。
+  - **状态投影与前端纠偏**：[contracts.py](../src/trivae/retrieval/semantic/contracts.py) 的 `from_state` 在 `building` 进行中不再被新消息覆盖为 `stale`；[system_status.py](../src/trivae/interfaces/web/system_status.py) 透出 `semantic.updated_at`；[contracts.ts](../web/src/types/contracts.ts)、[AdminOverviewTab.vue](../web/src/components/admin/AdminOverviewTab.vue) 与 [SystemStatusBar.vue](../web/src/components/sidebar/SystemStatusBar.vue) 收紧状态联合类型修复 `'ready' → 'completed'`，将「最近入库」迁回「今日入库消息」卡片，并在向量卡片与运维行显式展示同步时间、构建进度与外部定时任务 `last_error`。
+- **验证与审查**：
+  - 经 2 轮独立 Codex `--deep` 审查闭环修复 4 项真问题：① `trivae semantic update` 在释放快照后校验实时 HEAD 误报 `SEMANTIC_INDEX_STALE`；② `/admin` 把外部 `building`/`failed` 态的 `updated_at` 误标成「最近同步于」；③ 构建期间有新消息入库时 `from_state` 把 `building` 覆盖成 `stale`；④ 将「构建始于」改为随批推进准确的「构建进度更新 / 最近进度」。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、`uv run pytest -q`（**934 passed, 1 skipped**，退出 `0`）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（**92 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张截图视觉自审，退出 `0`）与 `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`11.3s`，`trace-bc2e0008f4f84ec0b43eeababf2737a9`，退出 `0`）。
+- **回滚说明**：单提交 `git revert <commit>` 并重跑 `pnpm -C web build` 即可完整回滚，无数据库 schema 变更；云端可从 `/opt/trivae/.backup-20261211-semantic-snapshot/` 还原 `src/trivae` 与 `web/dist` 并重启 `trivae-web` / `trivae-onebot`。
+
 ## 2026-12-11 · 统一北京时间呈现、通用化去“评测腔” Prompt、默认关闭二次 Calibration 与 QQ 群短句直发
 
 - **需求背景**：云端真实 Trace 暴露出四类体验问题——无关挑衅提问（如「乐子吧你是」）未拒答并泄露系统 Prompt 与硬编码 `JoyeBot` 设定、回答频繁输出 `UTC` 时间、`SYSTEM_PROMPT` 过严排斥非技术事件/闲聊总结且叠满“评测腔”免责话术、以及每次查询默认额外跑 1.5–2.8s 的二次大模型校准（Calibration）。按第一性原理统一核心，不给 QQ 通道打补丁。

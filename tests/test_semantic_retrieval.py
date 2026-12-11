@@ -20,6 +20,7 @@ from trivae.retrieval.semantic.contracts import (
     EmbeddingModelIdentity,
     SemanticEmbeddingError,
     SemanticIndexIdentity,
+    SemanticIndexStatusReport,
     SemanticMessage,
     SemanticQueryError,
     SemanticRetrievalResult,
@@ -485,6 +486,25 @@ class SemanticRetrievalTests(unittest.TestCase):
                 not_ready = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(not_ready.error.code, "SEMANTIC_INDEX_NOT_READY")
 
+                # hybrid_search 在向量索引尚未建立时保留 FTS5 词法命中，并显式标为 partial + unavailable。
+                from trivae.capabilities.contracts import HybridSearchInput
+                from trivae.retrieval.hybrid import HybridRetrievalResult
+
+                application.rebuild_lexical_index()
+                hybrid_not_ready = application.invoke_tool(
+                    "hybrid_search",
+                    HybridSearchInput(query="budget", keyword="budget", session_ids=("qq:100",), limit=5),
+                    ExecutionScope(allowed_session_ids=("qq:100",), max_results=5),
+                )
+                self.assertEqual(hybrid_not_ready.status, "partial")
+                self.assertIsNone(hybrid_not_ready.error)
+                assert isinstance(hybrid_not_ready.data, HybridRetrievalResult)
+                self.assertEqual(hybrid_not_ready.data.semantic_hit_count, 0)
+                self.assertGreaterEqual(hybrid_not_ready.data.lexical_hit_count, 1)
+                self.assertIn("semantic_index_unavailable", hybrid_not_ready.data.coverage.known_gaps)
+                self.assertTrue(hybrid_not_ready.data.metadata.details["semantic_degraded"])
+                self.assertEqual(hybrid_not_ready.data.metadata.details["semantic_error_code"], "SEMANTIC_INDEX_NOT_READY")
+
                 assert application._semantic_index is not None
                 assert application._semantic_builder is not None
                 application._semantic_index.start_rebuild(
@@ -494,6 +514,14 @@ class SemanticRetrievalTests(unittest.TestCase):
                 building = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(building.error.code, "SEMANTIC_INDEX_NOT_READY")
                 self.assertEqual(provider.query_texts, [])
+                # 构建进行中即使主库已有新消息写入，状态报告仍须保持 building 而非被覆盖成 stale。
+                building_status = SemanticIndexStatusReport.from_state(
+                    application._semantic_builder.identity,
+                    application._semantic_index.state(),
+                    canonical_message_count=3,
+                    canonical_revision=999,
+                )
+                self.assertEqual(building_status.status, "building")
 
                 application.rebuild_semantic_index()
                 application.rebuild_lexical_index()
@@ -591,6 +619,55 @@ class SemanticRetrievalTests(unittest.TestCase):
                 application.store.connection.commit()
                 shrank = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(shrank.error.code, "SEMANTIC_INDEX_STALE")
+
+                # 回归：已索引区间之后到达的热尾消息被撤回/更新时，不污染已索引 chunk，仍允许 lagging_tail。
+                application.rebuild_semantic_index()
+                application.rebuild_lexical_index()
+                write_export(
+                    raw,
+                    "semantic-hot-tail-recall(100).json",
+                    [make_message("m5", 5, 1_768_435_200_000 + 5 * 60 * 60 * 1000, "hot tail recallable budget msg")],
+                    chat_name="Semantic Fixture",
+                    peer_uid=None,
+                    version="5.5.64",
+                )
+                application.import_directory(raw)
+                application.store.connection.execute(
+                    "UPDATE messages SET recalled = 1 WHERE internal_message_id = 'qq:100:m5'"
+                )
+                application.store.connection.commit()
+                application.rebuild_lexical_index()
+                recalled_tail = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(recalled_tail.status, "partial")
+                self.assertIsNone(recalled_tail.error)
+                assert isinstance(recalled_tail.data, SemanticRetrievalResult)
+                self.assertIn("semantic_index_lagging_tail", recalled_tail.data.coverage.known_gaps)
+
+                # 回归：当已索引区间被修改导致 SEMANTIC_INDEX_STALE 时，semantic_search 保持显式报错，
+                # 但 hybrid_search 必须保留 FTS5 词法结果并显式标记 partial + semantic_degraded。
+                application.store.connection.execute(
+                    "UPDATE messages SET content_text = 'mutated indexed budget note' WHERE internal_message_id = 'qq:100:m1'"
+                )
+                application.store.connection.commit()
+                application.rebuild_lexical_index()
+                still_stale = application.invoke_tool("semantic_search", request, scope)
+                self.assertEqual(still_stale.error.code, "SEMANTIC_INDEX_STALE")
+
+                degraded_hybrid = application.invoke_tool(
+                    "hybrid_search",
+                    HybridSearchInput(query="budget", keyword="mutated", session_ids=("qq:100",), limit=5),
+                    ExecutionScope(allowed_session_ids=("qq:100",), max_results=5),
+                )
+                self.assertEqual(degraded_hybrid.status, "partial")
+                self.assertIsNone(degraded_hybrid.error)
+                assert isinstance(degraded_hybrid.data, HybridRetrievalResult)
+                self.assertEqual(degraded_hybrid.data.semantic_hit_count, 0)
+                self.assertGreaterEqual(degraded_hybrid.data.lexical_hit_count, 1)
+                self.assertIn("qq:100:m1", degraded_hybrid.data.primary_message_ids)
+                self.assertEqual(degraded_hybrid.data.coverage.basis, "canonical_plus_lexical_index")
+                self.assertIn("semantic_index_stale", degraded_hybrid.data.coverage.known_gaps)
+                self.assertTrue(degraded_hybrid.data.metadata.details["semantic_degraded"])
+                self.assertEqual(degraded_hybrid.data.metadata.details["semantic_error_code"], "SEMANTIC_INDEX_STALE")
 
     def test_semantic_filters_top_k_and_partial_coverage_are_explicit(self) -> None:
         """验证 session/time/sender/type filter、bounded pool 和 partial 状态都可观察。"""

@@ -138,8 +138,11 @@ def _run_semantic_command(args: argparse.Namespace) -> int:
             rebuild: dict[str, object] | None = None
             integrity: dict[str, object] | None = None
             if args.semantic_command == "update":
-                rebuild = application.update_semantic_index().to_dict()
-                integrity = application.validate_semantic_index().to_dict()
+                # 增量更新与完整性校验共享同一 WAL 只读快照，避免 OneBot 并发写入导致刚发布即误报 stale；
+                # 退出快照后再读取实时 status，如实汇报本轮发布水位与当前最新 lag。
+                with application.read_snapshot():
+                    rebuild = application.update_semantic_index().to_dict()
+                    integrity = application.validate_semantic_index().to_dict()
             elif args.semantic_command == "rebuild":
                 # 续建必须由用户显式选择；默认 rebuild 仍然清空并重建派生索引。
                 rebuild = application.rebuild_semantic_index(resume=args.resume).to_dict()

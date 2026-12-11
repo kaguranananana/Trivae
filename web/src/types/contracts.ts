@@ -34,11 +34,12 @@ export interface SystemStatusDTO {
     latest_message_timestamp_ms: number | null
   }
   semantic: {
-    status: string
+    status: 'missing' | 'building' | 'completed' | 'partial' | 'failed' | 'stale'
     canonical_message_count: number | null
     indexed_message_count: number | null
     lag_messages: number | null
     last_error: string | null
+    updated_at?: number | null
   } | null
   provider: {
     status: string

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 
 from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION, split_forward_message_id
 from trivae.data.storage.sqlite_lexical_text import (
     FTS_TOKENIZER_STRATEGY_ID,
     is_single_han_term,
 )
+from trivae.data.storage.sqlite_pragmas import read_snapshot as _read_snapshot
 from trivae.data.storage.sqlite_read_helpers import (
     PROJECTION_COLUMNS,
     _fts_match_expression,
@@ -45,21 +45,6 @@ def _connection_data_version(connection: sqlite3.Connection) -> int:
 def _connection_schema_version(connection: sqlite3.Connection) -> int:
     row = connection.execute("PRAGMA schema_version").fetchone()
     return 0 if row is None else int(row[0])
-
-
-@contextmanager
-def _read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
-    """在只读连接上开启单快照事务，保证就绪校验、计数与 MATCH 读取同一已提交快照。"""
-
-    if connection.in_transaction:
-        yield
-        return
-    connection.execute("BEGIN")
-    try:
-        yield
-    finally:
-        if connection.in_transaction:
-            connection.rollback()
 
 
 def _lexical_ready_fingerprint(

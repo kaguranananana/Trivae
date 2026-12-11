@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 
 from tests.test_semantic_retrieval import _DeterministicProvider
@@ -59,6 +60,9 @@ class _RankingRepository:
     def count_messages(self, query) -> int:
         # 父消息统计是独立 canonical 事实，不把本 fixture 的转发正文当作普通群消息计数。
         return 1000
+
+    def read_snapshot(self):
+        return nullcontext()
 
     def canonical_revision(self) -> int:
         return 1

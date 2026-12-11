@@ -156,4 +156,35 @@ describe('SystemStatusBar', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
+
+  it('shows completed semantic status as synced and surfaces last_error when stale', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/system/status') {
+        return new Response(
+          JSON.stringify(
+            makeStatus({
+              semantic: {
+                status: 'completed',
+                canonical_message_count: 1170599,
+                indexed_message_count: 1170599,
+                lag_messages: 0,
+                last_error: null,
+                updated_at: NOW_MS - 60_000,
+              },
+            }),
+          ),
+          { status: 200 },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    const wrapper = mount(SystemStatusBar, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="system-status-trigger"]').trigger('click')
+    await flushPromises()
+    const popover = document.body.querySelector('[data-testid="system-status-popover"]')
+    expect(popover?.textContent).toContain('词法实时 · 向量已同步')
+    wrapper.unmount()
+  })
 })

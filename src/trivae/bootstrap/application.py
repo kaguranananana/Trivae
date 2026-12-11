@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
@@ -313,6 +314,11 @@ class TrivaeApplication:
             raise RuntimeError("semantic index builder is not configured")
         return self._semantic_builder.rebuild(resume=resume)
 
+    def read_snapshot(self) -> AbstractContextManager[None]:
+        """在只读仓储连接上固定单次已提交快照，供更新与校验共享同一水位。"""
+        self._ensure_open()
+        return self.read_repository.read_snapshot()
+
     def update_semantic_index(self) -> SemanticBuildStats:
         """增量更新 semantic index，仅重算变更连通段并复用其余向量。"""
         self._ensure_open()
@@ -352,10 +358,7 @@ class TrivaeApplication:
         invalid = 0
         for item in ranges:
             messages = self.read_repository.read_message_range(
-                item.session_id,
-                item.start_message_id,
-                item.end_message_id,
-                item.message_count,
+                item.session_id, item.start_message_id, item.end_message_id, item.message_count
             )
             # 长度、session 与首尾 locator 必须同时匹配，避免“能读到一些消息”被误报为成功。
             matches = (
@@ -369,15 +372,10 @@ class TrivaeApplication:
                 recovered += 1
             else:
                 invalid += 1
-        status: Literal["valid", "invalid"] = (
-            "valid" if report.status == "valid" and invalid == 0 else "invalid"
-        )
+        status: Literal["valid", "invalid"] = "valid" if report.status == "valid" and invalid == 0 else "invalid"
         return replace(
-            report,
-            status=status,
-            sampled_range_count=len(ranges),
-            recovered_range_count=recovered,
-            invalid_range_count=invalid,
+            report, status=status, sampled_range_count=len(ranges),
+            recovered_range_count=recovered, invalid_range_count=invalid,
         )
 
     def materialize_evaluation_snapshot(self) -> DatasetSnapshot:

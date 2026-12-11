@@ -6,7 +6,8 @@ import os
 import sqlite3
 import threading
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
@@ -54,6 +55,21 @@ def configure_sqlite_connection(
     else:
         connection.execute("PRAGMA synchronous = NORMAL")
     connection.execute(f"PRAGMA mmap_size = {max(0, effective_mmap_bytes)}")
+
+
+@contextmanager
+def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """在只读连接上开启可重入 WAL 快照事务，保证多次读取共享同一已提交快照。"""
+
+    if connection.in_transaction:
+        yield
+        return
+    connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if connection.in_transaction:
+            connection.rollback()
 
 
 class _ThreadConnectionHandle:
