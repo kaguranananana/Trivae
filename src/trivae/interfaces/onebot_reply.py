@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,22 +11,25 @@ from typing import Any
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
 from trivae.capabilities.contracts import ExecutionScope
-from trivae.data.ingestion.onebot_segments import POSITIVE_INT_RE, normalize_segments, optional_text
+from trivae.data.ingestion.onebot_segments import POSITIVE_INT_RE, normalize_segments
 from trivae.interfaces.onebot_backfill import OneBotWsActionClient, OneBotWsActionError
+from trivae.interfaces.onebot_text import (
+    DEFAULT_BOT_NICKNAME,
+    MAX_FORWARD_ANSWER_NODES,
+    MAX_FORWARD_CHARS,
+    MAX_FORWARD_NODE_CHARS,
+    TRUNCATED_SUFFIX,
+    build_forward_nodes,
+    format_qq_plain_text,
+    split_forward_answer_chunks,
+)
 from trivae.query.contracts import QueryRequest, QueryResult
 from trivae.query.evidence.inline_citations import strip_injected_inline_citations
 
 logger = logging.getLogger(__name__)
 
 MAX_QQ_REPLY_CHARS = 2500
-MAX_FORWARD_CHARS = 12000
-MAX_FORWARD_NODE_CHARS = 900
-MAX_FORWARD_QUESTION_CHARS = 500
-MAX_FORWARD_ANSWER_NODES = 19
 DEFAULT_REPLY_TIMEOUT_SECONDS = 120.0
-DEFAULT_BOT_NICKNAME = "Trivae"
-TRUNCATED_SUFFIX = "\n\n（内容较长已截断）"
-_HEADING_SPLIT_RE = re.compile(r"\n+(?=#{1,3}\s+)")
 _LEXICAL_ONLY_CAPABILITIES = (
     "lexical_search",
     "get_recent_messages",
@@ -38,6 +40,25 @@ _LEXICAL_ONLY_CAPABILITIES = (
 )
 
 QueryRunnerFn = Callable[[str], Awaitable[str]]
+__all__ = [
+    "DEFAULT_BOT_NICKNAME",
+    "DEFAULT_REPLY_TIMEOUT_SECONDS",
+    "MAX_FORWARD_ANSWER_NODES",
+    "MAX_FORWARD_CHARS",
+    "MAX_FORWARD_NODE_CHARS",
+    "MAX_QQ_REPLY_CHARS",
+    "OneBotPrivateReplyHandler",
+    "PrivateQuestionRequest",
+    "TRUNCATED_SUFFIX",
+    "build_forward_nodes",
+    "coerce_positive_id",
+    "format_qq_plain_text",
+    "format_query_result",
+    "parse_id_allowlist",
+    "parse_positive_id_set",
+    "run_trivae_query",
+    "split_forward_answer_chunks",
+]
 
 
 @dataclass(frozen=True)
@@ -46,7 +67,6 @@ class PrivateQuestionRequest:
 
     user_id: str
     self_id: str
-    asker_name: str
     question: str
 
 
@@ -143,105 +163,6 @@ async def run_trivae_query(
     return format_query_result(result, max_chars=max_chars)
 
 
-def _pack_units(units: list[str], *, separator: str, limit: int) -> list[str]:
-    chunks: list[str] = []
-    current = ""
-    for unit in units:
-        if len(unit) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            if separator == "\n\n" and "\n" in unit:
-                chunks.extend(_pack_units(unit.split("\n"), separator="\n", limit=limit))
-            else:
-                chunks.extend(unit[i : i + limit] for i in range(0, len(unit), limit))
-            continue
-        candidate = f"{current}{separator}{unit}" if current else unit
-        if len(candidate) <= limit:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-            current = unit
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def split_forward_answer_chunks(
-    answer: str,
-    *,
-    max_node_chars: int = MAX_FORWARD_NODE_CHARS,
-    max_nodes: int = MAX_FORWARD_ANSWER_NODES,
-) -> list[str]:
-    """将最终回答按标题与段落切分为适合 QQ 合并转发阅读的气泡分段（去除引用角标）。"""
-
-    cleaned = strip_injected_inline_citations(answer).replace("\r\n", "\n").strip()
-    if not cleaned:
-        return ["这次没有查到足够信息，可以补充一下关键词或时间范围再问我。"]
-    if len(cleaned) > MAX_FORWARD_CHARS:
-        cutoff = max(1, MAX_FORWARD_CHARS - len(TRUNCATED_SUFFIX))
-        cleaned = cleaned[:cutoff].rstrip() + TRUNCATED_SUFFIX
-
-    sections = [part.strip() for part in _HEADING_SPLIT_RE.split(cleaned) if part.strip()]
-    chunks: list[str] = []
-    for section in sections:
-        if len(section) <= max_node_chars:
-            chunks.append(section)
-        else:
-            paragraphs = [p.strip() for p in re.split(r"\n{2,}", section) if p.strip()]
-            chunks.extend(_pack_units(paragraphs, separator="\n\n", limit=max_node_chars))
-
-    if len(chunks) <= max_nodes:
-        return chunks
-    kept = chunks[: max_nodes - 1]
-    overflow_tail = chunks[max_nodes - 1]
-    cutoff = max(1, max_node_chars - len(TRUNCATED_SUFFIX))
-    tail_text = overflow_tail[:cutoff].rstrip()
-    if not tail_text.endswith(TRUNCATED_SUFFIX.strip()):
-        tail_text += TRUNCATED_SUFFIX
-    kept.append(tail_text)
-    return kept
-
-
-def build_forward_nodes(
-    *,
-    question: str,
-    answer: str,
-    asker_user_id: str,
-    asker_name: str,
-    bot_user_id: str,
-    bot_nickname: str = DEFAULT_BOT_NICKNAME,
-) -> list[dict[str, Any]]:
-    """构造 OneBot 11 / NapCat 合并转发 `node` 列表（仅展示问题与最终回答，私聊与群聊共用）。"""
-
-    question_text = question.strip()
-    if len(question_text) > MAX_FORWARD_QUESTION_CHARS:
-        question_text = question_text[: MAX_FORWARD_QUESTION_CHARS - 1].rstrip() + "…"
-    nodes: list[dict[str, Any]] = [
-        {
-            "type": "node",
-            "data": {
-                "user_id": asker_user_id,
-                "nickname": asker_name,
-                "content": [{"type": "text", "data": {"text": question_text}}],
-            },
-        }
-    ]
-    for chunk in split_forward_answer_chunks(answer):
-        nodes.append(
-            {
-                "type": "node",
-                "data": {
-                    "user_id": bot_user_id,
-                    "nickname": bot_nickname,
-                    "content": [{"type": "text", "data": {"text": chunk}}],
-                },
-            }
-        )
-    return nodes
-
-
 class OneBotPrivateReplyHandler:
     """只响应显式白名单 QQ 号的私聊提问，复用 TrivaeApplication.query 经同一 WS 发回合并转发卡片。"""
 
@@ -310,13 +231,9 @@ class OneBotPrivateReplyHandler:
             return None
         if not question:
             return None
-        sender_raw = event.get("sender")
-        sender_map = sender_raw if isinstance(sender_raw, Mapping) else {}
-        asker_name = optional_text(sender_map.get("remark")) or optional_text(sender_map.get("nickname")) or user_id
         return PrivateQuestionRequest(
             user_id=user_id,
             self_id=self_id,
-            asker_name=asker_name,
             question=question,
         )
 
@@ -398,10 +315,7 @@ class OneBotPrivateReplyHandler:
                 reply_text = f"查询出错（{type(exc).__name__}），请稍后再试。"
 
             nodes = build_forward_nodes(
-                question=request.question,
                 answer=reply_text,
-                asker_user_id=request.user_id,
-                asker_name=request.asker_name,
                 bot_user_id=request.self_id,
                 bot_nickname=self._bot_nickname,
             )

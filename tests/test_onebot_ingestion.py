@@ -651,7 +651,7 @@ class OneBotIngestionTests(unittest.TestCase):
 
         async def fake_runner(question: str) -> str:
             seen_questions.append(question)
-            return f"已检索到关于「{question}」的结论 [[cite:1]]：\n\n### 要点\n- 第一条结论 [[cite:2]]"
+            return f"已检索到关于「{question}」的结论 [[cite:1]]：\n\n### 要点\n- **第一条**：「甲」「乙」 [[cite:2]]"
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "private_reply.sqlite3"
@@ -698,23 +698,18 @@ class OneBotIngestionTests(unittest.TestCase):
                         self.assertEqual(outbound["action"], "send_private_forward_msg")
                         self.assertEqual(outbound["params"]["user_id"], 10086)
                         nodes = outbound["params"]["messages"]
-                        self.assertEqual(len(nodes), 3)
+                        # 合并转发仅包含最终回答气泡，不包含用户提问节点，且清理 Markdown 与直角引号。
+                        self.assertEqual(len(nodes), 2)
                         self.assertEqual(nodes[0]["type"], "node")
-                        self.assertEqual(nodes[0]["data"]["user_id"], "10086")
-                        self.assertEqual(nodes[0]["data"]["nickname"], "主人")
+                        self.assertEqual(nodes[0]["data"]["user_id"], "2529876084")
+                        self.assertEqual(nodes[0]["data"]["nickname"], "Trivae")
                         self.assertEqual(
                             nodes[0]["data"]["content"],
-                            [{"type": "text", "data": {"text": "小奶龙群今天聊了啥"}}],
+                            [{"type": "text", "data": {"text": "已检索到关于“小奶龙群今天聊了啥”的结论："}}],
                         )
-                        self.assertEqual(nodes[1]["data"]["user_id"], "2529876084")
-                        self.assertEqual(nodes[1]["data"]["nickname"], "Trivae")
                         self.assertEqual(
                             nodes[1]["data"]["content"],
-                            [{"type": "text", "data": {"text": "已检索到关于「小奶龙群今天聊了啥」的结论："}}],
-                        )
-                        self.assertEqual(
-                            nodes[2]["data"]["content"],
-                            [{"type": "text", "data": {"text": "### 要点\n- 第一条结论"}}],
+                            [{"type": "text", "data": {"text": "【要点】\n• 第一条：“甲、乙”"}}],
                         )
                         ws.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
 
@@ -814,7 +809,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         outbound = json.loads(ws2.receive_text())
                         self.assertEqual(outbound["action"], "send_private_forward_msg")
                         self.assertEqual(
-                            outbound["params"]["messages"][1]["data"]["content"][0]["data"]["text"],
+                            outbound["params"]["messages"][0]["data"]["content"][0]["data"]["text"],
                             "重连后私聊回答：重连后提问",
                         )
                         ws2.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
@@ -1584,22 +1579,17 @@ class OneBotIngestionTests(unittest.TestCase):
                         self.assertEqual(outbound["action"], "send_group_forward_msg")
                         self.assertEqual(outbound["params"]["group_id"], 831907794)
                         nodes = outbound["params"]["messages"]
-                        self.assertEqual(len(nodes), 4)
-                        self.assertEqual(nodes[0]["type"], "node")
-                        self.assertEqual(nodes[0]["data"]["user_id"], "345678")
-                        self.assertEqual(nodes[0]["data"]["nickname"], "群名片张三")
-                        self.assertEqual(
-                            nodes[0]["data"]["content"],
-                            [{"type": "text", "data": {"text": "帮我看下 @李四 今天聊了啥"}}],
-                        )
-                        answer_texts = [node["data"]["content"][0]["data"]["text"] for node in nodes[1:]]
+                        self.assertEqual(len(nodes), 3)
+                        answer_texts = [node["data"]["content"][0]["data"]["text"] for node in nodes]
                         self.assertEqual(answer_texts[0], "今天群里主要讨论了 2 个主题：")
                         self.assertIn("https://example.com/guide", answer_texts[1])
-                        self.assertEqual(answer_texts[2], "### 2. 性能调优\n- 开启 WAL 与覆盖索引。")
-                        for node in nodes[1:]:
+                        self.assertEqual(answer_texts[2], "【2. 性能调优】\n• 开启 WAL 与覆盖索引。")
+                        for node in nodes:
+                            self.assertEqual(node["type"], "node")
                             self.assertEqual(node["data"]["user_id"], "2529876084")
                             self.assertEqual(node["data"]["nickname"], "Trivae")
                             self.assertNotIn("[[cite:", node["data"]["content"][0]["data"]["text"])
+                            self.assertNotIn("###", node["data"]["content"][0]["data"]["text"])
 
                         ws.send_text(json.dumps({"status": "ok", "retcode": 0, "data": {"message_id": 999}, "echo": outbound["echo"]}))
 
@@ -1625,7 +1615,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         self.assertEqual(outbound2["action"], "send_group_forward_msg")
                         self.assertEqual(
                             outbound2["params"]["messages"][0]["data"]["content"][0]["data"]["text"],
-                            "总结本周链接",
+                            "今天群里主要讨论了 2 个主题：",
                         )
                         ws.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound2["echo"]}))
 
@@ -1865,7 +1855,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         outbound = json.loads(ws2.receive_text())
                         self.assertEqual(outbound["action"], "send_group_forward_msg")
                         self.assertEqual(
-                            outbound["params"]["messages"][1]["data"]["content"][0]["data"]["text"],
+                            outbound["params"]["messages"][0]["data"]["content"][0]["data"]["text"],
                             "重连后回答：重连后提问",
                         )
                         ws2.send_text(json.dumps({"status": "ok", "retcode": 0, "echo": outbound["echo"]}))
@@ -1880,17 +1870,53 @@ class OneBotIngestionTests(unittest.TestCase):
 
     def test_split_forward_answer_chunks_splits_headings_and_long_paragraphs(self) -> None:
         from trivae.interfaces.onebot_group_reply import split_forward_answer_chunks
+        from trivae.interfaces.onebot_reply import format_qq_plain_text
 
         long_para = "甲" * 120 + "\n\n" + "乙" * 120
         chunks = split_forward_answer_chunks(
-            f"总览 [[cite:1]]\n\n### 第一节\n{long_para}\n\n### 第二节\n收尾",
+            f"总览 [[cite:1]]\n\n### 第一节\n{long_para}\n\n### 第二节\n- **收尾**：`cmd` 见 [文档](https://example.com/a__b*c) 「一」「二」",
             max_node_chars=150,
             max_nodes=5,
         )
         self.assertEqual(chunks[0], "总览")
         self.assertTrue(all(len(chunk) <= 150 for chunk in chunks))
         self.assertTrue(all("[[cite:" not in chunk for chunk in chunks))
-        self.assertEqual(chunks[-1], "### 第二节\n收尾")
+        self.assertEqual(chunks[-1], "【第二节】\n• 收尾：cmd 见 文档（https://example.com/a__b*c） “一、二”")
+        self.assertEqual(
+            format_qq_plain_text("> **注意**：见 **https://example.com/x__y** 和「原话一」「原话二」"),
+            "注意：见 https://example.com/x__y 和“原话一、原话二”",
+        )
+        # 回归：行内代码通配符、围栏代码块内 # 注释、含括号 URL、直角引号紧贴 URL 与斜体均不得被破坏。
+        self.assertEqual(
+            split_forward_answer_chunks(
+                "### 操作步骤\n\n```bash\n# 安装依赖\nuv sync\n```\n\n- 安装完后运行 **测试**。"
+            ),
+            ["【操作步骤】\n\n# 安装依赖\nuv sync\n\n• 安装完后运行 测试。"],
+        )
+        self.assertEqual(
+            format_qq_plain_text("执行 `ls src/*.py tests/*.py` 并看 *重点*。"),
+            "执行 ls src/*.py tests/*.py 并看 重点。",
+        )
+        self.assertEqual(
+            format_qq_plain_text("参考 [Python 条目](https://en.wikipedia.org/wiki/Python_(programming_language))。"),
+            "参考 Python 条目（https://en.wikipedia.org/wiki/Python_(programming_language)）。",
+        )
+        self.assertEqual(
+            split_forward_answer_chunks(
+                "### 操作步骤\n\n~~~bash\n# 安装依赖\nuv sync\n~~~\n\n- 安装完后运行 **测试**。"
+            ),
+            ["【操作步骤】\n\n# 安装依赖\nuv sync\n\n• 安装完后运行 测试。"],
+        )
+        self.assertEqual(
+            split_forward_answer_chunks(
+                "### 示例\n\n````markdown\n```bash\n# 安装依赖\nuv sync\n```\n````"
+            ),
+            ["【示例】\n\n```bash\n# 安装依赖\nuv sync\n```"],
+        )
+        self.assertEqual(
+            format_qq_plain_text("地址是「https://example.com/docs」。"),
+            "地址是“https://example.com/docs”。",
+        )
 
         capped = split_forward_answer_chunks(
             "\n\n".join(f"### 第 {idx} 节\n内容 {idx}" for idx in range(1, 8)),

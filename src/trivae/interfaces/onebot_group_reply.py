@@ -64,7 +64,6 @@ class GroupMentionRequest:
     group_id: str
     user_id: str
     self_id: str
-    asker_name: str
     question: str
 
 
@@ -175,14 +174,10 @@ class OneBotGroupReplyHandler:
         if not question:
             return None
 
-        sender_raw = event.get("sender")
-        sender_map = sender_raw if isinstance(sender_raw, Mapping) else {}
-        asker_name = optional_text(sender_map.get("card")) or optional_text(sender_map.get("nickname")) or user_id
         return GroupMentionRequest(
             group_id=group_id,
             user_id=user_id,
             self_id=self_id,
-            asker_name=asker_name,
             question=question,
         )
 
@@ -278,10 +273,7 @@ class OneBotGroupReplyHandler:
                 reply_text = "查询暂时出错，请稍后再试。"
 
             nodes = build_group_forward_nodes(
-                question=request.question,
                 answer=reply_text,
-                asker_user_id=request.user_id,
-                asker_name=request.asker_name,
                 bot_user_id=request.self_id,
                 bot_nickname=self._bot_nickname,
             )

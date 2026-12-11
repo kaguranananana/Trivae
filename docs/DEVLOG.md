@@ -9,11 +9,11 @@
 - **需求背景**：支持在白名单 QQ 群内由任意成员 `@小号` 提问（限定仅检索当前群），以及在白名单私聊直接提问（全库可查），统一以 Joye Bot 风格的 QQ 合并转发卡片返回最终回答（去除行内 `[[cite:N]]` 标记，不额外附带引用消息节点，折叠态不占屏）。
 - **改动落地**：
   - 新增 [onebot_group_reply.py](../src/trivae/interfaces/onebot_group_reply.py)（`OneBotGroupReplyHandler`）：识别标准消息段与 CQ 码中的 `@小号`（排除 `@全体成员`、空提问与机器人自身），保持消息正常入库并跳过重复重放；限定 `ExecutionScope(allowed_session_ids=("qq:<group_id>",))` 且仅开放消息检索能力（屏蔽会读取跨群全局备注/活跃时间的 `find_members`/`get_schema`/`execute_sql`）；支持同群单并发锁、15 秒成功发卡冷却及 WS 断连即时取消在途任务。
-  - 更新 [onebot_reply.py](../src/trivae/interfaces/onebot_reply.py) 与 [onebot_cli.py](../src/trivae/interfaces/onebot_cli.py)：沉淀共享 `split_forward_answer_chunks` / `build_forward_nodes`（按 Markdown 标题与段落将清理 `[[cite:N]]` 后的纯最终回答拆成节点，首条为提问者原问题，后续为 `Trivae` 气泡），私聊白名单回复升级为 `send_private_forward_msg`（通过 `OneBotWsActionClient` 校验回执并在断连时取消在途任务释放锁，忙碌提示仍走短文本 `send_private_msg`）；新增 `--reply-group-id` / `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 独立群回复白名单；WS `echo` 路由后让出一次事件循环防回执与断连同 tick 竞态。
-  - 补充 [test_onebot_ingestion.py](../tests/test_onebot_ingestion.py) 7 项测试覆盖群聊 `@小号` 与私聊合并转发、入库、CQ 码、范围与工具白名单隔离、`[[cite:N]]` 清理、并发/冷却/忙碌提示/发卡失败、WS 断连重连及 CLI/环境变量解析。
+  - 新增 [onebot_text.py](../src/trivae/interfaces/onebot_text.py) 并更新 [onebot_reply.py](../src/trivae/interfaces/onebot_reply.py) 与 [onebot_cli.py](../src/trivae/interfaces/onebot_cli.py)：沉淀共享 `format_qq_plain_text` / `split_forward_answer_chunks` / `build_forward_nodes`（合并转发卡片仅包含 `Trivae` 最终回答气泡、不包含用户原提问；在保护行内代码、CommonMark ` ``` `/`~~~` 代码围栏与含括号原始 URL 的前提下剥离 Markdown 标题/加粗/斜体/列表/引用/反引号并转为 `【标题】`、`• ` 与柔化中文引号 `“...、...”`，彻底去除 `[[cite:N]]`）；私聊白名单回复升级为 `send_private_forward_msg`（通过 `OneBotWsActionClient` 校验回执并在断连时取消在途任务释放锁，忙碌提示仍走短文本 `send_private_msg`）；新增 `--reply-group-id` / `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 独立群回复白名单；WS `echo` 路由后让出一次事件循环防回执与断连同 tick 竞态。
+  - 补充 [test_onebot_ingestion.py](../tests/test_onebot_ingestion.py) 7 项测试覆盖群聊 `@小号` 与私聊合并转发、入库、CQ 码、范围与工具白名单隔离、`[[cite:N]]` 与 Markdown/代码围栏/含括号 URL/直角引号排版清理、并发/冷却/忙碌提示/发卡失败、WS 断连重连及 CLI/环境变量解析。
 - **验证与审查**：
-  - 群聊合并转发经 2 轮独立 Codex 审查闭环修复 3 项问题（群聊工具白名单隔离、WS 断连按连接释放锁与仅成功发卡进冷却、`echo` 后 `await asyncio.sleep(0)`）；私聊合并转发升级经第 1 轮 Codex 审查一次性收敛 `No issues found.`。
-  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（153 文件，退出 `0`）、`uv run pytest -q`（**925 passed, 1 skipped**，退出 `0`）。
+  - 群聊合并转发经 2 轮独立 Codex 审查闭环修复 3 项问题（群聊工具白名单隔离、WS 断连按连接释放锁与仅成功发卡进冷却、`echo` 后 `await asyncio.sleep(0)`）；私聊合并转发升级经第 1 轮审查一次性收敛 `No issues found.`；QQ 纯文本排版优化经 2 轮 Codex 审查闭环修复 4 项问题（行内代码通配符保护、CommonMark ` ``` `/`~~~`/嵌套围栏识别防误切注释、含括号 Markdown 链接扫描器、URL 尾贴直角引号清理）。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（154 文件，退出 `0`）、`uv run pytest -q`（**925 passed, 1 skipped**，退出 `0`）。
 - **回滚说明**：移除 `--reply-group-id` / `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 或 `TRIVAE_ONEBOT_REPLY_PRIVATE_USER_IDS` 并重启 OneBot 服务可立即关闭对应通道；代码层执行 `git revert <commit>` 即可完整回滚，无数据库 schema 变更。
 
 ## 2026-12-11 · WebUI 实时运行状态条、断线扫码、掉线邮件告警与重连自动补漏
