@@ -1,49 +1,75 @@
 <div align="center">
   <img src="docs/assets/trivae-icon.svg" alt="Trivae" width="68" height="68" />
   <h1>Trivae</h1>
-  <p><strong>让群聊历史变得可搜索、可追溯。</strong></p>
+  <p><strong>让高噪音 QQ 群聊历史变得可搜索、可追溯、可随时复核。</strong></p>
 </div>
 
-Trivae 是一个面向 **QQ 群聊历史** 的本地优先智能检索工具。导入聊天记录后，你可以直接用自然语言找回曾经分享的资源、梳理一段时间内的讨论，或追查分散在多条消息中的信息。回答会尽量关联可复核的原始消息，而不只是给出一段没有依据的总结。
+Trivae 是一个本地优先的 **QQ 群聊智能检索与知识协作系统**。支持离线导入导出记录，也可通过 OneBot 11（如 NapCat）进行 7×24 实时采集；你可以直接在 Web UI、QQ 群 `@` 问答或每日邮件晚报中，用自然语言找回历史资源、梳理多轮讨论脉络，并逐条核验原始聊天依据。
 
-**Python 3.12+ · FastAPI · Vue 3 · OpenAI Agents SDK · SQLite FTS5 · sqlite-vec**
+**Python 3.12+ · FastAPI · Vue 3 · OpenAI Agents SDK · SQLite FTS5 · sqlite-vec · OneBot 11**
 
-[产品预览](#产品预览) · [快速开始](#快速开始) · [工作原理](#工作原理) · [完整文档](#文档导航) · [当前能力与限制](docs/PROJECT_STATUS.md)
+[核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [产品预览](#产品预览) · [文档导航](#文档导航) · [当前状态](docs/PROJECT_STATUS.md)
 
-## 产品预览
+---
 
-**场景 1：找回群里分享过的工具**
+## 核心特性
 
-> 最近群里有哪些好用的 Skills？挑三个，每个用一句话介绍用途，附上项目链接，不用写人名。
+### 1. 可追溯的群聊检索与问答
+- **混合检索与上下文还原**：基于 SQLite FTS5 全文检索与 `sqlite-vec` 语义向量索引（WAL 只读快照隔离增量更新），支持按群聊范围和时间窗口定位信息，并自动补全双向回复链上游原消息。
+- **原生 Markdown 严格引用**：最终回答直接编译行内引用角标，点击即可在右侧分栏回读原始上下文；遇到覆盖不足、语义索引滞后或引用异常时保留显式降级与诊断，不伪造来源。
+- **可选独立证据校准**：支持按需在 `/admin` 或配置中开启独立 Calibration 核验阶段，并在主链路做了 Prompt Cache 前缀稳定性优化。
 
-![Trivae 检索群聊中的 Skills 和项目链接](docs/assets/product-skills.jpg)
+### 2. 离线导入与 7×24 实时接入
+- **QQChatExporter JSON 导入**：支持 V5 / 0.1.0 导出格式，自动去重、规范化入库，并提供静默期检测（`import-once`）与增量索引更新。
+- **OneBot 11 实时采集与补漏**：支持通过 Reverse WS / HTTP POST 接入 NapCat 等 OneBot 11 客户端，7×24 实时入库；提供心跳在线态追踪、断线重连自动回溯补采，以及持续掉线防抖邮件告警。
 
-**场景 2：从多轮讨论中整理可执行的方案**
+### 3. 多端交互：Web UI、QQ 问答与邮件晚报
+- **暖白纸感极简 Web UI**：支持切换全部/单群范围、多轮会话、划词引用追问、流式工具执行时间线、左下角实时采集状态条与断线扫码重连。
+- **QQ 群内 `@` 与私聊问答**：支持按群限定检索范围与独立工具白名单，短回复直接发送、长总结以合并转发卡片返回；内置单群/单人每日配额与冷却防刷。
+- **每日群聊邮件晚报**：通过 `trivae digest` 定时汇总群聊精华并发送邮件，支持断点恢复与补发。
 
-> 最近两天群里都在讨论哪些技术？有没有值得试试的方案？
+### 4. 统一管理后台（`/admin`）与生产链路评测
+- **热更新控制面（`/admin`）**：基于独立伴生控制库（`*.control.sqlite3`），无需重启服务即可动态切换 Web / QQ / 单群模型与预算、配置分群采集与 `@` 回复权限（关闭 / 仅管理员 / 白名单 / 全员）、翻查全渠道思考摘要与工具调用 Trace，以及一键触发手动补采或增量向量同步。
+- **可复现评测体系**：复用真实查询入口，在隔离 APFS 工作库上通过固定快照、离线三正交维度 Judge（`eval-rubric-v3`）与换位盲比评估改动效果。
 
-继续追问：挑三个最值得试的方案，用表格列出方案、用途和第一步。
+---
 
-![Trivae 整理近期技术讨论并持续追问](docs/assets/product-discussions.jpg)
+## 系统架构
 
-以上为真实运行的 Web UI 截图，展示内容经过选择，未展开聊天成员身份及原始消息来源。具体输入和运行条件见[预览说明](docs/reference/product-preview.md)。
+Trivae 将规范化原始消息（Canonical Store）与可随时重建的衍生检索索引分离存储；Web UI、QQ 机器人、邮件晚报与离线评测共用同一套 Agent 查询主链路。
 
-## 能做什么
+```mermaid
+flowchart TD
+    QCE["QQChatExporter JSON"] --> ING["解析、去重与规范化入库"]
+    OB["OneBot 11 / NapCat 实时流与补采"] --> ING
+    ING --> DB[("SQLite Canonical Store")]
+    DB --> IDX["FTS5 全文 / sqlite-vec 语义增量索引"]
+    CTRL[("伴生控制库 /admin")] -. 热配置与权限 .-> ORCH
 
-- **找回历史信息**：结合全文与语义检索，定位术语、项目链接、资源分享及不同表述的相关消息。
-- **理解讨论上下文**：根据问题查看相邻消息、近期讨论与跨消息线索，而不是只匹配孤立的一句话。
-- **带来源地回答**：关联本轮真实取得的消息与结构化结果；可展开 Sources 复核，遇到覆盖不足或引用异常时保留诊断。
-- **持续追问和切换范围**：在 Web UI 中选择聊天范围、开展多轮会话、查看工具执行过程，也可以使用 CLI。
-- **导入和持续更新**：支持 QQChatExporter 的 V5 / 0.1.0 JSON 格式，识别重复导入并更新全文、语义索引。
-- **评估真实查询链路**：使用固定数据快照、测试用例、运行 Trace 与配对 Review 对照不同方案，不另造一套仅用于跑分的 Agent。
+    WEB["Web UI & /admin"] --> ORCH["统一查询编排 (Router / SoftPlanner)"]
+    QQ["QQ 群 @问答 / 私聊"] --> ORCH
+    DIG["每日邮件晚报 / Eval"] --> ORCH
 
-例如，你可以问：“群里提到过 sqlite-vec 吗？有哪些相关资源？”、“上周的部署讨论最终有哪些结论和分歧？”或“大家为什么从方案 A 转向方案 B？”。查询效果取决于导入数据的内容与覆盖范围。
+    ORCH --> RT["Agent Runtime"]
+    RT --> TOOLS["全文、混合检索、回复链上下文与只读 SQL 工具"]
+    TOOLS --> DB
+    TOOLS --> IDX
+    RT --> VER["原生 Markdown 引用编译与可选校准"]
+    VER --> OUT["带来源回答 · 右侧分栏回读 · Trace"]
+```
+
+详细模块边界与数据流见[系统架构总览](docs/architecture/overview.md)与[增量语义索引设计](docs/architecture/semantic-incremental-index.md)。
+
+---
 
 ## 快速开始
 
-### 1. 安装
+### 环境要求
 
-需要 **Python 3.12+、uv、Node.js 22.12+（22 系列）或 24+、pnpm**；Python SQLite 需支持 FTS5。
+- **Python 3.12+**（SQLite 需启用 FTS5）与 **[uv](https://docs.astral.sh/uv/)**
+- **Node.js 22.12+（22 系列）或 24+** 与 **pnpm**
+
+### 1. 安装依赖并构建前端
 
 ```bash
 git clone https://github.com/kaguranananana/Trivae.git
@@ -55,23 +81,30 @@ pnpm -C web build
 cp .env.example .env
 ```
 
-如果已经有 `.env`，请直接编辑，不要覆盖已有配置。
+> 若本机已有 `.env`，请直接编辑，不要覆盖现有配置。
 
 ### 2. 配置模型
 
-仓库默认使用已登记的 DeepSeek profile（`deepseek-flash`），在 `.env` 中配置 API Key 即可使用：
+模型 profile 登记在 [`config/models.yaml`](config/models.yaml)，默认查询模型为 `gpt-6.2-sol`（ChatGPT OAuth），也可切换为 DeepSeek API Key：
 
-```dotenv
-DEEPSEEK_API_KEY=<你的 DeepSeek API Key>
-```
+- **方式 A：使用 ChatGPT OAuth（默认 `gpt-6.2-sol` / `gpt-plus`）**
+  ```bash
+  uv run trivae auth login --provider chatgpt
+  ```
+- **方式 B：使用 DeepSeek API Key（`deepseek-flash`）**
+  在 `.env` 中配置：
+  ```dotenv
+  DEEPSEEK_API_KEY=<你的 DeepSeek API Key>
+  TRIVAE_MODEL_ID=deepseek-flash
+  ```
 
-如使用 ChatGPT OAuth，可先执行 `uv run trivae auth login --provider chatgpt` 完成授权，并在 `.env` 中设置 `TRIVAE_MODEL_ID=gpt-plus`。
+更多模型参数、预算配置与排障说明见[配置指南](docs/guides/configuration.md)；启动后也可在 `/admin` 后台热切换模型。
 
-其他模型、配置优先级及排障说明见[配置指南](docs/guides/configuration.md)。
+### 3. 接入聊天记录
 
-### 3. 导入聊天记录
+#### 方式 A：离线导入 QQChatExporter JSON
 
-使用自己有权处理的 **QQChatExporter JSON**，将已完成导出的文件放入 `data/raw/`：
+将导出的 JSON 文件放入 `data/raw/` 并执行导入与索引构建：
 
 ```bash
 mkdir -p data/raw
@@ -82,52 +115,87 @@ uv run trivae import-once --database data/trivae.sqlite3 --status
 uv run trivae semantic status --database data/trivae.sqlite3
 ```
 
-`import-once` 会检查文件是否稳定（默认至少静默 60 秒，再间隔 5 秒确认）；刚导出的文件可能被推迟，待稳定后重跑。首次构建语义索引会下载并加载 `Qwen/Qwen3-Embedding-0.6B`，请预留磁盘、内存和处理时间。状态检查有助于发现索引仍在等待或构建失败。
+`import-once` 默认会等待文件静默 60 秒以避开尚未写完的导出文件；首次构建语义索引会下载本地 Embedding 模型（`Qwen/Qwen3-Embedding-0.6B`），请预留磁盘与内存空间。
 
-### 4. 启动并提问
+#### 方式 B：7×24 实时接入（OneBot 11 / NapCat）
+
+如需实时接收群消息并启用群内 `@` 问答，可启动 OneBot 接收服务（并配置 `trivae onebot check-health` 做掉线邮件告警）：
+
+```bash
+uv run trivae onebot serve --database data/trivae.sqlite3 --help
+```
+
+### 4. 启动 Web UI 与管理后台
 
 ```bash
 uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 ```
 
-打开 **http://127.0.0.1:8710**，选择聊天范围后输入问题；在回答中展开 Sources 检查原始依据。
+- 浏览器打开 **http://127.0.0.1:8710** 即可选择群聊范围提问，点击回答中的引用角标或「来源」按钮即可在右侧分栏回读原消息。
+- 点击侧栏右上角 **后台**（或访问 `/admin`）进入管理后台；如通过公网反向代理暴露，请务必配置 `TRIVAE_ADMIN_PASSWORD`（未配置时会自动拦截反代请求并返回 `403`）。
 
-更多环境选项、手动重建索引与故障排查见[完整上手指南](docs/guides/getting-started.md)。
+完整步骤与常见问题见[本地安装与使用指南](docs/guides/getting-started.md)。
 
-## 工作原理
+---
 
-Trivae 把原始聊天数据与可重建的检索索引分开存储。提问时，Agent 依照问题选取检索或查询工具，再将回答与实际取得的证据关联。
+## 常用 CLI 命令
 
-```mermaid
-flowchart TD
-    A["QQChatExporter JSON"] --> B["解析、去重与规范化"]
-    B --> C[("SQLite 消息与来源")]
-    C --> D["FTS5 全文 / sqlite-vec 语义索引"]
-    U["Web UI / CLI"] --> Q["查询编排"]
-    Q --> R["Router / 可选 Planner"]
-    R --> T["统一 Agent Runtime"]
-    T --> S["全文、语义、上下文与只读 SQL 工具"]
-    S --> C
-    S --> D
-    T --> E["证据与引用校验"]
-    E --> O["回答、Sources 与 Trace"]
-```
+| 命令 | 用途 |
+| --- | --- |
+| `uv run trivae web` | 启动本地 FastAPI + Vue Web UI 与 `/admin` 管理后台 |
+| `uv run trivae import-once` | 自动检测稳定新增/变更的 QCE JSON，去重入库并更新索引 |
+| `uv run trivae import` | 手动导入指定的 QQChatExporter JSON 文件 |
+| `uv run trivae semantic status \| update \| rebuild \| smoke` | 查看、增量更新、重建或冒烟验证本地语义索引 |
+| `uv run trivae onebot serve \| check-health` | 运行 OneBot 11 实时采集/问答服务与掉线邮件巡检 |
+| `uv run trivae auth login` | 管理本地 ChatGPT OAuth 登录凭据 |
+| `uv run trivae digest` | 生成并发送每日群聊邮件晚报 |
+| `uv run trivae trace` | 查看持久化保存的查询 Trace 投影 |
+| `uv run trivae eval` | 在隔离工作库上运行生产查询链路评测 |
 
-Router / Planner 负责决策和指导，实际工具执行共用同一个 Runtime。对于不确定的结论，系统保留检索范围、截断和引用降级信息；**有来源不等于语义结论一定正确**。详细边界见[架构设计](docs/architecture/overview.md)。
+---
 
-## 评测与验证
+## 产品预览
 
-Trivae 的 Evaluation 复用正常查询入口，通过 **Snapshot / Case / Variant / Review** 对比方案，并使用 Trace 观察路由、检索、工具调用和引用阶段。评测强调可复现与定位失败原因，不将少量测试结果描述为通用准确率。
+> 以下为真实群聊数据运行的 Web UI 截图（拍摄于 2026-10 早期版本；现行界面已升级为暖白纸感极简布局并新增右侧分栏来源与 `/admin` 管理后台）。展示内容已隐藏成员身份与原始消息来源，运行条件见[预览说明](docs/reference/product-preview.md)。
+
+**场景 1：找回群里分享过的工具与项目链接**
+
+> 最近群里有哪些好用的 Skills？挑三个，每个用一句话介绍用途，附上项目链接，不用写人名。
+
+![Trivae 检索群聊中的 Skills 和项目链接](docs/assets/product-skills.jpg)
+
+**场景 2：从多轮讨论中整理可执行的方案并持续追问**
+
+> 最近两天群里都在讨论哪些技术？有没有值得试试的方案？
+>
+> 追问：挑三个最值得试的方案，用表格列出方案、用途和第一步。
+
+![Trivae 整理近期技术讨论并持续追问](docs/assets/product-discussions.jpg)
+
+---
+
+## 开发验证与评测
+
+仓库内置静态检查、类型校验、单测、结构护栏、真实 Chrome 浏览器端到端验收以及隔离工作库评测：
 
 ```bash
+# Python 静态检查、类型校验与单元测试（含仓库结构与文档零死链护栏）
 uv run ruff check src tests
 uv run mypy src
 uv run pytest
+
+# 前端 Lint、单元测试与生产构建
+pnpm -C web lint
 pnpm -C web test
 pnpm -C web build
+
+# 真实 Chrome 浏览器端到端验收（隔离合成数据，覆盖桌面/移动端与 /admin）
+.agents/skills/verify-trivae/verify-web.sh
 ```
 
-评测流程与结论边界见[Evaluation](docs/evaluation/overview.md)；最近一次有记录的验证和仍待覆盖的场景见[项目状态](docs/PROJECT_STATUS.md)。
+评测方法论、离线 Judge 标准与质量边界见 [Evaluation 指南](docs/evaluation/overview.md) 与 [`eval-rubric-v3`](docs/evaluation/rubric-v3.md)。
+
+---
 
 ## 文档导航
 
@@ -135,23 +203,26 @@ pnpm -C web build
 
 | 文档 | 适合什么时候阅读 |
 | --- | --- |
-| [安装与使用](docs/guides/getting-started.md) | 第一次运行、导入数据、重建索引 |
-| [配置与排障](docs/guides/configuration.md) | 调整模型、OAuth、索引与真实链路 |
-| [系统架构](docs/architecture/overview.md) | 理解 Agent、工具、存储和引用流程 |
-| [Evaluation](docs/evaluation/overview.md) | 了解测试用例、Trace 与对照评测 |
-| [当前项目状态](docs/PROJECT_STATUS.md) | 确认已验证能力和限制 |
-| [增量索引](docs/architecture/semantic-incremental-index.md) | 理解数据更新和向量复用 |
-| [自动导入](docs/guides/qce-auto-import.md) | 配置本机定时同步 |
-| [群聊邮件晚报](docs/guides/daily-digest.md) | 配置每日群聊总结与邮件发送 |
-| [开发记录](docs/DEVLOG.md) | 查看近期开发与评测增量记录 |
+| [当前项目状态](docs/PROJECT_STATUS.md) | 确认当前已验证能力、默认模型与已知限制 |
+| [本地安装与使用](docs/guides/getting-started.md) | 第一次运行、导入数据、重建索引与启动服务 |
+| [配置、索引与排障](docs/guides/configuration.md) | 调整模型 profile、OAuth、预算与故障定位 |
+| [系统架构总览](docs/architecture/overview.md) | 理解存储、检索工具矩阵、Agent、引用与 Trace |
+| [Semantic 增量索引](docs/architecture/semantic-incremental-index.md) | 理解 WAL 快照隔离、增量切段与向量复用 |
+| [QCE 本地增量导入](docs/guides/qce-auto-import.md) | 配置本机定时同步与 macOS launchd 调度 |
+| [群聊邮件晚报](docs/guides/daily-digest.md) | 配置每日群聊总结、SMTP 发信与补发恢复 |
+| [Evaluation 与质量边界](docs/evaluation/overview.md) | 了解固定快照、Trace 与对照评测 |
+| [开发增量日志](docs/DEVLOG.md) | 查看近期实质性迭代、云端部署与验证记录 |
 
-## 当前范围与隐私
+---
 
-- **数据接入**：目前面向 QQChatExporter JSON，不是通用聊天平台导入器；媒体元素可保留来源结构，但**不提供 OCR 或语音转写**。
-- **本地优先，不等于离线**：原始聊天、索引与会话主要保存在本机；模型调用仍可能把问题、会话上下文和相关检索结果发送至配置的 Provider。
-- **部署边界**：当前 Web 服务面向本机使用，尚无公网多用户认证与租户隔离；请勿直接作为公开服务部署。
-- **授权说明**：仓库当前未提供根目录 `LICENSE` 文件。源码公开可见不代表自动授予复用或再分发许可；第三方来源见[相关声明](docs/reference/third-party-notices.md)。
+## 当前边界与隐私说明
+
+- **数据与媒体边界**：离线导入面向 QQChatExporter JSON，实时接入面向 OneBot 11；图片/语音等媒体可保留结构与来源位置，当前**不提供 OCR 或语音转写**。
+- **本地优先，不等于完全离线**：聊天记录、索引与会话默认保存在本机或私有服务器；执行查询时仍会将问题、会话上下文及相关检索片段发送至你配置的模型 Provider。
+- **部署与鉴权边界**：Web 主聊天界面面向个人或受控私有环境，无多租户隔离；`/admin` 管理后台在配置 `TRIVAE_ADMIN_PASSWORD` 后强制 HMAC Cookie / Bearer 鉴权，公网部署请务必配合反向代理与强口令，切勿裸奔开放。
+- **结论边界**：回答附带来源不代表语义推理绝对正确；检索覆盖受范围、分页与工具预算限制，关键结论建议展开来源核对原始上下文。
+- **授权说明**：仓库当前未提供根目录 `LICENSE` 文件，源码公开可见不代表自动授予商用或再分发许可；第三方组件与参考来源见[第三方声明](docs/reference/third-party-notices.md)。
 
 ## 致谢
 
-感谢 [QQ Chat Exporter](https://github.com/shuakami/qq-chat-exporter) 项目提供聊天记录导出工具及结构化 JSON 格式。
+感谢 [QQ Chat Exporter](https://github.com/shuakami/qq-chat-exporter) 项目提供聊天记录导出工具及结构化 JSON 格式，以及 [NapCat](https://github.com/NapNeko/NapCatQQ) 等 OneBot 11 生态项目。
