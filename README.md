@@ -156,21 +156,25 @@ uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 
 ## 产品预览
 
-> 以下为真实群聊数据运行的 Web UI 截图（拍摄于 2026-10 早期版本；现行界面已升级为暖白纸感极简布局并新增右侧分栏来源与 `/admin` 管理后台）。展示内容已隐藏成员身份与原始消息来源，运行条件见[预览说明](docs/reference/product-preview.md)。
+> 以下截图由现行 FastAPI 后端与正式构建的 Vue Web UI 在隔离合成技术讨论数据集上真实运行拍摄（不含任何真实群聊记录或成员隐私）。详细运行条件与边界见[预览说明](docs/reference/product-preview.md)。
 
-**场景 1：找回群里分享过的工具与项目链接**
+**场景 1：自然语言检索、行内引用角标与右侧分栏原文回读**
 
-> 最近群里有哪些好用的 Skills？挑三个，每个用一句话介绍用途，附上项目链接，不用写人名。
+> 最近群里讨论的本地检索方案和工程实践，有哪些值得试的？列出要点并附上原话来源。
 
-![Trivae 检索群聊中的 Skills 和项目链接](docs/assets/product-skills.jpg)
+![Trivae 检索讨论要点并在右侧分栏回读命中原消息](docs/assets/preview-sources.jpg)
 
-**场景 2：从多轮讨论中整理可执行的方案并持续追问**
+**场景 2：多轮持续追问与结构化对照整理**
 
-> 最近两天群里都在讨论哪些技术？有没有值得试试的方案？
+> 这几天群里大家在 SQLite 并发和增量向量索引上主要踩了哪些坑？
 >
-> 追问：挑三个最值得试的方案，用表格列出方案、用途和第一步。
+> 追问：整理成一张对照表，列出问题、根因和落地做法，方便我照着改。
 
-![Trivae 整理近期技术讨论并持续追问](docs/assets/product-discussions.jpg)
+![Trivae 多轮追问整理 SQLite 并发与增量索引对照表](docs/assets/preview-followup.jpg)
+
+**场景 3：统一管理后台（`/admin`）运行总览与热配置入口**
+
+![Trivae 管理后台运行总览与运维界面](docs/assets/preview-admin.jpg)
 
 ---
 
