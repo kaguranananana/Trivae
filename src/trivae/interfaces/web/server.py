@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
@@ -59,6 +60,7 @@ def create_web_app(
     host: str = DEFAULT_WEB_HOST,
     enable_warmup: bool = False,
     system_status_config: SystemStatusConfig | None = None,
+    admin_password: str | None = None,
 ) -> FastAPI:
     """构造 FastAPI app：API 路由 + 可选 SPA 静态托管与后台预热。"""
 
@@ -88,10 +90,19 @@ def create_web_app(
             registry=registry,
             allow_reveal=allow_reveal,
             system_status_config=system_status_config,
+            admin_password=admin_password,
         )
     )
     dist = _resolve_dist_directory()
     if dist is not None:
+        index_html = dist / "index.html"
+
+        @app.get("/admin")
+        @app.get("/admin/{subpath:path}")
+        def serve_admin_spa(subpath: str = "") -> FileResponse:
+            _ = subpath
+            return FileResponse(index_html)
+
         app.mount("/", StaticFiles(directory=dist, html=True), name="web")
     else:
         logging.getLogger(__name__).warning(

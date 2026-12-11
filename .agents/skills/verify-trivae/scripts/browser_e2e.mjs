@@ -119,9 +119,41 @@ try {
   await assertNoHorizontalOverflow('mobile-source-drawer')
   await capture('05-source-mobile.png')
 
+  // 6. Admin Console desktop + mobile end-to-end check (SPA reload, config, groups, live trace inspector)
+  await page.setViewportSize({ width: 1280, height: 850 })
+  await page.goto(baseUrl + '/admin', { waitUntil: 'networkidle', timeout: 25000 })
+  await page.getByTestId('admin-tab-overview').waitFor({ timeout: 10000 })
+  await assertNoHorizontalOverflow('desktop-admin-overview')
+  await capture('06-admin-overview-desktop.png')
+
+  await page.getByTestId('admin-nav-models').click()
+  await page.getByTestId('admin-tab-models').waitFor({ timeout: 10000 })
+  await assertNoHorizontalOverflow('desktop-admin-models')
+  await capture('07-admin-models-desktop.png')
+
+  await page.getByTestId('admin-nav-groups').click()
+  await page.getByTestId('admin-tab-groups').waitFor({ timeout: 10000 })
+  await page.getByTestId('admin-group-row-100').waitFor({ timeout: 10000 })
+  await page.getByTestId('admin-group-reply-mode-100').selectOption('admins_only')
+  await page.getByTestId('admin-group-save-100').click()
+  await page.getByText(/已热更新/).waitFor({ timeout: 10000 })
+  await assertNoHorizontalOverflow('desktop-admin-groups')
+  await capture('08-admin-groups-desktop.png')
+
+  await page.getByTestId('admin-nav-traces').click()
+  await page.getByTestId('admin-tab-traces').waitFor({ timeout: 10000 })
+  await page.getByTestId('admin-trace-detail').getByText('这个项目有没有实际使用反馈？').waitFor({ timeout: 10000 })
+  await assertNoHorizontalOverflow('desktop-admin-traces')
+  await capture('09-admin-traces-desktop.png')
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForTimeout(200)
+  await assertNoHorizontalOverflow('mobile-admin-traces')
+  await capture('10-admin-mobile.png')
+
   assert(!events.some(e => e.type === 'pageerror'), 'Browser raised an unhandled JavaScript error')
   for (const shot of screenshots) console.log('SCREENSHOT:', shot)
-  console.log('BROWSER_E2E_PASS: Chrome / Vue / FastAPI / SQLite / citations / source panel / Trace / desktop+mobile')
+  console.log('BROWSER_E2E_PASS: Chrome / Vue / FastAPI / SQLite / citations / source panel / Trace / Admin Console / desktop+mobile')
 } catch (error) {
   if (page) await page.screenshot({ path: join(evidenceDir, 'browser-failure.png'), fullPage: true }).catch(() => {})
   console.error('BROWSER_E2E_FAIL:', error?.stack ?? error)

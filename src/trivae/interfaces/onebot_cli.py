@@ -10,8 +10,6 @@ import json
 import logging
 import os
 import sqlite3
-import threading
-import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,11 +19,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from trivae.config.dotenv import DotenvError, load_environment_file
-from trivae.data.ingestion.onebot import OneBotIngestOutcome, OneBotIngestService
+from trivae.config.runtime_control_store import RuntimeControlStore
+from trivae.data.ingestion.onebot import OneBotIngestService
 from trivae.data.model import IngestionError, RecordValidationError
 from trivae.interfaces.onebot_backfill import (
     OneBotBackfillSettings,
-    OneBotBackfillSummary,
+    OneBotReceiverCounters,
     OneBotWsActionClient,
     backfill_allowed_groups,
     capture_group_baselines,
@@ -55,75 +54,6 @@ class OneBotServerSettings:
     allowed_group_ids: frozenset[str] | None = None
     reply_private_user_ids: frozenset[str] | None = None
     reply_group_ids: frozenset[str] | None = None
-
-
-class _ReceiverCounters:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._counts: dict[str, int] = {
-            "inserted": 0,
-            "duplicate": 0,
-            "conflict": 0,
-            "recalled": 0,
-            "ignored": 0,
-            "replied": 0,
-            "errors": 0,
-            "ws_connections": 0,
-            "backfill_runs": 0,
-            "backfill_inserted": 0,
-        }
-        self._timestamps: dict[str, int | None] = {
-            "last_connected_at": None,
-            "last_disconnected_at": None,
-            "last_backfill_at": None,
-            "last_heartbeat_at": None,
-        }
-        self._bot_online: bool | None = None
-
-    def record_outcome(self, outcome: OneBotIngestOutcome) -> None:
-        with self._lock:
-            self._counts[outcome.status] = self._counts.get(outcome.status, 0) + 1
-
-    def record_replied(self) -> None:
-        with self._lock:
-            self._counts["replied"] += 1
-
-    def record_error(self) -> None:
-        with self._lock:
-            self._counts["errors"] += 1
-
-    def record_backfill(self, summary: OneBotBackfillSummary) -> None:
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            self._counts["backfill_runs"] += 1
-            self._counts["backfill_inserted"] += summary.inserted
-            self._timestamps["last_backfill_at"] = now_ms
-
-    def record_heartbeat(self, online: bool | None) -> bool:
-        """记录心跳中的 QQ 在线态；若由离线转为在线则返回 True。"""
-
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            was_offline = self._bot_online is False
-            self._timestamps["last_heartbeat_at"] = now_ms
-            if online is not None:
-                self._bot_online = online
-            return was_offline and online is True
-
-    def add_ws(self, delta: int) -> None:
-        now_ms = int(time.time() * 1000)
-        with self._lock:
-            self._counts["ws_connections"] = max(0, self._counts["ws_connections"] + delta)
-            if delta > 0:
-                self._timestamps["last_connected_at"] = now_ms
-            elif delta < 0:
-                self._timestamps["last_disconnected_at"] = now_ms
-                if self._counts["ws_connections"] == 0:
-                    self._bot_online = None
-
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            return {**self._counts, **self._timestamps, "bot_online": self._bot_online}
 
 
 def _extract_bearer_token(authorization: str | None) -> str:
@@ -171,6 +101,7 @@ def create_onebot_app(
     private_reply_handler: OneBotPrivateReplyHandler | None = None,
     group_reply_handler: OneBotGroupReplyHandler | None = None,
     backfill_settings: OneBotBackfillSettings | None = None,
+    control_store: RuntimeControlStore | None = None,
 ) -> FastAPI:
     """构造 OneBot 11 接收端 FastAPI app（支持 Reverse WS 与 HTTP POST）。"""
 
@@ -178,13 +109,26 @@ def create_onebot_app(
     if not expected_token:
         raise ValueError("OneBot access token must be a non-empty string")
 
-    counters = _ReceiverCounters()
+    counters = OneBotReceiverCounters()
     resolved_backfill = (
         backfill_settings
         if backfill_settings is not None
         else OneBotBackfillSettings.from_environment()
     )
     backfill_lock = asyncio.Lock()
+    active_action_clients: list[OneBotWsActionClient] = []
+
+    def _record_control_event(level: str, message: str, detail: dict[str, Any] | None = None) -> None:
+        if control_store is not None:
+            try:
+                control_store.record_event(
+                    level="error" if level == "error" else "warning" if level == "warning" else "info",
+                    category="onebot",
+                    message=message,
+                    detail=detail,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -194,7 +138,44 @@ def create_onebot_app(
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
-        return {"status": "ok", **counters.snapshot()}
+        payload: dict[str, Any] = {"status": "ok", **counters.snapshot()}
+        if control_store is not None:
+            cfg = control_store.read_config()
+            payload["config_version"] = cfg.version
+            payload["reply_paused"] = cfg.onebot.reply_paused
+        return payload
+
+    @app.post("/admin/backfill")
+    async def trigger_manual_backfill(request: Request) -> dict[str, Any]:
+        raw_body = await request.body()
+        if not _verify_http_auth(request.headers, raw_body, expected_token):
+            raise HTTPException(status_code=401, detail="Unauthorized OneBot request")
+        if not active_action_clients:
+            raise HTTPException(status_code=409, detail="NapCat WebSocket is not connected")
+        if not service.allowed_group_ids:
+            raise HTTPException(status_code=409, detail="No active ingest groups configured for backfill")
+        if backfill_lock.locked():
+            raise HTTPException(status_code=409, detail="Backfill is already running")
+        action_client = active_action_clients[-1]
+        async with backfill_lock:
+            baselines = await asyncio.to_thread(capture_group_baselines, service)
+            summary = await backfill_allowed_groups(
+                service, action_client, resolved_backfill,
+                baseline_timestamps=baselines, on_outcome=counters.record_outcome,
+            )
+            counters.record_backfill(summary)
+            _record_control_event(
+                "info",
+                f"手动补采完成：检查 {summary.groups_checked} 群，新增 {summary.inserted} 条",
+                {"groups": summary.groups_checked, "inserted": summary.inserted, "duplicate": summary.duplicate, "errors": summary.errors},
+            )
+            return {
+                "status": "ok",
+                "groups_checked": summary.groups_checked,
+                "inserted": summary.inserted,
+                "duplicate": summary.duplicate,
+                "errors": summary.errors,
+            }
 
     @app.post("/onebot/v11/events")
     async def receive_http_event(request: Request) -> dict[str, Any]:
@@ -245,6 +226,8 @@ def create_onebot_app(
                 await websocket.send_text(json.dumps(action_payload, ensure_ascii=False))
 
         action_client = OneBotWsActionClient(_send_ws_action)
+        active_action_clients.append(action_client)
+        _record_control_event("info", "NapCat WebSocket 已建立连接")
 
         async def _run_reconnect_backfill(baselines: dict[str, int | None]) -> None:
             if backfill_lock.locked():
@@ -257,6 +240,11 @@ def create_onebot_app(
                     )
                     if summary.groups_checked > 0:
                         counters.record_backfill(summary)
+                        _record_control_event(
+                            "info",
+                            f"自动补采完成：检查 {summary.groups_checked} 群，新增 {summary.inserted} 条",
+                            {"groups": summary.groups_checked, "inserted": summary.inserted, "errors": summary.errors},
+                        )
                         logger.info(
                             "ONEBOT_BACKFILL_DONE groups=%d inserted=%d duplicate=%d errors=%d",
                             summary.groups_checked, summary.inserted, summary.duplicate, summary.errors,
@@ -265,6 +253,7 @@ def create_onebot_app(
                     raise
                 except Exception as exc:  # noqa: BLE001 - 补漏异常不得断开实时 WS
                     counters.record_error()
+                    _record_control_event("warning", f"自动补采失败：{type(exc).__name__}")
                     logger.warning("ONEBOT_BACKFILL_FAILED error=%s", type(exc).__name__)
 
         backfill_task: asyncio.Task[None] | None = None
@@ -338,6 +327,8 @@ def create_onebot_app(
         except WebSocketDisconnect:
             logger.info("ONEBOT_WS_DISCONNECTED")
         finally:
+            if action_client in active_action_clients:
+                active_action_clients.remove(action_client)
             if private_reply_handler is not None:
                 private_reply_handler.cancel_for_client(action_client)
             if group_reply_handler is not None:
@@ -346,6 +337,7 @@ def create_onebot_app(
             if backfill_task is not None and not backfill_task.done():
                 backfill_task.cancel()
             counters.add_ws(-1)
+            _record_control_event("warning", "NapCat WebSocket 已断开连接")
 
     return app
 
@@ -400,30 +392,35 @@ def run_onebot_server(settings: OneBotServerSettings) -> int:
         "ONEBOT_SERVER_STARTING host=%s port=%s db=%s groups=%s reply_private_users=%s reply_groups=%s",
         settings.host, settings.port, settings.database_path, group_summary, reply_users, reply_groups,
     )
-    reply_handler = (
-        OneBotPrivateReplyHandler(allowed_user_ids=settings.reply_private_user_ids, database_path=settings.database_path)
-        if settings.reply_private_user_ids
-        else None
+    control_store = RuntimeControlStore.for_canonical_database(settings.database_path)
+    reply_handler = OneBotPrivateReplyHandler(
+        allowed_user_ids=settings.reply_private_user_ids,
+        database_path=settings.database_path,
+        control_store=control_store,
     )
-    group_reply_handler = (
-        OneBotGroupReplyHandler(allowed_group_ids=settings.reply_group_ids, database_path=settings.database_path)
-        if settings.reply_group_ids
-        else None
+    group_reply_handler = OneBotGroupReplyHandler(
+        allowed_group_ids=settings.reply_group_ids,
+        database_path=settings.database_path,
+        control_store=control_store,
     )
     try:
-        with OneBotIngestService(settings.database_path, allowed_group_ids=settings.allowed_group_ids) as service:
+        with OneBotIngestService(
+            settings.database_path,
+            allowed_group_ids=settings.allowed_group_ids,
+            control_store=control_store,
+        ) as service:
             app = create_onebot_app(
                 service,
                 token=settings.token,
                 private_reply_handler=reply_handler,
                 group_reply_handler=group_reply_handler,
+                control_store=control_store,
             )
             uvicorn.run(app, host=settings.host, port=settings.port, log_level="warning")
     finally:
-        if reply_handler is not None:
-            reply_handler.close()
-        if group_reply_handler is not None:
-            group_reply_handler.close()
+        reply_handler.close()
+        group_reply_handler.close()
+        control_store.close()
     return 0
 
 

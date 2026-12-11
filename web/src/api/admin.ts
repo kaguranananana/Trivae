@@ -1,0 +1,120 @@
+/** 管理后台（/api/admin/*）HTTP 客户端。 */
+
+import type {
+  AdminAuthStatusDTO,
+  AdminConfigResponseDTO,
+  AdminEventDTO,
+  AdminGroupsResponseDTO,
+  AdminNotificationsDTO,
+  AdminOverviewDTO,
+  AdminTraceDetailDTO,
+  AdminTraceSummaryDTO,
+  AdminUsageResponseDTO,
+  GroupControlRuleDTO,
+  SemanticJobStatusDTO,
+} from '@/types/admin'
+
+async function parseAdminError(response: Response): Promise<string> {
+  try {
+    const detail = (await response.json())?.detail
+    if (typeof detail === 'string') return detail
+    if (detail?.message) return String(detail.message)
+    if (detail?.error_code) return String(detail.error_code)
+  } catch {
+    // 非 JSON body 回退到状态文本
+  }
+  return `${response.status} ${response.statusText}`
+}
+
+async function adminRequest<T>(input: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(input, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    ...init,
+  })
+  if (!response.ok) throw new Error(await parseAdminError(response))
+  return (await response.json()) as T
+}
+
+export const adminApi = {
+  authStatus: () => adminRequest<AdminAuthStatusDTO>('/api/admin/auth/status'),
+
+  login: (password: string) =>
+    adminRequest<AdminAuthStatusDTO & { status: string }>('/api/admin/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+
+  logout: () => adminRequest<{ status: string }>('/api/admin/auth/logout', { method: 'POST' }),
+
+  overview: () => adminRequest<AdminOverviewDTO>('/api/admin/overview'),
+
+  getConfig: () => adminRequest<AdminConfigResponseDTO>('/api/admin/config'),
+
+  patchConfig: (patch: Record<string, unknown>) =>
+    adminRequest<AdminConfigResponseDTO>('/api/admin/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  groups: () => adminRequest<AdminGroupsResponseDTO>('/api/admin/groups'),
+
+  patchGroup: (groupId: string, patch: Partial<GroupControlRuleDTO>) =>
+    adminRequest<{ group_id: string; version: number; rule: GroupControlRuleDTO }>(
+      `/api/admin/groups/${encodeURIComponent(groupId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+
+  triggerBackfill: () =>
+    adminRequest<{ status: string; groups_checked: number; inserted: number; duplicate: number; errors: number }>(
+      '/api/admin/onebot/backfill',
+      { method: 'POST' },
+    ),
+
+  semanticStatus: () => adminRequest<SemanticJobStatusDTO>('/api/admin/semantic/update'),
+
+  triggerSemanticUpdate: () =>
+    adminRequest<{ started: boolean; job: SemanticJobStatusDTO }>('/api/admin/semantic/update', {
+      method: 'POST',
+    }),
+
+  traces: (params?: {
+    limit?: number
+    offset?: number
+    channel?: string
+    status?: string
+    group_id?: string
+    query?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.offset) qs.set('offset', String(params.offset))
+    if (params?.channel) qs.set('channel', params.channel)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.group_id) qs.set('group_id', params.group_id)
+    if (params?.query?.trim()) qs.set('query', params.query.trim())
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return adminRequest<{ items: AdminTraceSummaryDTO[]; total: number }>(`/api/admin/traces${suffix}`)
+  },
+
+  traceDetail: (traceId: string) =>
+    adminRequest<AdminTraceDetailDTO>(`/api/admin/traces/${encodeURIComponent(traceId)}`),
+
+  usage: (days = 7) => adminRequest<AdminUsageResponseDTO>(`/api/admin/usage?days=${days}`),
+
+  events: (params?: { limit?: number; category?: string; level?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.category) qs.set('category', params.category)
+    if (params?.level) qs.set('level', params.level)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return adminRequest<{ items: AdminEventDTO[] }>(`/api/admin/events${suffix}`)
+  },
+
+  notifications: () => adminRequest<AdminNotificationsDTO>('/api/admin/notifications'),
+
+  sendTestMail: () =>
+    adminRequest<{ status: string; recipient: string; message_id: string }>('/api/admin/notifications/test', {
+      method: 'POST',
+    }),
+}

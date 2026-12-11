@@ -1,0 +1,490 @@
+"""运行时控制面契约、校验与模型解析（Web/OneBot 共用的单一真相源）。"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
+from trivae.config.models import DEFAULT_MODELS_PATH, ModelConfigurationError, load_model_catalog
+from trivae.config.settings import ModelSettings, SettingsError, load_settings
+from trivae.digest.contracts import TIMEZONE
+
+if TYPE_CHECKING:
+    from trivae.config.runtime_control_store import RuntimeControlStore
+
+GroupReplyMode = Literal["off", "admins_only", "allowlist", "everyone"]
+_VALID_REPLY_MODES = frozenset({"off", "admins_only", "allowlist", "everyone"})
+_POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
+_MIN_TOOL_ROUNDS = 1
+_MAX_TOOL_ROUNDS = 12
+_MAX_COOLDOWN_SECONDS = 3600.0
+ENV_ONEBOT_TOKEN = "TRIVAE_ONEBOT_TOKEN"
+ENV_ONEBOT_GROUP_IDS = "TRIVAE_ONEBOT_GROUP_IDS"
+ENV_ONEBOT_REPLY_PRIVATE_USER_IDS = "TRIVAE_ONEBOT_REPLY_PRIVATE_USER_IDS"
+ENV_ONEBOT_REPLY_GROUP_IDS = "TRIVAE_ONEBOT_REPLY_GROUP_IDS"
+DEFAULT_ONEBOT_MONITOR_STATE_PATH = Path("data/onebot-monitor-state.json")
+
+
+class RuntimeControlError(ValueError):
+    """控制面配置非法或存储读写异常。"""
+
+
+def default_control_database_path(canonical_database_path: Path) -> Path:
+    """派生与 Canonical Store 同目录的伴生控制库路径。"""
+
+    return canonical_database_path.with_name(f"{canonical_database_path.name}.control.sqlite3")
+
+
+def today_date_key(now: datetime | None = None) -> str:
+    current = datetime.now(TIMEZONE) if now is None else now.astimezone(TIMEZONE)
+    return current.strftime("%Y-%m-%d")
+
+
+def _validate_id_tuple(raw: Any, *, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        parts = [item.strip() for item in re.split(r"[\s,，]+", raw) if item.strip()]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        parts = [str(item).strip() for item in raw if str(item).strip()]
+    else:
+        raise RuntimeControlError(f"{field_name} must be a list of positive numeric IDs")
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in parts:
+        if not _POSITIVE_INT_RE.fullmatch(item):
+            raise RuntimeControlError(f"Invalid numeric ID in {field_name}: {item!r}")
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return tuple(ordered)
+
+
+def _validate_optional_str(raw: Any, *, field_name: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise RuntimeControlError(f"{field_name} must be a string or null")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _validate_optional_int(
+    raw: Any,
+    *,
+    field_name: str,
+    minimum: int,
+    maximum: int | None = None,
+) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise RuntimeControlError(f"{field_name} must be an integer or null")
+    if raw < minimum or (maximum is not None and raw > maximum):
+        bound = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise RuntimeControlError(f"{field_name} must be {bound}")
+    return raw
+
+
+def _validate_optional_float(raw: Any, *, field_name: str, minimum: float, maximum: float) -> float | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise RuntimeControlError(f"{field_name} must be a number or null")
+    value = float(raw)
+    if value < minimum or value > maximum:
+        raise RuntimeControlError(f"{field_name} must be between {minimum} and {maximum}")
+    return value
+
+
+def _validate_optional_bool(raw: Any, *, field_name: str) -> bool | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise RuntimeControlError(f"{field_name} must be a boolean or null")
+    return raw
+
+
+@dataclass(frozen=True)
+class ModelControlConfig:
+    """动态模型与推理参数覆盖（None 表示沿用环境变量/默认 profile）。"""
+
+    web_model_id: str | None = None
+    onebot_model_id: str | None = None
+    max_tool_rounds: int | None = None
+    reasoning_effort: str | None = None
+    answer_calibration_enabled: bool | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "web_model_id": self.web_model_id,
+            "onebot_model_id": self.onebot_model_id,
+            "max_tool_rounds": self.max_tool_rounds,
+            "reasoning_effort": self.reasoning_effort,
+            "answer_calibration_enabled": self.answer_calibration_enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> ModelControlConfig:
+        data = raw or {}
+        if not isinstance(data, Mapping):
+            raise RuntimeControlError("models config must be an object")
+        effort = _validate_optional_str(data.get("reasoning_effort"), field_name="models.reasoning_effort")
+        if effort is not None and effort not in {"low", "medium", "high"}:
+            raise RuntimeControlError("models.reasoning_effort must be low, medium, high, or null")
+        return cls(
+            web_model_id=_validate_optional_str(data.get("web_model_id"), field_name="models.web_model_id"),
+            onebot_model_id=_validate_optional_str(data.get("onebot_model_id"), field_name="models.onebot_model_id"),
+            max_tool_rounds=_validate_optional_int(
+                data.get("max_tool_rounds"),
+                field_name="models.max_tool_rounds",
+                minimum=_MIN_TOOL_ROUNDS,
+                maximum=_MAX_TOOL_ROUNDS,
+            ),
+            reasoning_effort=effort,
+            answer_calibration_enabled=_validate_optional_bool(
+                data.get("answer_calibration_enabled"),
+                field_name="models.answer_calibration_enabled",
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class GroupControlRule:
+    """单个 QQ 群的采集、@小号 回复权限、冷却、配额与模型覆盖规则。
+
+    ``ingest_enabled=None`` 表示沿用启动期 ``TRIVAE_ONEBOT_GROUP_IDS`` 白名单，避免只改回复策略时误开采集。
+    """
+
+    ingest_enabled: bool | None = None
+    reply_mode: GroupReplyMode = "off"
+    reply_allowlist_user_ids: tuple[str, ...] = ()
+    cooldown_seconds: float | None = None
+    daily_limit: int | None = None
+    user_daily_limit: int | None = None
+    model_id: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ingest_enabled": self.ingest_enabled,
+            "reply_mode": self.reply_mode,
+            "reply_allowlist_user_ids": list(self.reply_allowlist_user_ids),
+            "cooldown_seconds": self.cooldown_seconds,
+            "daily_limit": self.daily_limit,
+            "user_daily_limit": self.user_daily_limit,
+            "model_id": self.model_id,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any], *, group_id: str) -> GroupControlRule:
+        if not isinstance(raw, Mapping):
+            raise RuntimeControlError(f"groups[{group_id}] must be an object")
+        ingest = raw.get("ingest_enabled")
+        if ingest is not None and not isinstance(ingest, bool):
+            raise RuntimeControlError(f"groups[{group_id}].ingest_enabled must be a boolean or null")
+        mode = raw.get("reply_mode", "off")
+        if not isinstance(mode, str) or mode not in _VALID_REPLY_MODES:
+            raise RuntimeControlError(f"groups[{group_id}].reply_mode must be one of {sorted(_VALID_REPLY_MODES)}")
+        return cls(
+            ingest_enabled=ingest,
+            reply_mode=cast(GroupReplyMode, mode),
+            reply_allowlist_user_ids=_validate_id_tuple(
+                raw.get("reply_allowlist_user_ids"),
+                field_name=f"groups[{group_id}].reply_allowlist_user_ids",
+            ),
+            cooldown_seconds=_validate_optional_float(
+                raw.get("cooldown_seconds"),
+                field_name=f"groups[{group_id}].cooldown_seconds",
+                minimum=0.0,
+                maximum=_MAX_COOLDOWN_SECONDS,
+            ),
+            daily_limit=_validate_optional_int(raw.get("daily_limit"), field_name=f"groups[{group_id}].daily_limit", minimum=1),
+            user_daily_limit=_validate_optional_int(
+                raw.get("user_daily_limit"),
+                field_name=f"groups[{group_id}].user_daily_limit",
+                minimum=1,
+            ),
+            model_id=_validate_optional_str(raw.get("model_id"), field_name=f"groups[{group_id}].model_id"),
+        )
+
+
+@dataclass(frozen=True)
+class OneBotControlConfig:
+    """OneBot 实时采集与群聊/私聊问答全局规则。"""
+
+    reply_paused: bool = False
+    admin_user_ids: tuple[str, ...] = ()
+    private_reply_enabled: bool = True
+    private_reply_user_ids: tuple[str, ...] | None = None
+    default_group_cooldown_seconds: float = 15.0
+    default_group_daily_limit: int | None = None
+    default_user_daily_limit: int | None = None
+    groups: Mapping[str, GroupControlRule] = ()  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.groups, dict):
+            object.__setattr__(self, "groups", dict(self.groups))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "reply_paused": self.reply_paused,
+            "admin_user_ids": list(self.admin_user_ids),
+            "private_reply_enabled": self.private_reply_enabled,
+            "private_reply_user_ids": (
+                None if self.private_reply_user_ids is None else list(self.private_reply_user_ids)
+            ),
+            "default_group_cooldown_seconds": self.default_group_cooldown_seconds,
+            "default_group_daily_limit": self.default_group_daily_limit,
+            "default_user_daily_limit": self.default_user_daily_limit,
+            "groups": {gid: rule.to_dict() for gid, rule in sorted(self.groups.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> OneBotControlConfig:
+        data = raw or {}
+        if not isinstance(data, Mapping):
+            raise RuntimeControlError("onebot config must be an object")
+        reply_paused = data.get("reply_paused", False)
+        if not isinstance(reply_paused, bool):
+            raise RuntimeControlError("onebot.reply_paused must be a boolean")
+        private_enabled = data.get("private_reply_enabled", True)
+        if not isinstance(private_enabled, bool):
+            raise RuntimeControlError("onebot.private_reply_enabled must be a boolean")
+        raw_private_ids = data.get("private_reply_user_ids")
+        private_ids = (
+            None
+            if raw_private_ids is None
+            else _validate_id_tuple(raw_private_ids, field_name="onebot.private_reply_user_ids")
+        )
+        cooldown = _validate_optional_float(
+            data.get("default_group_cooldown_seconds", 15.0),
+            field_name="onebot.default_group_cooldown_seconds",
+            minimum=0.0,
+            maximum=_MAX_COOLDOWN_SECONDS,
+        )
+        raw_groups = data.get("groups") or {}
+        if not isinstance(raw_groups, Mapping):
+            raise RuntimeControlError("onebot.groups must be an object")
+        groups: dict[str, GroupControlRule] = {}
+        for raw_gid, raw_rule in raw_groups.items():
+            gid = str(raw_gid).strip()
+            if not _POSITIVE_INT_RE.fullmatch(gid):
+                raise RuntimeControlError(f"Invalid QQ group ID in onebot.groups: {raw_gid!r}")
+            groups[gid] = GroupControlRule.from_dict(raw_rule, group_id=gid)
+        return cls(
+            reply_paused=reply_paused,
+            admin_user_ids=_validate_id_tuple(data.get("admin_user_ids"), field_name="onebot.admin_user_ids"),
+            private_reply_enabled=private_enabled,
+            private_reply_user_ids=private_ids,
+            default_group_cooldown_seconds=15.0 if cooldown is None else cooldown,
+            default_group_daily_limit=_validate_optional_int(
+                data.get("default_group_daily_limit"),
+                field_name="onebot.default_group_daily_limit",
+                minimum=1,
+            ),
+            default_user_daily_limit=_validate_optional_int(
+                data.get("default_user_daily_limit"),
+                field_name="onebot.default_user_daily_limit",
+                minimum=1,
+            ),
+            groups=groups,
+        )
+
+
+@dataclass(frozen=True)
+class RuntimeControlConfig:
+    """统一控制面快照。"""
+
+    models: ModelControlConfig = ModelControlConfig()
+    onebot: OneBotControlConfig = OneBotControlConfig()
+    version: int = 0
+    updated_at: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "version": self.version,
+            "updated_at": self.updated_at,
+            "models": self.models.to_dict(),
+            "onebot": self.onebot.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any] | None,
+        *,
+        version: int = 0,
+        updated_at: str | None = None,
+    ) -> RuntimeControlConfig:
+        data = raw or {}
+        if not isinstance(data, Mapping):
+            raise RuntimeControlError("runtime config must be an object")
+        return cls(
+            models=ModelControlConfig.from_dict(data.get("models")),
+            onebot=OneBotControlConfig.from_dict(data.get("onebot")),
+            version=version,
+            updated_at=updated_at,
+        )
+
+
+def _models_config_path(environ: Mapping[str, str] | None = None) -> Path:
+    values = os.environ if environ is None else environ
+    raw = values.get("TRIVAE_MODELS_CONFIG", "").strip()
+    return Path(raw) if raw else DEFAULT_MODELS_PATH
+
+
+def validate_model_references(config: RuntimeControlConfig, *, environ: Mapping[str, str] | None = None) -> None:
+    """校验配置中引用的模型 profile ID 是否登记在 models.yaml 中。"""
+
+    catalog = load_model_catalog(_models_config_path(environ))
+    refs: list[tuple[str, str | None]] = [
+        ("models.web_model_id", config.models.web_model_id),
+        ("models.onebot_model_id", config.models.onebot_model_id),
+    ]
+    for gid, rule in config.onebot.groups.items():
+        if rule.model_id is not None:
+            refs.append((f"onebot.groups[{gid}].model_id", rule.model_id))
+    for field_name, model_id in refs:
+        if model_id is not None and model_id not in catalog.profiles:
+            raise RuntimeControlError(f"Unknown model profile in {field_name}: {model_id!r}")
+
+
+def resolve_effective_model_settings(
+    config: RuntimeControlConfig,
+    *,
+    channel: Literal["web", "onebot"],
+    group_id: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ModelSettings:
+    """解析给定通道的实际生效 ModelSettings，并应用动态运行参数覆盖。"""
+
+    selected_id: str | None = None
+    if channel == "onebot":
+        group_rule = config.onebot.groups.get(group_id) if group_id else None
+        selected_id = (
+            (group_rule.model_id if group_rule is not None else None)
+            or config.models.onebot_model_id
+            or config.models.web_model_id
+        )
+    else:
+        selected_id = config.models.web_model_id
+
+    base = load_settings(environ=environ, model_id=selected_id)
+    updates: dict[str, Any] = {}
+    if config.models.max_tool_rounds is not None:
+        updates["max_tool_rounds"] = config.models.max_tool_rounds
+        if base.max_turns < config.models.max_tool_rounds + 2:
+            updates["max_turns"] = config.models.max_tool_rounds + 2
+    if config.models.answer_calibration_enabled is not None:
+        updates["answer_calibration_enabled"] = config.models.answer_calibration_enabled
+    if config.models.reasoning_effort is not None:
+        supported = CHATGPT_REASONING_EFFORTS.get((base.provider, base.model_name), frozenset())
+        if config.models.reasoning_effort in supported:
+            updates["chatgpt_reasoning_effort"] = config.models.reasoning_effort
+    return replace(base, **updates) if updates else base
+
+
+def list_model_profiles_status(environ: Mapping[str, str] | None = None) -> list[dict[str, object]]:
+    """列出 models.yaml 中的全部 profile、就绪状态与支持的 reasoning effort。"""
+
+    from trivae.bootstrap.status import ProviderReadiness
+
+    values = os.environ if environ is None else environ
+    try:
+        catalog = load_model_catalog(_models_config_path(values))
+    except ModelConfigurationError:
+        return []
+    items: list[dict[str, object]] = []
+    for profile_id, profile in catalog.profiles.items():
+        try:
+            settings = load_settings(environ=values, model_id=profile_id)
+            readiness = ProviderReadiness.from_settings(settings)
+            ready = readiness.status == "ready"
+            error_code = readiness.error_code
+            message = readiness.message
+        except SettingsError as exc:
+            ready = False
+            error_code = type(exc).__name__
+            message = str(exc)
+        supported_efforts = sorted(CHATGPT_REASONING_EFFORTS.get((profile.provider, profile.model), frozenset()))
+        items.append({
+            "id": profile_id,
+            "provider": profile.provider,
+            "model": profile.model,
+            "auth_type": profile.auth_type,
+            "auth_env": profile.auth_env,
+            "default_reasoning_effort": profile.reasoning_effort,
+            "supported_reasoning_efforts": supported_efforts,
+            "is_catalog_default": profile_id == catalog.query_default,
+            "ready": ready,
+            "error_code": error_code,
+            "message": message,
+        })
+    return items
+
+
+def is_group_ingest_enabled(
+    group_id: str,
+    *,
+    control_store: RuntimeControlStore | None,
+    startup_allowed_group_ids: Collection[str] | None,
+) -> bool:
+    """单一真相源：判断某个群当前是否允许实时入库。"""
+
+    if control_store is not None:
+        rule = control_store.read_config().onebot.groups.get(group_id)
+        if rule is not None and rule.ingest_enabled is not None:
+            return rule.ingest_enabled
+    return startup_allowed_group_ids is None or group_id in startup_allowed_group_ids
+
+
+def effective_ingest_group_ids(
+    *,
+    control_store: RuntimeControlStore | None,
+    startup_allowed_group_ids: Collection[str] | None,
+) -> frozenset[str] | None:
+    """计算当前需参与重连补采的有效群集合。"""
+
+    base: set[str] | None = None if startup_allowed_group_ids is None else set(startup_allowed_group_ids)
+    if control_store is None:
+        return None if base is None else frozenset(base)
+    groups = control_store.read_config().onebot.groups
+    if not groups:
+        return None if base is None else frozenset(base)
+    if base is None:
+        enabled = {gid for gid, rule in groups.items() if rule.ingest_enabled is True}
+        return frozenset(enabled) if enabled else None
+    for gid, rule in groups.items():
+        if rule.ingest_enabled is True:
+            base.add(gid)
+        elif rule.ingest_enabled is False:
+            base.discard(gid)
+    return frozenset(base)
+
+
+__all__ = [
+    "DEFAULT_ONEBOT_MONITOR_STATE_PATH",
+    "ENV_ONEBOT_GROUP_IDS",
+    "ENV_ONEBOT_REPLY_GROUP_IDS",
+    "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS",
+    "ENV_ONEBOT_TOKEN",
+    "GroupControlRule",
+    "GroupReplyMode",
+    "ModelControlConfig",
+    "OneBotControlConfig",
+    "RuntimeControlConfig",
+    "RuntimeControlError",
+    "default_control_database_path",
+    "effective_ingest_group_ids",
+    "is_group_ingest_enabled",
+    "list_model_profiles_status",
+    "resolve_effective_model_settings",
+    "today_date_key",
+    "validate_model_references",
+]

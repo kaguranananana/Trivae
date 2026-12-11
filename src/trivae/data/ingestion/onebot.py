@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from trivae.config.runtime_control import effective_ingest_group_ids, is_group_ingest_enabled
+from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.ingestion.onebot_segments import (
     ONEBOT_MESSAGE_ID_PREFIX,
     POSITIVE_INT_RE,
@@ -168,6 +170,7 @@ class OneBotIngestService:
         database_path: Path,
         *,
         allowed_group_ids: Collection[str] | None = None,
+        control_store: RuntimeControlStore | None = None,
     ) -> None:
         normalized_groups: frozenset[str] | None = None
         if allowed_group_ids is not None:
@@ -182,6 +185,7 @@ class OneBotIngestService:
             normalized_groups = frozenset(parsed)
         self._store = SQLiteCanonicalStore(database_path)
         self._allowed_group_ids = normalized_groups
+        self._control_store = control_store
         self._lock = threading.Lock()
 
     def close(self) -> None:
@@ -196,9 +200,12 @@ class OneBotIngestService:
 
     @property
     def allowed_group_ids(self) -> frozenset[str] | None:
-        """返回当前配置的白名单群号（未限制时为 None）。"""
+        """返回当前生效的白名单群号（结合启动配置与控制面热更新；未限制时为 None）。"""
 
-        return self._allowed_group_ids
+        return effective_ingest_group_ids(
+            control_store=self._control_store,
+            startup_allowed_group_ids=self._allowed_group_ids,
+        )
 
     def latest_group_timestamp_ms(self, group_id: str) -> int | None:
         """读取指定群在 Canonical Store 中的最新消息时间戳（毫秒）。"""
@@ -231,7 +238,11 @@ class OneBotIngestService:
         return OneBotIngestOutcome(status="ignored", reason=f"post_type:{post_type}")
 
     def _is_group_allowed(self, group_id: str) -> bool:
-        return self._allowed_group_ids is None or group_id in self._allowed_group_ids
+        return is_group_ingest_enabled(
+            group_id,
+            control_store=self._control_store,
+            startup_allowed_group_ids=self._allowed_group_ids,
+        )
 
     def _current_revision(self) -> int:
         row = self._store.connection.execute(

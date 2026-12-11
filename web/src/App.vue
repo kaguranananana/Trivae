@@ -6,6 +6,7 @@ import { useConversationsStore } from '@/stores/conversations'
 import { useScopeStore } from '@/stores/scope'
 import { onKeyStroke, useMediaQuery, useStorage, useEventListener } from '@vueuse/core'
 import AssistantTurn from '@/components/chat/AssistantTurn.vue'
+import AdminConsole from '@/components/admin/AdminConsole.vue'
 import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import ChatComposer from '@/components/composer/ChatComposer.vue'
 import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
@@ -15,7 +16,15 @@ import { useFollowTail } from '@/composables/useFollowTail'
 import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget, SystemStatusDTO } from '@/types/contracts'
 import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
-import { readConversationIdFromUrl, readScopeFromUrl, writeConversationIdToUrl, writeNavigationToUrl } from '@/utils/url'
+import {
+  exitAdminUrl,
+  isAdminUrl,
+  readConversationIdFromUrl,
+  readScopeFromUrl,
+  writeAdminUrl,
+  writeConversationIdToUrl,
+  writeNavigationToUrl,
+} from '@/utils/url'
 
 const LAST_SCOPE_STORAGE_KEY = 'trivae:last-scope'
 
@@ -72,6 +81,21 @@ const sidebarToggle = ref<HTMLButtonElement | null>(null)
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
 const systemStatusBar = ref<InstanceType<typeof SystemStatusBar> | null>(null)
 const systemStatus = ref<SystemStatusDTO | null>(null)
+const isAdminMode = ref(isAdminUrl())
+
+function openAdminConsole(): void {
+  sidebarOpen.value = false
+  closeSourcePanel(false)
+  writeAdminUrl('overview')
+  isAdminMode.value = true
+}
+
+async function exitAdminConsole(): Promise<void> {
+  exitAdminUrl()
+  isAdminMode.value = false
+  await scopeStore.load()
+  await restoreUrl(true)
+}
 
 const onebotOfflineAlert = computed(() => {
   const state = systemStatus.value?.onebot.status
@@ -277,11 +301,22 @@ async function restoreUrl(allowDefault = false): Promise<void> {
 }
 
 onMounted(async () => {
+  isAdminMode.value = isAdminUrl()
+  if (isAdminMode.value) return
   await scopeStore.load()
   if (scopeStore.catalogError) readinessText.value = `聊天范围加载失败：${scopeStore.catalogError}`
   await restoreUrl(true)
 })
-useEventListener(window, 'popstate', () => { void restoreUrl(false) })
+useEventListener(window, 'popstate', () => {
+  const adminNow = isAdminUrl()
+  isAdminMode.value = adminNow
+  if (!adminNow) {
+    void (async () => {
+      if (!scopeStore.catalogLoaded) await scopeStore.load()
+      await restoreUrl(true)
+    })()
+  }
+})
 
 onKeyStroke('Escape', (event) => {
   if (event.defaultPrevented || (event.target as HTMLElement)?.closest('dialog')) return
@@ -419,7 +454,8 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
 </script>
 
 <template>
-  <div class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
+  <AdminConsole v-if="isAdminMode" @exit="exitAdminConsole" />
+  <div v-else class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
     <button v-if="sidebarOpen" type="button" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
 
     <aside
@@ -432,7 +468,16 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
     >
       <div class="sidebar-brand">
         <span class="brand-wordmark">Trivae</span>
-        <button ref="sidebarClose" type="button" class="icon-button ml-auto" aria-label="收起侧栏" title="收起侧栏" @click="collapseSidebar">
+        <button
+          type="button"
+          class="sidebar-admin-btn"
+          data-testid="open-admin-btn"
+          title="打开管理后台"
+          @click="openAdminConsole"
+        >
+          后台
+        </button>
+        <button ref="sidebarClose" type="button" class="icon-button" aria-label="收起侧栏" title="收起侧栏" @click="collapseSidebar">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <rect x="3" y="4" width="18" height="16" rx="3" />
             <path d="M9 4v16m6-11-3 3 3 3" stroke-linecap="round" stroke-linejoin="round" />

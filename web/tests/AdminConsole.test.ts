@@ -1,0 +1,292 @@
+// @vitest-environment happy-dom
+import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import AdminConsole from '@/components/admin/AdminConsole.vue'
+import { adminApi } from '@/api/admin'
+
+vi.mock('@/api/admin', () => ({
+  adminApi: {
+    authStatus: vi.fn(),
+    login: vi.fn(),
+    logout: vi.fn(),
+    overview: vi.fn(),
+    getConfig: vi.fn(),
+    patchConfig: vi.fn(),
+    groups: vi.fn(),
+    patchGroup: vi.fn(),
+    triggerBackfill: vi.fn(),
+    semanticStatus: vi.fn(),
+    triggerSemanticUpdate: vi.fn(),
+    traces: vi.fn(),
+    traceDetail: vi.fn(),
+    usage: vi.fn(),
+    events: vi.fn(),
+    notifications: vi.fn(),
+    sendTestMail: vi.fn(),
+  },
+}))
+
+const mockOverview = {
+  system: {
+    checked_at_ms: 1765411200000,
+    today_start_ms: 1765382400000,
+    database: {
+      status: 'ready',
+      session_count: 2,
+      message_count: 1200,
+      today_message_count: 45,
+      latest_message_timestamp_ms: 1765411100000,
+    },
+    semantic: {
+      status: 'ready',
+      canonical_message_count: 1200,
+      indexed_message_count: 1200,
+      lag_messages: 0,
+      last_error: null,
+    },
+    provider: { status: 'ready', provider: 'deepseek', model: 'deepseek-flash' },
+    onebot: {
+      configured: true,
+      status: 'online' as const,
+      ws_connections: 1,
+      qr_available: false,
+      inserted: 45,
+      errors: 0,
+      backfill_inserted: 3,
+      last_backfill_at: 1765410000000,
+    },
+  },
+  config: {
+    version: 2,
+    updated_at: '2026-12-11T15:00:00+08:00',
+    models: {
+      web_model_id: 'gpt-6.2-sol',
+      onebot_model_id: 'deepseek-flash',
+      max_tool_rounds: 6,
+      reasoning_effort: 'medium',
+      answer_calibration_enabled: true,
+    },
+    onebot: {
+      reply_paused: false,
+      admin_user_ids: ['2813288477'],
+      private_reply_enabled: true,
+      private_reply_user_ids: null,
+      default_group_cooldown_seconds: 15,
+      default_group_daily_limit: 50,
+      default_user_daily_limit: 10,
+      groups: {},
+    },
+  },
+  effective_models: {
+    web: { status: 'ready' as const, profile_id: 'gpt-6.2-sol', provider: 'chatgpt-plan', model: 'gpt-6.2-sol', max_tool_rounds: 6, answer_calibration_enabled: true },
+    onebot: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, answer_calibration_enabled: true },
+  },
+  semantic_job: { running: false, last_started_at_ms: null, last_finished_at_ms: null, last_result: null, last_error: null },
+  notifications: { mail_configured: true, mail_env_source: '.env.alert', recipient: 'admin@example.com', smtp_host: 'smtp.qq.com', mail_error: null, monitor_state: {} },
+  usage_7d: { queries: 18, errors: 1, input_tokens: 45000, output_tokens: 8000, cached_tokens: 22500, cache_hit_rate: 0.5, avg_duration_ms: 4200 },
+  recent_events: [{ event_id: 1, created_at_ms: 1765411100000, level: 'info' as const, category: 'onebot', message: 'NapCat 已连接', detail: null }],
+}
+
+const mockConfig = {
+  config: mockOverview.config,
+  model_profiles: [
+    {
+      id: 'gpt-6.2-sol',
+      provider: 'chatgpt-plan',
+      model: 'gpt-6.2-sol',
+      auth_type: 'chatgpt_oauth',
+      auth_env: null,
+      default_reasoning_effort: 'medium',
+      supported_reasoning_efforts: ['medium', 'high'],
+      is_catalog_default: true,
+      ready: true,
+      error_code: null,
+      message: null,
+    },
+    {
+      id: 'deepseek-flash',
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      auth_type: 'api_key',
+      auth_env: 'DEEPSEEK_API_KEY',
+      default_reasoning_effort: null,
+      supported_reasoning_efforts: [],
+      is_catalog_default: false,
+      ready: true,
+      error_code: null,
+      message: null,
+    },
+  ],
+  effective_models: mockOverview.effective_models,
+}
+
+const mockGroups = {
+  groups: [
+    {
+      group_id: '831907794',
+      session_id: 'qq:831907794',
+      name: '技术交流群',
+      platform: 'qq',
+      chat_type: 'group',
+      message_count: 980,
+      today_message_count: 32,
+      earliest_timestamp_ms: 1760000000000,
+      latest_timestamp_ms: 1765411100000,
+      semantic_chunk_count: 140,
+      semantic_latest_timestamp_ms: 1765410000000,
+      is_custom_rule: true,
+      rule: {
+        ingest_enabled: true,
+        reply_mode: 'admins_only' as const,
+        reply_allowlist_user_ids: [],
+        cooldown_seconds: null,
+        daily_limit: null,
+        user_daily_limit: null,
+        model_id: null,
+      },
+      today_reply_count: 4,
+    },
+  ],
+  startup_defaults: { ingest_group_ids: ['831907794'], reply_group_ids: [], private_reply_user_ids: ['2813288477'] },
+  today_user_reply_counts: { '2813288477': 4 },
+}
+
+describe('AdminConsole', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    window.history.replaceState(null, '', '/admin')
+    vi.mocked(adminApi.overview).mockResolvedValue(mockOverview)
+    vi.mocked(adminApi.getConfig).mockResolvedValue(mockConfig)
+    vi.mocked(adminApi.patchConfig).mockResolvedValue(mockConfig)
+    vi.mocked(adminApi.groups).mockResolvedValue(mockGroups)
+    vi.mocked(adminApi.patchGroup).mockResolvedValue({ group_id: '831907794', version: 3, rule: { ...mockGroups.groups[0]!.rule, reply_mode: 'everyone' } })
+    vi.mocked(adminApi.traces).mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          trace_id: 'trace-demo-1',
+          request_id: 'onebot-group:831907794:2813288477:a1b2c3d4',
+          channel: 'qq_group',
+          group_id: '831907794',
+          user_id: '2813288477',
+          query: '群里今天讨论了什么技术话题？',
+          scope_session_ids: ['qq:831907794'],
+          started_at: '2026-12-11T15:10:00+08:00',
+          terminal_at: '2026-12-11T15:10:03+08:00',
+          terminal_outcome: 'ok',
+          duration_ms: 3000,
+          provider: 'deepseek',
+          model: 'deepseek-flash',
+          tool_count: 2,
+          error_code: null,
+          input_tokens: 1200,
+          output_tokens: 300,
+          cached_tokens: 600,
+          total_tokens: 1500,
+          cache_hit_rate: 0.5,
+        },
+      ],
+    })
+    vi.mocked(adminApi.traceDetail).mockResolvedValue({
+      trace_id: 'trace-demo-1',
+      request_id: 'onebot-group:831907794:2813288477:a1b2c3d4',
+      channel: 'qq_group',
+      group_id: '831907794',
+      user_id: '2813288477',
+      query: '群里今天讨论了什么技术话题？',
+      scope: { allowed_session_ids: ['qq:831907794'] },
+      started_at: '2026-12-11T15:10:00+08:00',
+      terminal_at: '2026-12-11T15:10:03+08:00',
+      terminal_status: 'completed',
+      terminal_outcome: 'ok',
+      completeness: 'complete',
+      duration_ms: 3000,
+      providers: ['deepseek'],
+      models: ['deepseek-flash'],
+      configuration: {},
+      model_turns: 2,
+      tool_count: 1,
+      retrieval_count: 1,
+      usage: { input_tokens: 1200, output_tokens: 300, cached_tokens: 600, total_tokens: 1500, cache_hit_rate: 0.5 },
+      stage_durations_ms: { runtime: 2800 },
+      steps: [
+        { sequence: 3, kind: 'thinking', title: '模型思考', text: '先按时间范围检索今日技术关键词', duration_ms: 400, outcome: 'ok' },
+        { sequence: 4, kind: 'tool', title: '调用工具：lexical_search', tool_name: 'lexical_search', arguments: { query: '技术' }, result: { returned_messages: 5 }, duration_ms: 85, outcome: 'ok' },
+      ],
+      final_answer: '今天群里主要讨论了 SQLite WAL 锁优化。',
+      failures: [],
+      event_count: 8,
+    })
+    vi.mocked(adminApi.usage).mockResolvedValue({
+      days: 7,
+      totals: mockOverview.usage_7d,
+      by_day: [{ date: '2026-12-11', queries: 18, errors: 1, input_tokens: 45000, output_tokens: 8000, cached_tokens: 22500 }],
+      by_channel: [{ channel: 'qq_group', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000 }],
+      by_model: [{ model: 'deepseek-flash', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000, cached_tokens: 12000 }],
+      by_group: [{ group_id: '831907794', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000 }],
+      qq_reply_history: [],
+    })
+    vi.mocked(adminApi.events).mockResolvedValue({ items: mockOverview.recent_events })
+  })
+
+  it('requires password login when auth_required is true and unlocks on success', async () => {
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: true, authenticated: false, local_only_blocked: false })
+    vi.mocked(adminApi.login).mockResolvedValue({ status: 'ok', auth_required: true, authenticated: true, local_only_blocked: false })
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-login-gate"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="admin-password-input"]').setValue('secret123')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(adminApi.login).toHaveBeenCalledWith('secret123')
+    expect(wrapper.find('[data-testid="admin-tab-overview"]').exists()).toBe(true)
+  })
+
+  it('navigates across models, groups, traces, and logs tabs and persists group rule changes', async () => {
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(wrapper.text()).toContain('NapCat 实时采集')
+
+    // 切到模型页并修改数字输入（验证 Vue number 绑定不触发 .trim 报错）后保存
+    await wrapper.find('[data-testid="admin-nav-models"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="admin-web-model-select"]').setValue('deepseek-flash')
+    await wrapper.find('[data-testid="admin-max-tool-rounds"]').setValue(5)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(adminApi.patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        models: expect.objectContaining({ web_model_id: 'deepseek-flash', max_tool_rounds: 5 }),
+      }),
+    )
+
+    // 切到群聊权限页并把群回复改为所有人
+    await wrapper.find('[data-testid="admin-nav-groups"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('技术交流群')
+    await wrapper.find('[data-testid="admin-group-reply-mode-831907794"]').setValue('everyone')
+    await wrapper.find('[data-testid="admin-group-save-831907794"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.patchGroup).toHaveBeenCalledWith(
+      '831907794',
+      expect.objectContaining({ reply_mode: 'everyone' }),
+    )
+
+    // 切到思考与工具监控页，自动加载首条 Trace 的思考与工具调用详情
+    await wrapper.find('[data-testid="admin-nav-traces"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('先按时间范围检索今日技术关键词')
+    expect(wrapper.text()).toContain('调用工具：lexical_search')
+    expect(wrapper.text()).toContain('SQLite WAL 锁优化')
+
+    // 切到用量与日志页
+    await wrapper.find('[data-testid="admin-nav-logs"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('NapCat 已连接')
+  })
+})

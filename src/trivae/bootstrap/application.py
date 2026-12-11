@@ -13,7 +13,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
 
-from trivae.bootstrap.status import ApplicationReadiness, ProviderReadiness
+from trivae.bootstrap.runtime_manager import DynamicRuntimeManager
+from trivae.bootstrap.status import ApplicationReadiness
 from trivae.capabilities.contracts import (
     ExecuteSQLInput,
     ExecutionScope,
@@ -46,7 +47,9 @@ from trivae.capabilities.tools import (
     SearchMessagesTool,
     SemanticSearchTool,
 )
-from trivae.config.settings import ModelSettings, SettingsError, load_settings
+from trivae.config.runtime_control import default_control_database_path
+from trivae.config.runtime_control_store import RuntimeControlStore
+from trivae.config.settings import ModelSettings
 from trivae.conversation import (
     Conversation,
     ConversationScopeError,
@@ -86,11 +89,9 @@ from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import SQLiteImportDiagnosticsReader, SQLiteTraceStore, TraceStoreError
 from trivae.observability.text import TraceTextLogError, TraceTextLogWriter, TraceTextView
 from trivae.observability.transcript import TranscriptContextMode
-from trivae.query.calibration import EvidenceAnswerCalibrator
 from trivae.query.completion import CompletionProviderError
 from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
 from trivae.query.evidence import MessageSource, SourceInspectionError, scope_snapshot
-from trivae.query.orchestrator import QueryOrchestrator
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntime, RuntimeResult
 from trivae.query.streaming import (
     DEFAULT_THINKING_VISIBILITY_POLICY,
@@ -144,6 +145,8 @@ class TrivaeApplication:
         evaluation_store: EvaluationStore | None = None,
         evaluation_database_path: Path | None = None,
         evaluation_runner: EvaluationRunner | None = None,
+        control_store: RuntimeControlStore | None = None,
+        runtime_channel: Literal["web", "onebot"] = "web",
     ) -> None:
         self.store = store
         self.importer = importer
@@ -169,17 +172,41 @@ class TrivaeApplication:
         self._evaluation_store = evaluation_store
         self._lexical_index = lexical_index
         self._semantic_index = semantic_index
-        self._agent_runtime = agent_runtime
-        self._query_orchestrator: QueryOrchestrator | None = None
+        self._control_database_path = default_control_database_path(store.database_path)
+        self._control_store = control_store
+        self._owns_control_store = control_store is None
+        self._runtime_manager = DynamicRuntimeManager(
+            capability_registry=capability_registry,
+            control_store_getter=self._peek_control_store,
+            channel=runtime_channel,
+            pinned_runtime=agent_runtime,
+        )
         self._evaluation_runner_instance: EvaluationRunner | None = evaluation_runner
         self._warmup_started = False
         self._warmup_lock = threading.Lock()
         self._closed = False
 
     @property
-    def evaluation_store(self) -> EvaluationStore:
-        """按需打开评测库，避免 Web 启动无谓创建/占用连接。"""
+    def _agent_runtime(self) -> AgentRuntime | None:
+        return self._runtime_manager.pinned_runtime
 
+    @_agent_runtime.setter
+    def _agent_runtime(self, runtime: AgentRuntime | None) -> None:
+        self._runtime_manager.pinned_runtime = runtime
+
+    @property
+    def control_store(self) -> RuntimeControlStore:
+        if self._control_store is None:
+            self._control_store = RuntimeControlStore(self._control_database_path)
+        return self._control_store
+
+    def _peek_control_store(self) -> RuntimeControlStore | None:
+        if self._control_store is None and self._control_database_path.is_file():
+            self._control_store = RuntimeControlStore(self._control_database_path)
+        return self._control_store
+
+    @property
+    def evaluation_store(self) -> EvaluationStore:
         if self._evaluation_store is None:
             self._evaluation_store = SQLiteEvaluationStore(self._evaluation_database_path)
         return self._evaluation_store
@@ -257,10 +284,7 @@ class TrivaeApplication:
             semantic_error_code = getattr(exc, "error_code", type(exc).__name__)
             semantic_message = str(exc)
 
-        try:
-            provider = ProviderReadiness.from_settings(load_settings())
-        except SettingsError as exc:
-            provider = ProviderReadiness.not_configured(type(exc).__name__, str(exc))
+        provider = self._runtime_manager.resolve_provider_readiness()
 
         return ApplicationReadiness(
             database_status=database_status,
@@ -591,6 +615,7 @@ class TrivaeApplication:
         abort_event: object | None = None,
         thinking_visibility_policy: Collection[str] | None = None,
         provisional_answer_streaming: bool = False,
+        model_group_id: str | None = None,
     ) -> QueryResult:
         """Query 的正式 Application 入口，standard/planned 共享同一 runtime。
 
@@ -672,11 +697,9 @@ class TrivaeApplication:
                     "prior_context_count": len(effective_request.prior_context),
                 },
             )
-            runtime = self._get_agent_runtime()
-            # 实际模型配置由 Runtime 提供；Evaluation 的冻结声明不能冒充执行事实。
+            runtime, orchestrator = self._runtime_manager.get_runtime_and_orchestrator(group_id=model_group_id)
             safe_configuration = getattr(runtime, "safe_configuration", None)
             if callable(safe_configuration):
-                # 这里只接收 Provider-neutral 安全投影，OAuth 凭证从不进入 Application。
                 trace.emit(
                     stage="runtime",
                     operation="runtime.configuration",
@@ -686,7 +709,6 @@ class TrivaeApplication:
                     outcome="ok",
                     payload=safe_configuration(),
                 )
-            orchestrator = self._ensure_query_orchestrator(runtime)
             result = await orchestrator.run(
                 effective_request,
                 trace=trace,
@@ -717,22 +739,6 @@ class TrivaeApplication:
                 self._emit_query_exception(trace, exc)
             setattr(exc, "trace_id", trace.trace_id)
             raise
-
-    def _ensure_query_orchestrator(self, runtime: AgentRuntime) -> QueryOrchestrator:
-        if self._query_orchestrator is not None:
-            return self._query_orchestrator
-        calibration_completion = (
-            getattr(runtime, "complete_calibration_text_with_observation", None)
-            if getattr(runtime, "supports_answer_calibration", False)
-            else None
-        )
-        calibrator = EvidenceAnswerCalibrator(calibration_completion) if callable(calibration_completion) else None
-        self._query_orchestrator = QueryOrchestrator(
-            runtime,
-            capability_names=self.capability_registry.names(),
-            calibrator=calibrator,
-        )
-        return self._query_orchestrator
 
     def _commit_successful_turn(
         self,
@@ -954,16 +960,7 @@ class TrivaeApplication:
         return conversation
 
     def _get_agent_runtime(self) -> AgentRuntime:
-        """惰性构造 provider runtime，保持检索-only Application 无 provider 依赖。"""
-
-        if self._agent_runtime is None:
-            # 延迟导入和构造 provider，避免应用创建阶段触发密钥校验或网络 client。
-            from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
-
-            self._agent_runtime = OpenAIAgentsRuntimeAdapter(
-                capability_registry=self.capability_registry,
-            )
-        return self._agent_runtime
+        return self._runtime_manager.get_runtime()
 
     def _ensure_open(self) -> None:
         """关闭后的 Application 不能静默重建资源或继续发起请求。"""
@@ -978,9 +975,7 @@ class TrivaeApplication:
             return
         self._closed = True
         closers: list[Callable[[], object]] = [
-            fn
-            for target in (self._agent_runtime,)
-            if callable(fn := getattr(target, "aclose", None))
+            self._runtime_manager.aclose,
         ] + [
             fn
             for target in (
@@ -990,6 +985,7 @@ class TrivaeApplication:
                 self.read_repository,
                 self._import_diagnostics_reader,
                 self._trace_store,
+                self._control_store if self._owns_control_store else None,
                 self._evaluation_store,
                 self.store,
             )
@@ -1009,8 +1005,7 @@ class TrivaeApplication:
         try:
             await _close_in_order(0)
         finally:
-            self._agent_runtime = None
-            self._query_orchestrator = None
+            self._control_store = None
 
     def close(self) -> None:
         """同步 lifecycle 包装；运行中的 event loop 必须显式使用 await aclose。"""
@@ -1071,6 +1066,8 @@ def create_application(
     semantic_index_path: Path | None = None,
     semantic_index: SQLiteSemanticIndex | None = None,
     semantic_provider: EmbeddingProvider | None = None,
+    control_store: RuntimeControlStore | None = None,
+    runtime_channel: Literal["web", "onebot"] = "web",
 ) -> TrivaeApplication:
     """Composition Root 统一装配 write/read/derived/retrieval/capability 组件。"""
 
@@ -1161,4 +1158,6 @@ def create_application(
         trace_store=trace_store,
         evaluation_store=evaluation_store,
         evaluation_database_path=resolved_eval_db_path,
+        control_store=control_store,
+        runtime_channel=runtime_channel,
     )

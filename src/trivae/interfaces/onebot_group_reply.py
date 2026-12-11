@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
+from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.ingestion.onebot import ONEBOT_PLATFORM
 from trivae.data.ingestion.onebot_segments import (
     normalize_segments,
@@ -73,12 +75,13 @@ class OneBotGroupReplyHandler:
     def __init__(
         self,
         *,
-        allowed_group_ids: Collection[str],
+        allowed_group_ids: Collection[str] | None = None,
         database_path: Path | None = None,
         query_runner: GroupQueryRunnerFn | None = None,
         timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
         cooldown_seconds: float = DEFAULT_GROUP_COOLDOWN_SECONDS,
         bot_nickname: str = DEFAULT_BOT_NICKNAME,
+        control_store: RuntimeControlStore | None = None,
     ) -> None:
         if database_path is None and query_runner is None:
             raise ValueError("Either database_path or query_runner must be provided")
@@ -87,12 +90,18 @@ class OneBotGroupReplyHandler:
         if cooldown_seconds < 0:
             raise ValueError("cooldown_seconds must be non-negative")
 
-        self.allowed_group_ids = parse_positive_id_set(allowed_group_ids, label="QQ group ID in group reply allowlist")
+        if allowed_group_ids is None:
+            if control_store is None:
+                raise ValueError("QQ group ID in group reply allowlist cannot be empty")
+            self.allowed_group_ids: frozenset[str] = frozenset()
+        else:
+            self.allowed_group_ids = parse_positive_id_set(allowed_group_ids, label="QQ group ID in group reply allowlist")
         self._database_path = database_path
         self._query_runner = query_runner
         self._timeout_seconds = timeout_seconds
         self._cooldown_seconds = cooldown_seconds
         self._bot_nickname = bot_nickname.strip() or DEFAULT_BOT_NICKNAME
+        self._control_store = control_store
         self._application: TrivaeApplication | None = None
         self._in_flight_groups: dict[str, object] = {}
         self._last_reply_monotonic: dict[str, float] = {}
@@ -101,7 +110,11 @@ class OneBotGroupReplyHandler:
     def _ensure_application(self) -> TrivaeApplication:
         if self._application is None:
             assert self._database_path is not None
-            self._application = create_application(self._database_path)
+            self._application = create_application(
+                self._database_path,
+                control_store=self._control_store,
+                runtime_channel="onebot",
+            )
         return self._application
 
     def cancel_for_client(self, action_client: OneBotWsActionClient) -> int:
@@ -127,17 +140,34 @@ class OneBotGroupReplyHandler:
             self._application.close()
             self._application = None
 
+    def _is_group_user_authorized(self, group_id: str, user_id: str) -> bool:
+        if self._control_store is None:
+            return group_id in self.allowed_group_ids
+        cfg = self._control_store.read_config().onebot
+        if cfg.reply_paused:
+            return False
+        rule = cfg.groups.get(group_id)
+        if rule is None:
+            return group_id in self.allowed_group_ids
+        if rule.reply_mode == "off":
+            return False
+        if rule.reply_mode == "admins_only":
+            return user_id in cfg.admin_user_ids
+        if rule.reply_mode == "allowlist":
+            return user_id in rule.reply_allowlist_user_ids or user_id in cfg.admin_user_ids
+        return True
+
     def matches_group_event(self, event: Mapping[str, Any]) -> GroupMentionRequest | None:
-        """若为白名单群内有效 @小号 提问，返回标准化请求；否则返回 None。"""
+        """若为已授权群内有效 @小号 提问，返回标准化请求；否则返回 None。"""
 
         if event.get("post_type") != "message" or event.get("message_type") != "group":
             return None
         group_id = coerce_positive_id(event.get("group_id"))
-        if group_id is None or group_id not in self.allowed_group_ids:
-            return None
         user_id = coerce_positive_id(event.get("user_id"))
         self_id = coerce_positive_id(event.get("self_id"))
-        if user_id is None or self_id is None or user_id == self_id:
+        if group_id is None or user_id is None or self_id is None or user_id == self_id:
+            return None
+        if not self._is_group_user_authorized(group_id, user_id):
             return None
 
         raw_message = event.get("message")
@@ -197,10 +227,52 @@ class OneBotGroupReplyHandler:
         if matched.group_id in self._in_flight_groups:
             logger.info("ONEBOT_GROUP_REPLY_BUSY group_id=%s user_id=%s", matched.group_id, matched.user_id)
             return False
-        if self._cooldown_seconds > 0:
+        cooldown_seconds = self._cooldown_seconds
+        if self._control_store is not None:
+            cfg = self._control_store.read_config().onebot
+            rule = cfg.groups.get(matched.group_id)
+            cooldown_seconds = (
+                rule.cooldown_seconds
+                if rule is not None and rule.cooldown_seconds is not None
+                else cfg.default_group_cooldown_seconds
+            )
+        if cooldown_seconds > 0:
             last_done = self._last_reply_monotonic.get(matched.group_id)
-            if last_done is not None and (time.monotonic() - last_done) < self._cooldown_seconds:
+            if last_done is not None and (time.monotonic() - last_done) < cooldown_seconds:
                 logger.info("ONEBOT_GROUP_REPLY_COOLDOWN group_id=%s user_id=%s", matched.group_id, matched.user_id)
+                return False
+        if self._control_store is not None:
+            cfg = self._control_store.read_config().onebot
+            rule = cfg.groups.get(matched.group_id)
+            group_limit = (
+                rule.daily_limit
+                if rule is not None and rule.daily_limit is not None
+                else cfg.default_group_daily_limit
+            )
+            user_limit = (
+                rule.user_daily_limit
+                if rule is not None and rule.user_daily_limit is not None
+                else cfg.default_user_daily_limit
+            )
+            allowed, reason = self._control_store.check_and_record_daily_reply(
+                group_id=matched.group_id,
+                user_id=matched.user_id,
+                group_limit=group_limit,
+                user_limit=user_limit,
+            )
+            if not allowed:
+                logger.info(
+                    "ONEBOT_GROUP_REPLY_QUOTA group_id=%s user_id=%s reason=%s",
+                    matched.group_id,
+                    matched.user_id,
+                    reason,
+                )
+                self._control_store.record_event(
+                    level="warning",
+                    category="onebot_reply",
+                    message=f"群 {matched.group_id} 用户 {matched.user_id} 触发每日回复上限",
+                    detail={"group_id": matched.group_id, "user_id": matched.user_id, "reason": reason},
+                )
                 return False
 
         token = object()
@@ -223,9 +295,10 @@ class OneBotGroupReplyHandler:
         task.add_done_callback(lambda done: self._tasks.pop(done, None))
         return True
 
-    async def _run_query(self, group_id: str, question: str) -> str:
+    async def _run_query(self, group_id: str, question: str, *, user_id: str | None = None) -> str:
         if self._query_runner is not None:
             return await self._query_runner(group_id, question)
+        req_id = f"onebot-group:{group_id}:{user_id or '0'}:{uuid.uuid4().hex[:8]}"
         return await run_trivae_query(
             self._ensure_application(),
             question,
@@ -233,6 +306,8 @@ class OneBotGroupReplyHandler:
             max_chars=MAX_GROUP_FORWARD_CHARS,
             full_capabilities=_GROUP_FULL_CAPABILITIES,
             lexical_only_capabilities=_GROUP_LEXICAL_ONLY_CAPABILITIES,
+            request_id=req_id,
+            model_group_id=group_id,
         )
 
     async def _handle_group_query(
@@ -249,7 +324,7 @@ class OneBotGroupReplyHandler:
         try:
             try:
                 reply_text = await asyncio.wait_for(
-                    self._run_query(request.group_id, request.question),
+                    self._run_query(request.group_id, request.question, user_id=request.user_id),
                     timeout=self._timeout_seconds,
                 )
             except asyncio.TimeoutError:
@@ -257,6 +332,13 @@ class OneBotGroupReplyHandler:
                 if on_error is not None:
                     on_error()
                 logger.warning("ONEBOT_GROUP_REPLY_TIMEOUT group_id=%s user_id=%s", request.group_id, request.user_id)
+                if self._control_store is not None:
+                    self._control_store.record_event(
+                        level="warning",
+                        category="onebot_reply",
+                        message=f"群 {request.group_id} 查询超时",
+                        detail={"group_id": request.group_id, "user_id": request.user_id},
+                    )
                 reply_text = "这次查询超时了，可以缩小时间范围或关键词再试一次。"
             except asyncio.CancelledError:
                 raise
@@ -270,6 +352,13 @@ class OneBotGroupReplyHandler:
                     request.user_id,
                     type(exc).__name__,
                 )
+                if self._control_store is not None:
+                    self._control_store.record_event(
+                        level="error",
+                        category="onebot_reply",
+                        message=f"群 {request.group_id} 查询失败：{type(exc).__name__}",
+                        detail={"group_id": request.group_id, "user_id": request.user_id, "error": type(exc).__name__},
+                    )
                 reply_text = "查询暂时出错，请稍后再试。"
 
             nodes = build_group_forward_nodes(

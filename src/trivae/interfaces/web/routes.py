@@ -15,6 +15,7 @@ from trivae.observability.contracts import TraceProjection
 from trivae.observability.sqlite import TraceStoreError
 
 from . import conversation as conversation_routes
+from .admin_routes import create_admin_router
 from .contracts import (
     ConversationCreateRequest,
     ConversationRenameRequest,
@@ -41,6 +42,7 @@ def create_api_router(
     registry: QueryStopRegistry,
     allow_reveal: bool,
     system_status_config: SystemStatusConfig | None = None,
+    admin_password: str | None = None,
 ) -> APIRouter:
     """构造 API 路由；reveal 类本地 OS 能力由 allow_reveal 显式开启。"""
 
@@ -220,6 +222,14 @@ def create_api_router(
             detail={"error_code": exc.error_code, "message": exc.message},
         )
 
+    router.include_router(
+        create_admin_router(
+            application,
+            allow_local=allow_reveal,
+            system_status_config=resolved_status_config,
+            admin_password=admin_password,
+        )
+    )
     return router
 
 

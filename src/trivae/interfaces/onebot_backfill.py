@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -322,12 +323,75 @@ async def backfill_allowed_groups(
     )
 
 
+class OneBotReceiverCounters:
+    """OneBot 接收端运行计数、心跳在线态与最近时间戳快照。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {
+            "inserted": 0, "duplicate": 0, "conflict": 0, "recalled": 0,
+            "ignored": 0, "replied": 0, "errors": 0, "ws_connections": 0,
+            "backfill_runs": 0, "backfill_inserted": 0,
+        }
+        self._timestamps: dict[str, int | None] = {
+            "last_connected_at": None, "last_disconnected_at": None,
+            "last_backfill_at": None, "last_heartbeat_at": None,
+        }
+        self._bot_online: bool | None = None
+
+    def record_outcome(self, outcome: OneBotIngestOutcome) -> None:
+        with self._lock:
+            self._counts[outcome.status] = self._counts.get(outcome.status, 0) + 1
+
+    def record_replied(self) -> None:
+        with self._lock:
+            self._counts["replied"] += 1
+
+    def record_error(self) -> None:
+        with self._lock:
+            self._counts["errors"] += 1
+
+    def record_backfill(self, summary: OneBotBackfillSummary) -> None:
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._counts["backfill_runs"] += 1
+            self._counts["backfill_inserted"] += summary.inserted
+            self._timestamps["last_backfill_at"] = now_ms
+
+    def record_heartbeat(self, online: bool | None) -> bool:
+        """记录心跳中的 QQ 在线态；若由离线转为在线则返回 True。"""
+
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            was_offline = self._bot_online is False
+            self._timestamps["last_heartbeat_at"] = now_ms
+            if online is not None:
+                self._bot_online = online
+            return was_offline and online is True
+
+    def add_ws(self, delta: int) -> None:
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._counts["ws_connections"] = max(0, self._counts["ws_connections"] + delta)
+            if delta > 0:
+                self._timestamps["last_connected_at"] = now_ms
+            elif delta < 0:
+                self._timestamps["last_disconnected_at"] = now_ms
+                if self._counts["ws_connections"] == 0:
+                    self._bot_online = None
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {**self._counts, **self._timestamps, "bot_online": self._bot_online}
+
+
 __all__ = [
     "ENV_ONEBOT_BACKFILL_ENABLED",
     "ENV_ONEBOT_BACKFILL_MAX_HOURS",
     "ENV_ONEBOT_BACKFILL_MAX_PER_GROUP",
     "OneBotBackfillSettings",
     "OneBotBackfillSummary",
+    "OneBotReceiverCounters",
     "OneBotWsActionClient",
     "OneBotWsActionError",
     "backfill_allowed_groups",
