@@ -411,7 +411,7 @@ def build_empty_output_recovery_prompt(
     *,
     max_bytes: int = _MAX_EVIDENCE_PACK_BYTES,
 ) -> str:
-    """当 Provider 在无工具终态意外返回纯空白文本时，复用主合成资格判定构造确定性 JSON 恢复提示。"""
+    """当 Provider 在无工具终态意外返回纯空白文本时，复用主合成资格判定构造确定性 Markdown 恢复提示。"""
     zero_allowed = has_verified_zero_result_evidence(tool_results)
     incomplete_empty = has_incomplete_empty_result_evidence(tool_results)
     if zero_allowed or incomplete_empty:
@@ -425,19 +425,20 @@ def build_empty_output_recovery_prompt(
             for r in tool_results
         ]
         if zero_allowed:
-            shape = '{"kind":"no_result","summary":"<state plainly what was searched based ONLY on Tool Execution Facts below, without claiming unverified emptiness or inventing timestamps/filters>","limitations":["<bounded caveats>"]}'
             rule = (
                 "Host-verified no_result eligibility: allowed. Report strictly what Tool Execution Facts actually executed: "
                 "only cite a Beijing Time (UTC+8) range if query_scope explicitly contains concrete start/end bounds (never output UTC timestamps; never invent timestamps for an empty archive or null bounds); "
                 "if any keyword, sender, or message_type filter was applied, preserve those exact filters and do NOT claim the entire time window had no messages; "
                 "if an unfiltered time window had zero messages (even with an auxiliary SQL count), do NOT invent non-existent keywords or filters. "
-                "Return ONLY this no_result JSON object with no positive topic claims."
+                "Reply directly in concise Markdown with no positive topic claims and no fabricated handles."
             )
         else:
-            shape = '{"kind":"insufficient_evidence","summary":"<report no matches in recoverable material and explain incomplete coverage; do not claim full scope is empty>","limitations":[]}'
-            rule = "Host-verified insufficient_evidence eligibility: allowed. Return ONLY this insufficient_evidence JSON object without inventing handles."
+            rule = (
+                "Host-verified insufficient_evidence eligibility: allowed. Reply directly in concise Markdown reporting "
+                "no matches in recoverable material and explaining incomplete coverage, without claiming full scope is empty or inventing handles."
+            )
         return (
-            f"Return ONLY one valid JSON object starting immediately with `{{` (no markdown fences, no commentary):\n{shape}\n"
+            "Write a direct, concise Markdown answer (no JSON wrapper, no outer code fences).\n"
             f"{rule}\n\n## User Question\n{query}\n\n## Reference / Prior Context\n{_prior_context_text(prior_context)}\n\n"
             f"## Tool Execution Facts\n{json.dumps(scope_facts, ensure_ascii=False, indent=2)}\n"
         )
@@ -453,12 +454,11 @@ def build_empty_output_recovery_prompt(
         max_bytes=max_bytes,
     )
     return (
-        "Synthesize a well-grounded final answer JSON for the user's question using ONLY the retrieved Trivae evidence below.\n"
-        "Return ONLY one valid JSON object starting immediately with `{` (no markdown fences, no commentary):\n"
-        '{"claims":[{"text":"... [m1-1]","limitations":[]}],"limitations":[]}\n'
+        "Synthesize a well-grounded final answer directly in clean Markdown (no JSON wrapper, no outer code fences) "
+        "for the user's question using ONLY the retrieved Trivae evidence below.\n"
         "Rules: lead with a clear takeaway; express all dates and times in Beijing Time (UTC+8) and never output UTC timestamps; "
         "attribute personal opinions accurately without overgeneralizing into consensus; "
         "separate bot/forwarded posts from human firsthand experience; never cite messages replying to an unrelated topic; "
-        "cite 1..20 verbatim handles per claim inline as `[mN-K]`/`[sN-K]` (optional `sources` array only needed for extra non-inline handles).\n\n"
+        "cite 1..20 verbatim handles per `###` section inline as `[mN-K]`/`[sN-K]`.\n\n"
         f"## User Question\n{query}\n\n## Reference / Prior Context\n{_prior_context_text(prior_context)}\n\n## Retrieved Evidence\n{evidence_text}\n"
     )

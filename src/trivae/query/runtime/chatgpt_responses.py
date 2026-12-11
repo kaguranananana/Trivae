@@ -185,7 +185,7 @@ class ChatGPTResponsesModel(Model):
                 )
             self._validated = True
 
-    def request_projection(self) -> dict[str, object]:
+    def request_projection(self, *, json_mode: bool = False) -> dict[str, object]:
         """公开的实际请求参数；不包括凭证和模型上下文正文。"""
 
         return {
@@ -194,7 +194,7 @@ class ChatGPTResponsesModel(Model):
             "endpoint": RESPONSES_ENDPOINT,
             "store": False,
             "stream": True,
-            "text": {"format": {"type": "json_object"}},
+            "text": {"format": {"type": "json_object" if json_mode else "text"}},
             "reasoning": self._reasoning_parameters(),
             "include": ["reasoning.encrypted_content"],
         }
@@ -216,6 +216,8 @@ class ChatGPTResponsesModel(Model):
         tools: list[Tool],
         output_schema: AgentOutputSchemaBase | None,
         handoffs: list[Handoff],
+        *,
+        json_mode: bool = False,
     ) -> dict[str, Any]:
         """从允许字段构造请求，禁止 extra_args 把旧 Chat Completions 参数带入。"""
 
@@ -232,7 +234,7 @@ class ChatGPTResponsesModel(Model):
             "stream": True,
             "include": ["reasoning.encrypted_content"],
             "reasoning": self._reasoning_parameters(),
-            "text": {"format": {"type": "json_object"}},
+            "text": {"format": {"type": "json_object" if json_mode else "text"}},
         }
         if system_instructions:
             payload["instructions"] = system_instructions
@@ -272,6 +274,9 @@ class ChatGPTResponsesModel(Model):
         # 每次流独立保存旁路响应身份，不能跨请求复用。
         metadata_response_id: str | None = None
         normalizations = {"function_call_arguments_done_name": 0}
+        text_cfg = payload.get("text")
+        format_cfg = text_cfg.get("format") if isinstance(text_cfg, Mapping) else None
+        is_json_mode = isinstance(format_cfg, Mapping) and format_cfg.get("type") == "json_object"
         observation: dict[str, object] = {
             "event_normalizations": normalizations,
             "transport": "responses_stream",
@@ -283,7 +288,7 @@ class ChatGPTResponsesModel(Model):
             "terminal_event": None,
             "stream_completed": False,
             "chunk_count": 0,
-            "request": self.request_projection(),
+            "request": self.request_projection(json_mode=is_json_mode),
             "metadata_events": [],
         }
         try:

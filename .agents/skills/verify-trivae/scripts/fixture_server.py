@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import sys
 from pathlib import Path
 
@@ -37,14 +36,11 @@ def populate_fixture(root: Path) -> Path:
 
 
 def scripted_model(invalid_citation: bool) -> ScriptedModel:
-    claim = {
-        "text": "有人实际用过并推荐这个项目。",
-        "finding": "有人实际用过并推荐这个项目。",
-        "criterion": "用户实际使用反馈",
-        "sufficiency": "sufficient",
-        "sources": ["invalid-source" if invalid_citation else "m2-2"],
-        "limitations": [],
-    }
+    answer_markdown = (
+        "有人实际用过并推荐这个项目 [m99-99]。"
+        if invalid_citation
+        else "有人实际用过并推荐这个项目 [m2-2]。"
+    )
     return ScriptedModel(
         [
             ModelStep(
@@ -76,7 +72,7 @@ def scripted_model(invalid_citation: bool) -> ScriptedModel:
                 ]
             ),
             ModelStep(
-                output=[assistant_message(json.dumps({"claims": [claim], "limitations": []}, ensure_ascii=False))]
+                output=[assistant_message(answer_markdown)]
             ),
         ]
     )

@@ -88,10 +88,10 @@ class QueryRequest:
     locale: str = "zh-CN"
     prior_context: tuple[ModelContextMessage, ...] = ()
     data_snapshot: Mapping[str, object] = field(default_factory=dict)
-    # Stage C 默认把结构化 schema/SQL Tool 加入同一 Agent Surface；legacy caller 仍可显式传旧名称。
+    # 默认仅暴露正交的 lexical_search（精确字面）与 hybrid_search（FTS5 + Dense RRF），
+    # 避免模型在独立 semantic_search 与 hybrid_search 之间重复试探；semantic_search 仍保留注册供显式评测/CLI 调用。
     available_capabilities: tuple[str, ...] = (
         "lexical_search",
-        "semantic_search",
         "hybrid_search",
         "get_recent_messages",
         "get_message_context",

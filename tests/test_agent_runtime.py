@@ -199,7 +199,7 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(runtime._tool_result_budget_config.context_window_source, "verified_model_registry")
         self.assertIsNotNone(agent.model_settings.reasoning)
         self.assertEqual(agent.model_settings.reasoning.effort, "low")
-        self.assertEqual(agent.model_settings.extra_args, {"response_format": {"type": "json_object"}})
+        self.assertIsNone(agent.model_settings.extra_args)
         self.assertEqual(agent.model_settings.max_tokens, 16384)
         asyncio.run(runtime.aclose())
 
@@ -828,7 +828,7 @@ def test_http_rejection_before_stream_keeps_router_and_runtime_transport(tmp_pat
         assert not result.is_successful
         assert result.runtime_result.error.exception_type == "APIStatusError"
         assert create.await_count == 1
-        assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+        assert create.call_args.kwargs.get("response_format") != {"type": "json_object"}
         assert create.call_args.kwargs["stream"] is True
         trace = application.read_trace(result.trace_id)
         assert trace.profile == "normal"

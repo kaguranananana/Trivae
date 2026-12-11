@@ -20,7 +20,6 @@ from trivae.query.evidence import (
 )
 from trivae.query.json_repair import repair_unescaped_json_quotes
 from trivae.query.runtime.contracts import RuntimeEvent, RuntimeResult, RuntimeToolCall
-from trivae.query.streaming import AnswerDeltaParseError, QueryStreamAdapter, QueryStreamEvent
 from trivae.retrieval.structured import MessageProjection
 
 
@@ -104,53 +103,6 @@ def test_repair_handles_case03_64k08_comma_and_embedded_json_shapes() -> None:
 )
 def test_repair_rejects_valid_or_non_quote_malformed_inputs(payload: str) -> None:
     assert repair_unescaped_json_quotes(payload) is None
-
-
-@pytest.mark.parametrize("provisional", [False, True])
-@pytest.mark.parametrize("chunk_width", [1, 7, 200])
-def test_stream_adapter_recovers_unescaped_quote_across_chunk_boundaries(
-    provisional: bool,
-    chunk_width: int,
-) -> None:
-    raw = (
-        '{"claims":[{"text":"关键不是"不断提醒"，而是进度文档","finding":"f","criterion":"c",'
-        '"sufficiency":"sufficient","sources":["m1-1"],"limitations":[]}],"limitations":[]}'
-    )
-    events: list[QueryStreamEvent] = []
-    adapter = QueryStreamAdapter(events.append, trace_id="trace-1", provisional_answer_streaming=provisional)
-    adapter.handle_runtime_event(RuntimeEvent("turn_started", "deepseek", "deepseek-flash", 1, run_id="r1"))
-    seq = 2
-    for offset in range(0, len(raw), chunk_width):
-        adapter.handle_runtime_event(
-            RuntimeEvent("content_delta", "deepseek", "deepseek-flash", seq, text=raw[offset : offset + chunk_width], run_id="r1")
-        )
-        seq += 1
-    adapter.handle_runtime_event(RuntimeEvent("turn_completed", "deepseek", "deepseek-flash", seq, run_id="r1"))
-    adapter.handle_runtime_event(
-        RuntimeEvent(
-            "completed",
-            "deepseek",
-            "deepseek-flash",
-            seq + 1,
-            result=RuntimeResult(
-                final_answer=raw, provider="deepseek", model="deepseek-flash", termination="completed", tool_calls=(), run_id="r1"
-            ),
-            run_id="r1",
-        )
-    )
-    emitted = "".join(event.content or "" for event in events if event.type == "answer.delta")
-    assert emitted == '关键不是"不断提醒"，而是进度文档'
-
-
-def test_stream_adapter_re_raises_original_error_when_truncated_after_quote() -> None:
-    raw = '{"claims":[{"text":"关键不是"不断'
-    events: list[QueryStreamEvent] = []
-    adapter = QueryStreamAdapter(events.append, trace_id="trace-2")
-    adapter.handle_runtime_event(RuntimeEvent("turn_started", "deepseek", "deepseek-flash", 1, run_id="r2"))
-    adapter.handle_runtime_event(RuntimeEvent("content_delta", "deepseek", "deepseek-flash", 2, text=raw, run_id="r2"))
-    with pytest.raises(AnswerDeltaParseError) as exc_info:
-        adapter.handle_runtime_event(RuntimeEvent("turn_completed", "deepseek", "deepseek-flash", 3, run_id="r2"))
-    assert exc_info.value.diagnostics["unexpected"] == "不"
 
 
 def test_finalize_answer_gracefully_repairs_quotes_without_weakening_strict_validation() -> None:

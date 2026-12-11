@@ -65,15 +65,14 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 | 工具 | 适合的问题 | 实现边界 |
 | --- | --- | --- |
 | `lexical_search` | 精确名称、链接、术语和原话 | FTS5 词法检索；默认 `detail="index"`（单行预览 + `[replies=N]`）与 `context=0` |
-| `semantic_search` | 用词不同但含义相近的讨论 | 基于对话块向量召回并恢复 Canonical 消息；默认 `detail="index"` 与 `context=0` |
-| `hybrid_search` | 精确词与语义表达混杂的复杂主题 | 单次工具调用内结合 FTS5 与 Dense 向量并以 RRF 融合排序；默认 `detail="index"` |
+| `hybrid_search` | 主题讨论、观点总结、口语或模糊回忆 | 单次工具调用内并行结合 FTS5 与 Dense 向量并以 RRF 融合排序，语义不可用时自动降级为词法；默认 `detail="index"` |
 | `get_recent_messages` | 指定时间段浏览、近期主题发现 | 有界分页，显式返回时间锚点与覆盖情况 |
 | `get_message_context` | 回看回复、后续反馈、讨论来龙去脉与长消息分页 | 围绕消息锚点读取有界上下文、直接回复（`include_replies`）或长正文分页 |
 | `find_members` | 人物身份与同名消歧 | 从规范化成员记录查找身份 |
 | `get_schema` | 了解可查询的结构化字段 | 返回公开的 SQLite Schema |
 | `execute_sql` | 计数、排名、聚合和结构化筛选 | 范围内的有界只读 SQL |
 
-注册表还保留历史名称 `search_messages`。公开能力以表中八个工具为主。
+默认 Agent 工具面暴露表中七个正交工具；注册表另保留 `semantic_search`（供 CLI 与评测消融显式指定）及历史名称 `search_messages`。
 
 这里的多路检索仍由 Agent 自主选择与组合；`hybrid_search` 是 Agent 可按需调用的单步词法+向量 RRF 工具，而不是替代 Agent 循环的固定流水线。SQL 的访问范围在模型生成语句之外执行约束，结果行数也由宿主限制，模型无需通过自行添加 `LIMIT` 才获得边界。相关实现见 [capabilities](../../src/trivae/capabilities) 与 [结构化读取测试](../../tests/test_structured_retrieval.py)。
 

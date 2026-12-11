@@ -9,8 +9,13 @@ from typing import Any, Literal, Mapping
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.query.evidence.inline_citations import (
     compile_artifact_inline_citations,
+    extract_inline_citation_handles,
     merge_inline_claim_sources,
     strip_injected_inline_citations,
+)
+from trivae.query.evidence.markdown_answer import (
+    compile_markdown_answer,
+    is_structured_answer_envelope,
 )
 from trivae.query.evidence.models import (
     INSUFFICIENT_EVIDENCE_KIND,
@@ -539,7 +544,7 @@ def finalize_answer(
     """完成“解析 → 结构校验 → provenance 校验 → trusted hydrate”的提交前流程。"""
 
     normalized = output.strip() if isinstance(output, str) else output
-    if isinstance(normalized, str) and normalized.startswith("{"):
+    if isinstance(normalized, str) and is_structured_answer_envelope(normalized):
         try:
             decoded = json.loads(normalized)
         except json.JSONDecodeError:
@@ -563,7 +568,21 @@ def finalize_answer(
             else parse_answer_output(output)
         )
     else:
-        candidate = parse_answer_output(output)
-    if tool_results and not output.strip().startswith("{"):
-        raise _model_error("INVALID_ANSWER_ARTIFACT", "final answer after tool execution must be a JSON object")
+        if not isinstance(normalized, str) or not normalized:
+            raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
+        if tool_results and not extract_inline_citation_handles(normalized):
+            if has_verified_zero_result_evidence(tool_results):
+                return finalize_artifact_surface(
+                    AnswerArtifact((AnswerContentBlock("answer", normalized),)),
+                    tool_results,
+                )
+            if has_incomplete_empty_result_evidence(tool_results):
+                return finalize_artifact_surface(
+                    AnswerArtifact(
+                        (AnswerContentBlock("insufficient-evidence", normalized),),
+                        limitations=(INSUFFICIENT_EVIDENCE_KIND,),
+                    ),
+                    tool_results,
+                )
+        candidate = compile_markdown_answer(normalized, has_tool_results=bool(tool_results))
     return validate_answer_artifact(candidate, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids)

@@ -1009,8 +1009,9 @@ class AnswerCalibrationTests(unittest.TestCase):
             tool_name="get_recent_messages", envelope=ToolEnvelope("ok", empty_complete, {}, None), scope=scope,
         )
         zero_prompt = build_empty_output_recovery_prompt("今天有人说话吗", (), (zero_rec,))
-        self.assertIn('"kind":"no_result"', zero_prompt)
         self.assertIn("Host-verified no_result eligibility: allowed", zero_prompt)
+        self.assertIn("Markdown", zero_prompt)
+        self.assertNotIn('"kind":"no_result"', zero_prompt)
 
         empty_incomplete = StructuredMessageResult(
             query=RecentMessagesQuery(limit=20, session_ids=("qq:100",)),
@@ -1028,8 +1029,9 @@ class AnswerCalibrationTests(unittest.TestCase):
             tool_name="get_recent_messages", envelope=ToolEnvelope("partial", empty_incomplete, {}, None), scope=scope,
         )
         inc_prompt = build_empty_output_recovery_prompt("转发里提到了吗", (), (inc_rec,))
-        self.assertIn('"kind":"insufficient_evidence"', inc_prompt)
         self.assertIn("Host-verified insufficient_evidence eligibility: allowed", inc_prompt)
+        self.assertIn("Markdown", inc_prompt)
+        self.assertNotIn('"kind":"insufficient_evidence"', inc_prompt)
 
     def test_round2_hardening_cancel_long_cited_filtered_zero_and_provider_error_codes(self) -> None:
         """覆盖外层 task.cancel 取消 Provider 任务、长引用完整保留与混合 SQL 保底、关键词零命中提示、HTTP 401 根因保留。"""
@@ -1239,7 +1241,7 @@ class AnswerCalibrationTests(unittest.TestCase):
             def supports_answer_calibration(self) -> bool:
                 return True
 
-            async def complete_calibration_text_with_observation(self, _prompt: str) -> CompletionResult:
+            async def complete_recovery_text_with_observation(self, _prompt: str) -> CompletionResult:
                 raise CompletionProviderError(
                     "provider completion failed (HTTP 401)",
                     CompletionObservation(

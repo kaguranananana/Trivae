@@ -374,19 +374,6 @@ class TraceableAgentRuntime(AgentRuntime):
         except ModelBehaviorError as exc:
             if last_event is None:
                 raise
-            from trivae.query.streaming import AnswerDeltaParseError
-
-            if isinstance(exc, AnswerDeltaParseError):
-                self.collector.emit(
-                    stage="runtime", operation="answer.parse.failed", phase="failed", outcome="error",
-                    operation_id=f"{self._run_operation_id}:answer-parse", parent_operation_id=self._run_operation_id,
-                    payload={
-                        "provider": last_event.provider, "model": last_event.model,
-                        "run_id": last_event.run_id, "runtime_event_sequence": last_event.sequence,
-                        "diagnostics": exc.diagnostics,
-                    },
-                    failure=FailureInfo("ANSWER_DELTA_PARSE_ERROR", "runtime", "runtime", "model_behavior", "terminal"),
-                )
             result = RuntimeResult(
                 final_answer=None,
                 provider=last_event.provider,

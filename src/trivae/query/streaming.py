@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from trivae.observability.contracts import NormalizedQueryEvent
 from trivae.query.evidence import ToolResultRecord
-from trivae.query.json_repair import repair_unescaped_json_quotes
-from trivae.query.runtime.contracts import ModelBehaviorError, RuntimeEvent
+from trivae.query.runtime.contracts import RuntimeEvent
 
 QueryStreamEventType = Literal[
     "query.started",
@@ -168,426 +166,36 @@ def project_tool_result_structure(record: ToolResultRecord) -> dict[str, object]
     }
 
 
-class AnswerDeltaParseError(ModelBehaviorError):
-    """Provider 正文流不符合 final answer 的 JSON/plain-text lexical contract。"""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        # 只在失败时填入有限的公开正文窗口；不缓存完整响应或任何推理内容。
-        self.diagnostics: dict[str, object] = {}
-
-
-_JsonPathPart = str | int
-_ObjectState = Literal["key_or_end", "key", "colon", "value", "comma_or_end"]
-_ArrayState = Literal["value_or_end", "value", "comma_or_end"]
-
-
-@dataclass
-class _JsonFrame:
-    """一个 JSON object/array 的最小增量解析状态。"""
-
-    kind: Literal["object", "array"]
-    path: tuple[_JsonPathPart, ...]
-    state: _ObjectState | _ArrayState
-    pending_key: str | None = None
-    next_index: int = 0
-
-
-class AnswerArtifactDeltaParser:
-    """增量提取 ``content_blocks[*].text``，不承担 Finalizer 校验。"""
+class _AnswerDeltaTextFilter:
+    """增量透传 Markdown 回答正文，跳过首尾空白以对齐 Finalizer 的 strip 语义。"""
 
     def __init__(self) -> None:
-        self._mode: Literal["unknown", "json", "plain"] = "unknown"
-        self._leading_whitespace = ""
-        self._plain_trailing_whitespace = ""
-        self._frames: list[_JsonFrame] = []
-        self._root_complete = False
-        self._in_string = False
-        self._string_role: Literal["key", "value"] | None = None
-        self._string_buffer: list[str] = []
-        self._string_is_target = False
-        self._target_has_output = False
-        self._escape_pending = False
-        self._unicode_digits: str | None = None
-        self._pending_high_surrogate: int | None = None
-        self._primitive = ""
-        self._target_count = 0
-        self._output: list[str] = []
-        self._received_chars = 0
-        self._chunk_number = 0
-        self._recent_public_text = ""
-        self._last_completed_value_was_string = False
-
-    def can_defer_unescaped_quote_error(self) -> bool:
-        """仅在 value 字符串闭合后遇到非法后继时允许延迟到回合结束尝试引号修复。"""
-
-        if self._mode != "json" or self._in_string or not self._frames:
-            return False
-        frame = self._frames[-1]
-        if frame.kind == "object":
-            return self._last_completed_value_was_string and frame.state in {"comma_or_end", "key"}
-        return self._last_completed_value_was_string and frame.state in {"comma_or_end", "value"}
+        self._started = False
+        self._trailing_whitespace = ""
 
     def feed(self, chunk: str) -> str:
-        """消费一个 provider chunk，并返回本 chunk 新解码出的用户正文。"""
-
         if not isinstance(chunk, str):
             raise TypeError("answer delta chunk must be a string")
-        self._chunk_number += 1
-        self._output = []
-        for index, character in enumerate(chunk):
-            try:
-                self._feed_character(character)
-            except AnswerDeltaParseError as exc:
-                # offset 是已成功消费的 Unicode 字符数，跨 chunk 不重置，也不当作字节偏移。
-                self._capture_parse_failure(exc, character, chunk[index + 1:index + 65])
-                raise
-            self._received_chars += 1
-            self._recent_public_text = (self._recent_public_text + character)[-128:]
-        return "".join(self._output)
+        output: list[str] = []
+        for character in chunk:
+            if not self._started:
+                if character.isspace():
+                    continue
+                self._started = True
+                output.append(character)
+                continue
+            if character.isspace():
+                self._trailing_whitespace += character
+                continue
+            if self._trailing_whitespace:
+                output.append(self._trailing_whitespace)
+                self._trailing_whitespace = ""
+            output.append(character)
+        return "".join(output)
 
     def finish(self) -> str:
-        """在 Runtime completed 时验证 lexical stream，并丢弃 plain text 尾部空白。"""
-
-        try:
-            return self._finish_json()
-        except AnswerDeltaParseError as exc:
-            # EOF 没有坏字符；保留实际结束位置和未闭合容器状态，仍原样抛出根因。
-            self._capture_parse_failure(exc, "", "")
-            raise
-
-    def _capture_parse_failure(self, error: AnswerDeltaParseError, unexpected: str, after: str) -> None:
-        """记录足够定位非法转义/缺失边界的有界状态，随后交给既有 Trace 脱敏策略。"""
-
-        error.diagnostics = {
-            "message": str(error), "offset": self._received_chars, "offset_unit": "unicode_characters",
-            "chunk_number": self._chunk_number, "unexpected": unexpected,
-            "context_before": self._recent_public_text, "context_after": after,
-            "parser_mode": self._mode, "in_string": self._in_string,
-            "escape_pending": self._escape_pending,
-            "frames": [{"kind": frame.kind, "path": list(frame.path), "state": frame.state}
-                       for frame in self._frames[-4:]],
-        }
-
-    def _finish_json(self) -> str:
-        """执行原有 EOF 校验；诊断包装不改变任何合法或非法 JSON 的判定。"""
-
-        if self._mode == "unknown":
-            return ""
-        if self._mode == "plain":
-            # parse_answer_output() 会 strip plain text；尾部空白因此不能成为正式 answer preview。
-            self._plain_trailing_whitespace = ""
-            return ""
-        if self._in_string or self._escape_pending or self._unicode_digits is not None:
-            raise AnswerDeltaParseError("answer JSON stream ended inside a string escape")
-        if self._primitive:
-            self._complete_primitive()
-        if self._frames or not self._root_complete:
-            raise AnswerDeltaParseError("answer JSON stream ended before the root value completed")
+        self._trailing_whitespace = ""
         return ""
-
-    def _feed_character(self, character: str) -> None:
-        """先确定 plain/JSON 模式，再把字符送进唯一对应的 lexical path。"""
-
-        if self._mode == "unknown":
-            if character.isspace():
-                self._leading_whitespace += character
-                return
-            if character == "{":
-                self._mode = "json"
-                self._leading_whitespace = ""
-                self._start_container("object")
-                return
-            # 现有 Finalizer 明确接受非结构化 plain text；该分支直接投影同一正式正文语义。
-            self._mode = "plain"
-            self._leading_whitespace = ""
-            self._feed_plain(character)
-            return
-        if self._mode == "plain":
-            self._feed_plain(character)
-            return
-        self._feed_json(character)
-
-    def _feed_plain(self, character: str) -> None:
-        """延迟 plain text 尾部空白，使 preview 与 Finalizer 的 strip 语义一致。"""
-
-        if character.isspace():
-            self._plain_trailing_whitespace += character
-            return
-        if self._plain_trailing_whitespace:
-            self._output.append(self._plain_trailing_whitespace)
-            self._plain_trailing_whitespace = ""
-        self._output.append(character)
-
-    def _feed_json(self, character: str) -> None:
-        """按 string、primitive、container 的互斥状态逐字符推进 JSON。"""
-
-        if self._in_string:
-            self._feed_string(character)
-            return
-        if self._primitive:
-            if character in ",]}" or character.isspace():
-                self._complete_primitive()
-                if not character.isspace():
-                    self._feed_json(character)
-                return
-            self._primitive += character
-            return
-        if character.isspace():
-            return
-        if not self._frames:
-            if self._root_complete:
-                raise AnswerDeltaParseError("answer JSON stream has data after the root value")
-            self._start_value(character)
-            return
-
-        frame = self._frames[-1]
-        if frame.kind == "object":
-            self._feed_object(frame, character)
-        else:
-            self._feed_array(frame, character)
-
-    def _feed_object(self, frame: _JsonFrame, character: str) -> None:
-        """推进 object 的 key/colon/value/comma 四个显式状态。"""
-
-        if frame.state in {"key_or_end", "key"}:
-            if character == "}" and frame.state == "key_or_end":
-                self._close_container("object")
-                return
-            if character != '"':
-                raise AnswerDeltaParseError("answer JSON object expected a string key")
-            self._start_string("key", is_target=False)
-            return
-        if frame.state == "colon":
-            if character != ":":
-                raise AnswerDeltaParseError("answer JSON object expected ':' after a key")
-            frame.state = "value"
-            return
-        if frame.state == "value":
-            self._start_value(character)
-            return
-        if character == ",":
-            # comma 后必须再有一个 key，不能把 trailing comma 当成合法 object。
-            frame.state = "key"
-            return
-        if character == "}":
-            self._close_container("object")
-            return
-        raise AnswerDeltaParseError("answer JSON object expected ',' or '}'")
-
-    def _feed_array(self, frame: _JsonFrame, character: str) -> None:
-        """推进 array 的 value/comma 状态，并由 frame 分配稳定元素下标。"""
-
-        if frame.state in {"value_or_end", "value"}:
-            if character == "]" and frame.state == "value_or_end":
-                self._close_container("array")
-                return
-            self._start_value(character)
-            return
-        if character == ",":
-            # comma 后必须再有一个 value，不能把 trailing comma 当成合法 array。
-            frame.state = "value"
-            return
-        if character == "]":
-            self._close_container("array")
-            return
-        raise AnswerDeltaParseError("answer JSON array expected ',' or ']'")
-
-    def _start_value(self, character: str) -> None:
-        """依据首字符启动 string/container/primitive，不解析无关字段的业务值。"""
-
-        self._last_completed_value_was_string = False
-        path = self._current_value_path()
-        if character == '"':
-            # Finalizer 接受两种正式候选 schema：content_blocks[*].text 与 claims[*].text。
-            # 两种的用户可见正文按同一 target 提取，preview 与 answer_text 保持同源。
-            is_target = (
-                len(path) == 3
-                and isinstance(path[1], int)
-                and path[2] == "text"
-                and path[0] in ("content_blocks", "claims")
-            )
-            self._start_string("value", is_target=is_target)
-            return
-        if character == "{":
-            self._start_container("object")
-            return
-        if character == "[":
-            self._start_container("array")
-            return
-        if character in "-0123456789tfn":
-            self._primitive = character
-            return
-        raise AnswerDeltaParseError("answer JSON contains an invalid value token")
-
-    def _start_container(self, kind: Literal["object", "array"]) -> None:
-        """把新容器绑定到当前 value path；父容器只在该容器关闭后完成 value。"""
-
-        path = self._current_value_path()
-        state: _ObjectState | _ArrayState = "key_or_end" if kind == "object" else "value_or_end"
-        self._frames.append(_JsonFrame(kind=kind, path=path, state=state))
-
-    def _close_container(self, expected_kind: Literal["object", "array"]) -> None:
-        """关闭当前容器并精确完成父级的一个 value。"""
-
-        if not self._frames or self._frames[-1].kind != expected_kind:
-            raise AnswerDeltaParseError("answer JSON container closing token does not match")
-        frame = self._frames[-1]
-        if frame.kind == "object" and frame.state not in {"key_or_end", "comma_or_end"}:
-            raise AnswerDeltaParseError("answer JSON object closed before its value completed")
-        if frame.kind == "array" and frame.state not in {"value_or_end", "comma_or_end"}:
-            raise AnswerDeltaParseError("answer JSON array closed before its value completed")
-        self._frames.pop()
-        self._last_completed_value_was_string = False
-        self._complete_value()
-
-    def _start_string(self, role: Literal["key", "value"], *, is_target: bool) -> None:
-        """开启一个 JSON string；key 完整缓存，目标 value 则边解码边输出。"""
-
-        self._in_string = True
-        self._string_role = role
-        self._string_buffer = []
-        self._string_is_target = is_target
-        self._target_has_output = False
-        self._escape_pending = False
-        self._unicode_digits = None
-        self._pending_high_surrogate = None
-
-    def _feed_string(self, character: str) -> None:
-        """解码普通字符、短 escape 和可跨 chunk 的 unicode escape。"""
-
-        if self._unicode_digits is not None:
-            if character not in "0123456789abcdefABCDEF":
-                raise AnswerDeltaParseError("answer JSON contains an invalid unicode escape")
-            self._unicode_digits += character
-            if len(self._unicode_digits) == 4:
-                codepoint = int(self._unicode_digits, 16)
-                self._unicode_digits = None
-                self._append_decoded_codepoint(codepoint)
-            return
-        if self._escape_pending:
-            self._escape_pending = False
-            if character == "u":
-                # 空字符串表示 unicode escape 已开始，后续字符逐个补齐四位。
-                self._unicode_digits = ""
-                return
-            escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
-            decoded = escapes.get(character)
-            if decoded is None:
-                raise AnswerDeltaParseError("answer JSON contains an invalid string escape")
-            self._append_decoded(decoded)
-            return
-        if character == "\\":
-            self._escape_pending = True
-            return
-        if character == '"':
-            self._finish_string()
-            return
-        if ord(character) < 0x20:
-            raise AnswerDeltaParseError("answer JSON string contains an unescaped control character")
-        self._append_decoded(character)
-
-    def _append_decoded_codepoint(self, codepoint: int) -> None:
-        """组合 UTF-16 surrogate pair，避免向终端输出半个 Unicode 字符。"""
-
-        if 0xD800 <= codepoint <= 0xDBFF:
-            if self._pending_high_surrogate is not None:
-                raise AnswerDeltaParseError("answer JSON contains consecutive high surrogates")
-            self._pending_high_surrogate = codepoint
-            return
-        if 0xDC00 <= codepoint <= 0xDFFF:
-            if self._pending_high_surrogate is None:
-                raise AnswerDeltaParseError("answer JSON contains an unmatched low surrogate")
-            high = self._pending_high_surrogate
-            self._pending_high_surrogate = None
-            combined = 0x10000 + ((high - 0xD800) << 10) + (codepoint - 0xDC00)
-            self._append_decoded(chr(combined))
-            return
-        if self._pending_high_surrogate is not None:
-            raise AnswerDeltaParseError("answer JSON contains an unmatched high surrogate")
-        self._append_decoded(chr(codepoint))
-
-    def _append_decoded(self, value: str) -> None:
-        """key 写入 buffer；目标 text 在第二个 block 前插入与 answer_text 相同的双换行。"""
-
-        if self._string_role == "key" or not self._string_is_target:
-            self._string_buffer.append(value)
-            return
-        if not self._target_has_output and self._target_count > 0:
-            self._output.append("\n\n")
-        self._target_has_output = True
-        self._output.append(value)
-
-    def _finish_string(self) -> None:
-        """完成 key/value string，并把父容器推进到唯一后继状态。"""
-
-        if self._pending_high_surrogate is not None:
-            raise AnswerDeltaParseError("answer JSON string ended with an unmatched high surrogate")
-        role = self._string_role
-        value = "".join(self._string_buffer)
-        self._in_string = False
-        self._string_role = None
-        self._string_buffer = []
-        if role == "key":
-            frame = self._frames[-1]
-            if frame.kind != "object" or frame.state not in {"key_or_end", "key"}:
-                raise AnswerDeltaParseError("answer JSON key appeared outside an object")
-            frame.pending_key = value
-            frame.state = "colon"
-            return
-        if self._string_is_target:
-            self._target_count += 1
-        self._string_is_target = False
-        self._last_completed_value_was_string = True
-        self._complete_value()
-
-    def _complete_primitive(self) -> None:
-        """用标准 JSON decoder 校验 primitive token，再完成父级 value。"""
-
-        token = self._primitive
-        self._primitive = ""
-        try:
-            decoded = json.loads(token)
-        except json.JSONDecodeError as exc:
-            raise AnswerDeltaParseError("answer JSON contains an invalid primitive") from exc
-        if isinstance(decoded, (dict, list, str)):
-            raise AnswerDeltaParseError("answer JSON primitive parser received a compound value")
-        self._last_completed_value_was_string = False
-        self._complete_value()
-
-    def _current_value_path(self) -> tuple[_JsonPathPart, ...]:
-        """从父容器状态确定当前值路径，不通过字段文本猜测层级。"""
-
-        if not self._frames:
-            return ()
-        frame = self._frames[-1]
-        if frame.kind == "object":
-            if frame.state != "value" or frame.pending_key is None:
-                raise AnswerDeltaParseError("answer JSON object is not ready for a value")
-            return (*frame.path, frame.pending_key)
-        if frame.state not in {"value_or_end", "value"}:
-            raise AnswerDeltaParseError("answer JSON array is not ready for a value")
-        return (*frame.path, frame.next_index)
-
-    def _complete_value(self) -> None:
-        """完成一个 scalar/container value，并更新 object key 或 array index。"""
-
-        if not self._frames:
-            if self._root_complete:
-                raise AnswerDeltaParseError("answer JSON root completed more than once")
-            self._root_complete = True
-            return
-        frame = self._frames[-1]
-        if frame.kind == "object":
-            if frame.state != "value":
-                raise AnswerDeltaParseError("answer JSON object completed a value in the wrong state")
-            frame.pending_key = None
-            frame.state = "comma_or_end"
-            return
-        if frame.state not in {"value_or_end", "value"}:
-            raise AnswerDeltaParseError("answer JSON array completed a value in the wrong state")
-        frame.next_index += 1
-        frame.state = "comma_or_end"
 
 
 _SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
@@ -612,14 +220,10 @@ class QueryStreamAdapter:
         # 让消费方把已显示文本降级为过程叙述，避免"答案整块蹦出"同时不误标中间叙述。
         self._provisional_answer_streaming = provisional_answer_streaming
         self._sequence = 0
-        self._answer_parser = AnswerArtifactDeltaParser()
+        self._answer_filter = _AnswerDeltaTextFilter()
         self._saw_content_delta = False
         self._turn_had_tool = False
         self._pending_answer_fragments: list[str] = []
-        # 保留当前 turn 原始 delta，仅在字符串内未转义引号触发解析异常时于回合结束做受限修复。
-        self._raw_turn_chunks: list[str] = []
-        self._deferred_parse_error: AnswerDeltaParseError | None = None
-        self._recovered_turn_json = False
         # Thinking 生命周期由 adapter 显式跟踪，确保每个模型回合形成独立过程段。
         self._thinking_active = False
         # 当前开放段已接收到的 delta 可见性；summary 与 provider reasoning 不合并成同一段。
@@ -632,15 +236,12 @@ class QueryStreamAdapter:
         """投影 reasoning/content/usage；persistent Trace mapper仍独立忽略 token delta。"""
 
         if event.type == "turn_started":
-            # 每个模型 turn 拥有独立输出文档；Tool round 的 provisional output 不能污染最终 JSON parser。
-            self._answer_parser = AnswerArtifactDeltaParser()
+            # 每个模型 turn 拥有独立输出文档；Tool round 的 provisional output 不能污染最终答案流。
+            self._answer_filter = _AnswerDeltaTextFilter()
             self._saw_content_delta = False
             self._turn_had_tool = False
             self._pending_answer_fragments = []
             self._provisional_turn_text = []
-            self._raw_turn_chunks = []
-            self._deferred_parse_error = None
-            self._recovered_turn_json = False
             self._start_thinking(event.sequence)
             return
         if event.type in {"tool_started", "tool_completed"}:
@@ -693,17 +294,7 @@ class QueryStreamAdapter:
                 return
             self._complete_thinking(event.sequence)
             self._saw_content_delta = True
-            self._raw_turn_chunks.append(event.text)
-            if self._deferred_parse_error is not None:
-                return
-            try:
-                content = self._answer_parser.feed(event.text)
-            except AnswerDeltaParseError as exc:
-                if self._answer_parser.can_defer_unescaped_quote_error():
-                    # 只对"字符串值内未转义双引号"形状延迟到回合结束统一修复；若修复失败仍抛原异常。
-                    self._deferred_parse_error = exc
-                    return
-                raise
+            content = self._answer_filter.feed(event.text)
             if not content:
                 return
             if self._provisional_answer_streaming:
@@ -721,8 +312,7 @@ class QueryStreamAdapter:
             return
         if event.type == "turn_completed":
             self._complete_thinking(event.sequence)
-            if self._deferred_parse_error is not None and not self._turn_had_tool:
-                self._resolve_deferred_json_recovery(event.sequence)
+            self._answer_filter.finish()
             self._flush_answer_turn(event.sequence)
             return
         if event.type == "usage_update" and event.usage:
@@ -731,40 +321,9 @@ class QueryStreamAdapter:
         if event.type in {"completed", "failed", "aborted"}:
             self._complete_thinking(event.sequence)
             if event.type == "completed" and self._saw_content_delta:
-                if self._deferred_parse_error is not None:
-                    self._resolve_deferred_json_recovery(event.sequence)
-                elif not self._recovered_turn_json:
-                    self._answer_parser.finish()
+                self._answer_filter.finish()
                 # SDK-independent injected runtimes may omit turn_completed；terminal boundary仍需 flush。
                 self._flush_answer_turn(event.sequence)
-
-    def _resolve_deferred_json_recovery(self, source_sequence: int) -> None:
-        """回合结束时验证受限引号修复；不可修复时重抛原 AnswerDeltaParseError 保留诊断。"""
-
-        error = self._deferred_parse_error
-        self._deferred_parse_error = None
-        if error is None:
-            return
-        repaired = repair_unescaped_json_quotes("".join(self._raw_turn_chunks))
-        if repaired is None:
-            raise error
-        repaired_text, _ = repaired
-        recovery_parser = AnswerArtifactDeltaParser()
-        decoded = recovery_parser.feed(repaired_text) + recovery_parser.finish()
-        self._recovered_turn_json = True
-        if self._provisional_answer_streaming:
-            emitted = "".join(self._provisional_turn_text)
-            if decoded.startswith(emitted) and len(decoded) > len(emitted):
-                suffix = decoded[len(emitted) :]
-                self._provisional_turn_text.append(suffix)
-                self._emit(
-                    "answer.delta",
-                    content=suffix,
-                    provisional=True,
-                    source_sequence=source_sequence,
-                )
-            return
-        self._pending_answer_fragments = [decoded] if decoded else []
 
     def _start_thinking(
         self,

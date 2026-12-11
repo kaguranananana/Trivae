@@ -226,11 +226,10 @@ def test_actual_sdk_runner_dispatches_namespaced_tool_and_replays_full_input():
     assert requests[0]["tools"][0]["name"] == "trivae"
     assert requests[0]["tools"][0]["tools"][0]["name"] == "read_evidence"
     replay = requests[1]["input"]
-    # 协议前缀包含在真实请求中；完整旧历史仍必须逐项相同。
+    # 完整旧历史逐项保留，主 Agent 默认采用原生文本格式不注入 JSON mode 前缀。
     assert replay[: len(requests[0]["input"])] == requests[0]["input"]
-    assert requests[0]["input"][0] == {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION}
-    assert [item["content"] for item in requests[0]["input"][1:]] == ["prior question", "prior answer", "alpha"]
-    assert sum(item.get("role") == "developer" for item in replay) == 1
+    assert [item["content"] for item in requests[0]["input"]] == ["prior question", "prior answer", "alpha"]
+    assert sum(item.get("role") == "developer" for item in replay) == 0
     assert next(item for item in replay if item.get("type") == "function_call_output")["call_id"] == "call-test"
     assert next(item for item in replay if item.get("type") == "function_call_output")["output"] == "canonical evidence"
     assert (
@@ -270,13 +269,16 @@ def test_get_response_and_completions_use_same_stream_json_transport():
         assert result.observation.transport["terminal_event"] == "response.completed"
         assert result.observation.transport["stream_completed"] is True
         assert result.observation.transport["request_id"] == "req-json"
+        assert result.observation.transport["request"]["text"] == {"format": {"type": "json_object"}}
         assert result.observation.request["store"] is False
         assert runtime.safe_configuration()["protocol"]["auth_mode"] == "chatgpt_oauth"
         await runtime.aclose()
 
     asyncio.run(run())
+    assert requests[0]["text"] == {"format": {"type": "text"}}
+    assert requests[1]["text"] == {"format": {"type": "json_object"}}
+    assert requests[1]["input"][0] == {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION}
     for payload in requests:
-        assert payload["text"] == {"format": {"type": "json_object"}}
         assert "max_output_tokens" not in payload
         assert "previous_response_id" not in payload
         assert "temperature" not in payload

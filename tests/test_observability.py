@@ -124,22 +124,15 @@ class _StreamingRuntime:
         )
 
 
-class _MalformedAnswerStreamRuntime:
-    """模拟 provider 在 answer delta 阶段输出非法 JSON。"""
+class _ModelBehaviorFailureStreamRuntime:
+    """模拟 provider 流式执行期间抛出 ModelBehaviorError，验证归类为 Runtime failure。"""
 
     async def stream(self, request):
-        """只产生触发 parser 的 delta，验证 Runtime 自己发出 failed terminal。"""
+        from trivae.query.runtime.contracts import ModelBehaviorError
 
         yield RuntimeEvent("run_started", "test-provider", "test-model", 1, run_id="malformed-run")
         yield RuntimeEvent("turn_started", "test-provider", "test-model", 2, run_id="malformed-run")
-        yield RuntimeEvent(
-            "content_delta",
-            "test-provider",
-            "test-model",
-            3,
-            text='{"content_blocks":[],}',
-            run_id="malformed-run",
-        )
+        raise ModelBehaviorError("simulated model behavior failure")
 
 
 class _ClosableRuntime:
@@ -438,13 +431,13 @@ class ObservabilityTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_answer_delta_parse_error_becomes_runtime_terminal(self) -> None:
-        """流式答案解析异常必须归类为 Runtime failure，而不是裸异常。"""
+    def test_model_behavior_error_becomes_runtime_terminal(self) -> None:
+        """Runtime 流内抛出的 ModelBehaviorError 必须归类为 Runtime failure，而不是裸异常。"""
 
         with tempfile.TemporaryDirectory() as directory:
             application = create_application(
                 Path(directory) / "malformed-answer.sqlite3",
-                agent_runtime=_MalformedAnswerStreamRuntime(),
+                agent_runtime=_ModelBehaviorFailureStreamRuntime(),
             )
             result = asyncio.run(application.query(QueryRequest("malformed", ExecutionScope())))
             self.assertFalse(result.is_successful)
@@ -453,13 +446,9 @@ class ObservabilityTests(unittest.TestCase):
             assert result.runtime_result.error is not None
             self.assertEqual(result.runtime_result.error.code, "RUNTIME_ERROR")
             self.assertEqual(result.runtime_result.error.category, "model_behavior")
-            self.assertEqual(result.runtime_result.error.exception_type, "AnswerDeltaParseError")
+            self.assertEqual(result.runtime_result.error.exception_type, "ModelBehaviorError")
             projection = application.read_trace(result.trace_id)
             self.assertEqual(projection.terminal_status, "failed")
-            # 持久化链路必须保留原失败位置，不能只有不可重放的异常类型名。
-            parse_failure = next(item for item in projection.timeline if item.operation == "answer.parse.failed")
-            self.assertEqual(parse_failure.payload["diagnostics"]["unexpected"], "}")
-            self.assertEqual(parse_failure.payload["run_id"], "malformed-run")
             self.assertTrue(any(item.failure.error_code == "RUNTIME_ERROR" for item in projection.failures))
             self.assertEqual(len(application.read_conversation(result.conversation_id).messages), 0)
             application.close()

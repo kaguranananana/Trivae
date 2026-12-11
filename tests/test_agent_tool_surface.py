@@ -40,7 +40,6 @@ class AgentToolSurfaceTests(unittest.TestCase):
             request.available_capabilities,
             (
                 "lexical_search",
-                "semantic_search",
                 "hybrid_search",
                 "get_recent_messages",
                 "get_message_context",
@@ -49,6 +48,13 @@ class AgentToolSurfaceTests(unittest.TestCase):
                 "execute_sql",
             ),
         )
+        # semantic_search 仍可通过显式请求开启（供评测消融或 CLI 使用），只是默认不与 hybrid_search 重叠暴露。
+        explicit_semantic = QueryRequest(
+            "explicit semantic caller",
+            scope,
+            available_capabilities=("semantic_search", "get_message_context"),
+        )
+        self.assertEqual(explicit_semantic.available_capabilities, ("semantic_search", "get_message_context"))
 
         legacy = QueryRequest(
             "legacy caller",

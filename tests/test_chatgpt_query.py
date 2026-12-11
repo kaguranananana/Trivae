@@ -91,10 +91,11 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
         nonlocal tool_turns
         payload = json.loads(request.content)
         requests.append(payload)
-        # 复现真实服务的 JSON mode input 校验：instructions 的 JSON 不计入检查。
-        assert any("json" in str(item.get("content", "")).lower() for item in payload["input"])
-        assert payload["input"][0] == {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION}
         if payload["instructions"] == "Return only the requested JSON.":
+            # 校准等显式 JSON completion 仍满足公开 API 的 JSON mode 契约。
+            assert payload["text"] == {"format": {"type": "json_object"}}
+            assert any("json" in str(item.get("content", "")).lower() for item in payload["input"])
+            assert payload["input"][0] == {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION}
             user_prompt = str(payload["input"][-1].get("content", ""))
             if "Evidence Auditor" in user_prompt:
                 # 答案核验校准复用同一个 OAuth Responses SSE 边界，返回校准后的 claims JSON。
@@ -205,13 +206,7 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
                 event for event in trace.timeline if event.operation == "model.turn" and event.phase == "started"
             ]
             assert model_turns[0].payload["model_visible_context"][1:] == requests[0]["input"]
-            assert all(
-                any(
-                    item.get("role") == "developer" and item.get("content") == JSON_MODE_DEVELOPER_INSTRUCTION
-                    for item in event.payload["model_visible_context"]
-                )
-                for event in model_turns
-            )
+            assert requests[0]["text"] == {"format": {"type": "text"}}
             provider_events = [event for event in trace.timeline if event.operation == "model.output"]
             assert provider_events
             transports = [
@@ -254,7 +249,7 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
     assert "Evidence Auditor" in str(requests[2]["input"])
     assert "Evidence Auditor" in str(requests[5]["input"])
     history = requests[3]["input"]
-    assert [item["role"] for item in history] == ["developer", "user", "assistant", "user"]
+    assert [item["role"] for item in history] == ["user", "assistant", "user"]
     assert "Alpha" in history[2]["content"]
     assert all(payload["store"] is False and payload["stream"] is True for payload in requests)
 

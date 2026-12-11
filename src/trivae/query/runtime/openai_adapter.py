@@ -426,7 +426,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                         query=request.query,
                         prior_context=request.model_context,
                         tool_results=tuple(context.tool_results),
-                        complete_fn=self.complete_calibration_text_with_observation,
+                        complete_fn=self.complete_recovery_text_with_observation,
                         usage=usage,
                         abort_event=abort_event,
                         transport_observer=observe_provider_response,
@@ -641,15 +641,14 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             SDKModelSettings(store=False, reasoning={"summary": "auto"})
             if self._provider_name == "chatgpt-plan"
             else SDKModelSettings(
-                max_tokens=self.max_output_tokens, reasoning=reasoning,
-                extra_args={"response_format": _FINAL_SYNTHESIS_RESPONSE_FORMAT},
+                max_tokens=self.max_output_tokens,
+                reasoning=reasoning,
             )
         )
         return Agent(
             name="Trivae Agent",
             instructions=chatgpt_instructions if self._provider_name == "chatgpt-plan" else SYSTEM_PROMPT,
             model=self._model,
-            # 让兼容 Provider 透传已验证的 JSON mode；最终文本仍由 M5 finalizer 解析和验证。
             model_settings=sdk_settings,
             tools=tools,
         )
@@ -920,24 +919,27 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         *,
         reasoning_effort_override: ReasoningEffort | Literal["none"] | None = None,
         max_tokens_override: int | None = None,
+        json_mode: bool = True,
     ) -> dict[str, object]:
         """返回 Router/Planner/Calibration completion 的 provider-facing 安全请求投影。"""
 
         if isinstance(self._model, ChatGPTResponsesModel):
-            return self._model.request_projection()
+            return self._model.request_projection(json_mode=json_mode)
         # 这些字段是实际发送给 Chat Completions 的非敏感参数，不包含 API key/header。
         # override 只用于已验证的 Planner treatment；默认 Router 仍使用模型 registry 档位。
         effort = self._resolved_reasoning_effort() if reasoning_effort_override is None else reasoning_effort_override
         max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
-        return {
+        projection: dict[str, object] = {
             "provider": self._provider_name,
             "model": self._model_name,
             "temperature": 0,
             "max_tokens": max_tokens,
-            "json_mode": True,
-            "response_format": dict(_FINAL_SYNTHESIS_RESPONSE_FORMAT),
+            "json_mode": json_mode,
             "reasoning_effort": effort,
         }
+        if json_mode:
+            projection["response_format"] = dict(_FINAL_SYNTHESIS_RESPONSE_FORMAT)
+        return projection
 
     def _calibration_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
         """校准阶段仅做轻量硬伤保底 Patch；对 DeepSeek Flash 关闭长链思考避免前台长时阻塞。"""
@@ -971,12 +973,23 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return False if self._runtime_settings is None else self._runtime_settings.answer_calibration_enabled
 
     async def complete_calibration_text_with_observation(self, prompt: str) -> CompletionResult:
-        """使用与最终答案一致的输出预算执行无工具证据核验校准。"""
+        """使用与最终答案一致的输出预算执行无工具证据核验校准（JSON patch）。"""
 
         return await self.complete_text_with_observation(
             prompt,
             reasoning_effort_override=self._calibration_reasoning_effort(),
             max_tokens_override=self.max_output_tokens,
+            json_mode=True,
+        )
+
+    async def complete_recovery_text_with_observation(self, prompt: str) -> CompletionResult:
+        """无工具纯空白终态恢复：输出原生 Markdown，不开启 JSON mode。"""
+
+        return await self.complete_text_with_observation(
+            prompt,
+            reasoning_effort_override=self._calibration_reasoning_effort(),
+            max_tokens_override=self.max_output_tokens,
+            json_mode=False,
         )
 
     async def complete_text_with_observation(
@@ -985,34 +998,42 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         *,
         reasoning_effort_override: ReasoningEffort | Literal["none"] | None = None,
         max_tokens_override: int | None = None,
+        json_mode: bool = True,
     ) -> CompletionResult:
-        """执行一次 JSON completion，并返回安全的 request/response/usage/finish 投影。"""
+        """执行一次无工具 completion，并返回安全的 request/response/usage/finish 投影。"""
 
         if self._closed:
             raise RuntimeError("runtime is closed")
         if isinstance(self._model, ChatGPTResponsesModel):
-            return await self._complete_chatgpt_text(prompt)
+            return await self._complete_chatgpt_text(prompt, json_mode=json_mode)
         if self._provider_client is None:
             raise RuntimeError("injected runtime model has no provider completion client")
         request_projection = self.completion_request_projection(
             reasoning_effort_override=reasoning_effort_override,
             max_tokens_override=max_tokens_override,
+            json_mode=json_mode,
         )
         max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
         started = perf_counter()
+        create_kwargs: dict[str, Any] = {
+            "model": self._model_name,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Return only the requested JSON or concise text."
+                    if json_mode
+                    else "Return only the requested Markdown answer.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "reasoning_effort": cast(ReasoningEffort | Literal["none"] | None, request_projection["reasoning_effort"]),
+        }
+        if json_mode:
+            create_kwargs["response_format"] = cast(Any, _FINAL_SYNTHESIS_RESPONSE_FORMAT)
         try:
-            response = await self._provider_client.chat.completions.create(
-                model=self._model_name,
-                messages=[
-                    {"role": "system", "content": "Return only the requested JSON or concise text."},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0,
-                # Router/Planner 都要求 JSON；显式 JSON mode 让 provider 不依赖裸 prompt 约束。
-                response_format=cast(Any, _FINAL_SYNTHESIS_RESPONSE_FORMAT),
-                max_tokens=max_tokens,
-                reasoning_effort=cast(ReasoningEffort | Literal["none"] | None, request_projection["reasoning_effort"]),
-            )
+            response = await self._provider_client.chat.completions.create(**create_kwargs)
         except APIStatusError as exc:
             # Router/Planner 已有 provider-neutral 失败观测通路；保留 HTTP 事实而不是只剩类型名。
             raise CompletionProviderError(
@@ -1048,15 +1069,17 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         # content 非字符串时返回 None，让 SoftPlanner 将其归为 provider response 阶段失败。
         return CompletionResult(content if isinstance(content, str) else None, observation)
 
-    async def _complete_chatgpt_text(self, prompt: str) -> CompletionResult:
-        """Router/Planner 收集同一 Responses 流；JSON 和终态校验不绕过 Provider。"""
+    async def _complete_chatgpt_text(self, prompt: str, *, json_mode: bool = True) -> CompletionResult:
+        """收集同一 Responses 流；按需启用 JSON mode 或原生 Markdown 恢复。"""
 
         model = cast(ChatGPTResponsesModel, self._model)
         started = perf_counter()
-        projection = model.request_projection()
+        projection = model.request_projection(json_mode=json_mode)
+        instructions = "Return only the requested JSON." if json_mode else "Return only the requested Markdown answer."
         payload = model._payload(
-            "Return only the requested JSON.", [{"role": "user", "content": prompt}],
+            instructions, [{"role": "user", "content": prompt}],
             SDKModelSettings(), [], None, [],
+            json_mode=json_mode,
         )
         try:
             response, transport = await model.collect_response(payload)

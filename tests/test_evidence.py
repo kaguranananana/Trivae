@@ -538,7 +538,7 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(artifact.answer_text, "A general explanation that uses no chat facts.")
         self.assertEqual(artifact.citation_bindings, ())
 
-    def test_tool_execution_requires_structured_final_answer(self) -> None:
+    def test_tool_execution_requires_cited_evidence_in_markdown_answer(self) -> None:
         record = _record()
         with self.assertRaises(AnswerFinalizationError) as raised:
             finalize_answer(
@@ -547,7 +547,7 @@ class EvidenceContractTests(unittest.TestCase):
                 tool_results=(record,),
                 scope=ExecutionScope(),
             )
-        self.assertEqual(raised.exception.code, "INVALID_ANSWER_ARTIFACT")
+        self.assertEqual(raised.exception.code, "MISSING_EVIDENCE")
 
     def test_tool_backed_json_answer_requires_claim_evidence(self) -> None:
         record = _record()
@@ -1911,8 +1911,9 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
     def test_structured_markdown_sections_survive_streaming_finalization_and_calibration(self) -> None:
         from trivae.query.calibration_evidence import build_calibration_evidence_pack
         from trivae.query.calibration_patch import apply_calibration_patch
+        from trivae.query.runtime.contracts import RuntimeEvent
         from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
-        from trivae.query.streaming import AnswerArtifactDeltaParser
+        from trivae.query.streaming import QueryStreamAdapter, QueryStreamEvent
 
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         msg1 = _message(internal_message_id="qq:100:m1", content="harness 变轻，参考 https://example.com/harness")
@@ -1930,26 +1931,38 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
                 ToolMessageItem("message/qq:100:m2", msg2),
             ),
         )
-        block0 = "核心结论：未来 Agent 架构向轻 harness、厚沙箱收敛 [m1-1, m1-2]。"
+        block0 = '核心结论：未来 Agent 架构向"轻 harness、厚沙箱"收敛 [m1-1, m1-2]。'
         block1 = (
             "### 架构与运行层分工\n\n"
             "群内讨论聚焦两条收口方向：\n\n"
             "- **Harness 变轻**：减少常驻提示词，详见 https://example.com/harness [m1-1]\n"
-            "- **沙箱变厚**：隔离收敛到 OS 原生原语 [m1-2]"
+            "- **沙箱变厚**：隔离收敛到 OS 原生原语 [m1-2]\n\n"
+            "```python\n"
+            "# 代码块里的标题不能被误切分\n"
+            "cfg = {'mode': 'sandbox'}\n"
+            "```"
         )
-        raw = json.dumps({"claims": [{"text": block0, "limitations": []}, {"text": block1, "limitations": []}], "limitations": []}, ensure_ascii=False)
+        raw = f"\n  {block0}\n\n{block1}  \n"
 
-        # 流式逐片解码必须正确还原 JSON \n 与双换行分块边界
-        parser = AnswerArtifactDeltaParser()
-        streamed = "".join(parser.feed(raw[i : i + 7]) for i in range(0, len(raw), 7)) + parser.finish()
+        # 原生 Markdown 流式透传：跨任意分片边界保留标题、引号与代码块，绝不触发 JSON 解析失败
+        stream_events: list[QueryStreamEvent] = []
+        adapter = QueryStreamAdapter(stream_events.append, provisional_answer_streaming=True)
+        adapter.handle_runtime_event(RuntimeEvent("turn_started", "deepseek", "deepseek-flash", 1))
+        seq = 2
+        for i in range(0, len(raw), 7):
+            adapter.handle_runtime_event(RuntimeEvent("content_delta", "deepseek", "deepseek-flash", seq, text=raw[i : i + 7]))
+            seq += 1
+        adapter.handle_runtime_event(RuntimeEvent("turn_completed", "deepseek", "deepseek-flash", seq))
+        streamed = "".join(ev.content or "" for ev in stream_events if ev.type == "answer.delta")
         self.assertEqual(streamed, f"{block0}\n\n{block1}")
 
-        # Finalization 编译行内引用后必须保留 ### 标题、空行与 - 列表结构
+        # Finalization 按 ### 确定性切块并编译行内引用，同时保持代码块与列表完整
         artifact = finalize_answer(raw, run_id="run-current", tool_results=(record,), scope=scope)
+        self.assertEqual(len(artifact.content_blocks), 2)
         self.assertEqual(artifact.content_blocks[1].text.splitlines()[0], "### 架构与运行层分工")
         self.assertIn("- **Harness 变轻**：减少常驻提示词，详见 https://example.com/harness[[cite:1]]", artifact.content_blocks[1].text)
         self.assertIn("- **沙箱变厚**：隔离收敛到 OS 原生原语[[cite:2]]", artifact.content_blocks[1].text)
-        self.assertEqual(artifact.content_blocks[1].text.count("\n"), 5)
+        self.assertIn("# 代码块里的标题不能被误切分", artifact.content_blocks[1].text)
 
         # Calibration 证据包往返与提示词模板格式化均保持 Markdown 分节完整
         evidence_pack, draft_payload, _, _, _ = build_calibration_evidence_pack(artifact, (record,))
@@ -2016,6 +2029,151 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             if isinstance(src.reference, MessageSource) and src.reference.snapshot is not None
         ]
         self.assertEqual(excerpts, ["[未展开合并转发]", "[空消息]"])
+
+    def test_native_markdown_finalization_recovery_overflow_and_empty_outcomes(self) -> None:
+        """原生 Markdown 回答的切块、>20 引用自动拆段、伪造引用剥离与空结果归类不变量。"""
+
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=2_000)
+        items = tuple(
+            ToolMessageItem(
+                f"message/qq:100:m{i}",
+                _message(internal_message_id=f"qq:100:m{i}", content=f"消息内容 {i}"),
+            )
+            for i in range(1, 24)
+        )
+        record = ToolResultRecord(
+            run_id="run-md",
+            tool_call_id="run-md/tool-call/1",
+            tool_result_id="run-md/tool-call/1/result",
+            tool_name="hybrid_search",
+            status="ok",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",)},
+            message_items=items,
+        )
+
+        # 1. 多节 Markdown：超过 20 个引用的章节自动按空行拆段，每段均有引用时通过 strict 校验
+        para_a = "第一批证据：" + " ".join(f"[m1-{i}]" for i in range(1, 13))
+        para_b = "第二批证据：" + " ".join(f"[m1-{i}]" for i in range(13, 24))
+        md_overflow = f"### 综合梳理\n\n{para_a}\n\n{para_b}"
+        artifact = finalize_answer(md_overflow, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(len(artifact.content_blocks), 2)
+        self.assertEqual(len(artifact.evidence_items), 2)
+        self.assertEqual(sum(len(ev.sources) for ev in artifact.evidence_items), 23)
+        self.assertIn("[[cite:1]]", artifact.content_blocks[0].text)
+        self.assertIn("[[cite:23]]", artifact.content_blocks[1].text)
+        self.assertNotIn("[m1-", artifact.answer_text)
+
+        # 1b. 无引用的事实章节绝不能静默通过 strict 校验；graceful recovery 标为 degraded 并保留已有合法引用，且校准补丁可正常应用
+        from trivae.query.calibration import EvidenceAnswerCalibrator
+        from trivae.query.completion import CompletionObservation, CompletionResult
+        from trivae.query.contracts import QueryRequest
+
+        md_uncited_section = "### 体验反馈\n\n有群友反馈实际用过 [m1-1]。\n\n### 规模估计\n\n群里至少有 50 人使用。"
+        with self.assertRaises(AnswerFinalizationError) as uncited_err:
+            finalize_answer(md_uncited_section, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(uncited_err.exception.code, "MISSING_EVIDENCE")
+        degraded_draft = finalize_answer_gracefully(md_uncited_section, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(degraded_draft.diagnostics.status, "degraded")
+        self.assertEqual(degraded_draft.diagnostics.validated_citation_count, 1)
+
+        async def _patch_completion(_prompt: str) -> CompletionResult:
+            patch = json.dumps(
+                {
+                    "ok": False,
+                    "replace": [{"index": 0, "text": "### 体验反馈\n\n有一位群友提到实际用过 [m1-1]。"}],
+                    "drop": [],
+                    "add": [],
+                    "limitations": None,
+                },
+                ensure_ascii=False,
+            )
+            return CompletionResult(
+                patch,
+                CompletionObservation(provider="deepseek", model="deepseek-flash", request={}, latency_ms=1.0, finish_reason="stop"),
+            )
+
+        calibrator = EvidenceAnswerCalibrator(completion=_patch_completion)
+        cal_outcome = asyncio.run(
+            calibrator.calibrate(
+                request=QueryRequest("有人用过吗", scope),
+                draft_finalization=degraded_draft,
+                run_id="run-md",
+                tool_results=(record,),
+            )
+        )
+        self.assertEqual(cal_outcome.status, "applied")
+        assert cal_outcome.finalization.artifact is not None
+        self.assertIn("有一位群友提到实际用过", cal_outcome.finalization.artifact.answer_text)
+
+        # 1c. 超过 4000 字的单节 Markdown（含连续无空行长列表）自动拆块且不拆出孤立标题、[[cite:N]] 展开不超 4000 字符上限
+        long_bullets = "\n".join(
+            f"- 第 {i} 条部署细节：" + ("丙" * 170) + f" [m1-{(i % 23) + 1}]"
+            for i in range(26)
+        )
+        long_md = f"### 部署清单\n\n{long_bullets}"
+        self.assertGreater(len(long_md), 4500)
+        long_artifact = finalize_answer(long_md, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertGreaterEqual(len(long_artifact.content_blocks), 2)
+        self.assertTrue(long_artifact.content_blocks[0].text.startswith("### 部署清单\n\n- "))
+        self.assertTrue(all(len(block.text) <= 4000 for block in long_artifact.content_blocks))
+        self.assertIn("[[cite:1]]", long_artifact.answer_text)
+
+        # 1d. 以原样 JSON 配置片段（含常见 "kind": "Deployment"）开头的 Markdown 不被误判为旧版结构化 JSON 信封
+        for snippet in (
+            '{"mode": "sandbox"}\n\n群友分享的沙箱配置示例 [m1-1]。',
+            '{"kind": "Deployment", "apiVersion": "apps/v1"}\n\n群友分享的 K8s 配置示例 [m1-1]。',
+        ):
+            snippet_artifact = finalize_answer(snippet, run_id="run-md", tool_results=(record,), scope=scope)
+            self.assertIn("[[cite:1]]", snippet_artifact.answer_text)
+            self.assertEqual(len(snippet_artifact.evidence_items), 1)
+
+        # 2. 伪造引用 [m99-99] 在 strict 下必败，在 graceful recovery 下必须被丢弃并从正文彻底剥离，同时保留合法 [m1-1]
+        md_forged = "### 结论\n\n合法证据 [m1-1] 与伪造证据 [m99-99]。"
+        with self.assertRaises(AnswerFinalizationError) as strict_err:
+            finalize_answer(md_forged, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(strict_err.exception.code, "UNRESOLVED_SOURCE_HANDLE")
+        recovered = finalize_answer_gracefully(md_forged, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertIsNone(recovered.error)
+        assert recovered.artifact is not None
+        self.assertEqual(recovered.diagnostics.status, "degraded")
+        self.assertEqual(recovered.diagnostics.dropped_citation_count, 1)
+        self.assertEqual(recovered.diagnostics.validated_citation_count, 1)
+        self.assertIn("[[cite:1]]", recovered.artifact.answer_text)
+        self.assertNotIn("m99-99", recovered.artifact.answer_text)
+
+        # 3. 经 Host 验证的完整空检索窗口：纯 Markdown 无句柄归类为合法 no_result
+        empty_complete = ToolResultRecord(
+            run_id="run-md",
+            tool_call_id="run-md/tool-call/2",
+            tool_result_id="run-md/tool-call/2/result",
+            tool_name="get_recent_messages",
+            status="ok",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",), "coverage": {"status": "complete", "basis": "canonical_store"}},
+            message_items=(),
+        )
+        no_res = finalize_answer("所选时间范围内未检索到任何发言。", run_id="run-md", tool_results=(empty_complete,), scope=scope)
+        self.assertEqual(len(no_res.content_blocks), 1)
+        self.assertEqual(no_res.content_blocks[0].block_id, "answer")
+        self.assertEqual(no_res.evidence_items, ())
+
+        # 4. 不完整空检索：纯 Markdown 无句柄归类为合法 insufficient_evidence
+        empty_partial = ToolResultRecord(
+            run_id="run-md",
+            tool_call_id="run-md/tool-call/3",
+            tool_result_id="run-md/tool-call/3/result",
+            tool_name="lexical_search",
+            status="partial",
+            scope_snapshot=scope_snapshot(scope),
+            query_scope_snapshot={"session_ids": ("qq:100",), "coverage": {"status": "partial", "basis": "canonical_store"}},
+            message_items=(),
+            limitations=("coverage:partial",),
+        )
+        insuff = finalize_answer("当前可恢复记录中未检索到匹配内容。", run_id="run-md", tool_results=(empty_partial,), scope=scope)
+        self.assertEqual(len(insuff.content_blocks), 1)
+        self.assertEqual(insuff.content_blocks[0].block_id, "insufficient-evidence")
+        self.assertIn("insufficient_evidence", insuff.limitations)
 
 
 if __name__ == "__main__":

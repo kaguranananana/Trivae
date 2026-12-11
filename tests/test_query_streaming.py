@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,8 +14,6 @@ from trivae.query.contracts import QueryRequest
 from trivae.query.runtime.contracts import RuntimeEvent, RuntimeResult
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from trivae.query.streaming import (
-    AnswerArtifactDeltaParser,
-    AnswerDeltaParseError,
     QueryStreamAdapter,
     QueryStreamEvent,
 )
@@ -25,22 +22,17 @@ from trivae.query.streaming import (
 class _StreamingAnswerRuntime:
     """输出真实 RuntimeEvent 顺序，验证 Application 不逐 token 提交 Conversation。"""
 
-    _artifact = (
-        '{"content_blocks":['
-        '{"block_id":"first","text":"第一段"},'
-        '{"block_id":"second","text":"第二段"}'
-        '],"citation_bindings":[],"evidence_items":[],"limitations":[]}'
-    )
+    _artifact = "### 第一节\n\n第一段\n\n### 第二节\n\n第二段"
 
     async def stream(self, request):
-        """把结构化 artifact 切成多个 provider delta，并只返回一个 terminal result。"""
+        """把原生 Markdown 回答切成多个 provider delta，并只返回一个 terminal result。"""
 
         yield RuntimeEvent("run_started", "test", "stream-model", 1, run_id="stream-run")
         yield RuntimeEvent("turn_started", "test", "stream-model", 2, run_id="stream-run")
         yield RuntimeEvent("thinking_delta", "test", "stream-model", 3, text="检索证据", run_id="stream-run")
         yield RuntimeEvent("thinking_completed", "test", "stream-model", 4, run_id="stream-run")
         for sequence, chunk in enumerate(
-            (self._artifact[:19], self._artifact[19:47], self._artifact[47:]),
+            (self._artifact[:8], self._artifact[8:16], self._artifact[16:]),
             start=5,
         ):
             yield RuntimeEvent(
@@ -191,101 +183,37 @@ class ProviderDeltaNormalizationTests(unittest.TestCase):
         )
 
 
-class AnswerDeltaClaimsSchemaTests(unittest.TestCase):
-    """claims[*].text 是正式候选 schema；delta preview 必须与 answer_text 同源。"""
+class MarkdownAnswerStreamingTests(unittest.TestCase):
+    """原生 Markdown 流式透传：跨任意分片保留内容、修剪首尾空白，且含花括号/引号不崩溃。"""
 
-    def _parse(self, raw: str) -> str:
-        parser = AnswerArtifactDeltaParser()
-        output = []
-        for index in range(0, len(raw), 7):
-            output.append(parser.feed(raw[index : index + 7]))
-        parser.finish()
-        return "".join(output)
+    def _stream(self, raw: str, *, chunk_width: int = 7, provisional: bool = False) -> str:
+        events: list[QueryStreamEvent] = []
+        adapter = QueryStreamAdapter(events.append, provisional_answer_streaming=provisional)
+        adapter.handle_runtime_event(RuntimeEvent("turn_started", "test", "model", 1))
+        seq = 2
+        for offset in range(0, len(raw), chunk_width):
+            adapter.handle_runtime_event(
+                RuntimeEvent("content_delta", "test", "model", seq, text=raw[offset : offset + chunk_width])
+            )
+            seq += 1
+        adapter.handle_runtime_event(RuntimeEvent("turn_completed", "test", "model", seq))
+        return "".join(ev.content or "" for ev in events if ev.type == "answer.delta")
 
-    def test_claims_text_streams_as_answer_preview(self) -> None:
-        raw = json.dumps(
-            {
-                "claims": [
-                    {"text": "第一条结论", "finding": "f", "criterion": "c", "sufficiency": "sufficient"},
-                    {"text": "第二条\n多行", "finding": "f2", "criterion": "c2", "sufficiency": "partial"},
-                ]
-            },
-            ensure_ascii=False,
-        )
-        self.assertEqual(self._parse(raw), "第一条结论\n\n第二条\n多行")
+    def test_markdown_with_quotes_braces_and_unicode_streams_verbatim(self) -> None:
+        raw = '  ### 主题\n\n群友说"可以直接用 {"kind": "relative"}" 🚀\n\n- 要点 [m1-1]  \n'
+        expected = raw.strip()
+        for width in (1, 3, 7, len(raw)):
+            for provisional in (False, True):
+                self.assertEqual(
+                    self._stream(raw, chunk_width=width, provisional=provisional),
+                    expected,
+                    msg=f"width={width} provisional={provisional}",
+                )
 
-
-class AnswerArtifactDeltaParserTests(unittest.TestCase):
-    """结构化正文在任意 chunk 边界都只输出 content_blocks text。"""
-
-    def test_json_escapes_unicode_and_multiple_blocks_match_answer_text(self) -> None:
-        raw = (
-            '{"ignored":"raw metadata","content_blocks":['
-            '{"text":"第一行\\n\\"引用\\"","block_id":"one"},'
-            '{"block_id":"two","text":"\\u4e2d\\u6587 \\ud83d\\ude80"}'
-            '],"limitations":[]}'
-        )
-        expected = '第一行\n"引用"\n\n中文 🚀'
-
-        # 逐个 width 覆盖 quote、backslash、unicode escape 和 surrogate pair 的跨 chunk 边界。
-        for width in range(1, len(raw) + 1):
-            parser = AnswerArtifactDeltaParser()
-            fragments = [parser.feed(raw[offset : offset + width]) for offset in range(0, len(raw), width)]
-            parser.finish()
-            self.assertEqual("".join(fragments), expected, msg=f"chunk width={width}")
-
-    def test_plain_text_preserves_existing_finalizer_semantics(self) -> None:
-        parser = AnswerArtifactDeltaParser()
-        fragments = [parser.feed("  plain "), parser.feed("answer  ")]
-        parser.finish()
-        self.assertEqual("".join(fragments), "plain answer")
-
-    def test_malformed_or_incomplete_json_fails_explicitly(self) -> None:
-        trailing_comma = AnswerArtifactDeltaParser()
-        with self.assertRaises(AnswerDeltaParseError):
-            trailing_comma.feed('{"content_blocks":[],}')
-
-        incomplete = AnswerArtifactDeltaParser()
-        incomplete.feed('{"content_blocks":[{"text":"partial')
-        with self.assertRaises(AnswerDeltaParseError):
-            incomplete.finish()
-
-    def test_parse_failure_keeps_exact_offset_and_bounded_public_context(self) -> None:
-        """跨 chunk 的非法转义仍失败，同时保留可定位坏字符的公开正文上下文。"""
-        raw = r'{"claims":[{"text":"坏\x尾部"}]}'
-        position = raw.index("\\x") + 1
-        parser = AnswerArtifactDeltaParser()
-        parser.feed(raw[:position])
-        with self.assertRaises(AnswerDeltaParseError) as failure:
-            parser.feed(raw[position:])
-        detail = failure.exception.diagnostics
-        self.assertEqual(detail["offset"], position)
-        self.assertEqual(detail["unexpected"], "x")
-        self.assertTrue(detail["context_before"].endswith("坏\\"))
-        self.assertTrue(detail["context_after"].startswith("尾部"))
-        self.assertLessEqual(len(detail["context_before"]), 128)
-        self.assertLessEqual(len(detail["context_after"]), 64)
-
-    def test_unescaped_quote_matches_standard_json_failure_across_chunks(self) -> None:
-        """Case 03 的故障形状：正文引号提前关闭字符串，后续汉字不再是合法 JSON。"""
-
-        raw = '{"claims": [{"text": "跨会话续做依靠"进度文件"}]} '
-        with self.assertRaises(json.JSONDecodeError) as standard_failure:
-            json.loads(raw)
-        for width in (1, 2, 7, len(raw)):
-            parser = AnswerArtifactDeltaParser()
-            with self.assertRaises(AnswerDeltaParseError) as failure:
-                for offset in range(0, len(raw), width):
-                    parser.feed(raw[offset:offset + width])
-            self.assertEqual(failure.exception.diagnostics["offset"], standard_failure.exception.pos)
-            self.assertEqual(failure.exception.diagnostics["unexpected"], "进")
-
-        # 按 JSON 契约转义后的相同正文正常输出，保留引号，不修补错误输入。
-        text = '跨会话续做依靠"进度文件"'
-        valid = json.dumps({"claims": [{"text": text}]}, ensure_ascii=False)
-        parser = AnswerArtifactDeltaParser()
-        self.assertEqual(parser.feed(valid), text)
-        parser.finish()
+    def test_unclosed_braces_never_fail_streaming(self) -> None:
+        # 复现云端 trace-6d25 故障触发条件：未闭合大括号文本绝不会在流式阶段抛出异常杀死主链路。
+        raw = '{"claims":[{"text":"未闭合{"nested":[1,2'
+        self.assertEqual(self._stream(raw, chunk_width=5, provisional=True), raw)
 
 
 class QueryStreamProjectionTests(unittest.TestCase):
@@ -460,7 +388,7 @@ class QueryStreamProjectionTests(unittest.TestCase):
 
             self.assertTrue(result.is_successful)
             answer_deltas = "".join(event.content or "" for event in events if event.type == "answer.delta")
-            self.assertEqual(answer_deltas, "第一段\n\n第二段")
+            self.assertEqual(answer_deltas, "### 第一节\n\n第一段\n\n### 第二节\n\n第二段")
             completed = [event for event in events if event.type == "answer.completed"]
             self.assertEqual(len(completed), 1)
             self.assertEqual(completed[0].content, result.final_answer)
@@ -490,7 +418,7 @@ class QueryStreamProjectionTests(unittest.TestCase):
                 "test",
                 "model",
                 2,
-                text='{"content_blocks":[{"block_id":"draft","text":"先查一下"}]}',
+                text="先查一下",
             )
         )
         adapter.handle_runtime_event(RuntimeEvent("tool_started", "test", "model", 3))
@@ -503,7 +431,7 @@ class QueryStreamProjectionTests(unittest.TestCase):
                 "test",
                 "model",
                 6,
-                text='{"content_blocks":[{"block_id":"final","text":"正式答案"}]}',
+                text="正式答案",
             )
         )
         self.assertEqual([event.type for event in events if event.type == "answer.delta"], [])

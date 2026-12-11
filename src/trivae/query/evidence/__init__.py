@@ -14,6 +14,10 @@ from trivae.query.evidence.finalization import (
     parse_model_no_result_candidate,
     validate_answer_artifact,
 )
+from trivae.query.evidence.markdown_answer import (
+    compile_markdown_answer,
+    split_markdown_sections,
+)
 from trivae.query.evidence.models import (
     INSUFFICIENT_EVIDENCE_KIND,
     NO_RESULT_KIND,
@@ -136,6 +140,7 @@ __all__ = [
     "_compact_model_message_fields",
     "answer_source_summaries",
     "build_tool_result_record",
+    "compile_markdown_answer",
     "compile_model_answer_candidate",
     "compile_model_no_result_answer",
     "extract_urls",
@@ -150,6 +155,7 @@ __all__ = [
     "repair_unescaped_json_quotes",
     "scope_snapshot",
     "source_reference_key",
+    "split_markdown_sections",
     "tool_results_have_result_facts",
     "validate_answer_artifact",
 ]

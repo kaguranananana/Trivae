@@ -40,7 +40,6 @@ DEFAULT_GROUP_COOLDOWN_SECONDS = 15.0
 # 群聊公开问答仅开放严格按 session_id 隔离的消息检索能力，屏蔽可能读取跨群全局备注/活跃时间的成员与 SQL 工具。
 _GROUP_FULL_CAPABILITIES = (
     "lexical_search",
-    "semantic_search",
     "hybrid_search",
     "get_recent_messages",
     "get_message_context",

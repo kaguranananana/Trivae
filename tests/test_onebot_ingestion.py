@@ -1672,7 +1672,7 @@ class OneBotIngestionTests(unittest.TestCase):
             self.assertEqual(captured_requests[0].scope.allowed_session_ids, ("qq:831907794",))
             self.assertEqual(
                 captured_requests[0].available_capabilities,
-                ("lexical_search", "semantic_search", "hybrid_search", "get_recent_messages", "get_message_context"),
+                ("lexical_search", "hybrid_search", "get_recent_messages", "get_message_context"),
             )
             for forbidden in ("find_members", "get_schema", "execute_sql"):
                 self.assertNotIn(forbidden, captured_requests[0].available_capabilities)

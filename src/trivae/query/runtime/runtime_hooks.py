@@ -11,7 +11,6 @@ from agents import RunHooks
 from agents.exceptions import ModelBehaviorError
 
 from trivae.query.evidence import ToolResultRecord
-from trivae.query.runtime.chatgpt_responses import json_mode_input
 from trivae.query.runtime.contracts import RuntimeContext, RuntimeToolCall
 from trivae.query.runtime.openai_tools import minimum_budget_stop_tokens
 from trivae.query.runtime.provider_models import (
@@ -117,13 +116,11 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
         # 达到产品预算后，下一次模型调用必须禁止再调工具；Chat Completions 保留 tools 定义以维持前缀缓存。
         if self._state.finalizing:
             self._disable_tools(agent)
-        # ChatGPT HTTP 边界会加入 JSON 协议前缀，Trace 必须投影同一实际 model-visible input。
-        visible_input_items = json_mode_input(input_items) if self._state.provider == "chatgpt-plan" else input_items
         self._state.pending.append(
             _PendingEvent(
                 "turn_started",
                 tool_round=self._state.tool_rounds + 1,
-                model_visible_context=self._project_model_visible_context(system_prompt, visible_input_items),
+                model_visible_context=self._project_model_visible_context(system_prompt, input_items),
             )
         )
 

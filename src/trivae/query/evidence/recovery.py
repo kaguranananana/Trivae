@@ -18,6 +18,10 @@ from trivae.query.evidence.finalization import (
     parse_model_no_result_candidate,
 )
 from trivae.query.evidence.inline_citations import merge_inline_claim_sources
+from trivae.query.evidence.markdown_answer import (
+    build_recovered_markdown_artifact,
+    is_structured_answer_envelope,
+)
 from trivae.query.evidence.models import (
     NO_RESULT_KIND,
     AnswerArtifact,
@@ -306,6 +310,19 @@ def _recovery_full_artifact(
     return AnswerArtifact(blocks, evidence_items=tuple(evidence), limitations=_recovery_limitations(payload.get("limitations", []), "limitations", state)), tuple(binding_targets)
 
 
+def _recovery_markdown_artifact(
+    normalized: str, *, has_tool_results: bool, state: _FinalizationRecoveryState
+) -> tuple[AnswerArtifact, tuple[tuple[str, str], ...]]:
+    artifact, binding_targets, dropped_fields, overflow_eids = build_recovered_markdown_artifact(
+        normalized, has_tool_results=has_tool_results
+    )
+    for path in dropped_fields:
+        state.drop_field(path)
+    for eid in overflow_eids:
+        state.drop_citation_for_evidence(eid)
+    return artifact, binding_targets
+
+
 def _hydrate_recovered_evidence(
     evidence: tuple[EvidenceItem, ...],
     *,
@@ -361,7 +378,7 @@ def finalize_answer_gracefully(
         artifact = finalize_answer(effective_output, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids)
     except AnswerFinalizationError as initial_error:
         strict_error = initial_error
-        if strict_error.code == "INVALID_ANSWER_ARTIFACT" and isinstance(output, str) and output.strip().startswith("{"):
+        if strict_error.code == "INVALID_ANSWER_ARTIFACT" and isinstance(output, str) and is_structured_answer_envelope(output.strip()):
             import trivae.query.evidence as evidence_pkg
 
             if (repaired := evidence_pkg.repair_unescaped_json_quotes(output)) is not None:
@@ -391,7 +408,7 @@ def finalize_answer_gracefully(
             if not normalized:
                 return _recovery_error_result(strict_error)
             binding_targets: tuple[tuple[str, str], ...]
-            if normalized.startswith("{"):
+            if is_structured_answer_envelope(normalized):
                 try:
                     decoded = json.loads(normalized)
                 except json.JSONDecodeError:
@@ -408,9 +425,9 @@ def finalize_answer_gracefully(
                 else:
                     recovered, binding_targets = _recovery_full_artifact(decoded, has_tool_results=bool(tool_results), state=state)
             else:
-                if normalized.startswith(("[", "```")):
-                    return _recovery_error_result(strict_error)
-                recovered, binding_targets = AnswerArtifact((AnswerContentBlock("answer", normalized),)), ()
+                recovered, binding_targets = _recovery_markdown_artifact(
+                    normalized, has_tool_results=bool(tool_results), state=state
+                )
             hydrated = _hydrate_recovered_evidence(
                 recovered.evidence_items, run_id=run_id, tool_results=tool_results,
                 scope=scope, accepted_run_ids=accepted_run_ids, state=state,

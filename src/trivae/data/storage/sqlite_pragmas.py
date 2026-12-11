@@ -13,6 +13,7 @@ from typing import Any
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 DEFAULT_CACHE_KB = 65_536
 DEFAULT_MMAP_BYTES = 1_073_741_824
+DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 67_108_864
 ENV_SQLITE_CACHE_KB = "TRIVAE_SQLITE_CACHE_KB"
 ENV_SQLITE_MMAP_BYTES = "TRIVAE_SQLITE_MMAP_BYTES"
 
@@ -54,6 +55,7 @@ def configure_sqlite_connection(
         connection.execute("PRAGMA query_only = ON")
     else:
         connection.execute("PRAGMA synchronous = NORMAL")
+        connection.execute(f"PRAGMA journal_size_limit = {DEFAULT_JOURNAL_SIZE_LIMIT_BYTES}")
     connection.execute(f"PRAGMA mmap_size = {max(0, effective_mmap_bytes)}")
 
 

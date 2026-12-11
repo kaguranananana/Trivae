@@ -250,10 +250,10 @@ class ProvisionalAnswerStreamingTests(unittest.TestCase):
         sink = _EventSink()
         adapter = self._adapter(sink)
         adapter.handle_runtime_event(_runtime_event("turn_started"))
-        adapter.handle_runtime_event(_runtime_event("content_delta", text='{"claims":[{"text":"你'))
-        adapter.handle_runtime_event(_runtime_event("content_delta", text='好"}]}'))
+        adapter.handle_runtime_event(_runtime_event("content_delta", text="  你"))
+        adapter.handle_runtime_event(_runtime_event("content_delta", text="好  "))
         deltas = [event for event in sink.events if event.type == "answer.delta"]
-        # delta 到达即流出，不等 turn 边界。
+        # delta 到达即流出，不等 turn 边界，且首尾空白自动剥离。
         self.assertEqual([event.content for event in deltas], ["你", "好"])
         self.assertTrue(all(event.provisional for event in deltas))
         adapter.handle_runtime_event(_runtime_event("turn_completed"))

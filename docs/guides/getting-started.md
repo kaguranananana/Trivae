@@ -26,7 +26,7 @@ pnpm -C web install --frozen-lockfile
 pnpm -C web build
 ```
 
-`semantic` 是可选依赖包，不是自动切换检索模式的开关。只运行 `uv sync --extra dev` 可以进行不加载模型的 CLI、数据导入和全文检索操作；默认 Runtime 仍注册 `semantic_search`，实际调用它需要语义依赖及就绪索引。缺失时会显式报错，不会自动改用全文检索。
+`semantic` 是可选依赖包，不是自动切换检索模式的开关。只运行 `uv sync --extra dev` 可以进行不加载模型的 CLI、数据导入和全文检索操作；默认 Agent 工具面暴露 `lexical_search` 与 `hybrid_search`（`semantic_search` 仍注册在能力表供显式调用），语义路需要语义依赖（或在线 Embedding API）及就绪索引。显式调用 `semantic_search` 且索引缺失时会显式报错；`hybrid_search` 在语义不可用时会保留 FTS5 词法结果并显式标记降级。
 
 ## 2. 配置主模型
 
