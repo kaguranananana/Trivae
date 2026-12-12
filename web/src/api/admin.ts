@@ -11,6 +11,8 @@ import type {
   AdminTraceSummaryDTO,
   AdminUsageResponseDTO,
   GroupControlRuleDTO,
+  GroupStatsDTO,
+  ModelProfileInput,
   SemanticJobStatusDTO,
 } from '@/types/admin'
 
@@ -57,7 +59,16 @@ export const adminApi = {
       body: JSON.stringify(patch),
     }),
 
-  groups: () => adminRequest<AdminGroupsResponseDTO>('/api/admin/groups'),
+  saveProfile: (profile: ModelProfileInput, edit: boolean, revision: string) =>
+    adminRequest<AdminConfigResponseDTO>('/api/admin/models', {
+      method: 'POST', body: JSON.stringify({ profile, edit, revision }),
+    }),
+
+  groups: () => adminRequest<AdminGroupsResponseDTO>('/api/admin/groups?include_stats=false'),
+
+  qqGroups: () => adminRequest<AdminGroupsResponseDTO | { error: { message: string } }>('/api/admin/onebot/groups'),
+
+  groupStats: () => adminRequest<Record<string, GroupStatsDTO>>('/api/admin/groups/stats'),
 
   patchGroup: (groupId: string, patch: Partial<GroupControlRuleDTO>) =>
     adminRequest<{ group_id: string; version: number; rule: GroupControlRuleDTO }>(

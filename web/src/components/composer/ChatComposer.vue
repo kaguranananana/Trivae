@@ -158,6 +158,7 @@ function onKeydown(event: KeyboardEvent): void {
           <span v-if="running" class="composer-live-dot" aria-hidden="true" />
           {{ statusText }}
         </span>
+        <slot v-if="!statusText" />
         <button
           v-if="running"
           type="button"

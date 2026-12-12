@@ -8,6 +8,7 @@ models:
       env: DEEPSEEK_API_KEY
 
   gpt-plus:
+    selectable: false
     provider: chatgpt-plan
     model: gpt-6.1-sol
     parameters:
@@ -16,6 +17,7 @@ models:
       type: chatgpt_oauth
 
   gpt-6.2-sol:
+    selectable: false
     provider: chatgpt-plan
     model: gpt-6.2-sol
     parameters:
@@ -24,6 +26,7 @@ models:
       type: chatgpt_oauth
 
 defaults:
+  web: deepseek-flash
   query: gpt-6.2-sol
 
 evaluation:

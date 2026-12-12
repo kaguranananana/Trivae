@@ -10,29 +10,33 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 
 | 用途 | 仓库默认 profile | 当前登记身份 |
 | --- | --- | --- |
-| 普通查询 | `defaults.query` → `gpt-6.2-sol` | ChatGPT OAuth，`gpt-6.2-sol`，medium |
+| Web 和 QQ 初始值 | `defaults.web` → `deepseek-flash` | DeepSeek API Key |
+| 独立调用 `load_settings()` | `defaults.query` → `gpt-6.2-sol` | ChatGPT OAuth，`gpt-6.2-sol`，medium |
 | Evaluation Agent | `evaluation.agent` → `gpt-6.2-sol` | ChatGPT OAuth，`gpt-6.2-sol`，medium |
 | 离线 Judge | `evaluation.judge` → `gpt-plus` | ChatGPT OAuth，`gpt-6.1-sol`，medium |
-| 可选 API Key | `deepseek-flash`（显式指定） | DeepSeek API key，`deepseek-flash` |
 
-配置解析顺序如下：
+### 网页和 QQ 模型
 
-1. `TRIVAE_MODELS_CONFIG` 可替换默认注册表路径；Evaluation CLI 也可传 `--models-config`。
-2. 普通查询通过 `TRIVAE_MODEL_ID` 选择已登记 profile；未设置时使用 `defaults.query`。`eval run --agent-model` 选择 Agent profile，省略时使用 `evaluation.agent`。离线 Judge 脚本通过 `--judge-model` 选择 profile，省略时使用 `evaluation.judge`。
-3. 为兼容旧入口，普通查询若设置 `TRIVAE_MODEL_PROVIDER` 或 `TRIVAE_MODEL_NAME`，会走旧的直接配置路径并优先于自动 profile 选择。它们与 profile 的接口契约不同，不要只设置其中一个。
-4. API key profile 通过其 `auth.env` 读取密钥；当前 DeepSeek profile 使用 `DEEPSEEK_API_KEY`。profile 不保存密钥。旧 DeepSeek 直接配置仍接受 `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`；显式的新变量优先，显式空值会报错。
+- 在 `/admin?tab=models` 编辑或添加模型。「保存模型」写入 `models`，「保存对话设置」写入 `channels`。Web 和 OneBot 进程应使用同一个可写文件，默认位置可通过 `TRIVAE_MODELS_CONFIG` 更换。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
+- 选择顺序为单群指定模型、QQ 默认模型、网页模型、`defaults.web`。网页只使用后两项。没有 `channels` 时沿用控制库中已明确保存的模型与预算。旧文件缺少 `defaults.web` 时使用 `defaults.query`。下次请求读取新配置，无需重启。升级前若通过 `TRIVAE_MODEL_ID` 或 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 明确指定模型，首次保存通道前仍沿用该选择。首次保存后，这些变量不再影响 Web 或 QQ 的模型选择。
+- DeepSeek 和 OpenAI 兼容服务使用 API Key。内置 DeepSeek 可读 `DEEPSEEK_API_KEY`。后台录入的密钥存放在模型文件同级的 `.trivae-keys/`，新文件权限为 `0600`，YAML 只存 `auth.key_id`。修改端点必须重新输入密钥，远程地址要求 HTTPS，本机回环可用 HTTP。密钥轮换会保留旧文件供回滚，确认不再使用后可自行清理。不要提交或分享密钥目录。
+- 「凭据已配置」只说明本机可读取凭据。ChatGPT 订阅新增或换型号时还会检查当前账号模型目录。预置 `gpt-plus` 和 `gpt-6.2-sol` 标为 `selectable: false`，保留供独立配置与评测使用。后台选择不改变 `evaluation.agent`、`evaluation.judge` 或 `defaults.query`。评测可指定 `--models-config`、`--agent-model` 和 `--judge-model`。
 
-当前支持 `deepseek` 和 `chatgpt-plan`。API key profile 在注册表中明确 Provider、模型、base URL 和密钥环境变量。ChatGPT Plan 固定使用官方 Responses 端点和本地 OAuth Auth Store，不读取 API key。
+### QQ 群和权限
 
-常规查询默认使用已登记的 DeepSeek profile，只需在 `.env` 填写密钥（也可显式设置 `TRIVAE_MODEL_ID` 覆盖默认）：
+Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两端，NapCat 通过反向 WebSocket 接入。群目录默认探测本机 8711 端口，也可显式设置 `TRIVAE_ONEBOT_HEALTH_URL=http://127.0.0.1:8711/healthz` 启用状态监测及手动补采。目录读取使用短时签名，只访问本机 HTTP 回环地址。
 
-```dotenv
-DEEPSEEK_API_KEY=<你的DeepSeek_API_key>
-```
+打开 `/admin?tab=groups` 先获取本地群与已有规则，同时请求 NapCat 的 `get_group_list`。选择「QQ 已加入」查看包括未入库群在内的当前名单。消息统计独立加载。未连接时保留本地项目，可用完整群号手动配置。在线时使用接收端启动参数，离线时展示按 Web 环境推算的默认权限，若两端启动参数不同请在连接后复核。
+
+- `TRIVAE_ONEBOT_GROUP_IDS` 限制初始采集范围，未设置则默认采集所有群，空字符串非法。切换「实时采集」控制新消息入库，不删除旧消息。
+- `TRIVAE_ONEBOT_REPLY_GROUP_IDS` 设置默认允许全员 @ 提问的群，其他群默认不回复。可逐群选择关闭、仅管理员、指定成员或全体成员。管理员由后台的 QQ 号名单指定。允许回复但关闭采集时只能查已有记录。全局暂停同时影响群聊与私聊。
+- 同步群目录不改权限。逐群修改只保存本次所改字段。单群模型选项位于「更多」。聊天页的范围选择器用于查询已有会话。
+
+### 独立加载与预算
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
-| `TRIVAE_MODEL_ID` | `config/models.yaml` 的 `defaults.query`（`gpt-6.2-sol`） | 普通查询选择已登记的 profile |
+| `TRIVAE_MODEL_ID` | `config/models.yaml` 的 `defaults.query`（`gpt-6.2-sol`） | 独立加载时选择已登记的 profile |
 | `TRIVAE_MODELS_CONFIG` | `config/models.yaml` | 替换模型 profile 注册表文件 |
 | `TRIVAE_MAX_TURNS` | `8` | SDK 执行轮数上限 |
 | `TRIVAE_MAX_TOOL_ROUNDS` | `6` | 工具轮数上限，材料足够时可提前完成 |
@@ -73,14 +77,14 @@ uv run trivae auth models --provider chatgpt
 
 身份凭证的 `iat` / `nbf` / `exp` 校验固定允许 10 秒时钟偏差；这是针对已实测约 3.5 秒的服务端/本机时间差，签名、issuer、audience、nonce 和时间校验仍保留。若仍提示 `not yet valid (iat)`，应检查系统自动校时；超过容差的凭证仍会被拒绝。浏览器的 “Authorization received” 只表示收到授权回调，最终是否登录成功以终端结果为准。
 
-仓库已登记的 ChatGPT OAuth profile 为 `gpt-plus` 与 `gpt-6.2-sol`。登录后可用 `auth models` 查看该账号可用的服务端模型，再编辑 `.env` 选择对应 profile（例如 `gpt-plus`）：
+仓库已登记的 ChatGPT OAuth profile 为 `gpt-plus` 与 `gpt-6.2-sol`。登录后可用 `auth models` 查看该账号可用的服务端模型，在网页中用「添加模型」填写可用的型号。独立加载时可通过 `.env` 选择已登记的 profile：
 
 ```dotenv
 # 选择已配置的 ChatGPT OAuth profile；OAuth token 保留在本机 Auth Store。
 TRIVAE_MODEL_ID=gpt-plus
 ```
 
-若要使用 `auth models` 返回的其他模型 slug，需先在 `config/models.yaml` 增加经过验证的 profile；`TRIVAE_MODEL_ID` 只能选择注册表中已定义的 profile ID，不能直接传服务端模型 slug。
+若要使用 `auth models` 返回的其他模型 slug，可在后台添加并保存该型号；`TRIVAE_MODEL_ID` 只能选择注册表中已定义的 profile ID，不能直接传服务端模型 slug。
 
 订阅模式使用 OAuth Bearer 和官方 `https://api.openai.com/v1` Responses API。已有 `TRIVAE_MODEL_API_KEY`、`DEEPSEEK_API_KEY` 与传统 base URL 不参与此调用，不会自动换到 API key 计费。服务端请求固定 `store=false`、`stream=true`，不发送 `max_output_tokens`、`max_tokens` 或 `temperature`；本地 `MAX_TURNS`、`MAX_TOOL_ROUNDS` 与工具结果预算继续有效。
 
@@ -116,7 +120,7 @@ uv run trivae auth logout --provider chatgpt
 uv run trivae auth logout --provider chatgpt --account '<已签发client_id>'
 ```
 
-退出会撤销 renewable session 并清除所选会话的本地 token，保留注册身份和主机标识，方便再次登录。远端撤销失败会报告错误，本地 token 仍会清除；随后可在 ChatGPT Settings → Usage 管理对应应用。切回 DeepSeek profile 时，在 `.env` 设置 `TRIVAE_MODEL_ID=deepseek-flash` 与 `DEEPSEEK_API_KEY`，然后重启进程。
+退出会撤销 renewable session 并清除所选会话的本地 token，保留注册身份和主机标识，方便再次登录。远端撤销失败会报告错误，本地 token 仍会清除；随后可在 ChatGPT Settings → Usage 管理对应应用。切回 DeepSeek 时在模型配置页补齐密钥，选择该模型并保存对话设置。
 
 ## 语义索引与升级
 
@@ -149,7 +153,7 @@ uv run trivae semantic rebuild --resume --database data/trivae.sqlite3
 | `trivae` 入口不可用 | 在根目录运行 `uv sync --extra dev --extra semantic`，再执行 `uv run trivae --help` |
 | Web 首页缺失，API 仍可用 | 检查服务端 `WEB_DIST_MISSING`，运行 `pnpm -C web build` 生成 `web/dist` |
 | 修改 `.env` 未生效 | 检查当前工作目录、Shell 中同名变量的存在性并重启，不输出密钥正文 |
-| 主模型配置缺失或非法 | 核对 `TRIVAE_MODEL_*`、Provider、模型名与端点；新变量空值不会借用旧变量 |
+| 主模型配置缺失或非法 | 检查「模型配置」中的凭据、通道选择、型号与端点 |
 | FTS5 缺失 / stale | 使用上手文档中的 `rebuild_lexical_index()`，查看失败是否为 SQLite 无 FTS5 |
 | 语义 missing / failed / stale | 查看 `semantic status` 的身份和操作建议，按条件完整 rebuild 或 resume |
 | 模型加载失败 | 安装 `semantic` extra 并读取原始加载错误；仅在模型已缓存时使用 `HF_HUB_OFFLINE=1`，不换模型掩盖问题 |
@@ -178,7 +182,7 @@ uv run pytest tests/test_forward_evidence.py tests/test_import_index_updates.py
 
 ### ChatGPT 真实生产 Query 核验
 
-本人完成授权（`uv run trivae auth login --provider chatgpt`）、确认模型目录（`uv run trivae auth models --provider chatgpt`）并设置 `.env` 后，可在 Web UI 发起事实检索、复杂工具分析、多轮追问与结构化引用查询，并用 `trivae trace show <trace_id>` 核对实际传输与引用；离线回归见 `uv run pytest tests/test_chatgpt_settings.py tests/test_chatgpt_query.py`。历史上的一次性核验脚本 `scripts/verify_chatgpt_plan.py` 已归档于 Git 历史（`cc874473` 及更早提交）。
+本人完成授权（`uv run trivae auth login --provider chatgpt`）、确认模型目录（`uv run trivae auth models --provider chatgpt`）并在后台添加、选择该模型后，可在 Web UI 发起事实检索、复杂工具分析、多轮追问与结构化引用查询，并用 `trivae trace show <trace_id>` 核对实际传输与引用；离线回归见 `uv run pytest tests/test_chatgpt_settings.py tests/test_chatgpt_query.py`。历史上的一次性核验脚本 `scripts/verify_chatgpt_plan.py` 已归档于 Git 历史（`cc874473` 及更早提交）。
 
 Mock 测试通过不等于真实授权、token 自然过期刷新、模型调用均已验证。历史本机曾完成 OAuth、模型目录与四类有效 Query 验证；自然过期后的真实刷新当时未执行，刷新和轮换由 Mock 覆盖。该记录证明接入链路，不构成模型质量 Benchmark 或检索提升结论。
 

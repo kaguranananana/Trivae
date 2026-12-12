@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
+import { useEventListener } from '@vueuse/core'
 import { adminApi } from '@/api/admin'
 import type { AdminAuthStatusDTO, AdminTabId } from '@/types/admin'
 import { readAdminTabFromUrl, writeAdminUrl } from '@/utils/url'
@@ -21,12 +22,18 @@ const loginError = ref('')
 
 const activeTab = ref<AdminTabId>(readAdminTabFromUrl())
 
+const main = ref<HTMLElement | null>(null)
+useEventListener(window, 'popstate', () => { activeTab.value = readAdminTabFromUrl() })
+watch(activeTab, () => {
+  if (main.value) main.value.scrollTop = 0
+})
+
 const navItems: Array<{ id: AdminTabId; label: string }> = [
-  { id: 'overview', label: '运行总览' },
+  { id: 'overview', label: '总览' },
   { id: 'models', label: '模型配置' },
   { id: 'groups', label: '群聊与权限' },
-  { id: 'traces', label: '思考与工具' },
-  { id: 'logs', label: '用量与日志' },
+  { id: 'traces', label: '查询详情' },
+  { id: 'logs', label: '用量日志' },
 ]
 
 function switchTab(tab: AdminTabId): void {
@@ -96,6 +103,7 @@ onMounted(() => {
           type="button"
           class="admin-nav-btn"
           :class="{ active: activeTab === item.id }"
+          :aria-current="activeTab === item.id ? 'page' : undefined"
           :data-testid="`admin-nav-${item.id}`"
           @click="switchTab(item.id)"
         >
@@ -108,10 +116,14 @@ onMounted(() => {
       </div>
     </aside>
 
-    <main class="admin-main">
+    <main ref="main" class="admin-main">
       <div v-if="authLoading" class="admin-gate-card">正在检查后台访问权限…</div>
 
-      <div v-else-if="authStatus?.local_only_blocked" class="admin-gate-card" role="alert">
+      <div v-else-if="!authStatus" class="admin-gate-card" role="alert">
+        <p>{{ loginError }}</p>
+        <button class="admin-btn secondary" @click="checkAuth">重新验证</button>
+      </div>
+      <div v-else-if="authStatus.local_only_blocked" class="admin-gate-card" role="alert">
         <h2>后台已禁用远程免密访问</h2>
         <p class="admin-muted">当前服务监听在非本机地址，请在环境变量配置 <code>TRIVAE_ADMIN_PASSWORD</code> 后重启服务。</p>
         <button type="button" class="admin-btn secondary" @click="emit('exit')">返回对话界面</button>

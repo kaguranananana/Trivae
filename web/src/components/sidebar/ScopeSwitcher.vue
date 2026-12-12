@@ -16,6 +16,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   select: [selection: SelectedSourceScope]
+  manage: []
 }>()
 
 const scopeStore = useScopeStore()
@@ -32,7 +33,7 @@ const isAllSelected = computed(() => navigationSelectionsEqual(selectedSourceSco
 const filteredSessions = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
   if (!query) return sessions.value
-  return sessions.value.filter((session) => session.name.toLocaleLowerCase().includes(query))
+  return sessions.value.filter((session) => session.name.toLocaleLowerCase().includes(query) || session.session_id.toLowerCase().includes(query))
 })
 
 function toggle(): void {
@@ -121,7 +122,7 @@ useEventListener(
           v-model="search"
           type="search"
           aria-label="搜索聊天范围"
-          placeholder="搜索群聊…"
+          placeholder="搜索群名或群号"
           autocomplete="off"
         />
       </div>
@@ -162,6 +163,7 @@ useEventListener(
         >
           <span class="scope-option-glyph" aria-hidden="true">#</span>
           <span class="truncate">{{ session.name }}</span>
+          <small v-if="session.platform === 'qq' && session.name !== session.session_id.slice(3)" class="scope-number">{{ session.session_id.slice(3) }}</small>
           <svg
             v-if="isCurrent({ kind: 'session', sessionId: session.session_id })"
             class="scope-check"
@@ -181,6 +183,10 @@ useEventListener(
         </div>
         <div v-else-if="search.trim() && !filteredSessions.length" class="sidebar-hint">没有匹配的群聊</div>
       </nav>
+      <div class="scope-manage">
+        <span>已入库 {{ sessions.length }} 个群聊</span>
+        <button type="button" data-testid="scope-manage" @click="close(); emit('manage')">管理群聊与采集 →</button>
+      </div>
     </div>
   </div>
 </template>

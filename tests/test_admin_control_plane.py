@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from shutil import copyfile
 from typing import Any
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -378,7 +381,9 @@ class AdminControlPlaneTests(unittest.TestCase):
             with OneBotIngestService(db_path) as ingest:
                 ingest.ingest_event(_make_group_mention_event(group_id=555666, user_id=12345))
 
-            with create_application(db_path) as app_facade:
+            catalog = Path(tmp) / "models.yaml"
+            copyfile(Path(__file__).parent / "fixtures/admin-models.yaml", catalog)
+            with patch.dict(os.environ, TRIVAE_MODELS_CONFIG=str(catalog), DEEPSEEK_API_KEY="fixture"), create_application(db_path) as app_facade:
                 # 1. 非回环且无密码：fail-closed 403
                 remote_app = create_web_app(
                     app_facade,
@@ -413,7 +418,8 @@ class AdminControlPlaneTests(unittest.TestCase):
 
                 patch_cfg = client.patch(
                     "/api/admin/config",
-                    json={"models": {"web_model_id": "deepseek-flash", "max_tool_rounds": 4}},
+                    json={"models": {"web_model_id": "deepseek-flash", "max_tool_rounds": 4},
+                          "revision": client.get("/api/admin/config").json()["catalog_revision"]},
                 )
                 self.assertEqual(patch_cfg.status_code, 200)
                 self.assertEqual(patch_cfg.json()["config"]["models"]["web_model_id"], "deepseek-flash")

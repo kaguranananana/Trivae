@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import threading
 from collections.abc import Callable
@@ -9,9 +10,9 @@ from typing import Literal
 
 from trivae.bootstrap.status import ProviderReadiness
 from trivae.capabilities.registry import CapabilityRegistry
-from trivae.config.runtime_control import resolve_effective_model_settings
+from trivae.config.runtime_control import RuntimeControlConfig, resolve_effective_model_settings
 from trivae.config.runtime_control_store import RuntimeControlStore
-from trivae.config.settings import ModelSettings, SettingsError, load_settings
+from trivae.config.settings import ModelSettings, SettingsError
 from trivae.query.calibration import EvidenceAnswerCalibrator
 from trivae.query.orchestrator import QueryOrchestrator
 from trivae.query.runtime.contracts import AgentRuntime
@@ -22,6 +23,7 @@ def _settings_signature(settings: ModelSettings) -> tuple[object, ...]:
         settings.provider,
         settings.model_name,
         settings.base_url,
+        hashlib.sha256(settings.api_key.encode()).digest(),
         settings.model_profile,
         settings.max_turns,
         settings.max_tool_rounds,
@@ -114,9 +116,7 @@ class DynamicRuntimeManager:
         store = self._control_store
         if store is None and self._control_store_getter is not None:
             store = self._control_store_getter()
-        if store is None:
-            return load_settings()
-        config = store.read_config()
+        config = store.read_config() if store else RuntimeControlConfig()
         return resolve_effective_model_settings(config, channel=self._channel, group_id=group_id)
 
     def _build_orchestrator(self, runtime: AgentRuntime) -> QueryOrchestrator:

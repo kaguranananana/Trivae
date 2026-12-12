@@ -15,9 +15,9 @@ from typing import Any
 from trivae.config.dotenv import DotenvError, load_environment_file
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailNotSubmittedError, MailSettings, send_digest_mail
+from trivae.interfaces.onebot_directory import DEFAULT_ONEBOT_HEALTH_URL
 from trivae.interfaces.web.system_status import probe_onebot_health
 
-DEFAULT_ONEBOT_HEALTH_URL = "http://127.0.0.1:8711/healthz"
 DEFAULT_MONITOR_STATE_PATH = Path("data/onebot-monitor-state.json")
 DEFAULT_OFFLINE_THRESHOLD_MINUTES = 15
 

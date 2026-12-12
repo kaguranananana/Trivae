@@ -19,11 +19,17 @@ from trivae.config.limits import (
     ToolResultBudgetMode,
 )
 from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
+from trivae.config.models import (
+    MODEL_PROVIDERS,
+    ModelCatalog,
+    ModelConfigurationError,
+    load_model_catalog,
+    models_config_path,
+)
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 CHATGPT_PLAN_BASE_URL = "https://api.openai.com/v1"
 _DEFAULT_PROVIDER = "deepseek"
-_SUPPORTED_PROVIDERS = frozenset({"deepseek", "chatgpt-plan"})
 
 
 class SettingsError(ValueError):
@@ -136,6 +142,7 @@ def load_settings(
     model_id: str | None = None,
     role: str = "query",
     config_path: Path | None = None,
+    catalog: ModelCatalog | None = None,
 ) -> ModelSettings:
     """Load a named model profile, retaining the previous environment contract."""
 
@@ -145,18 +152,14 @@ def load_settings(
     # A caller that passes a mapping also keeps the strict legacy parser used by library clients.
     if model_id is None and ("TRIVAE_MODEL_PROVIDER" in values or "TRIVAE_MODEL_NAME" in values):
         return _load_environment_settings(values)
-    if model_id is None and environ is not None:
+    if model_id is None and environ is not None and role != "web":
         return _load_environment_settings(values)
 
-    from trivae.config.models import DEFAULT_MODELS_PATH, ModelConfigurationError, load_model_catalog
-
-    configured_path = config_path
-    if configured_path is None:
-        configured_path = Path(values["TRIVAE_MODELS_CONFIG"]) if "TRIVAE_MODELS_CONFIG" in values else DEFAULT_MODELS_PATH
+    configured_path = config_path or models_config_path(values)
     try:
-        catalog = load_model_catalog(configured_path)
+        catalog = catalog or load_model_catalog(configured_path)
         selected_id = model_id
-        if selected_id is None and role == "query":
+        if selected_id is None and role in {"query", "web"}:
             selected_id = values.get("TRIVAE_MODEL_ID")
         profile = catalog.select(role, selected_id)
     except ModelConfigurationError as exc:
@@ -170,13 +173,18 @@ def load_settings(
     )
     if profile.auth_type == "api_key":
         auth_env = profile.auth_env
-        if auth_env is None:
-            raise SettingsError(f"model profile {profile.profile_id} has no API key environment variable")
-        if auth_env not in values:
+        if profile.key_id:
+            path = configured_path.resolve().parent / ".trivae-keys" / profile.key_id
+            try:
+                api_key = path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError) as exc:
+                raise SettingsError("无法读取本机密钥，请重新填写 API Key") from exc
+        elif auth_env and auth_env in values:
+            api_key = values[auth_env].strip()
+        else:
             raise SettingsError(f"model profile {profile.profile_id} requires environment variable {auth_env}")
-        api_key = values[auth_env].strip()
         if not api_key:
-            raise SettingsError(f"environment variable {auth_env} must not be empty")
+            raise SettingsError(f"{auth_env or 'API key'} must not be empty")
         configured_values["TRIVAE_MODEL_API_KEY"] = api_key
     else:
         # A pre-existing DeepSeek key may remain in the environment while the selected model uses OAuth.
@@ -211,7 +219,7 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
 
     # Keep the original environment contract for older commands and integrations.
     provider = values.get("TRIVAE_MODEL_PROVIDER", _DEFAULT_PROVIDER).strip().lower()
-    if provider not in _SUPPORTED_PROVIDERS:
+    if provider not in MODEL_PROVIDERS:
         raise SettingsError(f"unsupported model provider: {provider or '<empty>'}")
 
     # 切换订阅 Provider 时忽略已存在的传统 key，避免意外消费 API key 额度。

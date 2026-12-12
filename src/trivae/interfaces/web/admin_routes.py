@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from trivae.bootstrap.application import TrivaeApplication
-from trivae.config.runtime_control import (
-    RuntimeControlConfig,
-    RuntimeControlError,
-    list_model_profiles_status,
-    resolve_effective_model_settings,
-)
+from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
+from trivae.config.runtime_control import RuntimeControlError
 from trivae.config.settings import SettingsError
 from trivae.digest.mail import MailNotSubmittedError
 from trivae.observability.admin_reader import (
@@ -26,12 +23,14 @@ from trivae.observability.admin_reader import (
 from trivae.observability.sqlite import TraceStoreError
 
 from .admin_auth import AdminAuthGate
+from .admin_models import project_config, require_selectable, save_models
 from .admin_ops import (
     SemanticUpdateRunner,
+    collect_group_stats,
     collect_groups_dashboard,
     collect_notifications_status,
+    onebot_admin_action,
     send_admin_test_mail,
-    trigger_onebot_backfill,
 )
 from .system_status import (
     OneBotQRCodeError,
@@ -46,25 +45,6 @@ _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
 class AdminLoginRequest(BaseModel):
     password: str
-
-
-def _safe_effective_model_dict(config: RuntimeControlConfig, channel: str) -> dict[str, object]:
-    try:
-        settings = resolve_effective_model_settings(
-            config,
-            channel="onebot" if channel == "onebot" else "web",
-        )
-        return {
-            "status": "ready",
-            "profile_id": settings.model_profile,
-            "provider": settings.provider,
-            "model": settings.model_name,
-            "max_tool_rounds": settings.max_tool_rounds,
-            "reasoning_effort": settings.chatgpt_reasoning_effort,
-            "answer_calibration_enabled": settings.answer_calibration_enabled,
-        }
-    except SettingsError as exc:
-        return {"status": "not_configured", "error": str(exc)}
 
 
 def create_admin_router(
@@ -122,11 +102,7 @@ def create_admin_router(
         events = application.control_store.list_events(limit=12)
         return {
             "system": status_payload,
-            "config": config.to_dict(),
-            "effective_models": {
-                "web": _safe_effective_model_dict(config, "web"),
-                "onebot": _safe_effective_model_dict(config, "onebot"),
-            },
+            **project_config(config),
             "semantic_job": semantic_runner.status(),
             "notifications": notifications,
             "usage_7d": usage.get("totals", {}),
@@ -136,46 +112,60 @@ def create_admin_router(
     @router.get("/config")
     def admin_get_config(request: Request) -> dict[str, object]:
         auth.require(request)
-        config = application.control_store.read_config()
-        return {
-            "config": config.to_dict(),
-            "model_profiles": list_model_profiles_status(),
-            "effective_models": {
-                "web": _safe_effective_model_dict(config, "web"),
-                "onebot": _safe_effective_model_dict(config, "onebot"),
-            },
-        }
+        return project_config(application.control_store.read_config())
+
+    @router.post("/models")
+    def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
+        auth.require(request)
+        save_models(application.control_store.read_config(), payload, profile=True)
+        application.control_store.record_event(level="info", category="config", message="更新模型目录")
+        return project_config(application.control_store.read_config())
 
     @router.patch("/config")
     def admin_patch_config(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         auth.require(request)
-        try:
-            saved = application.control_store.update_config(payload)
-        except RuntimeControlError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"error_code": "INVALID_ADMIN_CONFIG", "message": str(exc)},
-            ) from exc
-        changed_keys = sorted(payload.keys())
-        application.control_store.record_event(
-            level="info",
-            category="config",
-            message=f"更新后台配置（v{saved.version}）：{', '.join(changed_keys)}",
-            detail={"version": saved.version, "sections": changed_keys},
-        )
-        return {
-            "config": saved.to_dict(),
-            "model_profiles": list_model_profiles_status(),
-            "effective_models": {
-                "web": _safe_effective_model_dict(saved, "web"),
-                "onebot": _safe_effective_model_dict(saved, "onebot"),
-            },
-        }
+        if "models" in payload:
+            save_models(application.control_store.read_config(), payload, profile=False)
+            message = "更新网页与 QQ 模型设置"
+        else:
+            try:
+                if set(payload) != {"onebot"}:
+                    raise RuntimeControlError("请指定需要修改的配置")
+                changes = payload["onebot"]
+                if isinstance(changes, dict) and "groups" in changes:
+                    raise RuntimeControlError("请通过分群接口修改群聊规则")
+                saved = application.control_store.update_config(payload, validate_models=False)
+            except RuntimeControlError as exc:
+                raise HTTPException(400, detail={"error_code": "INVALID_ADMIN_CONFIG", "message": str(exc)}) from exc
+            message = f"更新 QQ 全局设置（v{saved.version}）"
+        application.control_store.record_event(level="info", category="config", message=message)
+        return project_config(application.control_store.read_config())
 
     @router.get("/groups")
-    async def admin_groups(request: Request) -> dict[str, object]:
+    async def admin_groups(request: Request, include_stats: bool = True) -> dict[str, object]:
         auth.require(request)
-        return await asyncio.to_thread(collect_groups_dashboard, application, application.control_store)
+        try:
+            return await asyncio.to_thread(
+                collect_groups_dashboard, application, application.control_store, include_stats=include_stats,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, "请检查 QQ 群号和成员名单格式") from exc
+
+    @router.get("/groups/stats")
+    def admin_group_stats(request: Request) -> dict[str, dict[str, int | None]]:
+        auth.require(request)
+        try:
+            return collect_group_stats(application.store.database_path)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "无法读取消息统计") from exc
+
+    @router.get("/onebot/groups")
+    def admin_onebot_groups(request: Request) -> dict[str, object]:
+        auth.require(request)
+        code, body = onebot_admin_action(system_status_config.onebot_health_url, "groups")
+        if code >= 400:
+            return {"error": body}
+        return collect_groups_dashboard(application, application.control_store, include_stats=False, directory=body)
 
     @router.patch("/groups/{group_id}")
     def admin_patch_group(
@@ -191,8 +181,12 @@ def create_admin_router(
                 detail={"error_code": "INVALID_GROUP_ID", "message": f"非法 QQ 群号：{group_id!r}"},
             )
         try:
-            saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}})
-        except RuntimeControlError as exc:
+            if payload.get("model_id") is not None:
+                if not isinstance(payload["model_id"], str):
+                    raise RuntimeControlError("模型 ID 无效")
+                require_selectable(load_model_catalog(models_config_path()), payload["model_id"])
+            saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}}, validate_models=False)
+        except (RuntimeControlError, ModelConfigurationError, SettingsError) as exc:
             raise HTTPException(
                 status_code=400,
                 detail={"error_code": "INVALID_GROUP_RULE", "message": str(exc)},
@@ -202,7 +196,7 @@ def create_admin_router(
         application.control_store.record_event(
             level="info",
             category="group_policy",
-            message=f"更新群 {gid} 策略（采集={ingest_label}，回复={rule.reply_mode if rule else '默认'}）",
+            message=f"更新群 {gid} 策略（采集={ingest_label}，回复={rule.reply_mode if rule and rule.reply_mode else '默认'}）",
             detail={"group_id": gid, "rule": None if rule is None else rule.to_dict()},
         )
         return {"group_id": gid, "version": saved.version, "rule": None if rule is None else rule.to_dict()}
@@ -237,7 +231,7 @@ def create_admin_router(
     @router.post("/onebot/backfill")
     async def admin_trigger_backfill(request: Request) -> dict[str, object]:
         auth.require(request)
-        code, body = await asyncio.to_thread(trigger_onebot_backfill, system_status_config.onebot_health_url)
+        code, body = await asyncio.to_thread(onebot_admin_action, system_status_config.onebot_health_url, "backfill")
         if code >= 400:
             raise HTTPException(status_code=code, detail=body)
         return body

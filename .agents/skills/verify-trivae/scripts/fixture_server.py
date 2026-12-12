@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -79,6 +81,14 @@ def scripted_model(invalid_citation: bool) -> ScriptedModel:
 
 
 async def serve(root: Path, port: int, invalid_citation: bool) -> None:
+    # Admin edits must never write to the real registry or read host credentials.
+    catalog = root / "models.yaml"
+    shutil.copyfile(Path(__file__).resolve().parents[4] / "tests" / "fixtures/admin-models.yaml", catalog)
+    os.environ["TRIVAE_MODELS_CONFIG"] = str(catalog)
+    os.environ["DEEPSEEK_API_KEY"] = "synthetic-key"
+    for key in list(os.environ):
+        if key.startswith(("TRIVAE_ONEBOT_", "TRIVAE_MODEL_")):
+            del os.environ[key]
     raw = populate_fixture(root)
     database = root / "canonical.sqlite3"
     application = create_application(database)

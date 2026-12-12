@@ -1,0 +1,13 @@
+models:
+  deepseek-flash:
+    provider: deepseek
+    model: deepseek-flash
+    base_url: https://models.example.test/v1
+    auth: {type: api_key, env: DEEPSEEK_API_KEY}
+  gpt-6.2-sol:
+    selectable: false
+    provider: chatgpt-plan
+    model: gpt-6.2-sol
+    auth: {type: chatgpt_oauth}
+defaults: {web: deepseek-flash, query: gpt-6.2-sol}
+evaluation: {agent: gpt-6.2-sol, judge: gpt-6.2-sol}

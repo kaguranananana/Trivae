@@ -13,11 +13,11 @@ import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
 import ScopeSwitcher from '@/components/sidebar/ScopeSwitcher.vue'
 import SystemStatusBar from '@/components/sidebar/SystemStatusBar.vue'
 import { useFollowTail } from '@/composables/useFollowTail'
+import type { AdminTabId } from '@/types/admin'
 import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget, SystemStatusDTO } from '@/types/contracts'
 import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
 import {
-  exitAdminUrl,
   isAdminUrl,
   readConversationIdFromUrl,
   readScopeFromUrl,
@@ -82,18 +82,39 @@ const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
 const systemStatusBar = ref<InstanceType<typeof SystemStatusBar> | null>(null)
 const systemStatus = ref<SystemStatusDTO | null>(null)
 const isAdminMode = ref(isAdminUrl())
+const chatMounted = ref(!isAdminMode.value)
 
-function openAdminConsole(): void {
+function enterAdminConsole(): void {
+  navigationGeneration += 1
+  chat.cancelPendingOpen()
   sidebarOpen.value = false
   closeSourcePanel(false)
-  writeAdminUrl('overview')
   isAdminMode.value = true
 }
 
+function openAdminConsole(tab: AdminTabId = 'overview'): void {
+  writeAdminUrl(tab)
+  enterAdminConsole()
+}
+
 async function exitAdminConsole(): Promise<void> {
-  exitAdminUrl()
+  writeNavigationToUrl(currentBuffer.value?.conversationId ?? null, selectedSourceScope.value)
+  await returnToChat()
+}
+
+async function returnToChat() {
+  const wasMounted = chatMounted.value
+  chatMounted.value = true
   isAdminMode.value = false
+  if (wasMounted) void systemStatusBar.value?.refreshStatus({ silent: true })
   await scopeStore.load()
+  if (isAdminMode.value) return
+  if (scopeStore.catalogError) readinessText.value = `聊天范围加载失败：${scopeStore.catalogError}`
+  const current = currentBuffer.value
+  if (current && (current.conversationId
+    ? current.conversationId === readConversationIdFromUrl()
+    : !readConversationIdFromUrl() && navigationSelectionsEqual(readScopeFromUrl() ?? resolveDefaultSelection(), selectedSourceScope.value)
+  )) return
   await restoreUrl(true)
 }
 
@@ -277,6 +298,7 @@ function resolveDefaultSelection(): SelectedSourceScope {
 }
 
 async function restoreUrl(allowDefault = false): Promise<void> {
+  if (isAdminMode.value) return
   const conversationId = readConversationIdFromUrl()
   if (conversationId) {
     await handleOpen(conversationId, true)
@@ -309,8 +331,9 @@ onMounted(async () => {
 })
 useEventListener(window, 'popstate', () => {
   const adminNow = isAdminUrl()
-  isAdminMode.value = adminNow
-  if (!adminNow) {
+  if (adminNow) enterAdminConsole()
+  else if (isAdminMode.value) void returnToChat()
+  else {
     void (async () => {
       if (!scopeStore.catalogLoaded) await scopeStore.load()
       await restoreUrl(true)
@@ -319,7 +342,7 @@ useEventListener(window, 'popstate', () => {
 })
 
 onKeyStroke('Escape', (event) => {
-  if (event.defaultPrevented || (event.target as HTMLElement)?.closest('dialog')) return
+  if (isAdminMode.value || event.defaultPrevented || (event.target as HTMLElement)?.closest('dialog')) return
   if (activeSourcePanel.value) closeSourcePanel(true)
   else if (sidebarOpen.value) closeSidebar()
   else if (chat.activeStreamRequestId) void chat.stopCurrent()
@@ -340,7 +363,7 @@ async function handleSend(query: string, accepted: () => void, quote?: FollowUpQ
       })
     },
     (conversationId) => {
-      if (chat.currentBuffer?.conversationId === conversationId) writeConversationIdToUrl(conversationId)
+      if (!isAdminMode.value && chat.currentBuffer?.conversationId === conversationId) writeConversationIdToUrl(conversationId)
     },
     accepted,
     quote,
@@ -455,7 +478,7 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
 
 <template>
   <AdminConsole v-if="isAdminMode" @exit="exitAdminConsole" />
-  <div v-else class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
+  <div v-if="chatMounted" v-show="!isAdminMode" class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
     <button v-if="sidebarOpen" type="button" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
 
     <aside
@@ -476,7 +499,7 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
           class="sidebar-admin-btn"
           data-testid="open-admin-btn"
           title="打开管理后台"
-          @click="openAdminConsole"
+          @click="openAdminConsole()"
         >
           后台
         </button>
@@ -526,6 +549,7 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
             :label="currentScopeDisplay.label"
             :title="currentScopeDisplay.title"
             @select="handleScopeSelect"
+            @manage="openAdminConsole('groups')"
           />
           <button
             v-if="onebotOfflineAlert"
@@ -550,7 +574,11 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
             此对话未标记聊天范围；内容可回放，但不能继续发送。
           </div>
 
-          <div v-if="!currentBuffer" class="welcome welcome-fallback" data-testid="unselected-state">
+          <div v-if="!currentBuffer && scopeStore.catalogLoading" class="welcome"><p>正在读取群聊…</p></div>
+          <div v-else-if="!currentBuffer && scopeStore.catalogError" class="welcome">
+            <button type="button" class="welcome-start" @click="readinessText = ''; returnToChat()">重新加载群聊</button>
+          </div>
+          <div v-else-if="!currentBuffer" class="welcome welcome-fallback" data-testid="unselected-state">
             <h1>今天想了解什么？</h1>
             <button type="button" class="welcome-start" data-testid="welcome-start" @click="handleScopeSelect({ kind: 'all' })">
               进入全部群聊
@@ -558,7 +586,11 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
           </div>
 
           <div v-else-if="isCenteredEmpty" class="welcome" data-testid="draft-state">
-            <h1>今天想了解什么？</h1>
+            <template v-if="scopeStore.catalogLoaded && !scopeStore.sessions.length">
+              <h1>还没有聊天记录</h1>
+              <button type="button" class="welcome-start" @click="openAdminConsole('groups')">选择要采集的 QQ 群</button>
+            </template>
+            <h1 v-else>今天想了解什么？</h1>
           </div>
 
           <template v-for="(item, index) in currentBuffer?.items ?? []" :key="item.id">
@@ -599,9 +631,20 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
         :calibrating="activeCalibrating"
         @send="handleSend"
         @stop="chat.stopCurrent()"
-      />
+      >
+        <button
+          type="button" class="composer-model" data-testid="chat-model-settings" title="设置网页对话模型"
+          @click="openAdminConsole('models')"
+        >
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M10 2 2 6l8 4 8-4-8-4ZM2 10l8 4 8-4M2 14l8 4 8-4" stroke-linejoin="round" />
+          </svg>
+          <span class="truncate">{{ systemStatus?.provider.status === 'ready' ? systemStatus.provider.model : '配置模型' }}</span>
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 4 4 4-4 4" /></svg>
+        </button>
+      </ChatComposer>
 
-      <div v-if="isCenteredEmpty" class="empty-suggestions-wrap">
+      <div v-if="isCenteredEmpty && scopeStore.sessions.length" class="empty-suggestions-wrap">
         <div class="suggestions">
           <button
             v-for="suggestion in suggestions"

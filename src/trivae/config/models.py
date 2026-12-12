@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
+if TYPE_CHECKING:
+    from trivae.config.runtime_control import ModelControlConfig
+
 DEFAULT_MODELS_PATH = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
-MODEL_PROVIDERS = frozenset({"deepseek", "chatgpt-plan"})
+MODEL_PROVIDERS = frozenset({"deepseek", "chatgpt-plan", "openai-compatible"})
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_MODEL_KEYS = {"provider", "model", "base_url", "auth", "parameters"}
+_MODEL_KEYS = {"provider", "model", "base_url", "auth", "parameters", "selectable"}
 _PARAMETER_KEYS = {"reasoning_effort", "max_output_tokens", "completion_max_tokens", "model_context_window_tokens"}
 
 
@@ -32,6 +37,8 @@ class ModelProfile:
     base_url: str
     auth_type: str
     auth_env: str | None
+    key_id: str | None
+    selectable: bool
     reasoning_effort: str | None
     max_output_tokens: int | None
     completion_max_tokens: int | None
@@ -73,6 +80,9 @@ class ModelCatalog:
     query_default: str
     agent_default: str
     judge_default: str
+    web_default: str
+    channels: ModelControlConfig | None
+    revision: str
 
     def select(self, role: str, profile_id: str | None = None) -> ModelProfile:
         """Resolve an explicit profile or the configured default for a known role."""
@@ -80,29 +90,44 @@ class ModelCatalog:
         if profile_id is None:
             if role == "query":
                 profile_id = self.query_default
+            elif role == "web":
+                profile_id = self.web_default
             elif role == "agent":
                 profile_id = self.agent_default
             elif role == "judge":
                 profile_id = self.judge_default
             else:
-                raise ModelConfigurationError("model role must be query, agent, or judge")
+                raise ModelConfigurationError("model role must be query, web, agent, or judge")
         try:
             return self.profiles[profile_id]
         except KeyError as exc:
             raise ModelConfigurationError(f"unknown model profile: {profile_id}") from exc
 
 
+def models_config_path(environ: Mapping[str, str] | None = None) -> Path:
+    values = os.environ if environ is None else environ
+    raw = values.get("TRIVAE_MODELS_CONFIG", "").strip()
+    return Path(raw) if raw else DEFAULT_MODELS_PATH
+
+
 def load_model_catalog(path: Path = DEFAULT_MODELS_PATH) -> ModelCatalog:
     """Load and validate the deliberately small YAML profile format."""
 
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        content = path.read_bytes()
+        raw = yaml.safe_load(content.decode("utf-8"))
     except OSError as exc:
         raise ModelConfigurationError(f"cannot read model configuration: {path}") from exc
     except (UnicodeError, yaml.YAMLError) as exc:
         raise ModelConfigurationError(f"cannot parse model configuration: {path}") from exc
-    if not isinstance(raw, Mapping) or set(raw) - {"models", "defaults", "evaluation"}:
-        raise ModelConfigurationError("model configuration must contain only models, defaults, and evaluation")
+    return parse_catalog(raw, revision=hashlib.sha256(content).hexdigest())
+
+
+def parse_catalog(raw: Any, *, revision: str) -> ModelCatalog:
+    from trivae.config.runtime_control import ModelControlConfig, RuntimeControlError
+
+    if not isinstance(raw, Mapping) or set(raw) - {"models", "defaults", "evaluation", "channels"}:
+        raise ModelConfigurationError("model configuration must contain only models, defaults, channels and evaluation")
 
     raw_models = raw.get("models")
     if not isinstance(raw_models, Mapping) or not raw_models:
@@ -111,14 +136,27 @@ def load_model_catalog(path: Path = DEFAULT_MODELS_PATH) -> ModelCatalog:
 
     defaults = raw.get("defaults", {})
     evaluation = raw.get("evaluation", {})
-    if not isinstance(defaults, Mapping) or set(defaults) - {"query"}:
-        raise ModelConfigurationError("defaults may define only query")
+    if not isinstance(defaults, Mapping) or set(defaults) - {"query", "web"}:
+        raise ModelConfigurationError("defaults may define only query and web")
     if not isinstance(evaluation, Mapping) or set(evaluation) - {"agent", "judge"}:
         raise ModelConfigurationError("evaluation may define only agent and judge")
     query = _profile_reference(defaults.get("query"), "defaults.query", profiles)
     agent = _profile_reference(evaluation.get("agent"), "evaluation.agent", profiles)
     judge = _profile_reference(evaluation.get("judge"), "evaluation.judge", profiles)
-    return ModelCatalog(profiles=profiles, query_default=query, agent_default=agent, judge_default=judge)
+    web = _profile_reference(defaults.get("web", query), "defaults.web", profiles)
+    channels = None
+    if "channels" in raw:
+        values = raw["channels"]
+        if not isinstance(values, Mapping) or set(values) - set(ModelControlConfig().to_dict()):
+            raise ModelConfigurationError("invalid channels")
+        try:
+            channels = ModelControlConfig.from_dict(values)
+        except RuntimeControlError as exc:
+            raise ModelConfigurationError(str(exc)) from exc
+        for ref in (channels.web_model_id, channels.onebot_model_id or channels.web_model_id):
+            if not ref or ref not in profiles or not profiles[ref].selectable:
+                raise ModelConfigurationError("请选择已启用的模型")
+    return ModelCatalog(profiles, query, agent, judge, web, channels, revision)
 
 
 def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
@@ -129,12 +167,16 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
     if provider not in MODEL_PROVIDERS:
         raise ModelConfigurationError(f"unsupported provider in model profile: {profile_id}")
 
+    selectable = raw.get("selectable", True)
+    if not isinstance(selectable, bool):
+        raise ModelConfigurationError("selectable must be boolean")
     auth = raw.get("auth")
-    if not isinstance(auth, Mapping) or set(auth) - {"type", "env"}:
+    if not isinstance(auth, Mapping) or set(auth) - {"type", "env", "key_id"}:
         raise ModelConfigurationError(f"invalid authentication reference in model profile: {profile_id}")
     auth_type = auth.get("type")
+    key_id = auth.get("key_id")
     if provider == "chatgpt-plan":
-        if auth_type != "chatgpt_oauth" or "env" in auth:
+        if auth_type != "chatgpt_oauth" or set(auth) != {"type"}:
             raise ModelConfigurationError(f"chatgpt-plan requires chatgpt_oauth authentication: {profile_id}")
         configured_url = raw.get("base_url")
         if configured_url is not None and configured_url != "https://api.openai.com/v1":
@@ -143,11 +185,14 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         auth_env = None
     else:
         auth_env = auth.get("env")
-        if auth_type != "api_key" or not isinstance(auth_env, str) or _ENV_NAME.fullmatch(auth_env) is None:
-            raise ModelConfigurationError(f"API-key provider requires auth.env: {profile_id}")
+        env_valid = isinstance(auth_env, str) and _ENV_NAME.fullmatch(auth_env) and "key_id" not in auth
+        key_valid = isinstance(key_id, str) and re.fullmatch("[a-f0-9]{32}", key_id) and "env" not in auth
+        if auth_type != "api_key" or not (env_valid or key_valid):
+            raise ModelConfigurationError(f"API-key provider requires auth.env or auth.key_id: {profile_id}")
         base_url = _required_string(raw, "base_url", profile_id)
         parsed = urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.query or parsed.fragment:
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.query or parsed.fragment
+                or parsed.username is not None or "\\" in base_url or any(c.isspace() for c in base_url)):
             raise ModelConfigurationError(f"invalid base_url in model profile: {profile_id}")
 
     parameters = raw.get("parameters", {})
@@ -170,6 +215,8 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         base_url=base_url,
         auth_type=auth_type,
         auth_env=auth_env,
+        key_id=key_id,
+        selectable=selectable,
         reasoning_effort=effort,
         max_output_tokens=max_output_tokens,
         completion_max_tokens=completion_max_tokens,

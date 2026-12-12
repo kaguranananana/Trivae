@@ -13,6 +13,9 @@ vi.mock('@/api/admin', () => ({
     getConfig: vi.fn(),
     patchConfig: vi.fn(),
     groups: vi.fn(),
+    qqGroups: vi.fn(),
+    groupStats: vi.fn(),
+    saveProfile: vi.fn(),
     patchGroup: vi.fn(),
     triggerBackfill: vi.fn(),
     semanticStatus: vi.fn(),
@@ -89,6 +92,7 @@ const mockOverview = {
 }
 
 const mockConfig = {
+  catalog_revision: "sample",
   config: mockOverview.config,
   model_profiles: [
     {
@@ -96,6 +100,7 @@ const mockConfig = {
       provider: 'chatgpt-plan',
       model: 'gpt-6.2-sol',
       auth_type: 'chatgpt_oauth',
+      base_url: 'https://api.openai.com/v1',
       auth_env: null,
       default_reasoning_effort: 'medium',
       supported_reasoning_efforts: ['medium', 'high'],
@@ -109,6 +114,7 @@ const mockConfig = {
       provider: 'deepseek',
       model: 'deepseek-flash',
       auth_type: 'api_key',
+      base_url: 'https://api.deepseek.com',
       auth_env: 'DEEPSEEK_API_KEY',
       default_reasoning_effort: null,
       supported_reasoning_efforts: [],
@@ -122,6 +128,7 @@ const mockConfig = {
 }
 
 const mockGroups = {
+  onebot: mockOverview.config.onebot,
   groups: [
     {
       group_id: '831907794',
@@ -129,6 +136,8 @@ const mockGroups = {
       name: '技术交流群',
       platform: 'qq',
       chat_type: 'group',
+      in_qq: null,
+      has_session: true,
       message_count: 980,
       today_message_count: 32,
       earliest_timestamp_ms: 1760000000000,
@@ -159,7 +168,9 @@ describe('AdminConsole', () => {
     vi.mocked(adminApi.overview).mockResolvedValue(mockOverview)
     vi.mocked(adminApi.getConfig).mockResolvedValue(mockConfig)
     vi.mocked(adminApi.patchConfig).mockResolvedValue(mockConfig)
-    vi.mocked(adminApi.groups).mockResolvedValue(mockGroups)
+    vi.mocked(adminApi.groups).mockResolvedValue(structuredClone(mockGroups))
+    vi.mocked(adminApi.groupStats).mockResolvedValue({})
+    vi.mocked(adminApi.qqGroups).mockResolvedValue({ error: { message: 'QQ 暂时离线' } })
     vi.mocked(adminApi.patchGroup).mockResolvedValue({ group_id: '831907794', version: 3, rule: { ...mockGroups.groups[0]!.rule, reply_mode: 'everyone' } })
     vi.mocked(adminApi.traces).mockResolvedValue({
       total: 1,
@@ -249,7 +260,7 @@ describe('AdminConsole', () => {
   it('navigates across models, groups, traces, and logs tabs and persists group rule changes', async () => {
     vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
 
-    const wrapper = mount(AdminConsole)
+    const wrapper = mount(AdminConsole, { attachTo: document.body })
     await flushPromises()
     expect(wrapper.text()).toContain('NapCat 实时采集')
 
@@ -345,4 +356,58 @@ describe('AdminConsole', () => {
     expect(buildingWrapper.text()).not.toContain('最近同步于')
     expect(buildingWrapper.text()).not.toContain('索引更新')
   })
+  it('shows the directory before stats or model setup and only patches the edited field', async () => {
+    window.history.replaceState(null, '', '/admin?tab=groups')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    vi.mocked(adminApi.groupStats).mockReturnValueOnce(new Promise(() => {}))
+    vi.mocked(adminApi.getConfig).mockReturnValueOnce(new Promise(() => {}))
+    let resolveLive!: (payload: Awaited<ReturnType<typeof adminApi.qqGroups>>) => void
+    vi.mocked(adminApi.qqGroups).mockReturnValueOnce(new Promise(resolve => { resolveLive = resolve }))
+    const wrapper = mount(AdminConsole, { attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-group-row-831907794"]').exists()).toBe(true)
+    const newGroup = { ...mockGroups.groups[0]!, group_id: '222', name: '未入库群', in_qq: true, has_session: false }
+    resolveLive({ ...structuredClone(mockGroups), groups: [...mockGroups.groups, newGroup] })
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-group-reply-mode-222"]').setValue('allowlist')
+    await wrapper.get('[data-testid="admin-ingest-831907794"]').setValue(false)
+    await wrapper.get('[data-testid="admin-group-save-831907794"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('831907794', { ingest_enabled: false })
+    expect(adminApi.groups).toHaveBeenCalledTimes(1)
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="admin-group-reply-mode-222"]').element.value).toBe('allowlist')
+    wrapper.unmount()
+  })
+
+  it('does not offer missing credentials in channel choices and respects navigation history', async () => {
+    window.history.replaceState(null, '', '/admin?tab=models')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    const res = structuredClone(mockConfig)
+    res.model_profiles[0]!.ready = false
+    vi.mocked(adminApi.getConfig).mockResolvedValueOnce(res)
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-web-model-select"]').text()).not.toContain('gpt-6.2-sol')
+    expect(wrapper.get('[data-testid="admin-onebot-model-select"]').text()).toContain('deepseek-flash')
+    window.history.replaceState(null, '', '/admin?tab=groups')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-tab-groups"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('QQ 暂时离线')
+    wrapper.unmount()
+  })
+
+  it('clears previous trace details after applying an empty filter', async () => {
+    window.history.replaceState(null, '', '/admin?tab=traces')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-trace-detail"]').text()).toContain('SQLite WAL')
+    vi.mocked(adminApi.traces).mockResolvedValueOnce({ total: 0, items: [] })
+    await wrapper.get('[data-testid="admin-trace-channel-filter"]').setValue('web')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-trace-detail"]').text()).not.toContain('SQLite WAL')
+    wrapper.unmount()
+  })
+
 })

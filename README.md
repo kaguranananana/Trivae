@@ -29,7 +29,7 @@ Trivae 是一个本地优先的 **QQ 群聊智能检索与知识协作系统**�
 - **每日群聊邮件晚报**：通过 `trivae digest` 定时汇总群聊精华并发送邮件，支持断点恢复与补发。
 
 ### 4. 统一管理后台（`/admin`）与生产链路评测
-- **热更新控制面（`/admin`）**：基于独立伴生控制库（`*.control.sqlite3`），无需重启服务即可动态切换 Web / QQ / 单群模型与预算、配置分群采集与 `@` 回复权限（关闭 / 仅管理员 / 白名单 / 全员）、翻查全渠道思考摘要与工具调用 Trace，以及一键触发手动补采或增量向量同步。
+- **热更新控制面（`/admin`）**：可在页面中添加模型并保存到 YAML。单群模型、采集与 `@` 回复权限由伴生控制库（`*.control.sqlite3`）管理，支持热更新。回复权限可选关闭、仅管理员、指定成员和全体成员。后台还可翻查全渠道思考摘要与工具调用 Trace，以及一键触发手动补采或增量向量同步。
 - **可复现评测体系**：复用真实查询入口，在隔离 APFS 工作库上通过固定快照、离线三正交维度 Judge（`eval-rubric-v3`）与换位盲比评估改动效果。
 
 ---
@@ -85,20 +85,9 @@ cp .env.example .env
 
 ### 2. 配置模型
 
-模型 profile 登记在 [`config/models.yaml`](config/models.yaml)，默认查询模型为 `gpt-6.2-sol`（ChatGPT OAuth），也可切换为 DeepSeek API Key：
+可以先启动 Web，再点击对话框旁的模型名称，或打开「后台 → 模型配置」。在「我的模型」中编辑 DeepSeek 或添加 OpenAI 兼容服务，填写服务地址、模型 ID 和 API Key，点击「保存模型」。要使用 ChatGPT 订阅，请先运行 `uv run trivae auth login --provider chatgpt`，再添加账号目录里实际可用的型号。
 
-- **方式 A：使用 ChatGPT OAuth（默认 `gpt-6.2-sol` / `gpt-plus`）**
-  ```bash
-  uv run trivae auth login --provider chatgpt
-  ```
-- **方式 B：使用 DeepSeek API Key（`deepseek-flash`）**
-  在 `.env` 中配置：
-  ```dotenv
-  DEEPSEEK_API_KEY=<你的 DeepSeek API Key>
-  TRIVAE_MODEL_ID=deepseek-flash
-  ```
-
-更多模型参数、预算配置与排障说明见[配置指南](docs/guides/configuration.md)；启动后也可在 `/admin` 后台热切换模型。
+在「对话使用的模型」中分别选择网页和 QQ，点击「保存对话设置」。下一次提问生效。初始网页模型为 `deepseek-flash`，也可沿用已有的 `DEEPSEEK_API_KEY`。配置写入 [config/models.yaml](config/models.yaml)，新密钥单独保存在同级的 `.trivae-keys/`。详情见[配置指南](docs/guides/configuration.md)。
 
 ### 3. 接入聊天记录
 
@@ -119,11 +108,13 @@ uv run trivae semantic status --database data/trivae.sqlite3
 
 #### 方式 B：7×24 实时接入（OneBot 11 / NapCat）
 
-如需实时接收群消息并启用群内 `@` 问答，可启动 OneBot 接收服务（并配置 `trivae onebot check-health` 做掉线邮件告警）：
+在项目 `.env` 设置 `TRIVAE_ONEBOT_TOKEN`，与 NapCat 的访问令牌一致。**如只想采集指定群，启动前先设置 `TRIVAE_ONEBOT_GROUP_IDS` 为逗号分隔的群号**。未设置采集名单时，接收端默认采集所有群的新消息。群内回复默认关闭。
 
 ```bash
-uv run trivae onebot serve --database data/trivae.sqlite3 --help
+uv run trivae onebot serve --database data/trivae.sqlite3
 ```
+
+在 NapCat 配置反向 WebSocket 连接 `ws://127.0.0.1:8711/onebot/v11/ws`。用同一份数据库和模型文件启动 Web，在「后台 → 群聊与权限」点击「同步 QQ 群」，按群设置「实时采集」和「@ 回复」并保存。同步只读取群名和群号。仅使用 HTTP POST 上报时可手动按群号设置，无法获取在线群目录或发送回复。
 
 ### 4. 启动 Web UI 与管理后台
 

@@ -20,8 +20,8 @@ export interface ModelControlConfigDTO {
 }
 
 export interface GroupControlRuleDTO {
-  ingest_enabled: boolean
-  reply_mode: GroupReplyMode
+  ingest_enabled: boolean | null
+  reply_mode?: GroupReplyMode | null
   reply_allowlist_user_ids: string[]
   cooldown_seconds: number | null
   daily_limit: number | null
@@ -58,7 +58,16 @@ export interface EffectiveModelDTO {
   error?: string
 }
 
+export interface ModelProfileInput {
+  id: string
+  provider: string
+  model: string
+  base_url: string
+  api_key: string
+}
+
 export interface ModelProfileStatusDTO {
+  base_url: string
   id: string
   provider: string
   model: string
@@ -73,6 +82,7 @@ export interface ModelProfileStatusDTO {
 }
 
 export interface AdminConfigResponseDTO {
+  catalog_revision: string | null
   config: RuntimeControlConfigDTO
   model_profiles: ModelProfileStatusDTO[]
   effective_models: {
@@ -136,18 +146,24 @@ export interface AdminGroupItemDTO {
   name: string
   platform: string
   chat_type: string
+  in_qq: boolean | null
+  has_session: boolean
+  is_custom_rule: boolean
+  rule: GroupControlRuleDTO & { ingest_enabled: boolean; reply_mode: GroupReplyMode }
+  today_reply_count: number
+}
+
+export interface GroupStatsDTO {
   message_count: number
   today_message_count: number
   earliest_timestamp_ms: number | null
   latest_timestamp_ms: number | null
   semantic_chunk_count: number
   semantic_latest_timestamp_ms: number | null
-  is_custom_rule: boolean
-  rule: GroupControlRuleDTO
-  today_reply_count: number
 }
 
 export interface AdminGroupsResponseDTO {
+  onebot: OneBotControlConfigDTO
   groups: AdminGroupItemDTO[]
   startup_defaults: {
     ingest_group_ids: string[] | null

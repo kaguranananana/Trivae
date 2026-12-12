@@ -369,8 +369,7 @@
 .admin-field input,
 .admin-field select,
 .admin-compact-select,
-.admin-search-input,
-.admin-inline-input {
+.admin-search-input {
   width: 100%;
   box-sizing: border-box;
   padding: 8px 10px;
@@ -400,16 +399,6 @@
   font-size: 13px;
 }
 
-.admin-search-input.small {
-  width: 140px;
-}
-
-.admin-pair-inputs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
 .admin-switch-inline {
   display: inline-flex;
   align-items: center;
@@ -417,48 +406,6 @@
   font-size: 13px;
   color: var(--ink-primary);
   cursor: pointer;
-}
-
-.admin-private-box {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--paper-canvas);
-  border: 1px solid var(--border-subtle);
-}
-
-.admin-inline-input {
-  max-width: 340px;
-}
-
-.admin-effective-strip {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--paper-canvas);
-  border: 1px solid var(--border-subtle);
-}
-
-.admin-effective-strip > div {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.admin-effective-strip small {
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.admin-profile-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
 
 .admin-profile-item {
@@ -521,7 +468,6 @@
 }
 
 .admin-toolbar-inline,
-.admin-add-group,
 .admin-filter-bar,
 .admin-search-form {
   display: flex;
@@ -910,8 +856,7 @@
   }
   .admin-two-col,
   .admin-trace-split,
-  .admin-form-grid,
-  .admin-effective-strip {
+  .admin-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .admin-trace-list {
@@ -933,18 +878,17 @@
   }
   .admin-nav {
     flex-direction: row;
-    overflow-x: auto;
-    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 2px;
   }
   .admin-nav-btn {
     width: auto;
     flex-shrink: 0;
-    padding: 6px 10px;
-    font-size: 13px;
+    padding: 7px 5px;
+    font-size: 12px;
   }
-  .admin-sidebar-foot {
-    display: none;
-  }
+
   .admin-main {
     padding: 16px 14px 36px;
   }
@@ -960,4 +904,50 @@
   .admin-search-input {
     width: 100%;
   }
+}
+
+.admin-card fieldset, .admin-field, .admin-profile-top strong { min-width: 0; }
+.admin-card input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+.admin-card input[type="checkbox"][role="switch"] {
+  appearance: none;
+  border: 2px solid transparent;
+  width: 32px;
+  height: 19px;
+  border-radius: 20px;
+  background: var(--ink-muted);
+  cursor: pointer;
+}
+.admin-card input[role="switch"]::before {
+  display: block;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  content: "";
+  background: white;
+}
+.admin-card input[type="checkbox"][role="switch"]:checked { background: var(--accent); }
+.admin-card input[role="switch"]:checked::before { transform: translateX(13px); }
+.admin-policy { padding-block: 13px; }
+.admin-policy summary { cursor: pointer; font-size: 14px; }
+.admin-policy summary .admin-pill { margin-left: 10px; }
+.admin-policy form { margin-top: 16px; }
+.admin-group-row fieldset { display: grid; gap: 12px; }
+.admin-group-row.has-changes { border-color: var(--accent); }
+.admin-profile-item, .admin-group-title strong, .admin-banner, .admin-hint { overflow-wrap: anywhere; }
+.admin-group-info { flex: 1 1 240px; }
+.admin-group-controls .admin-compact-select { min-width: 112px; max-width: 155px; }
+.admin-main fieldset:disabled { opacity: 0.68; }
+.admin-main .admin-hint { color: var(--ink-secondary); }
+.admin-main .admin-hint.is-accent { color: var(--accent); }
+.admin-main .admin-hint.is-danger { color: var(--danger); }
+@media (max-width: 760px) {
+  .admin-card { padding: 14px; }
+  .admin-group-controls { flex: 1 1 100%; gap: 10px; }
+  .admin-group-controls .admin-compact-select { min-width: 0; width: 128px; }
+  .admin-group-controls .admin-btn { min-height: 34px; }
+  .admin-group-controls label:nth-child(2) { margin-left: auto; }
+  .admin-group-row { padding-inline: 10px; }
+  .admin-section { gap: 12px; }
+  .admin-sidebar-foot { display: flex; padding: 0; border: 0; }
+  .admin-field input, .admin-field select { min-height: 40px; }
 }

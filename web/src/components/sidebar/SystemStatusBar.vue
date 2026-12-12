@@ -79,7 +79,7 @@ const onebotDetailText = computed(() => {
   if (ob.status === 'online') return `NapCat 在线（WS ${ob.ws_connections}）`
   if (ob.status === 'offline') return '已断开（需重新扫码）'
   if (ob.status === 'unreachable') return '接收服务无响应'
-  return '未启用（本地模式）'
+  return '未配置实时状态监测'
 })
 
 const semanticDetailText = computed(() => {

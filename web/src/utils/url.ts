@@ -29,13 +29,6 @@ export function writeAdminUrl(tab: AdminTabId, { replace = false } = {}): void {
   else window.history.pushState(null, '', url)
 }
 
-export function exitAdminUrl(): void {
-  const url = new URL(window.location.href)
-  url.pathname = '/'
-  url.search = ''
-  if (url.href !== window.location.href) window.history.pushState(null, '', url)
-}
-
 export function readConversationIdFromUrl(): string | null {
   const value = new URLSearchParams(window.location.search).get(CONVERSATION_QUERY_PARAM)
   return value && value.trim() ? value : null
@@ -64,6 +57,10 @@ export function readScopeFromUrl(): SelectedSourceScope {
 /** 用户主动导航创建历史条目，数据加载和草稿转正使用replace。 */
 export function writeNavigationToUrl(conversationId: string | null, selection: SelectedSourceScope): void {
   const url = new URL(window.location.href)
+  if (isAdminUrl()) {
+    url.pathname = '/'
+    url.search = ''
+  }
   url.searchParams.delete('conversation_id')
   url.searchParams.delete('scope')
   url.searchParams.delete('session_id')

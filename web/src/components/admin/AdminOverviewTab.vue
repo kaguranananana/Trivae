@@ -88,6 +88,7 @@ async function loadQr(): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
+  if (loading.value || togglingPause.value) return
   loading.value = true
   error.value = ''
   try {
@@ -111,9 +112,9 @@ async function toggleReplyPause(): Promise<void> {
   actionError.value = ''
   const nextPaused = !overview.value.config.onebot.reply_paused
   try {
-    await adminApi.patchConfig({ onebot: { reply_paused: nextPaused } })
-    actionNotice.value = nextPaused ? '已全局暂停 QQ 群聊与私聊回复（实时采集继续运行）' : '已恢复 QQ 机器人自动回复'
-    await refresh()
+    const saved = await adminApi.patchConfig({ onebot: { reply_paused: nextPaused } })
+    overview.value.config = saved.config
+    actionNotice.value = nextPaused ? '已全局暂停 QQ 群聊与私聊回复（实时采集继续运行）' : '已解除暂停，机器人将按各群和私聊权限回复'
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -188,12 +189,16 @@ onBeforeUnmount(() => {
   <section class="admin-section" data-testid="admin-tab-overview">
     <div class="admin-section-head">
       <div>
-        <h2>运行总览与运维</h2>
-        <p class="admin-subtitle">实时查看 NapCat 在线状态、消息入库、索引同步与一键运维操作。</p>
+        <h2>运行总览</h2>
+        <p class="admin-subtitle">查看 QQ 连接、消息入库和索引进度。</p>
       </div>
-      <button type="button" class="admin-btn secondary" :disabled="loading" @click="refresh">
-        {{ loading ? '刷新中…' : '刷新状态' }}
-      </button>
+      <div class="admin-actions-row">
+        <button type="button" class="admin-btn secondary" @click="emit('navigate', 'models')">配置模型</button>
+        <button type="button" class="admin-btn primary" @click="emit('navigate', 'groups')">管理 QQ 群</button>
+        <button type="button" class="admin-btn ghost" :disabled="loading" @click="refresh">
+          {{ loading ? '刷新中…' : '刷新状态' }}
+        </button>
+      </div>
     </div>
 
     <div v-if="error" class="admin-banner error" role="alert">{{ error }}</div>
@@ -211,7 +216,7 @@ onBeforeUnmount(() => {
                 ? '已断开'
                 : overview.system.onebot.status === 'unreachable'
                   ? '无响应'
-                  : '未启用'
+                  : '未配置监测'
           }}
         </div>
         <div class="admin-kpi-meta">
@@ -292,18 +297,18 @@ onBeforeUnmount(() => {
         <div class="admin-card-head">
           <h3>NapCat 采集与机器人开关</h3>
           <span class="admin-pill" :class="overview.config.onebot.reply_paused ? 'danger' : 'accent'">
-            {{ overview.config.onebot.reply_paused ? 'QQ 回复已暂停' : 'QQ 回复运行中' }}
+            {{ overview.config.onebot.reply_paused ? 'QQ 回复已暂停' : '未暂停回复' }}
           </span>
         </div>
 
         <dl class="admin-kv-list">
           <div>
             <dt>Web 查询模型</dt>
-            <dd>{{ overview.effective_models.web.model || overview.effective_models.web.error || '未配置' }}</dd>
+            <dd>{{ overview.effective_models.web.status === 'ready' ? overview.effective_models.web.model : '请配置模型' }}</dd>
           </div>
           <div>
             <dt>QQ 机器人模型</dt>
-            <dd>{{ overview.effective_models.onebot.model || overview.effective_models.onebot.error || '未配置' }}</dd>
+            <dd>{{ overview.effective_models.onebot.status === 'ready' ? overview.effective_models.onebot.model : '请配置模型' }}</dd>
           </div>
           <div>
             <dt>最近断线补漏</dt>
@@ -316,7 +321,7 @@ onBeforeUnmount(() => {
             </dd>
           </div>
           <div>
-            <dt>配置版本</dt>
+            <dt>群聊策略版本</dt>
             <dd>v{{ overview.config.version }} {{ overview.config.updated_at ? `· ${overview.config.updated_at}` : '（默认）' }}</dd>
           </div>
         </dl>
@@ -326,7 +331,7 @@ onBeforeUnmount(() => {
             type="button"
             class="admin-btn"
             :class="overview.config.onebot.reply_paused ? 'primary' : 'danger-outline'"
-            :disabled="togglingPause"
+            :disabled="loading || togglingPause"
             data-testid="admin-toggle-pause"
             @click="toggleReplyPause"
           >

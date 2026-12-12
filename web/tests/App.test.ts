@@ -112,6 +112,31 @@ describe('App source scope navigation', () => {
     wrapper.unmount()
   })
 
+  it('keeps the admin page and original draft when a slow conversation resolves after leaving chat', async () => {
+    const originalFetch = fetch
+    let resolve!: (response: Response) => void
+    const pending = new Promise<Response>(done => { resolve = done })
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/conversations/conv-all') return pending
+      return originalFetch(input, init)
+    }))
+    const pinia = createPinia()
+    const wrapper = mount(App, { global: { plugins: [pinia] } })
+    await flushPromises()
+    await wrapper.get('textarea').setValue('未发送')
+    await wrapper.get('.conversation-link').trigger('click')
+    await wrapper.get('[data-testid="chat-model-settings"]').trigger('click')
+    resolve(new Response(detail(allSummary)))
+    await flushPromises()
+    expect(window.location.pathname).toBe('/admin')
+    expect(window.location.search).toBe('?tab=models')
+    expect(useChatStore(pinia).currentKey).toBe(draftBufferKey({ mode: 'all' }))
+    await wrapper.get('[data-testid="admin-back-to-chat"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('未发送')
+    wrapper.unmount()
+  })
+
   it('keeps the first question when conversation creation fails', async () => {
     const originalFetch = fetch
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -526,4 +551,20 @@ describe('App source scope navigation', () => {
     wrapper.unmount()
     window.history.replaceState(null, '', '/')
   })
+  it('keeps the conversation, scope and unsent text across a trip to admin', async () => {
+    window.history.replaceState(null, '', '/?conversation_id=conv-s1')
+    const pinia = createPinia()
+    const wrapper = mount(App, { global: { plugins: [pinia] } })
+    await flushPromises()
+    await wrapper.get('textarea').setValue('还没写完的问题')
+    await wrapper.get('[data-testid="open-admin-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-back-to-chat"]').trigger('click')
+    await flushPromises()
+    expect(window.location.search).toBe('?conversation_id=conv-s1')
+    expect(useChatStore(pinia).currentKey).toBe('conv-s1')
+    expect(wrapper.get('textarea').element.value).toBe('还没写完的问题')
+    wrapper.unmount()
+  })
+
 })

@@ -7,12 +7,12 @@ import os
 import sqlite3
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
+
+import httpx
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
 from trivae.config.dotenv import load_environment_file
@@ -29,7 +29,8 @@ from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailNotSubmittedError, MailSettings, send_digest_mail
-from trivae.interfaces.onebot_reply import parse_id_allowlist
+from trivae.interfaces.onebot_directory import DEFAULT_ONEBOT_HEALTH_URL, directory_signature
+from trivae.interfaces.onebot_reply import coerce_positive_id, parse_id_allowlist
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ENV_ADMIN_DISABLE_MAIL_ENV_FILES = "TRIVAE_ADMIN_DISABLE_MAIL_ENV_FILES"
@@ -40,14 +41,9 @@ def _today_start_ms(now: datetime | None = None) -> int:
     return int(current.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
 
 
-def _safe_parse_env_ids(env_name: str) -> frozenset[str] | None:
+def _parse_env_ids(env_name: str) -> frozenset[str] | None:
     raw = os.environ.get(env_name)
-    if not raw or not raw.strip():
-        return None
-    try:
-        return parse_id_allowlist(None, raw, cli_flag="", env_name=env_name, label=env_name)
-    except ValueError:
-        return None
+    return parse_id_allowlist(None, raw, cli_flag="", env_name=env_name, label=env_name)
 
 
 def _read_per_session_canonical_stats(
@@ -111,151 +107,121 @@ def _read_per_session_semantic_stats(canonical_db_path: Path) -> dict[str, dict[
             }
             for row in rows
         }
-    except sqlite3.Error:
-        return {}
     finally:
         if conn is not None:
             conn.close()
 
 
+def collect_group_stats(path: Path) -> dict[str, dict[str, int | None]]:
+    stats = _read_per_session_canonical_stats(path, _today_start_ms())
+    semantic = _read_per_session_semantic_stats(path)
+    for sid, item in stats.items():
+        item.update(semantic.get(sid, {"semantic_chunk_count": 0, "semantic_latest_timestamp_ms": None}))
+    return stats
+
+
 def collect_groups_dashboard(
     application: TrivaeApplication,
     control_store: RuntimeControlStore,
+    *,
+    include_stats: bool = True,
+    directory: dict[str, Any] | None = None,
 ) -> dict[str, object]:
-    """汇总全部群聊的入库量、向量同步水位与生效权限规则。"""
-
-    now = datetime.now(TIMEZONE)
-    today_start = _today_start_ms(now)
+    """目录只读会话元数据与策略，实时目录成功时以接收端的启动参数为准。"""
     config = control_store.read_config()
-    daily_counts = control_store.daily_reply_counts(today_date_key(now))
-    startup_ingest = _safe_parse_env_ids(ENV_ONEBOT_GROUP_IDS)
-    startup_reply = _safe_parse_env_ids(ENV_ONEBOT_REPLY_GROUP_IDS)
-    startup_private = _safe_parse_env_ids(ENV_ONEBOT_REPLY_PRIVATE_USER_IDS)
-
-    sessions = application.list_sessions()
-    canonical_stats = _read_per_session_canonical_stats(application.store.database_path, today_start)
-    semantic_stats = _read_per_session_semantic_stats(application.store.database_path)
-
-    known_groups: dict[str, dict[str, object]] = {}
-    for session in sessions:
-        sid = session.session_id
-        gid = session.external_chat_id or (sid.split(":", 1)[1] if ":" in sid else sid)
-        c_stat = canonical_stats.get(sid, {})
-        s_stat = semantic_stats.get(sid, {})
-        known_groups[gid] = {
+    daily_counts = control_store.daily_reply_counts(today_date_key())
+    if directory is None:
+        ingest = _parse_env_ids(ENV_ONEBOT_GROUP_IDS)
+        defaults = {
+            "ingest_group_ids": None if ingest is None else sorted(ingest),
+            "reply_group_ids": sorted(_parse_env_ids(ENV_ONEBOT_REPLY_GROUP_IDS) or ()),
+            "private_reply_user_ids": sorted(_parse_env_ids(ENV_ONEBOT_REPLY_PRIVATE_USER_IDS) or ()),
+        }
+        live: dict[str, str] = {}
+    else:
+        defaults = directory["startup_defaults"]
+        live = {row["group_id"]: row["name"] for row in directory["groups"]}
+    startup_ingest = defaults["ingest_group_ids"]
+    startup_reply = set(defaults["reply_group_ids"] or ())
+    sessions = {
+        s.external_chat_id: s for s in application.list_sessions()
+        if s.platform == "qq" and s.chat_type == "group" and coerce_positive_id(s.external_chat_id)
+    }
+    known = set(sessions) | set(config.onebot.groups) | set(startup_ingest or ()) | startup_reply | set(live)
+    stats = collect_group_stats(application.store.database_path) if include_stats else {}
+    items: list[dict[str, Any]] = []
+    for gid in known:
+        session = sessions.get(gid)
+        sid = session.session_id if session else f"qq:{gid}"
+        rule = config.onebot.groups.get(gid, GroupControlRule())
+        item: dict[str, Any] = {
             "group_id": gid,
             "session_id": sid,
-            "name": session.name,
-            "platform": session.platform,
-            "chat_type": session.chat_type,
-            "message_count": c_stat.get("message_count", 0),
-            "today_message_count": c_stat.get("today_message_count", 0),
-            "earliest_timestamp_ms": c_stat.get("earliest_timestamp_ms"),
-            "latest_timestamp_ms": c_stat.get("latest_timestamp_ms"),
-            "semantic_chunk_count": s_stat.get("semantic_chunk_count", 0),
-            "semantic_latest_timestamp_ms": s_stat.get("semantic_latest_timestamp_ms"),
-        }
-
-    for extra_gid in set(config.onebot.groups) | set(startup_ingest or ()) | set(startup_reply or ()):
-        if extra_gid not in known_groups:
-            known_groups[extra_gid] = {
-                "group_id": extra_gid,
-                "session_id": f"qq:{extra_gid}",
-                "name": extra_gid,
-                "platform": "qq",
-                "chat_type": "group",
-                "message_count": 0,
-                "today_message_count": 0,
-                "earliest_timestamp_ms": None,
-                "latest_timestamp_ms": None,
-                "semantic_chunk_count": 0,
-                "semantic_latest_timestamp_ms": None,
-            }
-
-    items: list[dict[str, object]] = []
-    for gid, base in known_groups.items():
-        explicit_rule = config.onebot.groups.get(gid)
-        default_ingest = startup_ingest is None or gid in startup_ingest
-        if explicit_rule is not None:
-            resolved_ingest = default_ingest if explicit_rule.ingest_enabled is None else explicit_rule.ingest_enabled
-            effective_rule = GroupControlRule(
-                ingest_enabled=resolved_ingest,
-                reply_mode=explicit_rule.reply_mode,
-                reply_allowlist_user_ids=explicit_rule.reply_allowlist_user_ids,
-                cooldown_seconds=explicit_rule.cooldown_seconds,
-                daily_limit=explicit_rule.daily_limit,
-                user_daily_limit=explicit_rule.user_daily_limit,
-                model_id=explicit_rule.model_id,
-            )
-            is_custom = True
-        else:
-            default_reply_mode = "everyone" if (startup_reply is not None and gid in startup_reply) else "off"
-            effective_rule = GroupControlRule(
-                ingest_enabled=default_ingest,
-                reply_mode=default_reply_mode,  # type: ignore[arg-type]
-            )
-            is_custom = False
-        items.append({
-            **base,
-            "is_custom_rule": is_custom,
-            "rule": effective_rule.to_dict(),
+            "name": live.get(gid) or (session.name if session else gid),
+            "platform": "qq",
+            "chat_type": "group",
+            "in_qq": gid in live if directory is not None else None,
+            "has_session": session is not None,
+            "is_custom_rule": gid in config.onebot.groups,
+            "rule": {
+                **rule.to_dict(),
+                "ingest_enabled": rule.should_ingest(gid, startup_ingest),
+                "reply_mode": rule.effective_reply_mode(gid, startup_reply),
+            },
             "today_reply_count": daily_counts["groups"].get(gid, 0),
-        })
-
-    items.sort(key=lambda item: (-(int(item.get("today_message_count") or 0)), -(int(item.get("message_count") or 0)), str(item["group_id"])))  # type: ignore[call-overload]
+        }
+        if include_stats:
+            item.update(stats.get(sid, {
+                "message_count": 0, "today_message_count": 0, "earliest_timestamp_ms": None,
+                "latest_timestamp_ms": None, "semantic_chunk_count": 0, "semantic_latest_timestamp_ms": None,
+            }))
+        items.append(item)
+    items.sort(key=lambda item: (
+        item["in_qq"] is False, -item.get("today_message_count", 0), -item.get("message_count", 0),
+        item["name"], item["group_id"],
+    ))
     return {
-        "groups": items,
-        "startup_defaults": {
-            "ingest_group_ids": None if startup_ingest is None else sorted(startup_ingest),
-            "reply_group_ids": sorted(startup_reply) if startup_reply else [],
-            "private_reply_user_ids": sorted(startup_private) if startup_private else [],
-        },
-        "today_user_reply_counts": daily_counts["users"],
+        "groups": items, "startup_defaults": defaults, "today_user_reply_counts": daily_counts["users"],
+        "onebot": config.onebot.to_dict(),
     }
 
 
-def trigger_onebot_backfill(
-    health_url: str | None,
-    *,
-    token: str | None = None,
-    timeout: float = 30.0,
-) -> tuple[int, dict[str, object]]:
-    """通过回环地址调用 OneBot 接收端 ``POST /admin/backfill`` 执行一次手动补采。"""
-
+def onebot_admin_action(
+    health_url: str | None, action: Literal["backfill", "groups"],
+) -> tuple[int, dict[str, Any]]:
+    """仅向配置的本机接收服务发送凭证，禁用代理及重定向。"""
+    token = os.environ.get(ENV_ONEBOT_TOKEN, "").strip()
+    if not health_url and action == "groups" and token:
+        health_url = DEFAULT_ONEBOT_HEALTH_URL
     if not health_url:
-        return 404, {"error_code": "ONEBOT_NOT_CONFIGURED", "message": "未配置 TRIVAE_ONEBOT_HEALTH_URL"}
+        return 404, {"error_code": "ONEBOT_NOT_CONFIGURED", "message": "尚未连接 QQ 接收服务"}
     parsed = urlsplit(health_url)
-    if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK_HOSTS:
+    if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK_HOSTS or parsed.username is not None:
         return 400, {"error_code": "ONEBOT_INVALID_URL", "message": "OneBot 控制地址仅允许本机回环 HTTP"}
-    effective_token = (token if token is not None else os.environ.get(ENV_ONEBOT_TOKEN, "")).strip()
-    if not effective_token:
-        return 400, {"error_code": "ONEBOT_TOKEN_MISSING", "message": f"未配置 {ENV_ONEBOT_TOKEN}，无法鉴权调用补采"}
-
-    netloc = parsed.netloc
-    target_url = f"http://{netloc}/admin/backfill"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        target_url,
-        data=b"{}",
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {effective_token}",
-            "Content-Type": "application/json",
-        },
-    )
+    if not token:
+        return 400, {"error_code": "ONEBOT_TOKEN_MISSING", "message": f"未配置 {ENV_ONEBOT_TOKEN}"}
+    headers = {"Authorization": f"Bearer {token}"}
+    if action == "groups":
+        stamp = str(int(time.time()))
+        headers = {"x-trivae-time": stamp, "x-trivae-groups": directory_signature(token, stamp)}
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read(65_536)
-            return int(getattr(resp, "status", 200)), json.loads(raw.decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            body = json.loads(exc.read(16_384).decode("utf-8"))
-            detail = str(body.get("detail") or body)
-        except Exception:  # noqa: BLE001
-            detail = str(exc.reason)
-        return exc.code, {"error_code": f"ONEBOT_HTTP_{exc.code}", "message": detail}
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        resp = httpx.post(
+            f"http://{parsed.netloc}/admin/{action}", headers=headers,
+            json={}, timeout=4 if action == "groups" else 30, trust_env=False, follow_redirects=False,
+        )
+        if not resp.is_success:
+            message = {
+                401: "OneBot 令牌不匹配", 404: "请更新并重启 OneBot 接收服务",
+                409: "QQ 未连接，请检查 NapCat 登录状态" if action == "groups" else "请检查 QQ 连接、采集范围或补采任务",
+            }.get(resp.status_code, "OneBot 服务暂时无法完成请求")
+            return max(400, resp.status_code), {"error_code": f"ONEBOT_HTTP_{resp.status_code}", "message": message}
+        body = resp.json()
+        if not isinstance(body, dict) or (action == "groups" and (
+            not isinstance(body.get("groups"), list) or not isinstance(body.get("startup_defaults"), dict)
+        )):
+            raise ValueError("invalid OneBot result")
+        return resp.status_code, body
+    except (httpx.HTTPError, ValueError, OSError) as exc:
         return 503, {"error_code": "ONEBOT_UNREACHABLE", "message": f"无法连接 OneBot 服务：{type(exc).__name__}"}
 
 
@@ -416,5 +382,5 @@ __all__ = [
     "collect_groups_dashboard",
     "collect_notifications_status",
     "send_admin_test_mail",
-    "trigger_onebot_backfill",
+    "onebot_admin_action",
 ]

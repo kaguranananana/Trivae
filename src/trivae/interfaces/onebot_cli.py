@@ -10,8 +10,8 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from trivae.config.dotenv import DotenvError, load_environment_file
+from trivae.config.runtime_control import (
+    ENV_ONEBOT_GROUP_IDS,
+    ENV_ONEBOT_REPLY_GROUP_IDS,
+    ENV_ONEBOT_REPLY_PRIVATE_USER_IDS,
+    ENV_ONEBOT_TOKEN,
+)
 from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.ingestion.onebot import OneBotIngestService
 from trivae.data.model import IngestionError, RecordValidationError
@@ -29,16 +35,15 @@ from trivae.interfaces.onebot_backfill import (
     backfill_allowed_groups,
     capture_group_baselines,
 )
+from trivae.interfaces.onebot_directory import (
+    DEFAULT_ONEBOT_HOST,
+    DEFAULT_ONEBOT_PORT,
+    directory_signature,
+    fetch_group_list,
+)
 from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
 from trivae.interfaces.onebot_monitor import configure_onebot_check_health_parser, run_onebot_check_health
 from trivae.interfaces.onebot_reply import OneBotPrivateReplyHandler, parse_id_allowlist
-
-DEFAULT_ONEBOT_HOST = "127.0.0.1"
-DEFAULT_ONEBOT_PORT = 8711
-ENV_ONEBOT_TOKEN = "TRIVAE_ONEBOT_TOKEN"
-ENV_ONEBOT_GROUP_IDS = "TRIVAE_ONEBOT_GROUP_IDS"
-ENV_ONEBOT_REPLY_PRIVATE_USER_IDS = "TRIVAE_ONEBOT_REPLY_PRIVATE_USER_IDS"
-ENV_ONEBOT_REPLY_GROUP_IDS = "TRIVAE_ONEBOT_REPLY_GROUP_IDS"
 
 logger = logging.getLogger(__name__)
 
@@ -130,11 +135,7 @@ def create_onebot_app(
             except Exception:  # noqa: BLE001
                 pass
 
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        yield
-
-    app = FastAPI(title="Trivae OneBot 11 Receiver", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app = FastAPI(title="Trivae OneBot 11 Receiver", docs_url=None, redoc_url=None)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
@@ -144,6 +145,25 @@ def create_onebot_app(
             payload["config_version"] = cfg.version
             payload["reply_paused"] = cfg.onebot.reply_paused
         return payload
+
+    @app.post("/admin/groups")
+    async def list_groups(request: Request) -> dict[str, Any]:
+        stamp = request.headers.get("x-trivae-time", "")
+        signature = request.headers.get("x-trivae-groups", "")
+        if not (len(stamp) == 10 and stamp.isdecimal() and abs(time.time() - int(stamp)) <= 30
+                and _token_matches(signature, directory_signature(expected_token, stamp))):
+            raise HTTPException(status_code=401, detail="Unauthorized OneBot request")
+        if not active_action_clients or counters.snapshot()["bot_online"] is False:
+            raise HTTPException(status_code=409, detail="QQ 未连接，请检查 NapCat 登录状态")
+        try:
+            groups = await fetch_group_list(active_action_clients[-1])
+        except (WebSocketDisconnect, RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=503, detail="获取 QQ 群列表失败，请稍后重试") from exc
+        return {"groups": groups, "startup_defaults": {
+            "ingest_group_ids": None if service.startup_group_ids is None else sorted(service.startup_group_ids),
+            "reply_group_ids": sorted(group_reply_handler.allowed_group_ids) if group_reply_handler else [],
+            "private_reply_user_ids": sorted(private_reply_handler.allowed_user_ids) if private_reply_handler else [],
+        }}
 
     @app.post("/admin/backfill")
     async def trigger_manual_backfill(request: Request) -> dict[str, Any]:

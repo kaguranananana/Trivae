@@ -199,6 +199,10 @@ class OneBotIngestService:
         self.close()
 
     @property
+    def startup_group_ids(self) -> frozenset[str] | None:
+        return self._allowed_group_ids
+
+    @property
     def allowed_group_ids(self) -> frozenset[str] | None:
         """返回当前生效的白名单群号（结合启动配置与控制面热更新；未限制时为 None）。"""
 

@@ -1,143 +1,154 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
-import type {
-  AdminConfigResponseDTO,
-  AdminGroupItemDTO,
-  AdminGroupsResponseDTO,
-  GroupReplyMode,
-} from '@/types/admin'
+import type { AdminGroupItemDTO, AdminGroupsResponseDTO, GroupStatsDTO, ModelProfileStatusDTO } from '@/types/admin'
+import AdminGroupRow from './AdminGroupRow.vue'
 
-const configData = ref<AdminConfigResponseDTO | null>(null)
-const groupsData = ref<AdminGroupsResponseDTO | null>(null)
-const loading = ref(false)
+const directory = ref<AdminGroupsResponseDTO | null>(null)
+const profiles = ref<ModelProfileStatusDTO[]>([])
+const stats = ref<Record<string, GroupStatsDTO>>({})
+const syncing = ref(false)
+const localError = ref('')
+const syncError = ref('')
+const statsError = ref('')
+const modelsError = ref('')
+const statsPending = ref(false)
 const savingGlobal = ref(false)
-const savingGroupId = ref<string | null>(null)
 const error = ref('')
 const notice = ref('')
-
-// 全局 OneBot 设置表单
-const replyPaused = ref(false)
-const adminUserIdsText = ref('')
-const privateReplyEnabled = ref(true)
-const privateReplyUserIdsText = ref('')
-const useCustomPrivateIds = ref(false)
-const defaultCooldown = ref<string | number>('15')
-const defaultGroupDailyLimit = ref<string | number>('')
-const defaultUserDailyLimit = ref<string | number>('')
-
-// 群搜索与新增
-const searchQuery = ref('')
-const newGroupId = ref('')
-const expandedGroupId = ref<string | null>(null)
-
-interface GroupDraft {
-  ingest_enabled: boolean
-  initial_ingest_enabled: boolean
-  reply_mode: GroupReplyMode
-  allowlistText: string
-  cooldownText: string | number
-  dailyLimitText: string | number
-  userDailyLimitText: string | number
-  modelId: string
-}
-
-function parseOptionalNumber(raw: string | number | null | undefined): number | null {
-  const text = String(raw ?? '').trim()
-  if (!text) return null
-  const num = Number(text)
-  return Number.isFinite(num) ? num : null
-}
-
-const drafts = ref<Record<string, GroupDraft>>({})
-
-const replyModeLabels: Record<GroupReplyMode, string> = {
-  off: '关闭回复',
-  admins_only: '仅管理员（自己）',
-  allowlist: '指定白名单 QQ',
-  everyone: '群内所有人',
-}
-
-const filteredGroups = computed(() => {
-  const list = groupsData.value?.groups ?? []
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return list
-  return list.filter((g) => g.name.toLowerCase().includes(q) || g.group_id.includes(q))
+const query = ref('')
+const filter = ref<'all' | 'joined' | 'on' | 'off' | 'reply'>('all')
+const dirty = ref(new Set<string>())
+const policy = ref({
+  reply_paused: false, adminIds: '', private_reply_enabled: false, privateIds: '', customIds: false,
+  cooldown: 0 as number | '', groupLimit: '' as number | '', userLimit: '' as number | '',
 })
-
-function formatTime(ms: number | null): string {
-  if (!ms) return '—'
-  return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
-}
-
-function hydrate(cfg: AdminConfigResponseDTO, groups: AdminGroupsResponseDTO): void {
-  const ob = cfg.config.onebot
-  replyPaused.value = ob.reply_paused
-  adminUserIdsText.value = ob.admin_user_ids.join(', ')
-  privateReplyEnabled.value = ob.private_reply_enabled
-  useCustomPrivateIds.value = ob.private_reply_user_ids !== null
-  privateReplyUserIdsText.value = (ob.private_reply_user_ids ?? groups.startup_defaults.private_reply_user_ids).join(', ')
-  defaultCooldown.value = String(ob.default_group_cooldown_seconds)
-  defaultGroupDailyLimit.value = ob.default_group_daily_limit !== null ? String(ob.default_group_daily_limit) : ''
-  defaultUserDailyLimit.value = ob.default_user_daily_limit !== null ? String(ob.default_user_daily_limit) : ''
-
-  const nextDrafts: Record<string, GroupDraft> = {}
-  for (const item of groups.groups) {
-    nextDrafts[item.group_id] = {
-      ingest_enabled: item.rule.ingest_enabled,
-      initial_ingest_enabled: item.rule.ingest_enabled,
-      reply_mode: item.rule.reply_mode,
-      allowlistText: item.rule.reply_allowlist_user_ids.join(', '),
-      cooldownText: item.rule.cooldown_seconds !== null ? String(item.rule.cooldown_seconds) : '',
-      dailyLimitText: item.rule.daily_limit !== null ? String(item.rule.daily_limit) : '',
-      userDailyLimitText: item.rule.user_daily_limit !== null ? String(item.rule.user_daily_limit) : '',
-      modelId: item.rule.model_id ?? '',
+const globalDirty = ref(false)
+const groups = computed(() => directory.value?.groups ?? [])
+const joined = computed(() => groups.value.filter(g => g.in_qq))
+const filters = computed(() => [
+  { id: 'all', label: '全部', count: groups.value.length },
+  { id: 'joined', label: 'QQ 已加入', count: joined.value.length },
+  { id: 'on', label: '已开采集', count: groups.value.filter(g => g.rule.ingest_enabled).length },
+  { id: 'off', label: '未开采集', count: groups.value.filter(g => !g.rule.ingest_enabled).length },
+  { id: 'reply', label: '已设回复', count: groups.value.filter(g => g.rule.reply_mode !== 'off').length },
+] as const)
+const visible = computed(() => {
+  const text = query.value.trim().toLowerCase()
+  return new Set(groups.value.filter(g => {
+    if (!g.name.toLowerCase().includes(text) && !g.group_id.includes(text)) return false
+    switch (filter.value) {
+      case 'joined': return g.in_qq
+      case 'on': return g.rule.ingest_enabled
+      case 'off': return !g.rule.ingest_enabled
+      case 'reply': return g.rule.reply_mode !== 'off'
+      default: return true
     }
+  }).map(g => g.group_id))
+})
+const canAdd = computed(() => /^[1-9][0-9]*$/.test(query.value.trim()) && !groups.value.some(g => g.group_id === query.value.trim()))
+
+function showGroup(gid: string) {
+  query.value = gid
+  filter.value = 'all'
+}
+
+function addDraft() {
+  if (!directory.value || !canAdd.value) return
+  const gid = query.value.trim()
+  const defaults = directory.value.startup_defaults
+  directory.value.groups.unshift({
+    group_id: gid, name: gid, session_id: 'qq:' + gid, platform: 'qq', chat_type: 'group',
+    in_qq: null, has_session: false, today_reply_count: 0, is_custom_rule: false,
+    rule: {
+      ingest_enabled: defaults.ingest_group_ids === null || defaults.ingest_group_ids.includes(gid),
+      reply_mode: defaults.reply_group_ids.includes(gid) ? 'everyone' : 'off',
+      model_id: null, reply_allowlist_user_ids: [], cooldown_seconds: null, daily_limit: null, user_daily_limit: null,
+    },
+  })
+  showGroup(gid)
+}
+
+function hydratePolicy(data: AdminGroupsResponseDTO) {
+  const ob = data.onebot
+  policy.value = {
+    reply_paused: ob.reply_paused,
+    adminIds: ob.admin_user_ids.join(', '),
+    private_reply_enabled: ob.private_reply_enabled,
+    privateIds: (ob.private_reply_user_ids ?? data.startup_defaults.private_reply_user_ids).join(', '),
+    customIds: ob.private_reply_user_ids !== null,
+    cooldown: ob.default_group_cooldown_seconds,
+    groupLimit: ob.default_group_daily_limit ?? '',
+    userLimit: ob.default_user_daily_limit ?? '',
   }
-  drafts.value = nextDrafts
 }
 
-async function load(): Promise<void> {
-  loading.value = true
-  error.value = ''
-  try {
-    const [cfg, grp] = await Promise.all([adminApi.getConfig(), adminApi.groups()])
-    configData.value = cfg
-    groupsData.value = grp
-    hydrate(cfg, grp)
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    loading.value = false
+function apply(data: AdminGroupsResponseDTO) {
+  directory.value = data
+  if (!globalDirty.value) hydratePolicy(data)
+}
+
+function refresh() {
+  if (syncing.value || dirty.value.size || globalDirty.value) return
+  syncing.value = true
+  localError.value = syncError.value = modelsError.value = ''
+  let receivedQQ = false
+  const local = adminApi.groups().then(data => { if (!receivedQQ) apply(data) })
+    .catch(err => { localError.value = String(err) })
+  const live = adminApi.qqGroups().then(data => {
+    if ('error' in data) {
+      syncError.value = data.error.message
+      return
+    }
+    receivedQQ = true
+    apply(data)
+  }).catch(err => { syncError.value = String(err) })
+  void Promise.all([local, live]).finally(() => {
+    syncing.value = false
+    if (syncError.value && filter.value === 'joined') filter.value = 'all'
+  })
+  void adminApi.getConfig().then(data => { profiles.value = data.model_profiles.filter(p => p.ready) })
+    .catch(err => { modelsError.value = String(err) })
+  if (!statsPending.value) {
+    statsPending.value = true
+    statsError.value = ''
+    void adminApi.groupStats().then(data => { stats.value = data })
+      .catch(err => { statsError.value = String(err) })
+      .finally(() => { statsPending.value = false })
   }
 }
 
-function parseIds(text: string): string[] {
-  return text
-    .split(/[\s,，]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+function saved(item: AdminGroupItemDTO) {
+  const index = groups.value.findIndex(g => g.group_id === item.group_id)
+  if (index >= 0) groups.value[index] = item
 }
 
-async function saveGlobalPolicy(): Promise<void> {
+function parseIds(text: string) {
+  return text.split(/[\s,，]+/).filter(Boolean)
+}
+
+async function savePolicy() {
+  if (!directory.value || savingGlobal.value || syncing.value) return
+  const draft = policy.value
   savingGlobal.value = true
-  error.value = ''
-  notice.value = ''
+  error.value = notice.value = ''
   try {
-    const res = await adminApi.patchConfig({
-      onebot: {
-        reply_paused: replyPaused.value,
-        admin_user_ids: parseIds(adminUserIdsText.value),
-        private_reply_enabled: privateReplyEnabled.value,
-        private_reply_user_ids: useCustomPrivateIds.value ? parseIds(privateReplyUserIdsText.value) : null,
-        default_group_cooldown_seconds: parseOptionalNumber(defaultCooldown.value) ?? 15,
-        default_group_daily_limit: parseOptionalNumber(defaultGroupDailyLimit.value),
-        default_user_daily_limit: parseOptionalNumber(defaultUserDailyLimit.value),
-      },
-    })
-    configData.value = res
-    notice.value = `全局 QQ 机器人策略已保存（v${res.config.version}），无需重启即刻生效。`
-    await load()
+    const candidate = {
+      reply_paused: draft.reply_paused, admin_user_ids: parseIds(draft.adminIds),
+      private_reply_enabled: draft.private_reply_enabled,
+      private_reply_user_ids: draft.customIds ? parseIds(draft.privateIds) : null,
+      default_group_cooldown_seconds: draft.cooldown,
+      default_group_daily_limit: draft.groupLimit === '' ? null : draft.groupLimit,
+      default_user_daily_limit: draft.userLimit === '' ? null : draft.userLimit,
+    }
+    const current = directory.value.onebot
+    const patch = Object.fromEntries(Object.entries(candidate).filter(([key, value]) =>
+      JSON.stringify(value) !== JSON.stringify(current[key as keyof typeof candidate])))
+    const result = await adminApi.patchConfig({ onebot: patch })
+    directory.value.onebot = result.config.onebot
+    hydratePolicy(directory.value)
+    globalDirty.value = false
+    notice.value = '全局权限已保存'
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -145,245 +156,96 @@ async function saveGlobalPolicy(): Promise<void> {
   }
 }
 
-async function saveGroupRule(item: AdminGroupItemDTO): Promise<void> {
-  const draft = drafts.value[item.group_id]
-  if (!draft) return
-  savingGroupId.value = item.group_id
-  error.value = ''
-  notice.value = ''
-  try {
-    const patch: Record<string, unknown> = {
-      reply_mode: draft.reply_mode,
-      reply_allowlist_user_ids: parseIds(draft.allowlistText),
-      cooldown_seconds: parseOptionalNumber(draft.cooldownText),
-      daily_limit: parseOptionalNumber(draft.dailyLimitText),
-      user_daily_limit: parseOptionalNumber(draft.userDailyLimitText),
-      model_id: draft.modelId || null,
-    }
-    // 仅当用户显式改动采集开关时才下发 ingest_enabled，避免只改回复模式时覆盖 OneBot 启动采集白名单。
-    if (draft.ingest_enabled !== draft.initial_ingest_enabled) {
-      patch.ingest_enabled = draft.ingest_enabled
-    }
-    await adminApi.patchGroup(item.group_id, patch)
-    notice.value = `群「${item.name}」（${item.group_id}）规则已热更新。`
-    await load()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    savingGroupId.value = null
-  }
-}
-
-async function addNewGroupRule(): Promise<void> {
-  const gid = newGroupId.value.trim()
-  if (!gid) return
-  savingGroupId.value = gid
-  error.value = ''
-  notice.value = ''
-  try {
-    await adminApi.patchGroup(gid, { ingest_enabled: true, reply_mode: 'admins_only' })
-    newGroupId.value = ''
-    notice.value = `已添加群 ${gid}（默认开启采集 + 仅管理员可 @ 回复）。`
-    await load()
-    expandedGroupId.value = gid
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    savingGroupId.value = null
-  }
-}
-
-onMounted(() => {
-  void load()
-})
+onMounted(refresh)
 </script>
 
 <template>
   <section class="admin-section" data-testid="admin-tab-groups">
     <div class="admin-section-head">
       <div>
-        <h2>群聊导入与权限管理</h2>
-        <p class="admin-subtitle">按群控制实时采集开关、@小号 回复权限（仅自己 / 白名单 / 全员）、每日限流，以及查看各群入库与索引状态。</p>
+        <h2>群聊与权限</h2>
+        <p class="admin-subtitle">实时采集控制新消息入库。群成员 @ 机器人提问时，只能查询本群记录。</p>
       </div>
-      <button type="button" class="admin-btn secondary" :disabled="loading" @click="load">
-        {{ loading ? '刷新中…' : '刷新群列表' }}
+      <button type="button" class="admin-btn secondary" :disabled="syncing || !!dirty.size || globalDirty" @click="refresh">
+        {{ syncing ? '同步中…' : '同步 QQ 群' }}
       </button>
     </div>
+    <div v-if="!directory && localError" class="admin-banner error" role="alert">{{ localError }}</div>
+    <div v-if="!directory && syncError" class="admin-hint" role="status">{{ syncError }}</div>
+    <p v-if="!directory && syncing" class="admin-muted">正在读取本地群聊…</p>
+    <template v-if="directory">
+      <details class="admin-card admin-policy">
+        <summary>
+          <strong>全局权限、私聊与限额</strong>
+          <span class="admin-pill" :class="directory.onebot.reply_paused ? 'danger' : 'accent'">
+            {{ directory.onebot.reply_paused ? '已暂停所有回复' : '未暂停回复' }}
+          </span>
+          <span v-if="globalDirty" class="admin-hint">未保存</span>
+        </summary>
+        <form @submit.prevent="savePolicy" @input="globalDirty = true; notice = ''">
+          <fieldset class="admin-form" :disabled="savingGlobal || syncing">
+            <label class="admin-switch-inline">
+              <input v-model="policy.reply_paused" type="checkbox" data-testid="admin-global-pause-checkbox" />
+              暂停群聊和私聊回复，继续采集
+            </label>
+            <div class="admin-form-grid">
+              <label class="admin-field">管理员 QQ 号
+                <input v-model="policy.adminIds" placeholder="用逗号或空格分隔" data-testid="admin-qq-admins-input" />
+              </label>
+              <label class="admin-field">同群冷却（秒）<input v-model="policy.cooldown" type="number" min="0" max="3600" step="any" required /></label>
+              <label class="admin-field">单群每日回复上限<input v-model="policy.groupLimit" type="number" min="1" placeholder="不限制" /></label>
+              <label class="admin-field">单人每日回复上限<input v-model="policy.userLimit" type="number" min="1" placeholder="不限制" /></label>
+            </div>
+            <label class="admin-switch-inline"><input v-model="policy.private_reply_enabled" type="checkbox" />允许指定成员私聊查询全部群聊</label>
+            <label class="admin-switch-inline"><input v-model="policy.customIds" type="checkbox" />自定义私聊名单</label>
+            <label class="admin-field">允许私聊的 QQ 号
+              <input v-model="policy.privateIds" :disabled="!policy.customIds" placeholder="空名单不允许任何人私聊" />
+            </label>
+            <div v-if="error" class="admin-banner error" role="alert">{{ error }}</div>
+            <div class="admin-actions-row">
+              <button type="submit" class="admin-btn primary" :disabled="syncing" data-testid="admin-save-global-onebot">保存全局权限</button>
+              <button v-if="globalDirty" type="button" class="admin-btn ghost" @click="hydratePolicy(directory); globalDirty = false">撤销</button>
+              <span class="admin-hint is-accent" role="status">{{ notice }}</span>
+            </div>
+          </fieldset>
+        </form>
+      </details>
 
-    <div v-if="error" class="admin-banner error" role="alert">{{ error }}</div>
-    <div v-if="notice" class="admin-banner success" role="status">{{ notice }}</div>
-
-    <!-- 全局权限与私聊设置 -->
-    <article class="admin-card">
-      <div class="admin-card-head">
-        <h3>全局 QQ 权限、私聊白名单与防刷护栏</h3>
-        <label class="admin-switch-inline">
-          <input v-model="replyPaused" type="checkbox" data-testid="admin-global-pause-checkbox" />
-          <span>全局暂停所有 QQ 回复（熔断）</span>
-        </label>
-      </div>
-
-      <form class="admin-form" @submit.prevent="saveGlobalPolicy">
-        <div class="admin-form-grid">
-          <label class="admin-field">
-            <span>管理员 QQ 号（逗号或空格分隔）</span>
-            <input
-              v-model="adminUserIdsText"
-              type="text"
-              placeholder="例如：2813288477"
-              data-testid="admin-qq-admins-input"
-            />
-            <small>群聊设为「仅管理员」或「指定白名单」时，管理员始终有权限提问。</small>
-          </label>
-
-          <label class="admin-field">
-            <span>默认同群冷却（秒）</span>
-            <input v-model="defaultCooldown" type="number" min="0" max="3600" />
-          </label>
-
-          <label class="admin-field">
-            <span>默认单群每日回复上限</span>
-            <input v-model="defaultGroupDailyLimit" type="number" min="1" placeholder="留空表示不限制" />
-          </label>
-
-          <label class="admin-field">
-            <span>默认单人每日回复上限</span>
-            <input v-model="defaultUserDailyLimit" type="number" min="1" placeholder="留空表示不限制" />
-          </label>
+      <article class="admin-card">
+        <div class="admin-card-head admin-card-head-wrap">
+          <div>
+            <h3>{{ syncing ? '正在同步 QQ 群…' : syncError ? '本地群聊与已配置群' : '当前 QQ 已加入 ' + joined.length + ' 个群' }}</h3>
+            <p v-if="syncError" class="admin-hint" role="status">{{ syncError }}。当前只显示本地记录和规则。</p>
+            <p v-if="directory.startup_defaults.ingest_group_ids === null" class="admin-hint">默认采集所有群的新消息，可单独关闭。</p>
+            <p v-if="statsPending" class="admin-hint">正在统计消息，不影响设置权限。</p>
+            <p v-if="statsError || modelsError" class="admin-hint is-danger">{{ statsError ? '消息统计加载失败' : '模型列表加载失败' }}</p>
+          </div>
+          <input v-model="query" type="search" class="admin-search-input" aria-label="搜索群名或群号" placeholder="搜索群名或群号" />
         </div>
-
-        <div class="admin-private-box">
-          <label class="admin-switch-inline">
-            <input v-model="privateReplyEnabled" type="checkbox" />
-            <span>启用私聊问答（全库可查）</span>
-          </label>
-          <label class="admin-switch-inline">
-            <input v-model="useCustomPrivateIds" type="checkbox" />
-            <span>在后台覆盖私聊白名单 QQ 号</span>
-          </label>
-          <input
-            v-if="useCustomPrivateIds"
-            v-model="privateReplyUserIdsText"
-            type="text"
-            class="admin-inline-input"
-            placeholder="允许私聊提问的 QQ 号，逗号分隔"
-          />
-        </div>
-
         <div class="admin-actions-row">
-          <button type="submit" class="admin-btn primary" :disabled="savingGlobal" data-testid="admin-save-global-onebot">
-            {{ savingGlobal ? '保存中…' : '保存全局权限与配额' }}
+          <button
+            v-for="f in filters" :key="f.id" type="button" class="admin-btn small"
+            :class="filter === f.id ? 'primary' : 'ghost'" :aria-pressed="filter === f.id"
+            :disabled="f.id === 'joined' && (!!syncError || syncing)" @click="filter = f.id"
+          >
+            {{ f.label }} {{ f.id === 'joined' && (syncError || syncing) ? '—' : f.count }}
           </button>
         </div>
-      </form>
-    </article>
-
-    <!-- 分群列表 -->
-    <article class="admin-card">
-      <div class="admin-card-head admin-card-head-wrap">
-        <h3>分群采集状态与回复权限（{{ filteredGroups.length }}）</h3>
-        <div class="admin-toolbar-inline">
-          <input v-model="searchQuery" type="search" class="admin-search-input" placeholder="搜索群名或群号…" />
-          <div class="admin-add-group">
-            <input v-model="newGroupId" type="text" class="admin-search-input small" placeholder="新增群号…" />
-            <button type="button" class="admin-btn secondary small" :disabled="!newGroupId.trim()" @click="addNewGroupRule">
-              添加群
-            </button>
-          </div>
+        <div v-if="dirty.size" class="admin-hint">有 {{ dirty.size }} 个群尚未保存，请逐群保存或撤销后再同步。</div>
+        <div class="admin-group-list">
+          <AdminGroupRow
+            v-for="item in groups" v-show="visible.has(item.group_id)" :key="item.group_id"
+            :item="item" :stats="stats[item.session_id]" :profiles="profiles" :paused="directory.onebot.reply_paused"
+            :syncing="syncing" :has-admins="!!directory.onebot.admin_user_ids.length"
+            @saved="saved" @dirty="$event ? dirty.add(item.group_id) : dirty.delete(item.group_id)"
+          />
         </div>
-      </div>
-
-      <div v-if="filteredGroups.length" class="admin-group-list">
-        <div
-          v-for="item in filteredGroups"
-          :key="item.group_id"
-          class="admin-group-row"
-          :data-testid="`admin-group-row-${item.group_id}`"
-        >
-          <div class="admin-group-main">
-            <div class="admin-group-info">
-              <div class="admin-group-title">
-                <strong>{{ item.name }}</strong>
-                <span class="admin-mono">{{ item.group_id }}</span>
-                <span v-if="item.is_custom_rule" class="admin-pill">自定义规则</span>
-              </div>
-              <div class="admin-group-stats">
-                <span>总消息 {{ item.message_count.toLocaleString('zh-CN') }}</span>
-                <span>今日 +{{ item.today_message_count.toLocaleString('zh-CN') }}</span>
-                <span>最新 {{ formatTime(item.latest_timestamp_ms) }}</span>
-                <span>向量块 {{ item.semantic_chunk_count.toLocaleString('zh-CN') }}</span>
-                <span>今日回复 {{ item.today_reply_count }} 次</span>
-              </div>
-            </div>
-
-            <div v-if="drafts[item.group_id]" class="admin-group-controls">
-              <label class="admin-switch-inline">
-                <input v-model="drafts[item.group_id]!.ingest_enabled" type="checkbox" />
-                <span>实时采集</span>
-              </label>
-
-              <select
-                v-model="drafts[item.group_id]!.reply_mode"
-                class="admin-compact-select"
-                :data-testid="`admin-group-reply-mode-${item.group_id}`"
-              >
-                <option v-for="(label, mode) in replyModeLabels" :key="mode" :value="mode">{{ label }}</option>
-              </select>
-
-              <button
-                type="button"
-                class="admin-btn ghost small"
-                @click="expandedGroupId = expandedGroupId === item.group_id ? null : item.group_id"
-              >
-                {{ expandedGroupId === item.group_id ? '收起高级' : '高级设置' }}
-              </button>
-
-              <button
-                type="button"
-                class="admin-btn primary small"
-                :disabled="savingGroupId === item.group_id"
-                :data-testid="`admin-group-save-${item.group_id}`"
-                @click="saveGroupRule(item)"
-              >
-                {{ savingGroupId === item.group_id ? '保存中…' : '保存' }}
-              </button>
-            </div>
-          </div>
-
-          <div v-if="expandedGroupId === item.group_id && drafts[item.group_id]" class="admin-group-advanced">
-            <div class="admin-form-grid">
-              <label class="admin-field">
-                <span>群内允许 @ 提问的白名单 QQ（白名单模式生效）</span>
-                <input v-model="drafts[item.group_id]!.allowlistText" type="text" placeholder="多个 QQ 用逗号分隔" />
-              </label>
-
-              <label class="admin-field">
-                <span>单群独立模型覆盖</span>
-                <select v-model="drafts[item.group_id]!.modelId">
-                  <option value="">沿用 QQ 机器人默认模型</option>
-                  <option v-for="p in configData?.model_profiles ?? []" :key="p.id" :value="p.id">
-                    {{ p.id }}（{{ p.model }}）
-                  </option>
-                </select>
-              </label>
-
-              <label class="admin-field">
-                <span>单群冷却秒数（留空用默认）</span>
-                <input v-model="drafts[item.group_id]!.cooldownText" type="number" min="0" max="3600" />
-              </label>
-
-              <label class="admin-field">
-                <span>单群每日上限 / 单人每日上限</span>
-                <div class="admin-pair-inputs">
-                  <input v-model="drafts[item.group_id]!.dailyLimitText" type="number" min="1" placeholder="群日上限" />
-                  <input v-model="drafts[item.group_id]!.userDailyLimitText" type="number" min="1" placeholder="人日上限" />
-                </div>
-              </label>
-            </div>
-          </div>
+        <div v-if="!visible.size && !syncing" class="admin-muted">没有匹配的群聊。可以搜索完整群号来手动设置。</div>
+        <div v-if="canAdd && !syncing" class="admin-actions-row">
+          <button type="button" class="admin-btn secondary" @click="addDraft">手动设置群 {{ query.trim() }}</button>
+          <span class="admin-hint">保存后生效，不会自动加入该群。</span>
         </div>
-      </div>
-      <p v-else class="admin-muted">暂无匹配的群聊记录。</p>
-    </article>
+      </article>
+    </template>
   </section>
 </template>

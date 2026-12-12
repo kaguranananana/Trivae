@@ -11,7 +11,7 @@
 | Node.js | 建议 Node 22.12+（22 系列）或 24+；当前 Vite 7 / Vue 插件要求 `^20.19.0 \|\| >=22.12.0`，Vitest 4 的引擎范围不包含 Node 23 |
 | pnpm | 安装和构建 `web/`；仓库未固定 pnpm 版本，安装时保持现有锁文件 |
 | SQLite FTS5 | Python 所用 SQLite 必须支持 FTS5，构建全文索引时实际探测 |
-| 模型访问 | 仓库默认查询 profile 使用 DeepSeek API key（`deepseek-flash`）；也可切换到已登记的 ChatGPT OAuth profile。语义向量由本机 Qwen 模型生成 |
+| 模型访问 | Web 可配置 DeepSeek、OpenAI 兼容服务或已授权的 ChatGPT 订阅。语义向量由本机 Qwen 模型生成 |
 
 首次加载 `Qwen/Qwen3-Embedding-0.6B` 需要下载模型，预留本地磁盘、内存与构建时间。CPU / GPU 和数据量会影响耗时，本文不承诺固定的首次启动时间。
 
@@ -30,26 +30,12 @@ pnpm -C web build
 
 ## 2. 配置主模型
 
-仅在没有 `.env` 时复制示例；已有文件直接编辑，保留原配置：
+首次启动可以先跳过本节，数据入库和构建本地索引不需要对话模型。启动 Web 后点击输入框旁的模型入口，进入「后台 → 模型配置」。
 
-```sh
-cp .env.example .env
-```
+1. 在「我的模型」编辑已有的 `deepseek-flash` 并填写密钥，或添加自己的配置，填写服务商提供的模型 ID、接口根地址和 API Key。使用 ChatGPT 订阅时先按[配置指南](configuration.md)登录，保存时会检查当前账号的模型列表。
+2. 点击「保存模型」，再在上方选择「网页对话」和「QQ 机器人」用什么模型，点击「保存对话设置」。返回聊天后继续原来的提问。
 
-仓库默认查询 profile `deepseek-flash` 使用 DeepSeek API key，在 `.env` 中填写自己的 key 即可（占位值）：
-
-```dotenv
-DEEPSEEK_API_KEY=<你的DeepSeek_API_key>
-```
-
-如使用 ChatGPT OAuth profile（`gpt-plus`），先登录并确认本机授权，再在 `.env` 中设置 `TRIVAE_MODEL_ID=gpt-plus`：
-
-```sh
-uv run trivae auth login --provider chatgpt
-uv run trivae auth status --provider chatgpt
-```
-
-profile 定义和覆盖顺序见[配置说明](configuration.md#配置加载与模型profile)；旧 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 配置仍可覆盖 profile。Shell 已导出的同名变量优先于 `.env`，修改后重启进程。
+已配置 `DEEPSEEK_API_KEY` 的用户可直接使用初始网页模型。模型文件、权限与旧配置兼容规则见[配置说明](configuration.md#配置加载与模型profile)。
 
 本地优先指原始导出、数据库、索引和会话存于本机；模型分析仍会向配置的外部 Provider 发送问题、会话上下文和工具取得的相关内容。请使用有权处理的数据；这不是全离线推理模式。
 

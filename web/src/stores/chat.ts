@@ -285,6 +285,10 @@ export const useChatStore = defineStore('chat', () => {
     return buffer
   }
 
+  function cancelPendingOpen(): void {
+    navigationGeneration += 1
+  }
+
   async function openConversation(conversationId: string): Promise<boolean> {
     // 详情请求与导航意图绑定，旧请求只缓存数据，不抢回当前页面。
     const generation = ++navigationGeneration
@@ -865,6 +869,7 @@ export const useChatStore = defineStore('chat', () => {
     ensureDraft,
     newChat,
     clearDisplayed,
+    cancelPendingOpen,
     openConversation,
     send,
     stopCurrent,

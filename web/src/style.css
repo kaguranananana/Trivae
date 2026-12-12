@@ -1886,3 +1886,31 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 @media (prefers-reduced-motion: reduce) {
   .animate-pulse, .answer-calibrating-dot, .composer-live-dot { animation: none; }
 }
+
+.composer-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 70%;
+  padding: 5px 7px;
+  margin-left: -6px;
+  border-radius: 7px;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+}
+.composer-model svg { flex: none; color: var(--accent); }
+.composer-model:hover { color: var(--accent); background: var(--accent-soft); }
+.scope-number { color: var(--ink-secondary); font-size: 11px; }
+.scope-manage {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.scope-manage button { color: var(--accent); font-weight: 600; }
+@media (max-width: 760px) {
+  .scope-popover { position: fixed; top: 54px; right: 12px; }
+}

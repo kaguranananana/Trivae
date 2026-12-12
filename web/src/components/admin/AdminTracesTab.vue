@@ -58,7 +58,11 @@ function formatJson(val: unknown): string {
   }
 }
 
+let listRequest = 0
+let detailRequest = 0
+
 async function loadList(): Promise<void> {
+  const request = ++listRequest
   loading.value = true
   error.value = ''
   try {
@@ -68,30 +72,39 @@ async function loadList(): Promise<void> {
       status: statusFilter.value || undefined,
       query: searchQuery.value || undefined,
     })
+    if (request !== listRequest) return
     items.value = res.items
     total.value = res.total
-    const firstItem = res.items[0]
-    if (!selectedId.value && firstItem) {
-      void selectTrace(firstItem.trace_id)
+    const active = res.items.find(item => item.trace_id === selectedId.value) ?? res.items[0]
+    if (active) void selectTrace(active.trace_id)
+    else {
+      detailRequest++
+      detailLoading.value = false
+      detailError.value = ''
+      selectedId.value = detail.value = null
     }
   } catch (err) {
+    if (request !== listRequest) return
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
 async function selectTrace(traceId: string): Promise<void> {
+  const request = ++detailRequest
   selectedId.value = traceId
   detailLoading.value = true
   detailError.value = ''
   try {
-    detail.value = await adminApi.traceDetail(traceId)
+    const result = await adminApi.traceDetail(traceId)
+    if (request === detailRequest) detail.value = result
   } catch (err) {
+    if (request !== detailRequest) return
     detail.value = null
     detailError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    detailLoading.value = false
+    if (request === detailRequest) detailLoading.value = false
   }
 }
 
@@ -104,8 +117,8 @@ onMounted(() => {
   <section class="admin-section" data-testid="admin-tab-traces">
     <div class="admin-section-head">
       <div>
-        <h2>思考过程与工具调用监控</h2>
-        <p class="admin-subtitle">统一查看 Web、QQ 群聊与私聊触发的全部查询链路，逐轮透视思考摘要、工具参数与 Token 消耗。</p>
+        <h2>查询详情</h2>
+        <p class="admin-subtitle">按渠道或关键词查找提问，查看检索过程、工具调用和最终回答。</p>
       </div>
       <button type="button" class="admin-btn secondary" :disabled="loading" @click="loadList">
         {{ loading ? '刷新中…' : '刷新列表' }}

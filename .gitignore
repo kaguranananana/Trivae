@@ -67,3 +67,6 @@ web/dist/
 
 # TS 增量构建缓存
 web/*.tsbuildinfo
+
+# Private API keys written by the administrator.
+.trivae-keys/

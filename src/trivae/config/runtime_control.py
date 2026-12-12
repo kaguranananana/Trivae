@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
@@ -11,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
-from trivae.config.models import DEFAULT_MODELS_PATH, ModelConfigurationError, load_model_catalog
+from trivae.config.models import ModelCatalog, ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.settings import ModelSettings, SettingsError, load_settings
 from trivae.digest.contracts import TIMEZONE
 
@@ -113,7 +112,7 @@ def _validate_optional_bool(raw: Any, *, field_name: str) -> bool | None:
 
 @dataclass(frozen=True)
 class ModelControlConfig:
-    """动态模型与推理参数覆盖（None 表示沿用环境变量/默认 profile）。"""
+    """网页和 QQ 的模型与推理参数。未指定 QQ 模型时使用网页模型。"""
 
     web_model_id: str | None = None
     onebot_model_id: str | None = None
@@ -163,17 +162,23 @@ class GroupControlRule:
     """
 
     ingest_enabled: bool | None = None
-    reply_mode: GroupReplyMode = "off"
+    reply_mode: GroupReplyMode | None = None
     reply_allowlist_user_ids: tuple[str, ...] = ()
     cooldown_seconds: float | None = None
     daily_limit: int | None = None
     user_daily_limit: int | None = None
     model_id: str | None = None
 
+    def should_ingest(self, gid: str, allowed: Collection[str] | None) -> bool:
+        return (allowed is None or gid in allowed) if self.ingest_enabled is None else self.ingest_enabled
+
+    def effective_reply_mode(self, gid: str, allowed: Collection[str]) -> GroupReplyMode:
+        return self.reply_mode or ("everyone" if gid in allowed else "off")
+
     def to_dict(self) -> dict[str, object]:
         return {
             "ingest_enabled": self.ingest_enabled,
-            "reply_mode": self.reply_mode,
+            **({"reply_mode": self.reply_mode} if self.reply_mode is not None else {}),
             "reply_allowlist_user_ids": list(self.reply_allowlist_user_ids),
             "cooldown_seconds": self.cooldown_seconds,
             "daily_limit": self.daily_limit,
@@ -188,12 +193,12 @@ class GroupControlRule:
         ingest = raw.get("ingest_enabled")
         if ingest is not None and not isinstance(ingest, bool):
             raise RuntimeControlError(f"groups[{group_id}].ingest_enabled must be a boolean or null")
-        mode = raw.get("reply_mode", "off")
-        if not isinstance(mode, str) or mode not in _VALID_REPLY_MODES:
+        mode = raw.get("reply_mode")
+        if mode is not None and (not isinstance(mode, str) or mode not in _VALID_REPLY_MODES):
             raise RuntimeControlError(f"groups[{group_id}].reply_mode must be one of {sorted(_VALID_REPLY_MODES)}")
         return cls(
             ingest_enabled=ingest,
-            reply_mode=cast(GroupReplyMode, mode),
+            reply_mode=cast(GroupReplyMode | None, mode),
             reply_allowlist_user_ids=_validate_id_tuple(
                 raw.get("reply_allowlist_user_ids"),
                 field_name=f"groups[{group_id}].reply_allowlist_user_ids",
@@ -333,16 +338,10 @@ class RuntimeControlConfig:
         )
 
 
-def _models_config_path(environ: Mapping[str, str] | None = None) -> Path:
-    values = os.environ if environ is None else environ
-    raw = values.get("TRIVAE_MODELS_CONFIG", "").strip()
-    return Path(raw) if raw else DEFAULT_MODELS_PATH
-
-
 def validate_model_references(config: RuntimeControlConfig, *, environ: Mapping[str, str] | None = None) -> None:
     """校验配置中引用的模型 profile ID 是否登记在 models.yaml 中。"""
 
-    catalog = load_model_catalog(_models_config_path(environ))
+    catalog = load_model_catalog(models_config_path(environ))
     refs: list[tuple[str, str | None]] = [
         ("models.web_model_id", config.models.web_model_id),
         ("models.onebot_model_id", config.models.onebot_model_id),
@@ -361,49 +360,53 @@ def resolve_effective_model_settings(
     channel: Literal["web", "onebot"],
     group_id: str | None = None,
     environ: Mapping[str, str] | None = None,
+    catalog: ModelCatalog | None = None,
 ) -> ModelSettings:
     """解析给定通道的实际生效 ModelSettings，并应用动态运行参数覆盖。"""
 
+    try:
+        catalog = catalog or load_model_catalog(models_config_path(environ))
+    except ModelConfigurationError as exc:
+        raise SettingsError(str(exc)) from exc
+    models = catalog.channels or config.models
     selected_id: str | None = None
     if channel == "onebot":
         group_rule = config.onebot.groups.get(group_id) if group_id else None
         selected_id = (
             (group_rule.model_id if group_rule is not None else None)
-            or config.models.onebot_model_id
-            or config.models.web_model_id
+            or models.onebot_model_id
+            or models.web_model_id
         )
     else:
-        selected_id = config.models.web_model_id
+        selected_id = models.web_model_id
 
-    base = load_settings(environ=environ, model_id=selected_id)
+    # 保存通道前保留旧部署的显式选择。channels 要求指定网页模型，保存后两端均不再自动选型。
+    base = load_settings(environ=environ, model_id=selected_id, role="web", catalog=catalog)
     updates: dict[str, Any] = {}
-    if config.models.max_tool_rounds is not None:
-        updates["max_tool_rounds"] = config.models.max_tool_rounds
-        if base.max_turns < config.models.max_tool_rounds + 2:
-            updates["max_turns"] = config.models.max_tool_rounds + 2
-    if config.models.answer_calibration_enabled is not None:
-        updates["answer_calibration_enabled"] = config.models.answer_calibration_enabled
-    if config.models.reasoning_effort is not None:
+    if models.max_tool_rounds is not None:
+        updates["max_tool_rounds"] = models.max_tool_rounds
+        if base.max_turns < models.max_tool_rounds + 2:
+            updates["max_turns"] = models.max_tool_rounds + 2
+    if models.answer_calibration_enabled is not None:
+        updates["answer_calibration_enabled"] = models.answer_calibration_enabled
+    if models.reasoning_effort is not None:
         supported = CHATGPT_REASONING_EFFORTS.get((base.provider, base.model_name), frozenset())
-        if config.models.reasoning_effort in supported:
-            updates["chatgpt_reasoning_effort"] = config.models.reasoning_effort
+        if models.reasoning_effort in supported:
+            updates["chatgpt_reasoning_effort"] = models.reasoning_effort
     return replace(base, **updates) if updates else base
 
 
-def list_model_profiles_status(environ: Mapping[str, str] | None = None) -> list[dict[str, object]]:
-    """列出 models.yaml 中的全部 profile、就绪状态与支持的 reasoning effort。"""
+def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]:
+    """仅展示开放给交互入口的配置，本机凭据状态不保证模型远端可用。"""
 
     from trivae.bootstrap.status import ProviderReadiness
 
-    values = os.environ if environ is None else environ
-    try:
-        catalog = load_model_catalog(_models_config_path(values))
-    except ModelConfigurationError:
-        return []
     items: list[dict[str, object]] = []
     for profile_id, profile in catalog.profiles.items():
+        if not profile.selectable:
+            continue
         try:
-            settings = load_settings(environ=values, model_id=profile_id)
+            settings = load_settings(model_id=profile_id, catalog=catalog)
             readiness = ProviderReadiness.from_settings(settings)
             ready = readiness.status == "ready"
             error_code = readiness.error_code
@@ -415,13 +418,14 @@ def list_model_profiles_status(environ: Mapping[str, str] | None = None) -> list
         supported_efforts = sorted(CHATGPT_REASONING_EFFORTS.get((profile.provider, profile.model), frozenset()))
         items.append({
             "id": profile_id,
+            "base_url": profile.base_url,
             "provider": profile.provider,
             "model": profile.model,
             "auth_type": profile.auth_type,
             "auth_env": profile.auth_env,
             "default_reasoning_effort": profile.reasoning_effort,
             "supported_reasoning_efforts": supported_efforts,
-            "is_catalog_default": profile_id == catalog.query_default,
+            "is_catalog_default": profile_id == catalog.web_default,
             "ready": ready,
             "error_code": error_code,
             "message": message,
@@ -437,11 +441,8 @@ def is_group_ingest_enabled(
 ) -> bool:
     """单一真相源：判断某个群当前是否允许实时入库。"""
 
-    if control_store is not None:
-        rule = control_store.read_config().onebot.groups.get(group_id)
-        if rule is not None and rule.ingest_enabled is not None:
-            return rule.ingest_enabled
-    return startup_allowed_group_ids is None or group_id in startup_allowed_group_ids
+    groups = control_store.read_config().onebot.groups if control_store else {}
+    return groups.get(group_id, GroupControlRule()).should_ingest(group_id, startup_allowed_group_ids)
 
 
 def effective_ingest_group_ids(

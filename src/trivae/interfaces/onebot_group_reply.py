@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
+from trivae.config.runtime_control import GroupControlRule
 from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.ingestion.onebot import ONEBOT_PLATFORM
 from trivae.data.ingestion.onebot_segments import (
@@ -147,14 +148,13 @@ class OneBotGroupReplyHandler:
         cfg = self._control_store.read_config().onebot
         if cfg.reply_paused:
             return False
-        rule = cfg.groups.get(group_id)
-        if rule is None:
-            return group_id in self.allowed_group_ids
-        if rule.reply_mode == "off":
+        rule = cfg.groups.get(group_id, GroupControlRule())
+        mode = rule.effective_reply_mode(group_id, self.allowed_group_ids)
+        if mode == "off":
             return False
-        if rule.reply_mode == "admins_only":
+        if mode == "admins_only":
             return user_id in cfg.admin_user_ids
-        if rule.reply_mode == "allowlist":
+        if mode == "allowlist":
             return user_id in rule.reply_allowlist_user_ids or user_id in cfg.admin_user_ids
         return True
 

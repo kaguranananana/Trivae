@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 对话入口、模型配置与 QQ 群管理
+
+- 复现了环境模型与可选列表不符、群目录仅列本地且等待统计、切换后台丢草稿、查询详情残留旧结果。网页和 QQ 从 YAML 选择，后台按文件版本保存模型与通道，密钥另存。群目录从接收端的反向 WS 同步，分群只保存已改项，采集与 @ 回复互不覆盖。保留旧版显式选择直到首次保存通道。
+- 临时 SQLite 库 100 个合成群、50 万条消息，FastAPI TestClient 请求 `/api/admin/groups` 预热后各 7 次，含消息统计与轻量目录的中位耗时分别为 23.07 ms 和 1.10 ms。未计入 QQ 网络和浏览器渲染，未访问真实群聊。另用回环 HTTP、模拟 NapCat 反向 WS 和独立控制库验证 100 个群、暂停与断开。通过两个本机模拟 Chat Completions 服务配置核对网页、QQ 与分群的实际请求型号和凭据。真实接收端需与 Web 同步升级并共用控制库。
+- `uv run ruff check src tests`、`uv run mypy`、`uv run pytest -q --tb=short`（953 通过、1 跳过）、`uv run pytest -q tests/test_repo_guardrails.py`（3 通过）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（97 通过）和 `.agents/skills/verify-trivae/verify-web.sh` 通过，逐张核对 13 张 Chrome 截图。隔离的 `verify-agent.sh --model deepseek-flash` 通过，`trace-ba117e8e30af426e8a586d0c21d1532f` 调用 `lexical_search` 和 `get_message_context` 并绑定原消息及回复，收尾标记为 `degraded`。
+- `run-review.sh --deep -m gpt-6.2-sol` 主审发现 3 项重要问题和 1 项文档建议。已复现并修复升级前的显式选型失效、离开会话后慢请求改写后台地址、浏览器夹具继承用户模型的问题，并补充回滚构建步骤。使用相同参数追加 `--round 2 --focus` 复核这四项，无遗留问题。
+- 回滚可先切回原有单群模型，撤销本次提交，还原升级前的模型文件，运行 `pnpm -C web build` 后重启 Web 和 OneBot。未迁移消息库。旧版本对仅修改采集且未指定回复模式的群按关闭回复处理。
+
 ## 2026-12-12 · 精简 Agent 指令，按变更范围验证并审查根因
 
 - [项目入口](../AGENTS.md)保留核心约束，[verify-trivae](../.agents/skills/verify-trivae/SKILL.md)集中维护验证命令和适用范围，浏览器验收以脚本实际输出为准。[审查准则](../REVIEW.md)要求用触发路径检查规则归属、异常出口、重复逻辑和防复发证据。全局技能与审查脚本由本机维护，未纳入项目版本控制。

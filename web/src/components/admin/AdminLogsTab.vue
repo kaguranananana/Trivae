@@ -20,7 +20,10 @@ function formatTime(ms: number): string {
   return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 }
 
+let generation = 0
+
 async function load(): Promise<void> {
+  const request = ++generation
   loading.value = true
   error.value = ''
   try {
@@ -28,12 +31,14 @@ async function load(): Promise<void> {
       adminApi.usage(days.value),
       adminApi.events({ limit: 80, level: levelFilter.value || undefined }),
     ])
+    if (request !== generation) return
     usage.value = u
     events.value = e.items
   } catch (err) {
+    if (request !== generation) return
     error.value = err instanceof Error ? err.message : String(err)
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 
@@ -46,8 +51,8 @@ onMounted(() => {
   <section class="admin-section" data-testid="admin-tab-logs">
     <div class="admin-section-head">
       <div>
-        <h2>用量统计与运行事件日志</h2>
-        <p class="admin-subtitle">按日、渠道、模型与群聊统计调用量及 Token 消耗，并直看后台关键运行与告警事件。</p>
+        <h2>用量与日志</h2>
+        <p class="admin-subtitle">查看各渠道和模型的调用次数、Token 消耗及运行事件。</p>
       </div>
       <div class="admin-toolbar-inline">
         <select v-model.number="days" class="admin-compact-select" @change="load">

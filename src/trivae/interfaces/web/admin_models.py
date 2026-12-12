@@ -1,0 +1,204 @@
+"""管理员模型配置。定义和通道选择原子写入同一份 YAML，本机密钥单独持有。"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import os
+import re
+import tempfile
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import yaml  # type: ignore[import-untyped]
+from fastapi import HTTPException
+
+from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager
+from trivae.bootstrap.status import ProviderReadiness
+from trivae.config.models import (
+    ModelCatalog,
+    ModelConfigurationError,
+    load_model_catalog,
+    models_config_path,
+    parse_catalog,
+)
+from trivae.config.runtime_control import (
+    RuntimeControlConfig,
+    RuntimeControlError,
+    list_model_profiles_status,
+    resolve_effective_model_settings,
+)
+from trivae.config.settings import SettingsError, load_settings
+
+
+def _effective(config: RuntimeControlConfig, channel: str, catalog: ModelCatalog) -> dict[str, object]:
+    try:
+        settings = resolve_effective_model_settings(
+            config, channel="onebot" if channel == "onebot" else "web", catalog=catalog,
+        )
+        status = ProviderReadiness.from_settings(settings)
+        return {
+            "status": status.status,
+            "error": status.message,
+            "profile_id": settings.model_profile,
+            "provider": settings.provider,
+            "model": settings.model_name,
+            "max_tool_rounds": settings.max_tool_rounds,
+            "reasoning_effort": settings.chatgpt_reasoning_effort,
+            "answer_calibration_enabled": settings.answer_calibration_enabled,
+        }
+    except SettingsError as exc:
+        return {"status": "not_configured", "error": str(exc)}
+
+
+def project_config(config: RuntimeControlConfig) -> dict[str, object]:
+    try:
+        catalog = load_model_catalog(models_config_path())
+    except ModelConfigurationError as exc:
+        return {
+            "config": config.to_dict(), "model_profiles": [], "catalog_revision": None,
+            "effective_models": {c: {"status": "not_configured", "error": str(exc)} for c in ("web", "onebot")},
+        }
+    models = catalog.channels or config.models
+    return {
+        "config": replace(config, models=models).to_dict(),
+        "catalog_revision": catalog.revision,
+        "model_profiles": list_model_profiles_status(catalog),
+        "effective_models": {c: _effective(config, c, catalog) for c in ("web", "onebot")},
+    }
+
+
+async def _verify_subscription(model: str) -> None:
+    manager = ChatGPTAuthManager()
+    try:
+        models = await asyncio.wait_for(manager.list_models(), timeout=8)
+        if not any(m["slug"] == model for m in models):
+            raise ModelConfigurationError("当前订阅账号的模型目录中没有此型号")
+    except (ChatGPTAuthError, TimeoutError, OSError) as exc:
+        raise ModelConfigurationError("无法核实订阅模型，请检查 ChatGPT 登录与连接") from exc
+    finally:
+        await manager.aclose()
+
+
+def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, str] | None:
+    if not isinstance(spec, dict) or set(spec) - {"id", "model", "provider", "base_url", "api_key"}:
+        raise ModelConfigurationError("模型字段不正确")
+    if not all(isinstance(v, str) for v in spec.values()):
+        raise ModelConfigurationError("模型字段必须是文本")
+    pid = spec.get("id", "").strip()
+    model = spec.get("model", "").strip()
+    provider = spec.get("provider")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", pid) or not model or len(model) > 200:
+        raise ModelConfigurationError("请填写有效的配置名称和模型 ID")
+    old = raw["models"].get(pid)
+    if bool(old) != edit or (old and not old.get("selectable", True)):
+        raise ModelConfigurationError("配置名称已占用或不可修改，请刷新后重试")
+    if old and old["provider"] != provider:
+        raise ModelConfigurationError("请新增配置来更换服务类型")
+    entry = dict(old or {}, provider=provider, model=model)
+    raw["models"][pid] = entry
+    key = spec.get("api_key", "").strip()
+    base = spec.get("base_url", "").strip()
+    if provider == "chatgpt-plan":
+        if key or base:
+            raise ModelConfigurationError("订阅模型仅使用官方地址和本机授权")
+        if not old or old["model"] != model:
+            asyncio.run(_verify_subscription(model))
+            entry.pop("parameters", None)
+        entry["auth"] = {"type": "chatgpt_oauth"}
+        return None
+    if provider not in {"deepseek", "openai-compatible"}:
+        raise ModelConfigurationError("不支持的服务类型")
+    url = urlsplit(base)
+    if not url.hostname or (url.scheme != "https" and not (
+        url.scheme == "http" and url.hostname in {"localhost", "::1", "127.0.0.1"}
+    )):
+        raise ModelConfigurationError("服务地址须使用 HTTPS，本机可用 HTTP")
+    if url.port == 0:
+        raise ModelConfigurationError("服务端口无效")
+    entry["base_url"] = base
+    if not key:
+        if old and old["base_url"] == base:
+            return None
+        raise ModelConfigurationError("新增配置或修改服务地址时必须填写 API Key")
+    if not key.isascii() or not key.isprintable() or len(key) > 8192:
+        raise ModelConfigurationError("API Key 格式错误")
+    key_id = uuid.uuid4().hex
+    entry["auth"] = {"type": "api_key", "key_id": key_id}
+    return key_id, key
+
+
+def require_selectable(catalog: ModelCatalog, pid: str) -> None:
+    profile = catalog.profiles.get(pid)
+    if not profile or not profile.selectable:
+        raise ModelConfigurationError("请选择已启用的模型")
+    status = ProviderReadiness.from_settings(load_settings(model_id=pid, catalog=catalog))
+    if status.status != "ready":
+        raise ModelConfigurationError("模型凭据未配置，请先完成授权")
+
+
+def _write_catalog(path: Path, raw: dict[str, Any], secret: tuple[str, str] | None) -> None:
+    new_key = None
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
+        temp = Path(out.name)
+        try:
+            yaml.safe_dump(raw, out, allow_unicode=True, sort_keys=False)
+            out.flush()
+            os.fsync(out.fileno())
+            os.fchmod(out.fileno(), path.stat().st_mode & 0o777)
+            if secret:
+                key_id, key = secret
+                directory = path.parent / ".trivae-keys"
+                directory.mkdir(mode=0o700, exist_ok=True)
+                target = directory / key_id
+                with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as key_file:
+                    new_key = target
+                    key_file.write(key)
+                    key_file.flush()
+                    os.fsync(key_file.fileno())
+            temp.replace(path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            if new_key:
+                new_key.unlink(missing_ok=True)
+            raise
+
+
+def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profile: bool) -> None:
+    path = models_config_path().resolve()
+    try:
+        # 锁目录 inode，避免原子替换后另一进程仍锁在旧文件上。
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            catalog = load_model_catalog(path)
+            if payload.get("revision") != catalog.revision:
+                raise HTTPException(409, "模型文件已更新，请刷新后重试")
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            secret = None
+            if profile:
+                secret = _put_profile(raw, payload.get("profile"), payload.get("edit") is True)
+            else:
+                changes = payload.get("models")
+                if not isinstance(changes, dict) or set(payload) - {"models", "revision"}:
+                    raise ModelConfigurationError("请分别保存模型和群聊设置")
+                raw["channels"] = {**(catalog.channels or config.models).to_dict(), **changes}
+            updated = parse_catalog(raw, revision="")
+            if not profile and updated.channels:
+                for pid in (updated.channels.web_model_id, updated.channels.onebot_model_id):
+                    if pid:
+                        require_selectable(updated, pid)
+            if load_model_catalog(path).revision != catalog.revision:
+                raise HTTPException(409, "模型文件已更新，请刷新后重试")
+            _write_catalog(path, raw, secret)
+        finally:
+            os.close(fd)
+    except (ModelConfigurationError, SettingsError, RuntimeControlError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(400, "请检查模型文件与服务地址格式") from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法写入模型配置，请检查文件和目录权限") from exc
