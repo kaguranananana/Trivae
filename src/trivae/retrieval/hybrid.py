@@ -9,7 +9,7 @@ from time import perf_counter
 from typing import Literal
 
 from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT, MAX_LEXICAL_RESULT_LIMIT, MAX_SEMANTIC_RESULT_LIMIT
-from trivae.retrieval.context import ContextExpander
+from trivae.retrieval.context import ContextExpander, context_scope
 from trivae.retrieval.lexical import LexicalRetrieval
 from trivae.retrieval.semantic.contracts import (
     SemanticIndexStale,
@@ -25,6 +25,7 @@ from trivae.retrieval.structured import (
     MessageProjection,
     RetrievalMetadata,
     ScopeFilters,
+    SenderFollowups,
     message_sort_key,
 )
 
@@ -42,6 +43,7 @@ class HybridQuery(ScopeFilters):
     context_after: int = 0
     dense_top_k: int = 40
     resolved_time_range: Mapping[str, object] | None = None
+    followups: SenderFollowups | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -75,6 +77,8 @@ class HybridQuery(ScopeFilters):
         }
         if self.resolved_time_range is not None:
             payload["resolved_time_range"] = dict(self.resolved_time_range)
+        if self.followups:
+            payload["followups"] = self.followups.per_hit
         return payload
 
 
@@ -195,14 +199,15 @@ class HybridRetrieval:
         )
         primary_ids = tuple(hit.message.internal_message_id for hit in hits)
 
-        if (query.context_before > 0 or query.context_after > 0) and hits:
+        if (query.context_before > 0 or query.context_after > 0 or query.followups) and hits:
             expansion = self.context_expander.expand(
                 hits,
                 before=query.context_before,
                 after=query.context_after,
                 limit=query.limit,
-                scope=query,
+                scope=context_scope(query) if query.followups else query,
                 include_direct_replies=True,
+                followups=query.followups,
             )
             expanded_messages = expansion.messages
             exp_partial, exp_truncated = expansion.partial, expansion.truncated
@@ -232,6 +237,7 @@ class HybridRetrieval:
             else "canonical_plus_lexical_and_semantic_index"
         )
         details: dict[str, object] = {
+            "returned_hits": len(hits),
             "lexical_total_hits": lex_result.total_hits,
             "lexical_candidates": len(lex_ranks),
             "semantic_candidates": len(sem_ranks),

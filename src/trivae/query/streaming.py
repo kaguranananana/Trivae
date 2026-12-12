@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 
 from trivae.observability.contracts import NormalizedQueryEvent
 from trivae.query.evidence import ToolResultRecord
-from trivae.query.runtime.contracts import RuntimeEvent
+from trivae.query.runtime.contracts import SEARCH_TOOL_NAMES, RuntimeEvent
 
 QueryStreamEventType = Literal[
     "query.started",
@@ -156,7 +156,8 @@ def project_tool_result_structure(record: ToolResultRecord) -> dict[str, object]
         result["has_more"] = query_snapshot.get("has_more", "retrieval_partial" in record.limitations)
         result["coverage"] = query_snapshot.get("coverage")
         result["next_cursor"] = query_snapshot.get("next_cursor")
-        result["resolved_time_range"] = query_snapshot.get("resolved_time_range")
+    if record.tool_name == "get_recent_messages" or "resolved_time_range" in record.query_scope_snapshot:
+        result["resolved_time_range"] = record.query_scope_snapshot.get("resolved_time_range")
     return {
         "tool_call_id": record.tool_call_id,
         "tool_name": record.tool_name,
@@ -191,9 +192,6 @@ class _AnswerDeltaTextFilter:
         if len(body) < len(chunk):
             self._trailing_whitespace.append(chunk[len(body):])
         return content
-
-
-_SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
 
 
 class QueryStreamAdapter:
@@ -248,7 +246,7 @@ class QueryStreamAdapter:
                 self._turn_fragments = []
             if event.type == "tool_completed" and event.tool_result is not None:
                 projection = project_tool_result_structure(event.tool_result)
-                if event.tool_result.tool_name in _SEARCH_TOOL_NAMES:
+                if event.tool_result.tool_name in SEARCH_TOOL_NAMES:
                     for msg_item in event.tool_result.message_items:
                         if msg_item.is_hit:
                             self._search_hit_message_ids.add(

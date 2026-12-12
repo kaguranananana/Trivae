@@ -16,6 +16,7 @@ from trivae.data.storage.sqlite_forward import (
     read_append_only_session_min_timestamps,
     read_semantic_change_ranges,
     read_session_change_min_timestamps,
+    register_forward_own_text,
 )
 from trivae.data.storage.sqlite_lexical_read import (
     LexicalReadyCacheEntry,
@@ -50,7 +51,7 @@ from trivae.data.storage.sqlite_readonly_sql import (
 from trivae.data.storage.sqlite_readonly_sql import (
     read_public_schema as _read_public_schema,
 )
-from trivae.data.storage.sqlite_reply_read import read_reply_targets_for_anchors
+from trivae.data.storage.sqlite_reply_read import read_reply_targets_for_anchors, read_sender_followups
 from trivae.retrieval.identity import FindMembersResult, MemberQuery
 from trivae.retrieval.sql import SQL_QUERY_TIMEOUT_SECONDS, SchemaResult, SQLQuery, SQLQueryResult
 from trivae.retrieval.structured import (
@@ -86,6 +87,7 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def _open_readonly_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(_readonly_uri(self._database_path), uri=True, check_same_thread=False)
         configure_sqlite_connection(conn, readonly=True)
+        register_forward_own_text(conn)
         return conn
 
     @property
@@ -494,39 +496,23 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
         return _count_direct_replies_for_messages(self._connection, messages, scope)
 
-    def read_message_context(
-        self,
-        session_id: str,
-        internal_message_id: str,
-        before: int,
-        after: int,
+    def read_sender_followups(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, per_hit: int,
     ) -> tuple[MessageProjection, ...]:
-        """使用同 session 的显式 order boundary 读取 anchor 前后消息。"""
+        return read_sender_followups(self._connection, anchors, scope, per_hit)
 
+    def read_message_context(
+        self, session_id: str, internal_message_id: str, before: int, after: int,
+    ) -> tuple[MessageProjection, ...]:
         return self._read_message_context(
-            session_id=session_id,
-            internal_message_id=internal_message_id,
-            before=before,
-            after=after,
-            scope=None,
+            session_id=session_id, internal_message_id=internal_message_id, before=before, after=after, scope=None,
         )
 
     def read_message_context_scoped(
-        self,
-        session_id: str,
-        internal_message_id: str,
-        before: int,
-        after: int,
-        scope: ScopeFilters,
+        self, session_id: str, internal_message_id: str, before: int, after: int, scope: ScopeFilters,
     ) -> tuple[MessageProjection, ...]:
-        """只读取 trusted Scope 内的同 session context，阻止时间边界外消息进入 Tool。"""
-
         return self._read_message_context(
-            session_id=session_id,
-            internal_message_id=internal_message_id,
-            before=before,
-            after=after,
-            scope=scope,
+            session_id=session_id, internal_message_id=internal_message_id, before=before, after=after, scope=scope,
         )
 
     def _read_message_context(

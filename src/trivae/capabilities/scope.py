@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from trivae.capabilities.contracts import (
     CapabilityContractError,
     CapabilityScopeError,
@@ -13,8 +15,14 @@ from trivae.capabilities.contracts import (
     ResolvedTimeRange,
     SearchMessagesInput,
     SemanticSearchInput,
+    format_timestamp_utc,
 )
 from trivae.retrieval.structured import ScopeFilters
+
+if TYPE_CHECKING:
+    from trivae.retrieval.hybrid import HybridRetrieval
+    from trivae.retrieval.lexical import LexicalRetrieval
+    from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 
 CapabilitySearchInput = SearchMessagesInput | SemanticSearchInput | HybridSearchInput | GetRecentMessagesInput
 
@@ -58,6 +66,57 @@ def effective_end(request: CapabilitySearchInput, scope: ExecutionScope) -> int 
     if scope.end_timestamp is not None and (end is None or end > scope.end_timestamp):
         raise CapabilityScopeError("requested end timestamp is outside trusted scope")
     return end
+
+
+def absolute_time_range(
+    start_timestamp: int | None,
+    end_timestamp: int | None,
+) -> dict[str, object]:
+    """把显式 absolute scope 统一投影为 Host-owned 时间事实。"""
+
+    result: dict[str, object] = {
+        "kind": "absolute",
+        "anchor": "request",
+        "resolved_start_timestamp": start_timestamp,
+        "resolved_end_timestamp": end_timestamp,
+    }
+    if start_timestamp is not None:
+        result["resolved_start_utc"] = format_timestamp_utc(start_timestamp)
+    if end_timestamp is not None:
+        result["resolved_end_utc"] = format_timestamp_utc(end_timestamp)
+    if start_timestamp is not None and end_timestamp is not None:
+        result["resolved_interval_utc"] = (
+            f"[{format_timestamp_utc(start_timestamp)}, {format_timestamp_utc(end_timestamp)})"
+        )
+    return result
+
+
+def search_scope(
+    request: SearchMessagesInput | SemanticSearchInput | HybridSearchInput,
+    scope: ExecutionScope,
+    retrieval: LexicalRetrieval | SemanticRetrieval | HybridRetrieval,
+) -> tuple[ScopeFilters, dict[str, object] | None]:
+    """三个搜索入口共享群和时间边界，只有滚动窗口才需要查询归档锚点。"""
+
+    sessions = effective_sessions(request, scope)
+    if request.time_range is None:
+        start = effective_start(request, scope)
+        end = effective_end(request, scope)
+        explicit = request.start_timestamp is not None or request.end_timestamp is not None
+        window = absolute_time_range(start, end) if explicit else None
+    else:
+        anchor_scope = ScopeFilters(
+            session_ids=sessions, start_timestamp=scope.start_timestamp, end_timestamp=scope.end_timestamp
+        )
+        resolved = resolve_relative_time_range(
+            request,
+            scope,
+            latest_timestamp=retrieval.repository.latest_message_timestamp(anchor_scope),
+        )
+        if resolved is None:
+            raise CapabilityContractError("relative time range did not resolve")
+        start, end, window = resolved.start_timestamp, resolved.end_timestamp, resolved.to_dict()
+    return ScopeFilters(session_ids=sessions, start_timestamp=start, end_timestamp=end), window
 
 
 def resolve_relative_time_range(

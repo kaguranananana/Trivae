@@ -14,6 +14,7 @@ from trivae.config.limits import (
     DEFAULT_TRUSTED_RESULT_LIMIT,
     MAX_MESSAGE_CONTENT_PAGE_CHARS,
     MAX_RECENT_MESSAGES_LIMIT,
+    MAX_SENDER_FOLLOWUPS,
     MAX_TRUSTED_RESULT_LIMIT,
     RECENT_MESSAGES_DEFAULT_AMOUNT,
 )
@@ -72,6 +73,11 @@ def _is_strict_int(value: object) -> TypeGuard[int]:
 def _require_positive_int(value: object, message: str) -> None:
     if not _is_strict_int(value) or value <= 0:
         raise CapabilityContractError(message)
+
+
+def _validate_followups(value: int) -> None:
+    if not _is_strict_int(value) or not 0 <= value <= MAX_SENDER_FOLLOWUPS:
+        raise CapabilityContractError(f"followups must be within 0..{MAX_SENDER_FOLLOWUPS}")
 
 
 def _require_non_negative_ints(*pairs: tuple[str, object]) -> None:
@@ -279,20 +285,20 @@ class SearchMessagesInput:
     context_before: int = 2
     context_after: int = 2
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
+    followups: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.keyword, str):
             raise CapabilityContractError("keyword must be a string")
         object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
-        object.__setattr__(
-            self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids)
-        )
+        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
         object.__setattr__(self, "message_types", _normalize_non_empty_strings("message_types", self.message_types))
         _validate_optional_timestamp("start_timestamp", self.start_timestamp)
         _validate_optional_timestamp("end_timestamp", self.end_timestamp)
         normalized_time_range = RelativeTimeRange.from_value(self.time_range)
         object.__setattr__(self, "time_range", normalized_time_range)
         _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
+        _validate_followups(self.followups)
         _require_positive_int(self.limit, "limit must be positive")
         _require_non_negative_ints(("context_before", self.context_before), ("context_after", self.context_after))
 
@@ -312,9 +318,7 @@ class GetRecentMessagesInput:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
-        object.__setattr__(
-            self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids)
-        )
+        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
         _validate_optional_timestamp("start_timestamp", self.start_timestamp)
         _validate_optional_timestamp("end_timestamp", self.end_timestamp)
         normalized_time_range = RelativeTimeRange.from_value(self.time_range)
@@ -379,9 +383,7 @@ class SemanticSearchInput:
     def __post_init__(self) -> None:
         object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
         object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
-        object.__setattr__(
-            self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids)
-        )
+        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
         object.__setattr__(self, "message_types", _normalize_non_empty_strings("message_types", self.message_types))
         _validate_optional_timestamp("start_timestamp", self.start_timestamp)
         _validate_optional_timestamp("end_timestamp", self.end_timestamp)
@@ -398,9 +400,7 @@ class SemanticSearchInput:
         )
         _require_positive_int(self.limit, "limit must be positive")
         _require_non_negative_ints(
-            ("context_before", self.context_before),
-            ("context_after", self.context_after),
-            ("dense_top_k", self.dense_top_k),
+            ("context_before", self.context_before), ("context_after", self.context_after), ("dense_top_k", self.dense_top_k),
         )
         if self.dense_top_k == 0:
             raise CapabilityContractError("dense_top_k must be positive")
@@ -422,6 +422,7 @@ class HybridSearchInput:
     context_after: int = 0
     dense_top_k: int = 40
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
+    followups: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
@@ -435,11 +436,10 @@ class HybridSearchInput:
         normalized_time_range = RelativeTimeRange.from_value(self.time_range)
         object.__setattr__(self, "time_range", normalized_time_range)
         _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
+        _validate_followups(self.followups)
         _require_positive_int(self.limit, "limit must be positive")
         _require_non_negative_ints(
-            ("context_before", self.context_before),
-            ("context_after", self.context_after),
-            ("dense_top_k", self.dense_top_k),
+            ("context_before", self.context_before), ("context_after", self.context_after), ("dense_top_k", self.dense_top_k),
         )
         if self.dense_top_k == 0:
             raise CapabilityContractError("dense_top_k must be positive")

@@ -13,12 +13,20 @@ from trivae.retrieval.structured import (
     RetrievalError,
     RetrievalMetadata,
     ScopeFilters,
+    SenderFollowups,
     message_sort_key,
 )
 
 # context expansion 的最终消息窗口保持独立的 structured transport bound；
 # 它不是 lexical candidate pool、semantic Top-K 或 embedding 参数。
 MAX_CONTEXT_EXPANSION_MESSAGES = MAX_STRUCTURED_RESULT_ITEMS
+
+
+def context_scope(query: ScopeFilters) -> ScopeFilters:
+    """消息类型和发送者只筛选命中，后文仍受群与时间边界约束。"""
+    return ScopeFilters(
+        session_ids=query.session_ids, start_timestamp=query.start_timestamp, end_timestamp=query.end_timestamp
+    )
 
 
 class ContextReadRepository(Protocol):
@@ -53,6 +61,11 @@ class ContextReadRepository(Protocol):
         limit: int,
     ) -> tuple[MessageProjection, ...]:
         """按明确回复关系读取同会话、同转发容器的有界直接回复。"""
+
+    def read_sender_followups(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, per_hit: int,
+    ) -> tuple[MessageProjection, ...]:
+        """批量补读同群同一发言者的紧邻后文，保持独立消息身份。"""
 
     def read_message_replies_for_anchors(
         self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
@@ -162,6 +175,7 @@ class ContextExpander:
         *,
         scope: ScopeFilters | None = None,
         include_direct_replies: bool = False,
+        followups: SenderFollowups | None = None,
     ) -> ContextExpansionResult:
         """合并、去重、排序并 bounded trim；不把 context 当成新的检索 hit。"""
 
@@ -172,6 +186,16 @@ class ContextExpander:
             hit.message.internal_message_id: hit.message for hit in hits
         }
         hit_ids = set(messages_by_id)
+        # 关键词上限只约束直接匹配，额外上下文仍受请求方的总容量限制。
+        followup_ids: set[str] = set()
+        followups_skipped = followups is not None and len(hit_ids) >= followups.max_results
+        if followups and not followups_skipped:
+            limit = min(followups.max_results, max(limit, len(hit_ids) * (1 + followups.per_hit)))
+            followup_messages = self.repository.read_sender_followups(
+                tuple(hit.message for hit in hits), scope or ScopeFilters(), followups.per_hit,
+            )
+            messages_by_id.update((m.internal_message_id, m) for m in followup_messages)
+            followup_ids = set(messages_by_id) - hit_ids
         reply_messages: tuple[MessageProjection, ...] = ()
         reply_parent_messages: tuple[MessageProjection, ...] = ()
         reply_source_hits = 0
@@ -253,7 +277,7 @@ class ContextExpander:
                 messages=ordered,
                 partial=False,
                 # 容量耗尽或来源锚点上限均会省略 requested neighbor，必须保留截断事实。
-                truncated=bool((before or after) and len(source_hits) < len(hits)),
+                truncated=followups_skipped or bool((before or after) and len(source_hits) < len(hits)),
                 candidate_count=len(ordered),
                 primary_message_ids=tuple(message.internal_message_id for message in hit_messages),
                 context_source_hits=len(source_hits),
@@ -264,7 +288,11 @@ class ContextExpander:
         # 先放入全部真实 hit，再从 context 中填充剩余空间（优先保留明确上下游回复关系），避免简单切片丢掉命中。
         non_hit_messages = tuple(sorted(
             (message for message in ordered if message.internal_message_id not in hit_ids),
-            key=lambda message: (message.internal_message_id not in relation_ids, message_sort_key(message)),
+            key=lambda message: (
+                message.internal_message_id not in relation_ids,
+                message.internal_message_id not in followup_ids,
+                message_sort_key(message),
+            ),
         ))
         available_context = limit - len(hit_messages)
         selected = tuple(sorted((*hit_messages, *non_hit_messages[:available_context]), key=message_sort_key))

@@ -8,15 +8,10 @@ from trivae.capabilities.contracts import (
     ExecutionScope,
     SearchMessagesInput,
 )
-from trivae.capabilities.scope import (
-    effective_end,
-    effective_sessions,
-    effective_start,
-    resolve_relative_time_range,
-)
+from trivae.capabilities.scope import search_scope
 from trivae.config.limits import MAX_LEXICAL_RESULT_LIMIT
 from trivae.retrieval.lexical import LexicalRetrieval
-from trivae.retrieval.structured import LexicalQuery, RetrievalResult, ScopeFilters
+from trivae.retrieval.structured import LexicalQuery, RetrievalResult, SenderFollowups
 
 
 class SearchMessagesCapability:
@@ -37,6 +32,7 @@ class SearchMessagesCapability:
             "context_before",
             "context_after",
             "time_range",
+            "followups",
         ),
     )
 
@@ -46,28 +42,7 @@ class SearchMessagesCapability:
     def execute(self, request: SearchMessagesInput, scope: ExecutionScope) -> RetrievalResult:
         """继承 trusted scope；显式拒绝越权 filter，而不是静默取交集。"""
 
-        scoped_sessions = effective_sessions(request, scope)
-        if request.time_range is None:
-            resolved_time_range = None
-            scoped_start = effective_start(request, scope)
-            scoped_end = effective_end(request, scope)
-        else:
-            # anchor 只看当前 session/trusted scope 的 archive，不受机器当前时间影响。
-            anchor_scope = ScopeFilters(
-                session_ids=scoped_sessions,
-                start_timestamp=scope.start_timestamp,
-                end_timestamp=scope.end_timestamp,
-            )
-            latest_timestamp = self.retrieval.repository.latest_message_timestamp(anchor_scope)
-            resolved_time_range = resolve_relative_time_range(
-                request,
-                scope,
-                latest_timestamp=latest_timestamp,
-            )
-            if resolved_time_range is None:
-                raise CapabilityContractError("relative time range did not resolve")
-            scoped_start = resolved_time_range.start_timestamp
-            scoped_end = resolved_time_range.end_timestamp
+        filters, window = search_scope(request, scope, self.retrieval)
         effective_maximum = min(scope.max_results, MAX_LEXICAL_RESULT_LIMIT)
         if request.limit > effective_maximum:
             raise CapabilityContractError(
@@ -76,15 +51,16 @@ class SearchMessagesCapability:
 
         query = LexicalQuery(
             keyword=request.keyword,
-            session_ids=scoped_sessions,
-            start_timestamp=scoped_start,
-            end_timestamp=scoped_end,
+            session_ids=filters.session_ids,
+            start_timestamp=filters.start_timestamp,
+            end_timestamp=filters.end_timestamp,
             sender_user_ids=request.sender_user_ids,
             message_types=request.message_types,
             limit=request.limit,
             context_before=request.context_before,
             context_after=request.context_after,
-            resolved_time_range=None if resolved_time_range is None else resolved_time_range.to_dict(),
+            resolved_time_range=window,
+            followups=SenderFollowups(request.followups, scope.max_results) if request.followups else None,
         )
         return self.retrieval.search(query)
 

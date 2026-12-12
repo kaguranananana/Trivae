@@ -74,6 +74,12 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 默认 Agent 工具面暴露表中七个正交工具；注册表另保留 `semantic_search`（供 CLI 与评测消融显式指定）及历史名称 `search_messages`。
 
+**按时间查话题**。搜索和 `get_recent_messages` 的 SDK 接口接受 `calendar`，可选 `today`、`yesterday`、`this_week`、`last_week`。同一次提问固定北京时间，周一为一周起点，今天和本周只读到提问时刻。系统把日期转成左闭右开的毫秒区间，再检查访问范围。该选项与显式时间戳、`time_range`、分页游标互斥。续页沿用返回的游标。滚动时段如“最近 24 小时”仍以所选范围内的归档最新消息为锚点。
+
+**读完整一句话**。查特定产品或版本的讨论时，可以把名称和版本号分开搜，避免要求两者出现在同一条短消息里。SDK 的 `lexical_search` 和旧名 `search_messages` 默认精确查找，可用 `discussion=true` 补读后文。`hybrid_search` 默认开启。每条普通命中会在同群、同一发言者、同一检索时间范围内批量补读随后一分钟内最多两条消息，排除撤回、系统消息和明确回复其他话题的消息。每条保留独立来源，是否延续同一话题仍需结合内容判断。转发子消息不会触发这种补读。合并转发只看发送者自己附带的正文，空预览不占补读名额。消息类型筛选只作用于直接命中，允许补读同一人的其他类型后文。
+
+直接命中优先保留，`limit` 用于限制命中数。讨论模式可为后文增加空间，总数仍受可信范围的 `max_results` 限制。模型能区分 `total_hits`、返回的直接命中 `returned_hits` 和实际展示的消息数 `shown_messages`。同轮全部是搜索或时间浏览时，剩余的证据预算由本轮尚未执行的查询均分，先执行的小结果节省的额度可供后续查询使用。讨论模式的索引预览先缩短正文，再按需省略上下文。补读不递归，不保证覆盖长线程。模型可用 `get_message_context` 继续查原文和回复。边界案例见[讨论检索测试](../../tests/test_discussion_retrieval.py)。
+
 这里的多路检索仍由 Agent 自主选择与组合；`hybrid_search` 是 Agent 可按需调用的单步词法+向量 RRF 工具，而不是替代 Agent 循环的固定流水线。SQL 的访问范围在模型生成语句之外执行约束，结果行数也由宿主限制，模型无需通过自行添加 `LIMIT` 才获得边界。相关实现见 [capabilities](../../src/trivae/capabilities) 与 [结构化读取测试](../../tests/test_structured_retrieval.py)。
 
 ## 统一编排器与 Agent Runtime
@@ -82,7 +88,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上下文、工具适配、结果预算、取消、事件和最终合成边界。同一模型回合的多个工具调用计一轮；达到工具轮预算或共享证据池剩余空间低于安全阈值时，已发出的调用仍完成，之后切入无工具的最终合成。为维持 Chat Completions 前缀缓存命中，Runtime 冻结静态 `SYSTEM_PROMPT`、通过 `call_model_input_filter` 在当次请求尾部临时注入预算与收尾提示，并在收尾轮保留 `tools`/`tool_choice` 定义而由运行时钩子硬拦截违规工具调用（`chatgpt-plan` 仍沿用清空工具列表）。SDK 的绝对回合上限是独立失败边界。默认值和覆盖方式见 [配置指南](../guides/configuration.md#配置加载与模型profile)。流式客户端看到的是项目事件投影。
 
-预算同时约束单次工具结果和本轮累计证据内容。投影层将消息结果渲染为按会话和 UTC 日期分组的紧凑时间线聊天记录（`transcript`），支持渐进式披露（`detail="index"` / `detail="full"`）与跨工具调用长消息去重（`same_as`），并在预算裁剪时优先保留命中、直接回复与上游被回复原消息；截断与省略会作为事实记录；共享预算接近耗尽时，Runtime 返回显式的预算停止结果并阻止超预算投影。模型可能因此看不到更多命中，有界输出也不能保证全量检索或充分回答。
+预算同时约束单次工具结果和本轮累计证据内容。投影层将消息结果渲染为按会话和北京时间日期分组的紧凑时间线聊天记录（`transcript`），支持渐进式披露（`detail="index"` / `detail="full"`）与跨工具调用长消息去重（`same_as`），并在预算裁剪时优先保留命中、直接回复与上游被回复原消息；截断与省略会作为事实记录；共享预算接近耗尽时，Runtime 返回显式的预算停止结果并阻止超预算投影。模型可能因此看不到更多命中，有界输出也不能保证全量检索或充分回答。
 
 实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[calibration.py](../../src/trivae/query/calibration.py)、[sqlite_reply_read.py](../../src/trivae/data/storage/sqlite_reply_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from time import perf_counter
 
 from trivae.config.limits import MAX_AUTOMATIC_CONTEXT_SOURCE_HITS
-from trivae.retrieval.context import ContextExpander
+from trivae.retrieval.context import ContextExpander, context_scope
 from trivae.retrieval.structured import (
     ORDERING_DESCRIPTION,
     CanonicalReadRepository,
@@ -13,7 +13,6 @@ from trivae.retrieval.structured import (
     LexicalQuery,
     RetrievalMetadata,
     RetrievalResult,
-    ScopeFilters,
 )
 
 
@@ -35,13 +34,9 @@ class LexicalRetrieval:
             before=query.context_before,
             after=query.context_after,
             limit=query.limit if query.limit is not None else 0,
-            # 邻居可来自其他发送者，但群聊与外层转发时间不得越过用户的查询范围。
-            scope=ScopeFilters(
-                session_ids=query.session_ids,
-                start_timestamp=query.start_timestamp,
-                end_timestamp=query.end_timestamp,
-            ),
+            scope=context_scope(query),
             include_direct_replies=True,
+            followups=query.followups,
         )
         gaps = self.repository.forward_content_gaps(query)
         latency_ms = (perf_counter() - started) * 1000

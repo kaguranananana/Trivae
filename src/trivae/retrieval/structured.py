@@ -13,7 +13,9 @@ from trivae.config.limits import (
     DEFAULT_STRUCTURED_RESULT_LIMIT,
     MAX_LEXICAL_RESULT_LIMIT,
     MAX_RECENT_MESSAGES_LIMIT,
+    MAX_SENDER_FOLLOWUPS,
     MAX_STRUCTURED_RESULT_ITEMS,
+    MAX_TOOL_RESULT_MESSAGE_ITEMS,
 )
 
 
@@ -66,8 +68,6 @@ def _validate_timestamp(name: str, value: int | None) -> None:
 def _validate_limit(name: str, value: int | None) -> None:
     """列表结果必须有正整数上限，避免无界读取 canonical store。"""
 
-    if value is None:
-        raise InvalidRetrievalQuery(f"{name} must be a positive bounded integer")
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise InvalidRetrievalQuery(f"{name} must be a positive bounded integer")
 
@@ -101,10 +101,7 @@ class ScopeFilters:
             raise InvalidRetrievalQuery("start_timestamp must be <= end_timestamp")
 
         # source/reply ID 在 M1 中只在 session 内唯一，禁止构造全库查找。
-        if (
-            (self.source_message_id is not None or self.reply_to_source_message_id is not None)
-            and not self.session_ids
-        ):
+        if not self.session_ids and (self.source_message_id is not None or self.reply_to_source_message_id is not None):
             raise InvalidRetrievalQuery("source/reply message IDs require session_ids")
         if self.source_message_id == "" or self.reply_to_source_message_id == "":
             raise InvalidRetrievalQuery("source/reply message IDs must be non-empty")
@@ -343,6 +340,20 @@ class AggregateQuery(ScopeFilters):
 
 
 @dataclass(frozen=True)
+class SenderFollowups:
+    """补读后文的单条上限与含命中在内的总容量。"""
+
+    per_hit: int
+    max_results: int
+
+    def __post_init__(self) -> None:
+        _validate_limit("per_hit", self.per_hit)
+        _validate_limit("max_results", self.max_results)
+        if self.per_hit > MAX_SENDER_FOLLOWUPS or self.max_results > MAX_TOOL_RESULT_MESSAGE_ITEMS:
+            raise InvalidRetrievalQuery("sender follow-up bounds exceeded")
+
+
+@dataclass(frozen=True)
 class LexicalQuery(ScopeFilters):
     """有界的关键词 query，默认在 Retrieval Core 内自动扩展局部上下文。"""
 
@@ -351,6 +362,7 @@ class LexicalQuery(ScopeFilters):
     context_before: int = 2
     context_after: int = 2
     resolved_time_range: Mapping[str, object] | None = None
+    followups: SenderFollowups | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -360,9 +372,7 @@ class LexicalQuery(ScopeFilters):
         object.__setattr__(self, "keyword", normalized_keyword)
         _validate_limit("limit", self.limit)
         if self.limit is not None and self.limit > MAX_LEXICAL_RESULT_LIMIT:
-            raise InvalidRetrievalQuery(
-                f"lexical limit must not exceed {MAX_LEXICAL_RESULT_LIMIT}"
-            )
+            raise InvalidRetrievalQuery(f"lexical limit must not exceed {MAX_LEXICAL_RESULT_LIMIT}")
         for name, value in (("context_before", self.context_before), ("context_after", self.context_after)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise InvalidRetrievalQuery(f"{name} must be a non-negative integer")
@@ -387,6 +397,8 @@ class LexicalQuery(ScopeFilters):
         }
         if self.resolved_time_range is not None:
             result["resolved_time_range"] = dict(self.resolved_time_range)
+        if self.followups:
+            result["followups"] = self.followups.per_hit
         return result
 
 
@@ -615,6 +627,11 @@ class CanonicalReadRepository(Protocol):
     def read_message_replies_scoped(self, anchor: MessageProjection, scope: ScopeFilters, limit: int) -> tuple[MessageProjection, ...]:
         """按明确回复关系读取同会话、同转发容器内的 bounded 回复。"""
 
+    def read_sender_followups(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, per_hit: int,
+    ) -> tuple[MessageProjection, ...]:
+        """批量补读同群同一发言者的紧邻后文，保持独立消息身份。"""
+
     def read_message_replies_for_anchors(
         self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
     ) -> tuple[MessageProjection, ...]:
@@ -654,11 +671,7 @@ class CanonicalReadRepository(Protocol):
         """返回当前群聊/转发时间范围内已知缺失节点的 root + path。"""
 
     def read_message_range(
-        self,
-        session_id: str,
-        start_message_id: str,
-        end_message_id: str,
-        limit: int,
+        self, session_id: str, start_message_id: str, end_message_id: str, limit: int,
     ) -> tuple[MessageProjection, ...]:
         """按同一 session 的 canonical ordering 恢复一个 bounded message range。"""
 
@@ -693,11 +706,7 @@ class StructuredRetrieval:
             coverage=Coverage(status="complete", basis="canonical_store"),
             partial=False,
             truncated=total_hits > len(messages),
-            metadata=RetrievalMetadata(
-                filters=query.to_dict(),
-                ordering=ORDERING_DESCRIPTION,
-                latency_ms=latency_ms,
-            ),
+            metadata=RetrievalMetadata(filters=query.to_dict(), ordering=ORDERING_DESCRIPTION, latency_ms=latency_ms),
         )
 
     def retrieve_recent_messages(self, query: MessageQuery) -> StructuredMessageResult:

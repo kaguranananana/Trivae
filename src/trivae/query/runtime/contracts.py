@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Literal, Mapping, Protocol
 
-from trivae.capabilities.contracts import ExecutionScope
+from trivae.capabilities.contracts import BEIJING_TIMEZONE, CapabilityContractError, ExecutionScope
 from trivae.capabilities.registry import CapabilityRegistry
+from trivae.config.limits import MAX_SENDER_FOLLOWUPS
 from trivae.query.evidence import ToolResultRecord
 from trivae.query.runtime.budget import (
     ToolResultBudgetCall,
@@ -15,6 +17,9 @@ from trivae.query.runtime.budget import (
     ToolResultBudgetPolicy,
     ToolResultBudgetSnapshot,
 )
+
+SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
+CalendarPeriod = Literal["today", "yesterday", "this_week", "last_week"]
 
 
 class AgentRuntimeContractError(ValueError):
@@ -150,13 +155,41 @@ class RuntimeContext:
     _next_tool_call_number: int = field(default=0, repr=False)
     # 当前 SDK 响应的每个调用先预留一个预算错误结果，保证整轮协议能闭合。
     budget_stop_reservations: dict[str, ToolResultBudgetCall] = field(default_factory=dict, repr=False)
-    # 同轮时间窗批量读取共享数据额度，避免前几个窗口吃完全部余额。
-    temporal_result_budget_limits: dict[str, int] = field(default_factory=dict, repr=False)
+    # 同轮多路搜索共享剩余额度，防止高频词耗尽后续线索的空间。
+    pending_search_calls: set[str] = field(default_factory=set, repr=False)
     tool_result_budget_exhausted: bool = False
     # 同一次 Run 内已发给模型的消息去重表：(internal_message_id, content_offset) -> (首次 source_id, 字符长度, 是否为 full 视图)。
     seen_projected_messages: dict[tuple[str, int], tuple[str, int, bool]] = field(default_factory=dict, repr=False)
     # 同一 Run 的异步工具调用共享顺序锁：既释放 FastAPI 事件循环，又保持同轮共享预算结算顺序确定。
     tool_execution_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    # 每次提问只取一次时钟，避免跨午夜或跨轮查询漂移；归档滚动窗口仍由 Capability 解析。
+    query_time: datetime = field(default_factory=lambda: datetime.now(BEIJING_TIMEZONE))
+
+    @property
+    def followups(self) -> int:
+        limit = self.context_window_limit
+        return MAX_SENDER_FOLLOWUPS if limit is None else min(MAX_SENDER_FOLLOWUPS, limit)
+
+    def time_bounds(
+        self, calendar: CalendarPeriod | None, start: int | None, end: int | None,
+    ) -> tuple[int | None, int | None]:
+        """把明确的自然日意图编译为既有左闭右开时间参数，后续仍接受 trusted scope 校验。"""
+        if calendar is None:
+            return start, end
+        if start is not None or end is not None:
+            raise CapabilityContractError("calendar cannot be combined with timestamps")
+        now = self.query_time.astimezone(BEIJING_TIMEZONE)
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        monday = today - timedelta(days=today.weekday())
+        if calendar == "yesterday":
+            return int((today - timedelta(days=1)).timestamp()) * 1000, int(today.timestamp()) * 1000
+        if calendar == "last_week":
+            return int((monday - timedelta(weeks=1)).timestamp()) * 1000, int(monday.timestamp()) * 1000
+        if calendar not in ("today", "this_week"):
+            raise CapabilityContractError("unknown calendar period")
+        begin = today if calendar == "today" else monday
+        return int(begin.timestamp()) * 1000, int(now.timestamp() * 1000) + 1
 
     def resolve_tool_call_id(self, provider_tool_call_id: str | None) -> str:
         """为一次 SDK tool call 分配稳定的 Trivae-owned identity。"""

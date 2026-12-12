@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from bisect import bisect_left, bisect_right
 from heapq import merge
 
+from trivae.data.ingestion.qq_forward import _own_content_text
 from trivae.data.storage.sqlite_pragmas import read_snapshot as _read_snapshot
 from trivae.retrieval.structured import RetrievalError
 
 # Canonical parser 固定采用紧凑 JSON；按 element type 扫描，不能依赖外层 message_type。
 FORWARD_CONTENT_PREDICATE = """instr(m.content_json, '"type":"forward"') > 0"""
+
+# 词法索引和补读都以发言者实际写下的正文为准，转发预览不占后文名额。
+OWN_CONTENT_SQL = f"""CASE WHEN {FORWARD_CONTENT_PREDICATE}
+    THEN trivae_forward_own_text(m.content_json) ELSE m.content_text END"""
+
+
+def register_forward_own_text(connection: sqlite3.Connection) -> None:
+    connection.create_function("trivae_forward_own_text", 1, lambda content: _own_content_text(json.loads(content)))
+
 
 FORWARDED_SCHEMA_SQL = """
 CREATE TABLE forwarded_messages (

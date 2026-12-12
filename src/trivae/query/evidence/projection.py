@@ -418,7 +418,21 @@ def project_tool_result_for_model(
         )
         return _projection_size(payload) <= max_bytes
 
-    within_budget = fits()
+    def fit_previews() -> bool:
+        nonlocal truncated
+        maxima = (96, 64, 32) if detail == "index" else (512, 384, 256, 192, 128, 96, 64, 32)
+        for maximum in maxima:
+            for _c, entry, _r, _h, full_content, canonical_truncated, _dk in slots:
+                if "content" in entry and entry["source_id"] not in protected_source_ids:
+                    _set_model_message_content(entry, full_content, maximum, canonical_truncated)
+            truncated = True
+            if fits():
+                return True
+        return False
+
+    # 讨论索引先缩短可回读的预览，尽量保留同一发言者的后文。原文读取沿用既有优先级。
+    compact_first = detail == "index" and bool(record.query_scope_snapshot.get("followups"))
+    within_budget = fits() or (compact_first and fit_previews())
     if not within_budget:
         # 被 hit 指向的上游原消息排在普通邻居前面，预算裁剪时先删无关邻居再删上游原消息。
         ordinary_context = tuple(sorted(
@@ -434,23 +448,15 @@ def project_tool_result_for_model(
             removed = {id(slot[2]) for slot in ordinary_context[len(ordinary_context) - count :]}
             for container, original in context_base.values():
                 container[:] = [entry for entry in original if id(entry) not in removed]
-            omitted_context_messages, truncated = count, count > 0
+            omitted_context_messages, truncated = count, compact_first or count > 0
             return fits()
 
         low = _binary_search_min(len(ordinary_context), try_context)
         within_budget = try_context(low)
         slots = [slot for slot in slots if id(slot[2]) not in removed]
 
-    if not within_budget:
-        maxima = (96, 64, 32) if detail == "index" else (512, 384, 256, 192, 128, 96, 64, 32)
-        for maximum in maxima:
-            for _c, entry, _r, _h, full_content, canonical_truncated, _dk in slots:
-                if "content" in entry and entry["source_id"] not in protected_source_ids:
-                    _set_model_message_content(entry, full_content, maximum, canonical_truncated)
-            truncated = True
-            within_budget = fits()
-            if within_budget:
-                break
+    if not within_budget and not compact_first:
+        within_budget = fit_previews()
 
     if not within_budget:
         hit_slots = tuple(slot for slot in slots if slot[3])

@@ -42,7 +42,7 @@ from trivae.observability.contracts import FailureInfo
 from trivae.query.evidence import ToolResultProjectionError, build_tool_result_record, project_tool_result_for_model
 from trivae.query.evidence.transcript import DetailLevel
 from trivae.query.runtime.budget import ToolResultBudgetCall, ToolResultBudgetExhausted
-from trivae.query.runtime.contracts import RuntimeContext, RuntimeToolCall
+from trivae.query.runtime.contracts import SEARCH_TOOL_NAMES, CalendarPeriod, RuntimeContext, RuntimeToolCall
 from trivae.retrieval.sql import MAX_SQL_RESULT_ROWS, SQL_QUERY_TIMEOUT_SECONDS
 from trivae.retrieval.structured import ScopeFilters
 
@@ -105,11 +105,8 @@ def reserve_budget_stop_results(context: RuntimeContext, calls: list[tuple[str, 
             minimum_budget=minimum,
             maximum_budget=minimum,
         )
-    if len(calls) > 1 and all(name == "get_recent_messages" for name, _ in calls):
-        available = context.tool_result_budget_policy.remaining_run_tool_evidence_budget
-        if available is not None:
-            per_window = max(1, available // len(calls))
-            context.temporal_result_budget_limits.update({call_id: per_window for call_id, _ in required})
+    if len(calls) > 1 and all(name in SEARCH_TOOL_NAMES or name == "get_recent_messages" for name, _ in calls):
+        context.pending_search_calls.update(call_id for call_id, _ in required)
 
 
 def protect_tool_result_budget(tool: Any) -> None:
@@ -268,7 +265,10 @@ def _tool_runtime_context(
     if tool_name not in runtime_context.available_capabilities:
         raise RuntimeError(f"{tool_name} was invoked outside the allowed capability set")
     minimum = minimum_budget_stop_tokens(runtime_context, tool_name, tool_call_id)
-    maximum = runtime_context.temporal_result_budget_limits.pop(tool_call_id, None)
+    # 工具按锁顺序结算，较小的结果节省出的份额继续供本轮其余搜索使用。
+    pending = runtime_context.pending_search_calls
+    remaining = runtime_context.tool_result_budget_policy.remaining_run_tool_evidence_budget
+    maximum = max(1, remaining // len(pending)) if tool_call_id in pending and remaining is not None else None
     budget_call = runtime_context.tool_result_budget_policy.begin_call(minimum_budget=minimum, maximum_budget=maximum)
     return runtime_context, tool_call_id, trace_context, budget_call
 
@@ -346,7 +346,7 @@ def _append_runtime_tool_result(
         or omitted_messages is None
     ):
         raise RuntimeError("model projection did not expose complete budget metrics")
-    runtime_context.temporal_result_budget_limits.pop(tool_call_id, None)
+    runtime_context.pending_search_calls.discard(tool_call_id)
     control = runtime_context.budget_stop_reservations.pop(tool_call_id, None)
     if control is not None and control != budget_call:
         runtime_context.tool_result_budget_policy.cancel_call(control)
@@ -471,13 +471,11 @@ class SearchMessagesSDKToolAdapter:
         if self.tool_name == "lexical_search":
             description = (
                 "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
-                "Defaults to detail='index' (1-line previews + [len/replies] hints, context=0) so you can scan leads cheaply, "
-                "then expand chosen anchors with get_message_context. Pass canonical user_id in sender_user_ids."
+                "For discussions set discussion=true to include same-author follow-ups. Use calendar for named days. "
+                "For bounded topics omit limit for broad recall. Use get_message_context for replies."
             )
         else:
-            description = (
-                "Legacy exact lexical search; prefer lexical_search. Defaults to detail='index' with context=0."
-            )
+            description = "Legacy exact lexical search; prefer lexical_search."
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
 
@@ -493,12 +491,14 @@ class SearchMessagesSDKToolAdapter:
             session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             start_timestamp: int | None = None,
             end_timestamp: int | None = None,
+            calendar: CalendarPeriod | None = None,
             time_range: dict[str, object] | None = None,
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
             context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
             context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
+            discussion: Annotated[bool, Field(strict=True)] = False,
             detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
             """只接受 typed 字段；scope、registry 和 call identity 都来自 local context。
@@ -518,16 +518,17 @@ class SearchMessagesSDKToolAdapter:
             """
 
             def _build(runtime_context: RuntimeContext) -> SearchMessagesInput:
+                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
                 clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
                 return SearchMessagesInput(
                     keyword=keyword,
                     session_ids=None if session_ids is None else tuple(session_ids),
-                    start_timestamp=start_timestamp,
-                    end_timestamp=end_timestamp,
+                    start_timestamp=start, end_timestamp=end,
                     time_range=time_range,
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     message_types=None if message_types is None else tuple(message_types),
                     limit=limit,
+                    followups=runtime_context.followups if discussion else 0,
                     context_before=clamped_before,
                     context_after=clamped_after,
                 )
@@ -586,6 +587,7 @@ class SemanticSearchSDKToolAdapter:
             session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             start_timestamp: int | None = None,
             end_timestamp: int | None = None,
+            calendar: CalendarPeriod | None = None,
             time_range: dict[str, object] | None = None,
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
@@ -602,12 +604,12 @@ class SemanticSearchSDKToolAdapter:
             """将模型字段投影为 SemanticSearchInput，scope 仍由 RuntimeContext 注入。"""
 
             def _build(runtime_context: RuntimeContext) -> SemanticSearchInput:
+                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
                 clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
                 return SemanticSearchInput(
                     query=query,
                     session_ids=None if session_ids is None else tuple(session_ids),
-                    start_timestamp=start_timestamp,
-                    end_timestamp=end_timestamp,
+                    start_timestamp=start, end_timestamp=end,
                     time_range=time_range,
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     message_types=None if message_types is None else tuple(message_types),
@@ -645,7 +647,7 @@ class HybridSearchSDKToolAdapter:
         description = (
             "Combined FTS5 lexical + semantic embedding search fused with RRF in one call. "
             "Use when a topic mixes exact terms (optional keyword) with paraphrased discussion (query). "
-            "Defaults to detail='index' with context=0; expand key anchors with get_message_context."
+            "Includes same-author follow-ups for discussions. Use calendar for named days."
         )
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
@@ -663,6 +665,7 @@ class HybridSearchSDKToolAdapter:
             session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             start_timestamp: int | None = None,
             end_timestamp: int | None = None,
+            calendar: CalendarPeriod | None = None,
             time_range: dict[str, object] | None = None,
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
@@ -670,20 +673,22 @@ class HybridSearchSDKToolAdapter:
             context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
             context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
             dense_top_k: Annotated[int, Field(strict=True, ge=1)] = 40,
+            discussion: Annotated[bool, Field(strict=True)] = True,
             detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
             def _build(runtime_context: RuntimeContext) -> HybridSearchInput:
+                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
                 clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
                 return HybridSearchInput(
                     query=query,
                     keyword=keyword,
                     session_ids=None if session_ids is None else tuple(session_ids),
-                    start_timestamp=start_timestamp,
-                    end_timestamp=end_timestamp,
+                    start_timestamp=start, end_timestamp=end,
                     time_range=time_range,
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     message_types=None if message_types is None else tuple(message_types),
                     limit=limit,
+                    followups=runtime_context.followups if discussion else 0,
                     context_before=clamped_before,
                     context_after=clamped_after,
                     dense_top_k=dense_top_k,
@@ -953,6 +958,7 @@ class GetRecentMessagesSDKToolAdapter:
         )
         async def get_recent_messages(
             context: RunContextWrapper[RuntimeContext],
+            calendar: CalendarPeriod | None = None,
             time_range: Annotated[
                 dict[str, object], WithJsonSchema(TypeAdapter(RelativeTimeRange).json_schema())
             ] | None = None,
@@ -978,34 +984,30 @@ class GetRecentMessagesSDKToolAdapter:
                 sender_user_ids: Optional non-empty canonical user_id array from find_members; use
                     null for a topic-wide query. Never pass a display name, nickname, group card, or UIN.
                 cursor: Optional host-issued continuation cursor. When present, pass it back exactly;
-                    do not combine it with time_range or edit its scope/position.
+                    omit calendar and time_range. Never edit its scope/position.
                 min_chars: Optional minimum message character length to skip brief chatter/reactions
                     and focus on substantive shares, discussions, or digests in dense windows.
                 limit: Positive message count no greater than the trusted result bound.
             """
 
-            return await _execute_sdk_tool(
-                context,
-                registry=self.registry,
-                tool_name="get_recent_messages",
-                build_request=lambda _: GetRecentMessagesInput(
+            def _build(runtime_context: RuntimeContext) -> GetRecentMessagesInput:
+                if calendar is not None and cursor is not None:
+                    raise CapabilityContractError("calendar cannot be combined with cursor")
+                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
+                return GetRecentMessagesInput(
                     time_range=time_range,
-                    start_timestamp=start_timestamp,
-                    end_timestamp=end_timestamp,
+                    start_timestamp=start, end_timestamp=end,
                     session_ids=None if session_ids is None else tuple(session_ids),
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     cursor=cursor,
                     min_chars=min_chars,
                     limit=limit,
-                ),
+                )
+
+            return await _execute_sdk_tool(
+                context, registry=self.registry, tool_name="get_recent_messages", build_request=_build,
             )
 
         if trusted_max_results is not None:
-            _patch_schema_bound(
-                get_recent_messages,
-                "get_recent_messages",
-                "limit",
-                maximum=effective_maximum,
-                default=default_limit,
-            )
+            _patch_schema_bound(get_recent_messages, "get_recent_messages", "limit", maximum=effective_maximum, default=default_limit)
         return get_recent_messages

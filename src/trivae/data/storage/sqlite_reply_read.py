@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Callable
 
 from trivae.data.ingestion.qq_forward import ForwardMessageTree
+from trivae.data.storage.sqlite_forward import OWN_CONTENT_SQL
 from trivae.data.storage.sqlite_read_helpers import (
     ORDER_BY_SQL,
     PROJECTION_COLUMNS,
@@ -84,3 +85,46 @@ def read_reply_targets_for_anchors(
                 targets_found[message.internal_message_id] = message
 
     return tuple(sorted(targets_found.values(), key=message_sort_key))[:limit]
+
+
+def read_sender_followups(
+    connection: sqlite3.Connection,
+    anchors: tuple[MessageProjection, ...],
+    scope: ScopeFilters,
+    per_hit: int,
+) -> tuple[MessageProjection, ...]:
+    """用群聊时间索引批读一分钟内的同人补充。时间相邻不等于有回复关系。"""
+
+    # 仅普通消息使用群聊时钟。转发子消息的时间、发送者和容器属于原对话。
+    ids = [m.internal_message_id for m in anchors if m.forward is None and m.sender_user_id]
+    scope_sql, parameters = _where_clause(scope)
+    messages: dict[str, MessageProjection] = {}
+    for offset in range(0, len(ids), 256):
+        batch = ids[offset:offset + 256]
+        # 从命中 ID 出发，每个锚点只索引查找同群的短时间段；先筛 ID 再提取正文。
+        rows = connection.execute(
+            f"""
+            WITH following AS (
+                SELECT m.internal_message_id,
+                       row_number() OVER (PARTITION BY a.internal_message_id ORDER BY {ORDER_BY_SQL}) AS pos
+                FROM messages a CROSS JOIN messages m
+                WHERE a.internal_message_id IN ({','.join('?' for _ in batch)})
+                  AND m.session_id = a.session_id AND m.sender_user_id = a.sender_user_id
+                  AND m.timestamp BETWEEN a.timestamp AND a.timestamp + 60000
+                  AND (m.timestamp, m.seq IS NULL, COALESCE(m.seq, 0), m.internal_message_id)
+                    > (a.timestamp, a.seq IS NULL, COALESCE(a.seq, 0), a.internal_message_id)
+                  AND m.recalled = 0 AND m.system = 0 AND {OWN_CONTENT_SQL} != ''
+                  AND (m.reply_to_source_message_id IS NULL OR m.reply_to_source_message_id = a.source_message_id
+                       OR m.reply_to_source_message_id = a.reply_to_source_message_id)
+                  AND {scope_sql}
+            )
+            SELECT {PROJECTION_COLUMNS}
+            FROM messages m JOIN chat_sessions s ON s.session_id = m.session_id
+            WHERE m.internal_message_id IN (SELECT internal_message_id FROM following WHERE pos <= ?)
+            """,
+            [*batch, *parameters, per_hit],
+        )
+        for row in rows:
+            message = _row_to_projection(row)
+            messages[message.internal_message_id] = message
+    return tuple(messages.values())

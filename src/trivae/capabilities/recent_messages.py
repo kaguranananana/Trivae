@@ -14,6 +14,7 @@ from trivae.capabilities.contracts import (
     format_timestamp_utc,
 )
 from trivae.capabilities.scope import (
+    absolute_time_range,
     effective_end,
     effective_sessions,
     effective_start,
@@ -29,30 +30,6 @@ from trivae.retrieval.structured import (
 )
 
 
-def _absolute_time_range(
-    start_timestamp: int | None,
-    end_timestamp: int | None,
-) -> dict[str, object]:
-    """把显式 absolute scope 统一投影为 Host-owned 时间事实。"""
-
-    result: dict[str, object] = {
-        "kind": "absolute",
-        "anchor": "request",
-        "resolved_start_timestamp": start_timestamp,
-        "resolved_end_timestamp": end_timestamp,
-    }
-    if start_timestamp is not None:
-        result["resolved_start_utc"] = format_timestamp_utc(start_timestamp)
-    if end_timestamp is not None:
-        result["resolved_end_utc"] = format_timestamp_utc(end_timestamp)
-    if start_timestamp is not None and end_timestamp is not None:
-        result["resolved_interval_utc"] = (
-            f"[{format_timestamp_utc(start_timestamp)}, "
-            f"{format_timestamp_utc(end_timestamp)})"
-        )
-    return result
-
-
 def _canonical_cursor_time_range(
     value: Mapping[str, object] | None,
     *,
@@ -63,11 +40,11 @@ def _canonical_cursor_time_range(
 
     if value is None:
         # 没有旧版时间描述时仍以 cursor 的绝对边界生成可审计的 Host 事实。
-        return _absolute_time_range(start_timestamp, end_timestamp)
+        return absolute_time_range(start_timestamp, end_timestamp)
     raw = dict(value)
     if raw.get("kind") == "absolute":
         # absolute cursor 的所有字段都能由受信边界确定，逐字段比较可显式暴露篡改。
-        expected = _absolute_time_range(start_timestamp, end_timestamp)
+        expected = absolute_time_range(start_timestamp, end_timestamp)
     elif raw.get("kind") == "relative":
         try:
             requested = RelativeTimeRange.from_value(raw)
@@ -156,7 +133,7 @@ class RecentMessagesCapability:
             scoped_start = effective_start(request, scope)
             scoped_end = effective_end(request, scope)
             if request.start_timestamp is not None or request.end_timestamp is not None:
-                resolved_time_range_details = _absolute_time_range(scoped_start, scoped_end)
+                resolved_time_range_details = absolute_time_range(scoped_start, scoped_end)
         else:
             # anchor 只看当前 session/trusted scope 的 archive，不受机器当前时间影响。
             anchor_scope = ScopeFilters(

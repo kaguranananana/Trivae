@@ -13,7 +13,9 @@ from trivae.data.model import CanonicalMessage
 from trivae.data.storage.sqlite_forward import (
     FORWARD_CONTENT_PREDICATE,
     FORWARDED_SCHEMA_SQL,
+    OWN_CONTENT_SQL,
     ensure_canonical_revision,
+    register_forward_own_text,
 )
 from trivae.data.storage.sqlite_lexical_text import (
     FTS_TOKENIZER_STRATEGY_ID,
@@ -92,18 +94,13 @@ class SQLiteLexicalIndex:
                 )
             self._connection.create_function("trivae_han_unigrams", 1, normalize_lexical_unigram_text)
             self._connection.create_function("trivae_normalize_lexical_text", 1, normalize_lexical_index_text)
-            self._connection.create_function(
-                "trivae_forward_own_text", 1, lambda content: _own_content_text(json.loads(content))
-            )
+            register_forward_own_text(self._connection)
             # 普通消息沿用原正文；forward 容器只索引真实 text element，不索引 preview。
             self._connection.execute(
                 f"""
                 INSERT INTO messages_fts(internal_message_id, session_id, source_message_id, content_text)
                 SELECT m.internal_message_id, m.session_id, m.source_message_id,
-                       trivae_normalize_lexical_text(
-                           CASE WHEN {FORWARD_CONTENT_PREDICATE}
-                           THEN trivae_forward_own_text(m.content_json) ELSE m.content_text END
-                       )
+                       trivae_normalize_lexical_text({OWN_CONTENT_SQL})
                 FROM messages AS m
                 """
             )
@@ -112,8 +109,7 @@ class SQLiteLexicalIndex:
                 f"""
                 WITH source AS MATERIALIZED (
                     SELECT m.internal_message_id, m.session_id, m.source_message_id,
-                           trivae_han_unigrams(CASE WHEN {FORWARD_CONTENT_PREDICATE}
-                           THEN trivae_forward_own_text(m.content_json) ELSE m.content_text END) AS chars
+                           trivae_han_unigrams({OWN_CONTENT_SQL}) AS chars
                     FROM messages AS m
                 )
                 INSERT INTO messages_han_fts
