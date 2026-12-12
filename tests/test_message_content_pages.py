@@ -11,7 +11,12 @@ from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope, GetMessageContextInput
 from trivae.conversation.serialization import deserialize_answer_artifact, serialize_answer_artifact
-from trivae.query.evidence import build_tool_result_record, finalize_answer, project_tool_result_for_model
+from trivae.query.evidence import (
+    answer_source_summaries,
+    build_tool_result_record,
+    finalize_answer,
+    project_tool_result_for_model,
+)
 from trivae.query.runtime.contracts import RuntimeContext
 from trivae.query.runtime.openai_tools import GetMessageContextSDKToolAdapter
 
@@ -98,6 +103,19 @@ def test_content_pages_reassemble_exact_text_and_persist_tail_citation(tmp_path)
         assert snapshot.excerpt_offset == tail["content_offset"]
         restored = deserialize_answer_artifact(serialize_answer_artifact(artifact))
         assert restored == artifact
+
+        # 同一来源的多页共用消息编号，但每页的证据保留自己的偏移，来源回读取得完整正文。
+        both = finalize_answer(
+            f"开头 [m1-1]，末尾 [{tail['source_id']}]。", run_id=context.run_id,
+            tool_results=tuple(context.tool_results), scope=context.scope,
+        )
+        saved = deserialize_answer_artifact(serialize_answer_artifact(both))
+        assert [src.reference.snapshot.excerpt_offset for src in saved.evidence_items[0].sources] == [
+            0, tail["content_offset"],
+        ]
+        summary, = answer_source_summaries(saved)
+        original, = app.inspect_message_source(summary.reference, context.scope, before=0, after=0)
+        assert original.normalized_content == text
     finally:
         app.close()
 
@@ -115,6 +133,9 @@ def test_budget_shortening_continues_at_actual_visible_end(tmp_path):
         import re
 
         projected = project_tool_result_for_model(envelope, record, token_budget=1_000)
+        # 正式工具只将未裁剪页面的结束位置写入宿主记录，避免和可见的续读位置冲突。
+        assert envelope.data.metadata.details["content_page"]["next_offset"] is None
+        assert "content_page" not in projected["meta"]
         transcript1 = projected["data"]["transcript"]
         next_match = re.search(r"next_offset=(\d+)", transcript1)
         assert next_match is not None

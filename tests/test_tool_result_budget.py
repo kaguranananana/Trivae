@@ -372,6 +372,84 @@ class ToolResultBudgetProjectionTests(unittest.TestCase):
         )
         return envelope, record
 
+    def test_same_as_reuses_visible_text_only_when_identity_and_content_still_match(self) -> None:
+        from dataclasses import replace
+
+        old = _message(1, "原" * 80)
+        short = _message(2, "第二次快了许多，第一次需要等待大约五分钟。")
+        envelope, record = self._search_record_with_neighbors([old, short], [])
+        seen = {}
+        project_tool_result_for_model(envelope, record, seen_messages=seen)
+        changed = replace(old, normalized_content="新" * 80)
+        second, updated = self._search_record_with_neighbors([changed, short], [])
+        payload = project_tool_result_for_model(second, replace(updated, tool_call_id="run/2"), seen_messages=seen)
+        transcript = payload["data"]["transcript"]
+        self.assertIn("新" * 80, transcript)
+        self.assertIn("same_as=m1-2", transcript)
+        self.assertNotIn("same_as=m1-1", transcript)
+        renamed = replace(changed, sender_name="Bob")
+        third, last = self._search_record_with_neighbors([renamed], [])
+        self.assertIn("Bob", project_tool_result_for_model(
+            third, replace(last, tool_call_id="run/3"), seen_messages=seen,
+        )["data"]["transcript"])
+
+    def test_budgeted_replay_reuses_only_previews_and_keeps_new_hits_readable(self) -> None:
+        from dataclasses import replace
+
+        messages = [_message(i, f"证据{i}" + "详细内容" * 50) for i in range(150)]
+        envelope, record = self._search_record_with_neighbors(messages, [])
+        seen = {}
+        first = project_tool_result_for_model(envelope, record, token_budget=2000, detail="index", seen_messages=seen)
+        second = project_tool_result_for_model(
+            envelope, replace(record, tool_call_id="run/2"), token_budget=2000, detail="index", seen_messages=seen,
+        )
+        shown = first["data"]["shown_messages"]
+        self.assertGreater(second["data"]["shown_messages"], shown)
+        self.assertEqual(second["data"]["transcript"].count("same_as="), shown)
+        self.assertIn(f"证据{shown}", second["data"]["transcript"])
+        larger = project_tool_result_for_model(
+            envelope, replace(record, tool_call_id="run/3"), token_budget=64000, detail="index", seen_messages=seen,
+        )
+        self.assertNotIn("same_as=", larger["data"]["transcript"])
+        self.assertIn(messages[0].normalized_content, larger["data"]["transcript"])
+
+    def test_replayed_range_only_binds_the_two_explicit_visible_endpoints(self) -> None:
+        from dataclasses import replace
+
+        from trivae.query.evidence import AnswerFinalizationError, finalize_answer
+
+        _, record = self._search_record_with_neighbors([_message(i, f"第{i}批导入报告") for i in range(50)], [])
+        record = replace(record, projected_message_handles=frozenset({"m1-1", "m1-50"}))
+        answer = finalize_answer("报告里没有提到断点恢复 [m1-1 … m1-50]。", run_id=record.run_id,
+                                 tool_results=(record,), scope=ExecutionScope())
+        self.assertEqual(answer.answer_text, "报告里没有提到断点恢复[[cite:1]][[cite:2]]。")
+        self.assertEqual(len(answer.evidence_items[0].sources), 2)
+        with self.assertRaises(AnswerFinalizationError) as error:
+            finalize_answer("报告里没有提到断点恢复 [m1-1 … m1-49]。", run_id=record.run_id,
+                            tool_results=(record,), scope=ExecutionScope())
+        self.assertEqual(error.exception.code, "UNRESOLVED_SOURCE_HANDLE")
+
+    def test_record_for_another_message_cannot_supply_the_transcript(self) -> None:
+        from trivae.query.evidence import ToolResultProjectionError
+
+        envelope, _ = self._search_record_with_neighbors([_message(1, "project")], [])
+        _, unrelated = self._search_record_with_neighbors([_message(2, "other")], [])
+        with self.assertRaises(ToolResultProjectionError):
+            project_tool_result_for_model(envelope, unrelated)
+
+    def test_handle_uses_canonical_position_and_checks_visibility(self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        _, record = self._search_record_with_neighbors([_message(i, "正文") for i in range(5000)], [])
+        restricted = replace(record, projected_message_handles=frozenset({"m1-5000"}))
+        with patch.object(type(record), "model_messages", side_effect=AssertionError("linear scan")):
+            self.assertEqual(restricted.resolve_source_handle("m1-5000"), ("message", record.message_items[-1]))
+            for invalid in ("m1-1", "m2-5000", "m1-0", "m1-05000", "m1-+1", "m1-１", "m1-5001", "m1-" + "9"*5000):
+                self.assertIsNone(restricted.resolve_source_handle(invalid))
+            for invalid in ("m1-0", "m1-01", "m1-1 ", "m1-１", "m1--1", "m1-5001", "m1-" + "9"*5000):
+                self.assertIsNone(record.resolve_source_handle(invalid))
+
     def test_search_keeps_direct_reply_before_unrelated_neighbors(self) -> None:
         from dataclasses import replace
 

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from dataclasses import dataclass, replace
+from typing import Any, Literal, NamedTuple
 
 from trivae.capabilities.contracts import format_timestamp_beijing
 from trivae.query.evidence.tool_records import ToolMessageItem
-from trivae.retrieval.structured import message_sort_key
 
 DetailLevel = Literal["index", "full"]
 INDEX_PREVIEW_CHARS = 120
@@ -16,7 +16,6 @@ TOP_INDEX_PREVIEW_CHARS = 260
 TOP_INDEX_EXPAND_COUNT = 5
 SMALL_INDEX_EXPAND_THRESHOLD = 8
 REPLY_SNIPPET_CHARS = 40
-MIN_DEDUP_CONTENT_CHARS = 60
 
 _TRANSCRIPT_HANDLE_RE = re.compile(r"^\[(?P<handle>m[^\s\]*]+)\*?\]", re.MULTILINE)
 _KEEP_META_DETAIL_KEYS = frozenset({
@@ -53,117 +52,144 @@ def _clean_content(text: str, *, single_line: bool) -> str:
     return normalized.replace("\n", "\n  ")
 
 
-def render_compact_transcript(
-    entries: Sequence[tuple[dict[str, object], ToolMessageItem]],
-    *,
-    detail: DetailLevel,
-    reply_counts: Mapping[str, int] | None = None,
-) -> str:
-    """将可见消息槽位渲染为按会话+日期分组的紧凑时间线聊天记录。"""
+class SeenMessage(NamedTuple):
+    handle: str
+    shown: int
+    full: bool
+    item: ToolMessageItem
 
-    if not entries:
-        return ""
-    display_to_session_ids: dict[str, set[str]] = {}
-    for _entry, item in entries:
-        display = _sanitize_inline(item.message.session_display or item.message.session_id)
-        display_to_session_ids.setdefault(display, set()).add(item.message.session_id)
-    ordered = sorted(
-        entries,
-        key=lambda pair: (
-            pair[1].message.session_id,
-            message_sort_key(pair[1].message),
-            pair[1].content_offset,
-            str(pair[0].get("source_id", "")),
-        ),
-    )
-    by_source_id: dict[str, tuple[str, str]] = {}
-    for entry, item in ordered:
-        sid = str(entry["source_id"])
-        author = _sanitize_inline(item.message.sender_name or item.message.sender_user_id or "unknown") or "unknown"
-        snippet = _clean_content(item.message.normalized_content, single_line=True)
-        if len(snippet) > REPLY_SNIPPET_CHARS:
-            snippet = snippet[: REPLY_SNIPPET_CHARS - 1] + "…"
-        by_source_id[sid] = (author, snippet)
-    lines: list[str] = []
-    current_group: tuple[str, str] | None = None
-    single_line = detail == "index"
+    def matches(self, item: ToolMessageItem) -> bool:
+        if self.item.content_total_chars != item.content_total_chars:
+            return False
+        old, new = self.item.message, item.message
+        if old == new:
+            return True
+        # 回读分页和普通搜索可能截取不同长度。只复用相同前缀，作者、转发、回复等属性也须一致。
+        return (
+            len(old.normalized_content) != len(new.normalized_content)
+            and (old.normalized_content.startswith(new.normalized_content)
+                 or new.normalized_content.startswith(old.normalized_content))
+            and replace(old, normalized_content=new.normalized_content) == new
+        )
 
-    for entry, item in ordered:
+
+SeenMessages = dict[tuple[str, int], SeenMessage]
+
+
+@dataclass(slots=True)
+class TranscriptLine:
+    """保留同一消息的位置和当前预览。试算预算只重排可见集合，不再反复复制整份消息。"""
+
+    handle: str
+    item: ToolMessageItem
+    parent: str | None
+    display: str
+    date: str
+    prefix: str
+    detail: DetailLevel
+    replies: int
+    author: str
+    previous: SeenMessage | None
+    body: str = ""
+    shown: int = -1
+    same_as: str | None = None
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return self.item.message.internal_message_id, self.item.content_offset
+
+    @classmethod
+    def create(
+        cls, handle: str, item: ToolMessageItem, parent: str | None, *,
+        detail: DetailLevel, replies: int, maximum: int, previous: SeenMessage | None,
+    ) -> TranscriptLine:
         msg = item.message
-        sid = str(entry["source_id"])
-        marker = "*" if item.is_hit else ""
         beijing = format_timestamp_beijing(msg.timestamp)
-        date_part, time_part = beijing[:10], beijing[11:19]
-        display = _sanitize_inline(msg.session_display or msg.session_id)
-        group = (msg.session_id, date_part)
-        if group != current_group:
-            header_session = (
-                f"{display} ({msg.session_id})"
-                if len(display_to_session_ids.get(display, ())) > 1
-                else display
-            )
-            lines.append(f"=== {header_session} | {date_part} 北京时间 ===")
-            current_group = group
+        marker = "*" if item.is_hit else ""
+        if previous and ((not previous.full and detail == "full") or not previous.matches(item)):
+            previous = None
+        line = cls(
+            handle, item, parent, _sanitize_inline(msg.session_display or msg.session_id),
+            beijing[:10], f"[{handle}{marker}] {beijing[11:19]}", detail, replies,
+            _sanitize_inline(msg.sender_name or msg.sender_user_id or "unknown") or "unknown", previous,
+        )
+        line.preview(maximum)
+        return line
 
-        reply_target = entry.get("reply_to_source_id")
-        if isinstance(reply_target, str):
-            parent_meta = by_source_id.get(reply_target)
-            if parent_meta is not None and detail == "full":
-                p_author, p_snip = parent_meta
-                reply_tag = f' ->{reply_target}({p_author}:"{p_snip}")'
-            else:
-                reply_tag = f" ->{reply_target}"
-        else:
-            reply_tag = ""
-
-        same_as = entry.get("same_as")
-        if isinstance(same_as, str):
-            rc = reply_counts.get(msg.internal_message_id, 0) if reply_counts is not None else 0
-            rc_suffix = f" [replies={rc}]" if rc > 0 else ""
-            lines.append(f"[{sid}{marker}] {time_part}{reply_tag} same_as={same_as}{rc_suffix}")
-            continue
-
-        author = _sanitize_inline(msg.sender_name or msg.sender_user_id or "unknown") or "unknown"
-        parts = [f"[{sid}{marker}]", time_part, author]
-        if reply_tag:
-            parts.append(f"->{reply_target}")
+    def preview(self, maximum: int) -> None:
+        item = self.item
+        msg = item.message
+        raw = msg.normalized_content
+        shortened = len(raw) > maximum
+        shown = maximum - 1 if shortened else len(raw)
+        if self.shown == shown:
+            return
+        self.shown = shown
+        content = _clean_content(raw[:shown] + ("…" if shortened else ""), single_line=self.detail == "index")
+        parts = []
         if msg.forward is not None:
-            orig = (
-                format_timestamp_beijing(msg.forward.original_timestamp)
-                if msg.forward.original_timestamp is not None
-                else "unknown"
-            )
+            original = msg.forward.original_timestamp
+            orig = format_timestamp_beijing(original) if original is not None else "unknown"
             parts.append(f"(fwd orig={orig})")
         if msg.message_type != "text":
             parts.append(f"({msg.message_type})")
-
-        raw_content = str(entry.get("content", ""))
-        content = _clean_content(raw_content, single_line=single_line)
-
         tags: list[str] = []
-        total_chars = entry.get("content_total_chars")
-        offset = entry.get("content_offset", 0)
-        next_offset = entry.get("next_content_offset")
-        truncated = bool(entry.get("content_truncated", False))
-        if isinstance(total_chars, int) and (truncated or (isinstance(offset, int) and offset > 0)):
-            end = entry.get("content_end")
-            if isinstance(offset, int) and offset > 0 and isinstance(end, int):
-                page_tag = f"offset={offset}..{end}/{total_chars}c"
-            else:
-                page_tag = f"len={total_chars}c"
-            if isinstance(next_offset, int):
-                page_tag += f" next_offset={next_offset}"
-            tags.append(page_tag)
-        if reply_counts is not None:
-            rc = reply_counts.get(msg.internal_message_id, 0)
-            if rc > 0:
-                tags.append(f"replies={rc}")
+        offset = item.content_offset
+        if item.content_truncated or shortened or offset:
+            total = item.content_total_chars if item.content_total_chars is not None else len(raw)
+            end = offset + shown
+            tags.append(f"offset={offset}..{end}/{total}c" if offset else f"len={total}c")
+            if end < total:
+                tags.append(f"next_offset={end}")
+        if self.replies:
+            tags.append(f"replies={self.replies}")
         if msg.unexpanded_forward_paths:
             tags.append(f"unexpanded_fwd={len(msg.unexpanded_forward_paths)}")
-
         suffix = f" [{' '.join(tags)}]" if tags else ""
-        lines.append(f"{' '.join(parts)}: {content}{suffix}")
+        qualifiers = " " + " ".join(parts) if parts else ""
+        self.body = f"{qualifiers}: {content}{suffix}"
+        self.same_as = None
+        # 试算缩短预览后才可能命中。放大预览时也要重新判断，不能由旧编号挡住新内容。
+        if self.previous is not None and self.previous.shown >= shown:
+            alias = f" same_as={self.previous.handle}" + (f" [replies={self.replies}]" if self.replies else "")
+            if len(alias) < len(self.body):
+                self.same_as = alias
 
+
+def render_compact_transcript(ordered: Sequence[TranscriptLine], visible: Mapping[str, TranscriptLine]) -> str:
+    """消息头只来自真实槽位。裁掉父消息后不留下悬空回复编号。"""
+
+    displays: dict[str, set[str]] = {}
+    for line in ordered:
+        if line.handle in visible:
+            displays.setdefault(line.display, set()).add(line.item.message.session_id)
+    lines: list[str] = []
+    current_group = None
+    for line in ordered:
+        if line.handle not in visible:
+            continue
+        msg = line.item.message
+        group = (msg.session_id, line.date)
+        if group != current_group:
+            display = line.display
+            if len(displays[display]) > 1:
+                display += f" ({_sanitize_inline(msg.session_id)})"
+            lines.append(f"=== {display} | {line.date} 北京时间 ===")
+            current_group = group
+        reply = f" ->{line.parent}" if line.parent in visible else ""
+        alias = line.same_as
+        if alias and line.detail == "full" and line.parent is not None and line.parent in visible:
+            parent = visible[line.parent]
+            target = parent.item.message
+            snippet = _clean_content(target.normalized_content[:parent.shown], single_line=True)
+            if len(snippet) > REPLY_SNIPPET_CHARS:
+                snippet = snippet[: REPLY_SNIPPET_CHARS - 1] + "…"
+            quoted = f'({parent.author}:"{snippet}"){alias}'
+            alias = quoted if len(quoted.encode()) < len(line.body.encode()) else None
+        if alias:
+            lines.append(f"{line.prefix}{reply}{alias}")
+        else:
+            lines.append(f"{line.prefix} {line.author}{reply}{line.body}")
     return "\n".join(lines)
 
 

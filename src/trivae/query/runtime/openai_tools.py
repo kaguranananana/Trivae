@@ -42,6 +42,7 @@ from trivae.config.limits import (
 )
 from trivae.observability.contracts import FailureInfo
 from trivae.query.evidence import ToolResultProjectionError, build_tool_result_record, project_tool_result_for_model
+from trivae.query.evidence.projection_metrics import serialize_projection
 from trivae.query.evidence.transcript import DetailLevel
 from trivae.query.runtime.budget import ToolResultBudgetCall, ToolResultBudgetExhausted
 from trivae.query.runtime.contracts import SEARCH_TOOL_NAMES, CalendarPeriod, RuntimeContext, RuntimeToolCall
@@ -162,7 +163,14 @@ def protect_tool_result_budget(tool: Any) -> None:
                 )
             return _append_runtime_tool_result(runtime, tool.name, call_id, _budget_stop_envelope(reason), control)
 
-    tool.on_invoke_tool = invoke_with_budget
+    async def send_projection(context: Any, arguments: str) -> str:
+        # SDK 默认用 str(dict)，其空格、转义和布尔值都与预算使用的 JSON 不一致。
+        payload = await invoke_with_budget(context, arguments)
+        if not isinstance(payload, dict):
+            raise TypeError("expected a tool result projection")
+        return serialize_projection(payload)
+
+    tool.on_invoke_tool = send_projection
 
 
 def _contract_error_envelope(error: CapabilityContractError) -> ToolEnvelope:

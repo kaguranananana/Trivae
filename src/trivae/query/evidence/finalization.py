@@ -404,26 +404,24 @@ def _finalize_source(
     source_path: str,
 ) -> EvidenceSource:
     reference = source.reference
+    msg_item: ToolMessageItem | None = None
     if isinstance(reference, SourceHandleReference):
         record, source_type, item = _resolve_source_handle(reference.source_id, records, source_path)
         if source_type == "message":
             if not isinstance(item, ToolMessageItem):
                 raise _model_error("INVALID_PROVENANCE", "resolved message source item is invalid", source_path)
-            concrete: SourceReference = MessageSource(
+            msg_item = item
+            reference = MessageSource(
                 record.run_id, record.tool_call_id, record.tool_result_id,
                 item.result_item_id, item.message.session_id, item.message.internal_message_id,
             )
         else:
             if not isinstance(item, ToolStructuredItem):
                 raise _model_error("INVALID_PROVENANCE", "resolved structured source item is invalid", source_path)
-            concrete = StructuredSource(
+            reference = StructuredSource(
                 record.run_id, record.tool_call_id, record.tool_result_id,
                 item.locator_kind, item.locator, source_id=item.source_id,
             )
-        return _finalize_source(
-            EvidenceSource(source.relation, concrete),
-            run_id=run_id, accepted_run_ids=accepted_run_ids, records=records, scope=scope, source_path=source_path,
-        )
     if reference.run_id != run_id and reference.run_id not in accepted_run_ids:
         raise _model_error("INVALID_PROVENANCE", "source does not belong to the current run", f"{source_path}.run_id")
     matched = records.get((reference.tool_call_id, reference.tool_result_id))
@@ -433,7 +431,8 @@ def _finalize_source(
         raise _model_error("SCOPE_VIOLATION", "source result scope does not match the current trusted scope", source_path)
 
     if isinstance(reference, MessageSource):
-        msg_item = next((i for _, i in matched.model_messages() if i.result_item_id == reference.result_item_id), None)
+        if msg_item is None:
+            msg_item = next((i for _, i in matched.model_messages() if i.result_item_id == reference.result_item_id), None)
         if msg_item is None:
             raise _model_error("UNRESOLVED_MESSAGE_SOURCE", "message result item does not exist", f"{source_path}.result_item_id")
         message = msg_item.message

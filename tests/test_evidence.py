@@ -43,6 +43,7 @@ from trivae.query.evidence import (
     scope_snapshot,
     validate_answer_artifact,
 )
+from trivae.query.evidence.transcript import SeenMessages
 from trivae.query.orchestrator import QueryOrchestrator
 from trivae.query.runtime.contracts import RuntimeResult
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
@@ -1110,7 +1111,7 @@ class ProvenanceValidationTests(unittest.TestCase):
             )
             return env, rec
 
-        seen: dict[tuple[str, int], tuple[str, int, bool]] = {}
+        seen: SeenMessages = {}
         # First call: msg_a is a hit, msg_b is an expanded neighbor omitted by budget → msg_b must NOT be marked seen.
         search1 = RetrievalResult(
             query=LexicalQuery(keyword="甲"),

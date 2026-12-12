@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 
 from trivae.config.limits import DEFAULT_CONTEXT_WINDOW
 from trivae.query.evidence.tool_records import ToolMessageItem, ToolResultRecord, reply_key
+from trivae.query.evidence.transcript import TranscriptLine
 from trivae.retrieval.structured import message_sort_key
 
 
@@ -51,22 +52,22 @@ def discussion_selection(record: ToolResultRecord, *, index: bool) -> tuple[set[
 
 def add_resource_index(
     data: dict[str, object],
-    entries: Sequence[tuple[dict[str, object], ToolMessageItem]],
+    entries: Sequence[TranscriptLine],
     max_bytes: int,
 ) -> None:
     """仅索引可见消息的完整原网址。长列表保留补读入口，不能挤光讨论正文。"""
 
     seen: set[str] = set()
     resources: dict[str, list[str]] = {}
-    for entry, item in entries:
-        for url in item.urls:
+    for line in entries:
+        for url in line.item.urls:
             if url in seen:
                 continue
             seen.add(url)
-            max_bytes -= len(url.encode()) + len(str(entry["source_id"])) + 8
+            max_bytes -= len(url.encode()) + len(line.handle) + 8
             if max_bytes < 0:
                 data["resource_index_truncated"] = True
                 continue
-            resources.setdefault(str(entry["source_id"]), []).append(url)
+            resources.setdefault(line.handle, []).append(url)
     if resources:
         data["resources"] = resources

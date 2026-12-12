@@ -12,6 +12,7 @@ from tests.test_ingestion import make_message, write_export
 from tests.test_semantic_retrieval import _DeterministicProvider
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope, HybridSearchInput
+from trivae.query.evidence.transcript import SeenMessages
 from trivae.query.runtime.contracts import RuntimeContext
 from trivae.query.runtime.openai_tools import HybridSearchSDKToolAdapter, LexicalSearchSDKToolAdapter
 from trivae.retrieval.structured import LexicalIndexError, LexicalQuery, MessageQuery
@@ -214,7 +215,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             )
             return project_tool_result_for_model(env, rec, detail=detail, seen_messages=seen)  # type: ignore[arg-type]
 
-        seen: dict[tuple[str, int], tuple[str, int, bool]] = {}
+        seen: SeenMessages = {}
         idx_proj = _proj((code_msg,), 1, detail="index", seen=seen)
         self.assertIn("def demo(): x = 1", idx_proj["data"]["transcript"])
         full_proj = _proj((code_msg,), 2, detail="full", seen=seen)
@@ -317,7 +318,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             recalled=False,
             system=False,
         )
-        seen: dict[tuple[str, int], tuple[str, int, bool]] = {}
+        seen: SeenMessages = {}
         recent_res = StructuredMessageResult(
             query=MessageQuery(limit=5), strategy="structured", messages=(msg_long,),
             total_hits=1, returned_count=1, coverage=Coverage("complete", "canonical_store"),
@@ -373,7 +374,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         )
         self.assertIn("same_as=m2-1 [replies=2]", str(p3["data"]["transcript"]))
         # 即使前一次仅展示 599 原文字（650 字截断），再次 full 命中同消息也应去重（599 >= 599）
-        seen_599: dict[tuple[str, int], tuple[str, int, bool]] = {}
+        seen_599: SeenMessages = {}
         project_tool_result_for_model(recent_env, recent_rec, detail="full", seen_messages=seen_599)
         p3_599 = project_tool_result_for_model(
             recent_env, recent_rec2, detail="full", seen_messages=seen_599, reply_counts={"qq:100:long600": 2}

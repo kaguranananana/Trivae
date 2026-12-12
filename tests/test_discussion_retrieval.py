@@ -1,6 +1,5 @@
 """通过真实 SDK 参数、临时 FTS 库与投影检查讨论上下文。"""
 
-import ast
 import asyncio
 import json
 from datetime import datetime
@@ -460,7 +459,7 @@ def test_discussion_finds_version_even_if_model_only_searched_name(indexed_chat,
     record, = result.tool_results
     hits = [m.message.source_message_id for m in record.message_items if m.is_hit]
     assert "version" in hits and len(set(hits)) == len(hits) == 4
-    data = next(ast.literal_eval(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output")
+    data = next(json.loads(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output")
     assert "https://example.org/demo" in data["transcript"]
     assert "其他群" not in data["transcript"] and "范围外" not in data["transcript"]
     assert data.get("lexical_total_hits", data["total_hits"]) == 26
@@ -583,7 +582,7 @@ def test_discussion_expands_hit_previously_only_seen_as_preview(indexed_chat):
     ])
     runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
     asyncio.run(runtime.run(AgentRunRequest("Orchid 评价？", ExecutionScope(), available_capabilities=("lexical_search",))))
-    texts = [ast.literal_eval(m["output"])["data"]["transcript"] for m in model.calls[-1].input if m.get("type") == "function_call_output"]
+    texts = [json.loads(m["output"])["data"]["transcript"] for m in model.calls[-1].input if m.get("type") == "function_call_output"]
     assert "最终导出失败" not in texts[0]
     assert "最终导出失败" in texts[1]
 

@@ -90,9 +90,13 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 `TrivaeApplication.query` 调用 `QueryOrchestrator.run`，直接进入统一 Agent Runtime（历史上的前置 Router 与 SoftPlanner 已移除），工具循环结束后按配置执行证据核验校准（`EvidenceAnswerCalibrator`）与严格终态校验。
 
-Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上下文、工具适配、结果预算、取消、事件和最终合成边界。同一模型回合的多个工具调用计一轮；达到工具轮预算或共享证据池剩余空间低于安全阈值时，已发出的调用仍完成，之后切入无工具的最终合成。为维持 Chat Completions 前缀缓存命中，Runtime 冻结静态 `SYSTEM_PROMPT`、通过 `call_model_input_filter` 在当次请求尾部临时注入预算与收尾提示，并在收尾轮保留 `tools`/`tool_choice` 定义而由运行时钩子硬拦截违规工具调用（`chatgpt-plan` 仍沿用清空工具列表）。SDK 的绝对回合上限是独立失败边界。默认值和覆盖方式见 [配置指南](../guides/configuration.md#配置加载与模型profile)。流式客户端看到的是项目事件投影。
+Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上下文、工具适配、结果预算、取消、事件和最终合成边界。同一模型回合的多个工具调用计一轮；达到工具轮预算或共享证据池剩余空间低于安全阈值时，已发出的调用仍完成，之后切入无工具的最终合成。两种模型协议共用静态 `SYSTEM_PROMPT`，通过 `call_model_input_filter` 将预算与收尾提示临时放在本次输入末尾。Chat Completions 使用 system 消息，收尾时保留工具定义，由运行时钩子拦截违规调用。`chatgpt-plan` 使用 developer 消息，收尾时仍清空工具列表。前缀一致有利于缓存，实际命中量以提供方返回的 usage 为准。SDK 的绝对回合上限是独立失败边界。默认值和覆盖方式见 [配置指南](../guides/configuration.md#配置加载与模型profile)。流式客户端看到的是项目事件投影。
 
-预算同时约束单次工具结果和本轮累计证据内容。投影层将消息结果渲染为按会话和北京时间日期分组的紧凑时间线聊天记录（`transcript`），支持渐进式披露（`detail="index"` / `detail="full"`）与跨工具调用长消息去重（`same_as`），并在预算裁剪时优先保留命中、直接回复与上游被回复原消息；截断与省略会作为事实记录；共享预算接近耗尽时，Runtime 返回显式的预算停止结果并阻止超预算投影。模型可能因此看不到更多命中，有界输出也不能保证全量检索或充分回答。
+预算同时约束单次工具结果和本轮累计证据内容。投影层将消息结果渲染为按会话和北京时间日期分组的紧凑时间线聊天记录（`transcript`），支持渐进式披露（`detail="index"` / `detail="full"`）与同一次查询内跨工具调用去重（`same_as`），并在预算裁剪时优先保留命中、直接回复与上游被回复原消息；截断与省略会作为事实记录；共享预算接近耗尽时，Runtime 返回显式的预算停止结果并阻止超预算投影。模型可能因此看不到更多命中，有界输出也不能保证全量检索或充分回答。
+
+工具结果按实际发送的紧凑 JSON 计算 UTF-8 字节数，每 3 字节估算一个 Token，向上取整，包含计量字段本身。这是本地预算单位，不能替代模型分词或计费统计。消息编号、时间与正文直接来自本次工具的有界记录。投影复用已排好序的消息行，只在调整预览时重算正文。重复的游标与计数在 `data` 中提供，显示和省略数见 `model_projection`，宿主保留完整工具记录。
+
+`same_as` 仅指向此前可见的原文编号。复用要求消息身份、作者、转发和回复信息一致，同一分页起点的已展示正文覆盖当前预览，且引用表示更短。索引不能替代完整格式，显式回读锚点始终展示正文。新编号仍可引用。预算与可见性回归见[投影测试](../../tests/test_tool_result_budget.py)和[运行时测试](../../tests/test_runtime_budget_reliability.py)。
 
 实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[calibration.py](../../src/trivae/query/calibration.py)、[sqlite_reply_read.py](../../src/trivae/data/storage/sqlite_reply_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
 
@@ -106,7 +110,7 @@ AnswerArtifact 将正文块、结论对应的 Evidence、Citation Binding 和局
 
 来源必须能解析到本轮实际获取的工具结果，并满足 ExecutionScope。显示元数据由可信记录补齐，不能由模型随意声明；旧轮次证据不能直接冒充本轮新来源。语义来源还区分 `supports`、`contradicts` 和 `context`，帮助表达证据与结论的关系。
 
-SDK 记录在预算裁剪后实际交给模型的消息编号。引用、回读和校准的证据索引共用这份可见范围。未展示的消息仍由宿主保存，猜测编号不能将其用作来源。
+SDK 记录在预算裁剪后实际交给模型的消息编号。引用、回读和校准的证据索引共用这份可见范围。未展示的消息仍由宿主保存，猜测编号不能将其用作来源。编号按原始记录位置直接解析，裁剪后不重排。方括号内的 `[m1-1 … m1-50]` 仅表示显式列出的两个编号，逐个校验，不推断中间消息。
 
 行内引用编译后，系统从正文引用过的讨论消息快照中提取原网址，去重后附在对应段落内，并保留同一个来源编号。长度限制和网址过滤仍生效。未被引用的邻居不会自动变成正文链接。网址归属可查，链接是否可用、分享者是否为作者、作品是否切题仍需看原文。
 

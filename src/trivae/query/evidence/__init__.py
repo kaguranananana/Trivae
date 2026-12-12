@@ -43,7 +43,7 @@ from trivae.query.evidence.models import (
     answer_source_summaries,
     source_reference_key,
 )
-from trivae.query.evidence.projection import _compact_model_message_fields, project_tool_result_for_model
+from trivae.query.evidence.projection import project_tool_result_for_model
 from trivae.query.evidence.recovery import finalize_answer_gracefully
 from trivae.query.evidence.tool_records import (
     ToolMessageItem,
@@ -67,7 +67,6 @@ from trivae.query.evidence.types import (
     MAX_SOURCES_PER_EVIDENCE,
     MAX_TOOL_RESULT_STRUCTURED_ITEMS,
     MAX_VALUE_NESTING,
-    MODEL_MESSAGE_DEFAULTS,
     MODEL_TOKEN_CHAR_RATIO,
     AnswerContractError,
     AnswerFinalizationError,
@@ -117,7 +116,6 @@ __all__ = [
     "MAX_SOURCE_URL_CHARS",
     "MAX_TOOL_RESULT_STRUCTURED_ITEMS",
     "MAX_VALUE_NESTING",
-    "MODEL_MESSAGE_DEFAULTS",
     "MODEL_TOKEN_CHAR_RATIO",
     "MessageDisplaySnapshot",
     "MessageSource",
@@ -137,7 +135,6 @@ __all__ = [
     "ToolResultRecord",
     "ToolResultStatus",
     "ToolStructuredItem",
-    "_compact_model_message_fields",
     "answer_source_summaries",
     "build_tool_result_record",
     "compile_markdown_answer",

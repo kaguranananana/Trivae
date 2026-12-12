@@ -249,7 +249,11 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
     assert "Evidence Auditor" in str(requests[2]["input"])
     assert "Evidence Auditor" in str(requests[5]["input"])
     history = requests[3]["input"]
-    assert [item["role"] for item in history] == ["user", "assistant", "user"]
+    assert requests[0]["instructions"] == requests[1]["instructions"] == requests[3]["instructions"]
+    assert [item["role"] for item in history] == ["user", "assistant", "user", "developer"]
+    assert "0 consumed" in history[-1]["content"]
+    assert "1 consumed" in requests[1]["input"][-1]["content"]
+    assert requests[0]["input"][-1] not in requests[1]["input"]
     assert "Alpha" in history[2]["content"]
     assert all(payload["store"] is False and payload["stream"] is True for payload in requests)
 

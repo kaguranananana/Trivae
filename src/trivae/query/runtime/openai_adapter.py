@@ -274,14 +274,13 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 note = self._build_dynamic_instructions(context, state)
                 return ModelInputData(
                     instructions=call_data.model_data.instructions,
-                    input=[*call_data.model_data.input, {"role": "system", "content": note}],
+                    input=[*call_data.model_data.input, {
+                        "role": "developer" if self._provider_name == "chatgpt-plan" else "system",
+                        "content": note,
+                    }],
                 )
 
-            run_config = (
-                RunConfig(tracing_disabled=True)
-                if self._provider_name == "chatgpt-plan"
-                else RunConfig(tracing_disabled=True, call_model_input_filter=filter_model_input)
-            )
+            run_config = RunConfig(tracing_disabled=True, call_model_input_filter=filter_model_input)
             streamed_result = Runner.run_streamed(
                 agent,
                 cast(Any, self._build_input(request)),
@@ -516,10 +515,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             if name in context.available_capabilities
         ]
 
-        def chatgpt_instructions(_wrapper: Any, _agent: Any) -> str:
-            dynamic = self._build_dynamic_instructions(context, state)
-            return f"{SYSTEM_PROMPT}\n{dynamic}"
-
         # 从精确 provider/model registry 读取已验证请求档位；未知组合不猜测 reasoning。
         reasoning_effort = self._resolved_reasoning_effort()
         reasoning = None if reasoning_effort is None else {"effort": reasoning_effort}
@@ -540,7 +535,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         )
         return Agent(
             name="Trivae Agent",
-            instructions=chatgpt_instructions if self._provider_name == "chatgpt-plan" else SYSTEM_PROMPT,
+            instructions=SYSTEM_PROMPT,
             model=self._model,
             model_settings=sdk_settings,
             tools=tools,

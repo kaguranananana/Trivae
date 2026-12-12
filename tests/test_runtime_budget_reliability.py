@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 from dataclasses import replace
@@ -170,7 +169,11 @@ def test_same_round_budget_stop_closes_all_calls_and_preserves_citations(tmp_pat
     assert "Tool Result token budget is exhausted" in model.calls[-1].input[-1]["content"]
     outputs = [item for item in model.calls[-1].input if item.get("type") == "function_call_output"]
     assert len(outputs) == 3
-    failure = ast.literal_eval(outputs[1]["output"])
+    for output, call in zip(outputs, result.tool_calls, strict=True):
+        wire = output["output"]
+        assert (len(wire.encode()) + MODEL_TOKEN_CHAR_RATIO - 1) // MODEL_TOKEN_CHAR_RATIO == call.model_result_estimated_tokens
+        assert json.loads(wire)["model_projection"]["estimated_tokens"] == call.model_result_estimated_tokens
+    failure = json.loads(outputs[1]["output"])
     assert failure["meta"]["budget_failure_type"] == "ToolResultProjectionError"
     assert not has_verified_zero_result_evidence(result.tool_results[1:])
     with pytest.raises(AnswerFinalizationError, match="verified complete-and-empty"):

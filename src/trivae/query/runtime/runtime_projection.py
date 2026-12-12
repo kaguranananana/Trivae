@@ -137,7 +137,7 @@ def _project_model_item(item: Any) -> dict[str, object] | None:
         output = _project_plain_value(item_mapping.get("output"))
         projected_result["output"] = output
         if isinstance(output, str):
-            # SDK 当前会把普通 dict tool output 转成 Python 文本；保留同一文本的结构化投影，
+            # 保留结构化投影，兼容紧凑 JSON 和旧 SDK 的 Python 文本，
             # 让 CapturePolicy 截断长字符串后，Transcript 仍能读取模型实际收到的消息正文。
             parsed_output = _parse_serialized_output(output)
             if isinstance(parsed_output, (Mapping, list, tuple)):

@@ -25,11 +25,13 @@ from trivae.query.evidence.types import (
 )
 
 _HANDLE_ATOM = r"[ms]\d+-\d+"
+# 省略号只分隔模型明确写出的端点，不补造任何中间编号。
+_HANDLE_LIST = rf"{_HANDLE_ATOM}(?:\s*[,，、;；…]\s*{_HANDLE_ATOM})*"
 _BRACKETED_HANDLES_RE = re.compile(
     rf"[ \t]*(?:"
-    rf"\[\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_ATOM}(?:\s*[,，、;；]\s*{_HANDLE_ATOM})*\s*\]"
-    rf"|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_ATOM}(?:\s*[,，、;；]\s*{_HANDLE_ATOM})*\s*\)"
-    rf"|（\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_ATOM}(?:\s*[,，、;；]\s*{_HANDLE_ATOM})*\s*）"
+    rf"\[\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_LIST}\s*\]"
+    rf"|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_LIST}\s*\)"
+    rf"|（\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_LIST}\s*）"
     rf")"
 )
 _BARE_HANDLE_RE = re.compile(rf"([ \t]*)(?<![A-Za-z0-9_/:.\-])({_HANDLE_ATOM})(?![A-Za-z0-9_\-])")
@@ -39,8 +41,8 @@ _SINGLE_INLINE_CITE_RE = re.compile(r"\[\[cite:(\d+)\]\]")
 _INJECTED_INLINE_CITE_RE = re.compile(r"[ \t]*\[\[cite:\d+\]\]")
 _URL_EMBEDDED_CITATION_RE = re.compile(
     rf"(?:"
-    rf"\[\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_ATOM}(?:\s*[,，、;；]\s*{_HANDLE_ATOM})*\s*\]"
-    rf"|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_ATOM}(?:\s*[,，、;；]\s*{_HANDLE_ATOM})*\s*\)"
+    rf"\[\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_LIST}\s*\]"
+    rf"|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_LIST}\s*\)"
     rf"|\[\[cite:\d+\]\]"
     rf")"
 )
@@ -204,11 +206,14 @@ def compile_artifact_inline_citations(
     key_to_index = {source_reference_key(summary.reference): summary.index for summary in summaries}
 
     # 按 canonical 消息与结构化 locator 建立同 run 全部 handle 别名反查表。
-    handles_by_msg_id: dict[str, list[str]] = {}
+    handles_by_msg_id: dict[str, list[str]] = {
+        ref.internal_message_id: [] for summary in summaries if isinstance(ref := summary.reference, MessageSource)
+    }
     handles_by_struct_key: dict[tuple[str, str, str], list[str]] = {}
     for record in tool_results:
         for handle, msg_item in record.model_messages():
-            handles_by_msg_id.setdefault(msg_item.message.internal_message_id, []).append(handle)
+            if (aliases := handles_by_msg_id.get(msg_item.message.internal_message_id)) is not None:
+                aliases.append(handle)
         for struct_pos, struct_item in enumerate(record.structured_items, start=1):
             handles_by_struct_key.setdefault(
                 (record.tool_result_id, struct_item.locator_kind, struct_item.locator), []

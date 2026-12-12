@@ -137,8 +137,9 @@ class ToolResultRecord:
         return self.tool_call_id.rsplit("/", 1)[-1]
 
     def model_messages(self) -> Iterator[tuple[str, ToolMessageItem]]:
+        prefix = f"m{self.model_scope_id}-"
         for index, item in enumerate(self.message_items, start=1):
-            handle = f"m{self.model_scope_id}-{index}"
+            handle = f"{prefix}{index}"
             if self.projected_message_handles is None or handle in self.projected_message_handles:
                 yield handle, item
 
@@ -157,15 +158,19 @@ class ToolResultRecord:
     def resolve_source_handle(
         self, source_id: str
     ) -> tuple[Literal["message", "structured"], ToolMessageItem | ToolStructuredItem] | None:
-        prefix = f"{self.model_scope_id}-"
-        if source_id.startswith(f"m{prefix}"):
-            for handle, item in self.model_messages():
-                if handle == source_id:
-                    return "message", item
-        elif source_id.startswith(f"s{prefix}"):
-            for index, s_item in enumerate(self.structured_items, start=1):
-                if f"s{prefix}{index}" == source_id:
-                    return "structured", s_item
+        """编号是原始元组的一基位置，裁剪后仍须通过可见性检查。"""
+
+        prefix, _, position = source_id.rpartition("-")
+        if not position or len(position) > len(str(MAX_TOOL_RESULT_MESSAGE_ITEMS)) or position[0] == "0":
+            return None
+        if not position.isascii() or not position.isdecimal():
+            return None
+        index = int(position) - 1
+        if prefix == f"m{self.model_scope_id}" and index < len(self.message_items):
+            if self.projected_message_handles is None or source_id in self.projected_message_handles:
+                return "message", self.message_items[index]
+        if prefix == f"s{self.model_scope_id}" and index < len(self.structured_items):
+            return "structured", self.structured_items[index]
         return None
 
     def to_model_provenance(self, *, source_ids: set[str] | None = None) -> dict[str, object]:
