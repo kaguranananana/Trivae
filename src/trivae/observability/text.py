@@ -67,7 +67,7 @@ class TraceTextLogWriter:
         view: TraceTextView = "transcript",
         context_mode: Literal["delta", "full"] = "delta",
     ) -> Path:
-        target = self.log_path(trace.trace_id) if output_path is None else output_path
+        target = self.log_path(trace.trace_id).with_suffix(f".{view}.log") if output_path is None else output_path
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(format_trace_text(trace, view=view, context_mode=context_mode), encoding="utf-8")

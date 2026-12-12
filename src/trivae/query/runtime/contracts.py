@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, Mapping, Protocol
@@ -222,6 +223,19 @@ class RuntimeContext:
         self.current_tool_call_id = local_id
         return local_id
 
+    def resolve_context_message_id(self, *, source_id: str | None, message_id: str | None) -> str:
+        """两种字段只收一个。保留编号命名空间，禁止把未展示的编号当作库中 ID 回查。"""
+
+        if (source_id is None) == (message_id is None):
+            raise CapabilityContractError("provide exactly one of source_id or message_id")
+        if message_id is None:
+            assert source_id is not None
+            return self.resolve_message_source_handle(source_id)
+        locator = message_id.strip()
+        if re.fullmatch(r"[ms][0-9]+-[0-9]+", locator):
+            return self.resolve_message_source_handle(locator)
+        return locator
+
     def resolve_message_source_handle(self, source_id: str) -> str:
         """将模型 source handle 解析为 context tool 所需的 canonical message ID。"""
 
@@ -231,14 +245,14 @@ class RuntimeContext:
             if resolved is None:
                 continue
             if resolved[0] != "message":
-                raise AgentRuntimeContractError("source handle does not identify a message")
+                raise CapabilityContractError("source handle does not identify a message")
             message = getattr(resolved[1], "message", None)
             internal_message_id = getattr(message, "internal_message_id", None)
             if not isinstance(internal_message_id, str) or not internal_message_id:
                 raise AgentRuntimeContractError("source handle resolved to an invalid message projection")
             matches.append(internal_message_id)
         if not matches:
-            raise AgentRuntimeContractError("source handle does not identify a current message")
+            raise CapabilityContractError("source handle does not identify a current message")
         if len(matches) > 1:
             raise AgentRuntimeContractError("source handle identifies multiple current messages")
         return matches[0]

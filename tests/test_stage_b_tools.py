@@ -464,8 +464,8 @@ class StageBToolsTests(unittest.TestCase):
         finally:
             app.close()
 
-    def test_projection_resolution_canonical_and_wrong_parameter_remain_distinct(self) -> None:
-        """同一真实 ToolResult：handle 成功、canonical 成功、错误字段显式 MESSAGE_NOT_FOUND。"""
+    def test_context_resolves_visible_handles_in_either_field_and_preserves_canonical_lookup(self) -> None:
+        """只有当前可见的消息编号可解析，真正缺失的 canonical ID 仍报 MESSAGE_NOT_FOUND。"""
         import json
 
         from agents.tool_context import ToolContext
@@ -496,7 +496,10 @@ class StageBToolsTests(unittest.TestCase):
             self.assertIn("[m1-1*]", projection["data"]["transcript"])
             self.assertNotIn("message_sources", projection["provenance"])
             self.assertEqual(context.resolve_message_source_handle("m1-1"), "qq:100:a2")
-            provider_arguments = [{"source_id": "m1-1"}, {"message_id": "qq:100:a2"}, {"message_id": "m1-1"}]
+            provider_arguments = [
+                {"source_id": "m1-1"}, {"message_id": "qq:100:a2"}, {"message_id": "m1-1"},
+                {"message_id": "qq:100:missing"}, {"message_id": "m1-999"}, {"source_id": "m1-999"},
+            ]
             results = []
             for index, arguments in enumerate(provider_arguments):
                 context.allocate_tool_call_id(f"context-{index}")
@@ -504,16 +507,16 @@ class StageBToolsTests(unittest.TestCase):
                 wrapper.tool_call_id = f"context-{index}"
                 wrapper.tool_arguments = json.dumps(arguments)
                 results.append(await tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
-            self.assertEqual([r["status"] for r in results], ["ok", "ok", "error"])
-            self.assertEqual(results[-1]["error"]["code"], "MESSAGE_NOT_FOUND")
+            self.assertEqual([r["status"] for r in results], ["ok"] * 3 + ["error"] * 3)
+            self.assertEqual([r["error"]["code"] for r in results[3:]],
+                             ["MESSAGE_NOT_FOUND", "INVALID_ARGUMENT", "INVALID_ARGUMENT"])
             events = self.application._trace_store.read_trace("context-contract").events
             starts = [
                 e for e in events
                 if e.operation == "tool.call.started" and e.payload.get("tool_name") == "get_message_context"
             ]
-            self.assertEqual(len(starts), 3)
-            self.assertEqual(starts[0].payload["request"]["message_id"], "qq:100:a2")
-            self.assertEqual(starts[2].payload["request"]["message_id"], "m1-1")
+            self.assertEqual([e.payload["request"]["message_id"] for e in starts],
+                             ["qq:100:a2"] * 3 + ["qq:100:missing"])
 
         asyncio.run(check())
 

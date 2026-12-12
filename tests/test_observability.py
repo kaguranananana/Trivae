@@ -319,6 +319,13 @@ class ObservabilityTests(unittest.TestCase):
             self.assertLess(operations.index("answer.commit.completed"), operations.index("query.completed"))
             self.assertEqual(projection.request_id, "request-visible")
             self.assertEqual(projection.terminal_status, "completed")
+            event_log = path.parent / "traces" / f"{result.trace_id}.log"
+            before_export = event_log.read_bytes()
+            for view in ("transcript", "raw"):
+                default_export = application.export_trace_log(result.trace_id, view=view)
+                self.assertNotEqual(default_export, event_log.resolve())
+                self.assertEqual(event_log.read_bytes(), before_export)
+                self.assertTrue(default_export.is_file())
             exported_path = application.export_trace_log(
                 result.trace_id,
                 output_path=path.parent / "manual-export.log",

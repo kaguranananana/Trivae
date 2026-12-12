@@ -723,7 +723,7 @@ class GetMessageContextSDKToolAdapter:
         description = (
             "Read bounded same-conversation neighbors, direct replies (include_replies=true), "
             "or next text page (content_offset, context_before=0, context_after=0) around one message. "
-            "Pass exactly one of source_id (mN-K handle) or canonical message_id."
+            "Pass exactly one of source_id (mN-K handle) or message_id (canonical ID or mN-K)."
         )
 
         @function_tool(
@@ -740,8 +740,7 @@ class GetMessageContextSDKToolAdapter:
                 "Provide source_id or message_id, never both."
             ))] = None,
             message_id: Annotated[str | None, Field(description=(
-                "Legacy canonical internal message ID, for example qq:31003:41003. "
-                "Do not put a run-local mN-K source handle such as m1-1 here; use source_id for that. "
+                "Canonical internal message ID or a current message handle (mN-K). "
                 "Provide message_id or source_id, never both."
             ))] = None,
             context_before: Annotated[int, Field(strict=True, ge=0, description=(
@@ -768,17 +767,8 @@ class GetMessageContextSDKToolAdapter:
             """恢复由 Search 结果公开的 source handle，兼容旧的 canonical message_id。"""
 
             def _build(runtime_context: RuntimeContext) -> GetMessageContextInput:
-                if message_id is not None and source_id is not None:
-                    raise CapabilityContractError("message_id and source_id cannot both be provided")
-                resolved_message_id = (
-                    runtime_context.resolve_message_source_handle(source_id)
-                    if source_id is not None
-                    else message_id
-                )
-                if not isinstance(resolved_message_id, str):
-                    raise CapabilityContractError("message_id or source_id is required")
                 return GetMessageContextInput(
-                    message_id=resolved_message_id,
+                    message_id=runtime_context.resolve_context_message_id(source_id=source_id, message_id=message_id),
                     context_before=context_before,
                     context_after=context_after,
                     include_replies=include_replies,
