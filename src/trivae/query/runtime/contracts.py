@@ -16,6 +16,7 @@ from trivae.query.runtime.budget import (
     ToolResultBudgetPolicy,
     ToolResultBudgetSnapshot,
 )
+from trivae.retrieval.discussion import DiscussionSearch
 
 SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
 CalendarPeriod = Literal["today", "yesterday", "this_week", "last_week"]
@@ -162,8 +163,15 @@ class RuntimeContext:
     # 同一 Run 的异步工具调用共享顺序锁：既释放 FastAPI 事件循环，又保持同轮共享预算结算顺序确定。
     tool_execution_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
+    question: str = ""
     # 每次提问只取一次时钟，避免跨午夜或跨轮查询漂移；归档滚动窗口仍由 Capability 解析。
     query_time: datetime = field(default_factory=lambda: datetime.now(BEIJING_TIMEZONE))
+    # 同轮同范围内按模型声明的独立搜索分配补搜词，键为 SDK call id。
+    supplemental_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def discussion_options(self, call_id: str | None, before: int, after: int) -> DiscussionSearch:
+        extras = self.supplemental_keywords.get(call_id, ()) if call_id else ()
+        return DiscussionSearch(extras, compact_neighbors=not (before or after))
 
     def time_bounds(
         self, calendar: CalendarPeriod | None, start: int | None, end: int | None,

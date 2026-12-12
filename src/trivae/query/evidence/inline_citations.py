@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from urllib.parse import urlsplit
 
 from trivae.query.evidence.models import (
     AnswerArtifact,
@@ -15,7 +16,13 @@ from trivae.query.evidence.models import (
     source_reference_key,
 )
 from trivae.query.evidence.tool_records import ToolResultRecord
-from trivae.query.evidence.types import _URL_PATTERN, SourceRelation
+from trivae.query.evidence.types import (
+    _URL_PATTERN,
+    MAX_ANSWER_CHARS,
+    MAX_FIELD_CHARS,
+    SourceRelation,
+    extract_urls,
+)
 
 _HANDLE_ATOM = r"[ms]\d+-\d+"
 _BRACKETED_HANDLES_RE = re.compile(
@@ -149,6 +156,41 @@ def compile_inline_citations_text(text: str, handle_to_index: Mapping[str, int])
     return "".join(parts)
 
 
+def _attach_discussion_links(artifact: AnswerArtifact, records: tuple[ToolResultRecord, ...]) -> AnswerArtifact:
+    """仅为正文已选中的讨论来源补上原网址，保留原绑定，不从附近的未引用消息摘链。"""
+
+    discussion_ids = {
+        item.message.internal_message_id
+        for record in records if record.query_scope_snapshot.get("discussion")
+        for _, item in record.model_messages() if item.urls
+    }
+    if not discussion_ids:
+        return artifact
+    links = {
+        summary.index: ref.snapshot.urls
+        for summary in answer_source_summaries(artifact)
+        if isinstance(ref := summary.reference, MessageSource) and ref.snapshot and ref.internal_message_id in discussion_ids
+    }
+    # 每次按一个 URL 提取，避免整篇回答受到单条消息的 URL 数量上限影响。
+    seen = {url for part, is_url in _iter_url_split_segments(artifact.answer_text) if is_url for url in extract_urls(part)}
+    remaining = MAX_ANSWER_CHARS - len(artifact.answer_text)
+    blocks = []
+    for block in artifact.content_blocks:
+        text = block.text
+        for citation in _SINGLE_INLINE_CITE_RE.finditer(block.text):
+            for url in links.get(int(citation[1]), ()):
+                # 原文不能注入 Markdown 结构、引用标记或带凭据的链接。
+                if url in seen or any(c in url for c in "[]`\\") or urlsplit(url).username is not None:
+                    continue
+                line = f"\n\n{citation[0]} <{url}>"
+                if len(line) <= min(remaining, MAX_FIELD_CHARS - len(text)):
+                    seen.add(url)
+                    text += line
+                    remaining -= len(line)
+        blocks.append(replace(block, text=text) if text != block.text else block)
+    return replace(artifact, content_blocks=tuple(blocks))
+
+
 def compile_artifact_inline_citations(
     artifact: AnswerArtifact,
     *,
@@ -165,10 +207,8 @@ def compile_artifact_inline_citations(
     handles_by_msg_id: dict[str, list[str]] = {}
     handles_by_struct_key: dict[tuple[str, str, str], list[str]] = {}
     for record in tool_results:
-        for msg_pos, msg_item in enumerate(record.message_items, start=1):
-            handles_by_msg_id.setdefault(msg_item.message.internal_message_id, []).append(
-                f"m{record.model_scope_id}-{msg_pos}"
-            )
+        for handle, msg_item in record.model_messages():
+            handles_by_msg_id.setdefault(msg_item.message.internal_message_id, []).append(handle)
         for struct_pos, struct_item in enumerate(record.structured_items, start=1):
             handles_by_struct_key.setdefault(
                 (record.tool_result_id, struct_item.locator_kind, struct_item.locator), []
@@ -205,9 +245,8 @@ def compile_artifact_inline_citations(
             new_blocks.append(AnswerContentBlock(block.block_id, compiled_text))
         else:
             new_blocks.append(block)
-    if not changed:
-        return artifact
-    return replace(artifact, content_blocks=tuple(new_blocks))
+    compiled = replace(artifact, content_blocks=tuple(new_blocks)) if changed else artifact
+    return _attach_discussion_links(compiled, tool_results)
 
 
 def restore_inline_citation_handles(

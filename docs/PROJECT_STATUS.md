@@ -7,12 +7,14 @@
 - **对话和管理后台**支持保留对话草稿进入模型配置或群聊管理。后台可新增和修改模型，保存网页与 QQ 选择到 YAML。在线群名单通过 NapCat 反向 WebSocket 拉取，独立于本地消息统计，支持逐群设置采集、@ 回复、模型和限额。接收端与网页需同步升级。
 
 - **数据与查询**：支持 QQChatExporter JSON（V5 / 0.1.0），SQLite 保存规范化消息，FTS5 和 sqlite-vec 提供检索。Web、CLI 与评测共用查询链路，支持多轮会话、工具调用（默认检索面收口为 `lexical_search` + `hybrid_search`）、原生 Markdown + 行内 `[mN-K]`/`[sN-K]` 最终回答编译（[markdown_answer.py](../src/trivae/query/evidence/markdown_answer.py)）、来源回读、双向回复链上游原消息补全（[sqlite_reply_read.py](../src/trivae/data/storage/sqlite_reply_read.py)）、无损投影压缩（[projection.py](../src/trivae/query/evidence/projection.py)）、面向模型的北京时间（UTC+8）统一呈现、可选独立证据核验校准（[calibration.py](../src/trivae/query/calibration.py)，`TRIVAE_ANSWER_CALIBRATION_ENABLED` 默认关闭，可在 `/admin` 热切换，根据引用的发言者、转发与回复关系提示核验，空操作或冲突修订保留初稿，含校准补丁 JSON 引号容错 [json_repair.py](../src/trivae/query/json_repair.py)）、Prompt Cache 前缀稳定性优化与 Trace。网页及 QQ 初始模型为 `deepseek-flash`，独立配置的 `defaults.query` 及 Evaluation Agent profile 均为 `gpt-6.2-sol`（见 [models.yaml](../config/models.yaml)）。调用链见[系统架构](architecture/overview.md)，模型与预算见[配置指南](guides/configuration.md)。
-- **群聊讨论**支持按北京时间直接检索今天、昨天、本周和上周。讨论模式补读同群、同一时间范围内的前后文和双向回复，支持跨人问答。命中数与上下文容量分别控制，压缩时优先保留命中和明确的回复关系。详见[检索边界](architecture/overview.md#让检索方式服从问题)。
+- **群聊讨论**支持按北京时间直接检索今天、昨天、本周和上周。讨论模式补读同群、同一时间范围内的前后文和双向回复，支持跨人问答。提问里名称与版本号相邻时，讨论检索可在原范围内补搜。默认索引收起部分较远的插话，优先读完命中长文、明确回复和附网址的消息。正文会在长度允许时补上已引用讨论消息中的原网址。详见[检索边界](architecture/overview.md#让检索方式服从问题)。
 - **云端向量索引**：[systemd 定时器](../deploy/systemd/trivae-semantic-update.timer) 每小时第 00、15、30、45 分钟调度增量更新，保留停机补跑。新消息要等包含它的那轮更新完成后才能被向量检索命中。
 - **本机自动化**：支持[定时导入](guides/qce-auto-import.md)与[邮件晚报](guides/daily-digest.md)。最近有记录的恢复验证为 [2026-11-05 补采与重发](DEVLOG.md#2026-11-05--补全-11-04-群聊数据与晚报)：核对了 QCE 可查消息的入库覆盖，两个索引更新完成，SMTP 接受重发。该记录不代表当前调度在线或收件箱已收到。
 - **正式评测**：Runner 复用应用查询；Suite 在独立 APFS 工作库中运行，结果与 Trace 持久化后自动清理工作库。当前 864k 冻结快照上保留现行 `eval@v2`（24 题）正式题集，配套离线三正交维度 Judge [`eval-rubric-v3`](evaluation/rubric-v3.md)、换位盲比 `eval-pairwise-v1` 及离线 HTML 审阅视图生成器。命令与生命周期见[评测指南](evaluation/overview.md#本地验证入口)。
 
 ## 最近验证与限制
+
+- **2026-12-12 讨论检索对照**。同一份合成群聊、同一条名称搜索下，找回只写版本号的作品和长文末尾的限制，展示的指定闲聊从 519 条降至 135 条。另一组模拟原题三次调用的对照中，可见作品网址从 1 条增至 2 条。真实模型在隔离样例中写出了两条作品网址。测试只覆盖指定情形，尚未用新版重跑真实群聊原题。详见[开发日志](DEVLOG.md)。
 
 - **2026-12-08 Prompt Cache 前缀稳定性优化**：冻结主 Agent 静态 `SYSTEM_PROMPT`、`plan_guidance` 后置、每轮动态预算/终态提示通过 `call_model_input_filter` 尾部临时注入、收尾轮保留 `tools`/`tool_choice` 前缀并由运行时硬拦截，同时重排 Calibration 与 Planner 静态前缀。离线验证 `ruff`、`mypy`（139 文件）与 `pytest`（**881 passed, 1 skipped**）通过；6 题 `deepseek-flash` 隔离 APFS 工作库实测 Runtime 主循环缓存命中率由 `14.6% → 47.8%`（全链路 `13.1% → 40.6%`），未命中全价输入 Token `-55.9%`。
 - **2026-12-07 答案质量联动升级**：落地提前预算收尾与无损投影压缩、双向回复链上游原消息自动补全、高信噪比 Prompt 重构及独立证据核验校准阶段（含 DeepSeek `json_object` 偶发纯空白终态确定性恢复），并登记 `gpt-6.2-sol` 裁判 profile。6 道高缺陷代表题实测（`gpt-6.2-sol` 离线裁判，provisional）交付率 `5/6 → 6/6`，配对 5 题 `evidence_grounding` `2.20 → 3.20`、`epistemic_calibration` `2.20 → 3.00`，中等缺陷 `23 → 7`（-69.6%），换位盲比一致胜负 `3:0`（2 组位置不一致）。

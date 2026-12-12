@@ -92,8 +92,7 @@ def _index_tool_results(tool_results: tuple[ToolResultRecord, ...]) -> _Evidence
 
     for record in tool_results:
         seq: list[_EntryKey] = []
-        for idx, item in enumerate(record.message_items, start=1):
-            handle = f"m{record.model_scope_id}-{idx}"
+        for handle, item in record.model_messages():
             entry_key = (record.tool_result_id, item.result_item_id)
             by_entry_key[entry_key] = (handle, item)
             seq.append(entry_key)

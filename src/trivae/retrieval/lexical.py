@@ -59,11 +59,13 @@ class LexicalRetrieval:
             truncated=truncated,
             metadata=RetrievalMetadata(
                 filters=query.to_dict(),
-                ordering="FTS5 score ASC, " + ORDERING_DESCRIPTION,
+                ordering=("round-robin per keyword, " if query.discussion and query.discussion.extra_keywords else "")
+                + "FTS5 score ASC, " + ORDERING_DESCRIPTION,
                 latency_ms=latency_ms,
                 context_priority=expansion.context_priority,
                 details={
                     "returned_hits": len(hits),
+                    "search_keywords": (query.keyword, *query.discussion.extra_keywords) if query.discussion else None,
                     **expansion.diagnostics(),
                     "context_before": query.context_before,
                     "context_after": query.context_after,

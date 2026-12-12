@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from agents import RunContextWrapper, function_tool
@@ -320,7 +321,7 @@ def _append_runtime_tool_result(
         envelope=envelope,
         scope=runtime_context.scope,
     )
-    reply_counts = _lookup_reply_counts(runtime_context, tool_name, record, detail)
+    projected_handles: set[str] = set()
     try:
         result_payload = project_tool_result_for_model(
             envelope,
@@ -328,7 +329,8 @@ def _append_runtime_tool_result(
             token_budget=budget_call.effective_per_call_budget,
             detail=detail,
             seen_messages=runtime_context.seen_projected_messages,
-            reply_counts=reply_counts,
+            reply_counts=_lookup_reply_counts(runtime_context, tool_name, record, detail),
+            projected_message_handles=projected_handles,
         )
     except ToolResultProjectionError:
         runtime_context.tool_result_budget_policy.cancel_call(budget_call)
@@ -361,7 +363,7 @@ def _append_runtime_tool_result(
         omitted_context_messages=omitted_context,
         omitted_hit_messages=omitted_hits,
     )
-    runtime_context.tool_results.append(record)
+    runtime_context.tool_results.append(replace(record, projected_message_handles=frozenset(projected_handles)))
     runtime_context.tool_calls.append(
         RuntimeToolCall(
             tool_name,
@@ -475,7 +477,7 @@ class SearchMessagesSDKToolAdapter:
         if self.tool_name == "lexical_search":
             description = (
                 "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
-                "Use discussion=true for nearby context and explicit replies. Use calendar for named days. "
+                "Use discussion=true for nearby context, linked replies and separate name/version searches. Use calendar for named days. "
                 "For bounded topics omit limit for broad recall. Limit counts hits only."
             )
         else:
@@ -525,6 +527,7 @@ class SearchMessagesSDKToolAdapter:
                 start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
                 clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after, discussion)
                 return SearchMessagesInput(
+                    discussion=runtime_context.discussion_options(getattr(context, "tool_call_id", None), context_before, context_after) if discussion else None,
                     keyword=keyword,
                     session_ids=None if session_ids is None else tuple(session_ids),
                     start_timestamp=start, end_timestamp=end,
@@ -683,6 +686,7 @@ class HybridSearchSDKToolAdapter:
                 start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
                 clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after, discussion)
                 return HybridSearchInput(
+                    discussion=runtime_context.discussion_options(getattr(context, "tool_call_id", None), context_before, context_after) if discussion else None,
                     query=query,
                     keyword=keyword,
                     session_ids=None if session_ids is None else tuple(session_ids),

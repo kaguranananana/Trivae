@@ -1,5 +1,6 @@
 """通过真实 SDK 参数、临时 FTS 库与投影检查讨论上下文。"""
 
+import ast
 import asyncio
 import json
 from datetime import datetime
@@ -23,6 +24,7 @@ from trivae.query.runtime.openai_tools import (
     LexicalSearchSDKToolAdapter,
 )
 from trivae.query.streaming import project_tool_result_structure
+from trivae.retrieval.discussion import discussion_keywords
 from trivae.retrieval.semantic.contracts import SemanticIndexUnavailable
 
 MIDNIGHT = 1_797_004_800_000
@@ -431,3 +433,263 @@ def test_forward_context_retains_adjacent_turn_in_its_container(indexed_chat):
     assert "Alpha 提问" in payload["data"]["transcript"]
     assert "上文8" in payload["data"]["transcript"]
     assert "上文1" not in payload["data"]["transcript"]
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_discussion_finds_version_even_if_model_only_searched_name(indexed_chat, name):
+    rows = [make_message(str(i), i, i * 1000, "Orchid") for i in range(1, 25)]
+    rows.extend(make_message(str(i), i, i * 1000, "其他聊天") for i in range(25, 50))
+    rows += [
+        make_message("version", 51, 51000, "8.7 做的导航站"),
+        make_message("link", 52, 52000, "https://example.org/demo"),
+        make_message("both", 53, 53000, "Orchid 8.7 稳定吗"),
+        make_message("late", 54, 54000, "8.7 范围外"),
+    ]
+    registry = indexed_chat(rows, other=[make_message("other", 1, 52000, "8.7 其他群")])
+    args = {"keyword": "Orchid", "discussion": True, "limit": 4}
+    if name == "hybrid_search":
+        args["query"] = "Orchid"
+    model = ScriptedModel([
+        ModelStep(output=[function_call(name, args, call_id="call-1")]),
+        ModelStep(output=[assistant_message("有演示。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    scope = ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=54000)
+    result = asyncio.run(runtime.run(AgentRunRequest("Orchid 8.7 群里评价如何？", scope, available_capabilities=(name,))))
+    assert result.termination == "completed"
+    record, = result.tool_results
+    hits = [m.message.source_message_id for m in record.message_items if m.is_hit]
+    assert "version" in hits and len(set(hits)) == len(hits) == 4
+    data = next(ast.literal_eval(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output")
+    assert "https://example.org/demo" in data["transcript"]
+    assert "其他群" not in data["transcript"] and "范围外" not in data["transcript"]
+    assert data.get("lexical_total_hits", data["total_hits"]) == 26
+    assert list(data["search_keywords"]) == ["Orchid", "8.7"]
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_discussion_reads_long_posts_keeps_resources_and_reduces_noise(indexed_chat, name):
+    rows = [make_message("a", 1, 1000, "导出体验 " + "这是过程。" * 240 + "实际花了十二分钟")]
+    rows.extend(make_message(str(i), i, i * 1000, f"无关话题{i}", sender_uid=f"other{i}") for i in range(2, 7))
+    rows += [
+        make_message("link", 7, 7000, "https://example.org/view", sender_uid="demo"),
+        make_message("turn", 8, 8000, "但是透明背景变黑了"),
+        make_message("r", 9, 9000, "有修复包了", sender_uid="tech", reply_to="a"),
+    ]
+    args = {"keyword": "导出体验", "discussion": True}
+    if name == "hybrid_search":
+        args["query"] = "导出体验"
+    reg = indexed_chat(rows)
+    payload, ctx = invoke(reg, name, args)
+    data = payload["data"]
+    assert "实际花了十二分钟" in data["transcript"]
+    assert "无关话题6" not in data["transcript"]
+    assert "但是透明背景变黑了" in data["transcript"] and "有修复包了" in data["transcript"]
+    assert data["resources"] == {"m1-7": ["https://example.org/view"]}
+    assert data["shown_messages"] + payload["model_projection"]["omitted_messages"] == len(ctx.tool_results[0].message_items)
+    wide, _ = invoke(reg, name, {**args, "context_after": 8})
+    assert "无关话题6" in wide["data"]["transcript"]
+
+
+@pytest.mark.parametrize("prefix", ["", "### 概览\n没有来源的一节。\n\n### 结果\n"])
+def test_discussion_links_survive_finalization_only_when_cited(indexed_chat, prefix):
+    link = "https://example.org/demo?a=2&b=1"
+    rows = [
+        make_message("a", 1, 1000, "分享成品 " + link),
+        make_message("b", 2, 2000, "https://example.org/unrelated"),
+    ]
+    _, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "分享成品", "discussion": True})
+    for shown in ("", link):
+        final = finalize_answer_gracefully(
+            prefix + f"群友分享了一个作品 {shown} [m1-1]。", run_id=ctx.run_id,
+            tool_results=tuple(ctx.tool_results), scope=ctx.scope,
+        )
+        assert final.diagnostics.status == ("degraded" if prefix else "valid")
+        assert final.artifact.answer_text.count(link) == 1
+        assert "unrelated" not in final.artifact.answer_text
+
+
+def test_room_for_a_follow_up_by_the_person_who_answered(indexed_chat):
+    rows = [
+        make_message("a", 1, 1000, "Orchid 动画强了？", sender_uid="a"),
+        make_message("b", 2, 2000, "强了好多", sender_uid="b"),
+        make_message("c", 3, 3000, "中午吃什么", sender_uid="c"),
+        make_message("d", 4, 4000, "不过审美还差点", sender_uid="b"),
+    ]
+    payload, _ = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
+    assert "不过审美还差点" in payload["data"]["transcript"]
+
+
+def test_combined_product_keyword_also_recovers_chinese_name_and_bare_version(indexed_chat):
+    rows = [
+        make_message("a", 1, 1000, "星帆发布了"),
+        make_message("b", 2, 2000, "8.7 我试了一次，白屏"),
+    ]
+    registry = indexed_chat(rows)
+    args = {"keyword": "星帆 v8.7", "discussion": True}
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", args, call_id="call-1")]),
+        ModelStep(output=[assistant_message("测试。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    request = AgentRunRequest("星帆 v8.7 怎么样", ExecutionScope(), available_capabilities=("lexical_search",))
+    result = asyncio.run(runtime.run(request))
+    assert {m.message.source_message_id for m in result.tool_results[0].message_items if m.is_hit} == {"a", "b"}
+    exact, _ = invoke(registry, "lexical_search", {**args, "discussion": False})
+    assert exact["data"]["total_hits"] == 0
+
+
+def test_long_resource_tail_limited_to_visible_handles(indexed_chat):
+    link = "https://example.net/end"
+    rows = [make_message("a", 1, 1000, "长评 " + "说明" * 4300 + link)]
+    payload, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "长评", "discussion": True})
+    data = payload["data"]
+    assert data["resources"] == {"m1-1": [link]}
+    assert "next_offset=8000" in data["transcript"]
+    assert link not in data["transcript"]
+    final = finalize_answer_gracefully(
+        "有示例 [m1-1]。", run_id=ctx.run_id, tool_results=tuple(ctx.tool_results), scope=ctx.scope
+    )
+    assert final.artifact.answer_text.count(link) == 1
+    assert final.artifact.evidence_items[0].sources[0].reference.snapshot.excerpt_truncated
+
+
+def test_name_version_coverage_is_shared_only_within_requested_group(indexed_chat):
+    rows = [make_message("a", 1, 1000, "Orchid"), make_message("b", 2, 2000, "8.7 上线了")]
+    reg = indexed_chat(rows, other=[make_message("c", 1, 1000, "8.7 另一个群的作品")])
+    calls = [
+        function_call("lexical_search", {"keyword": key, "discussion": True, "session_ids": [group]}, call_id=f"c{i}")
+        for i, (key, group) in enumerate([("Orchid", "qq:100"), ("Sprout", "qq:100"), ("8.7", "qq:200")])
+    ]
+    model = ScriptedModel([ModelStep(output=calls), ModelStep(output=[assistant_message("已读。")])])
+    runtime = OpenAIAgentsRuntimeAdapter(reg, model=model, settings=_dynamic_settings())
+    question = "Orchid 8.7sprout 群里有什么评价？"
+    result = asyncio.run(runtime.run(AgentRunRequest(question, ExecutionScope(), available_capabilities=("lexical_search",))))
+    first, second, other = result.tool_results
+    assert first.query_scope_snapshot["discussion"]["extra_keywords"] == ("8.7",)
+    assert second.query_scope_snapshot["discussion"]["extra_keywords"] == ()
+    assert "b" in {i.message.source_message_id for i in first.message_items if i.is_hit}
+    assert set(other.query_scope_snapshot["discussion"]["extra_keywords"]) == {"Orchid", "sprout"}
+    assert {i.message.source_message_id for i in other.message_items} == {"c"}
+
+
+def test_discussion_expands_hit_previously_only_seen_as_preview(indexed_chat):
+    rows = [make_message("a", 1, 1000, "Orchid " + "使用过程" * 200 + "最终导出失败")]
+    registry = indexed_chat(rows)
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid"}, call_id="a")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid", "discussion": True}, call_id="b")]),
+        ModelStep(output=[assistant_message("已读。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    asyncio.run(runtime.run(AgentRunRequest("Orchid 评价？", ExecutionScope(), available_capabilities=("lexical_search",))))
+    texts = [ast.literal_eval(m["output"])["data"]["transcript"] for m in model.calls[-1].input if m.get("type") == "function_call_output"]
+    assert "最终导出失败" not in texts[0]
+    assert "最终导出失败" in texts[1]
+
+
+def test_resource_index_does_not_displace_original_hit_text(indexed_chat):
+    rows = [
+        make_message(str(i), i, MIDNIGHT + i * 1000, f"Orchid https://example.org/{i}/" + "w" * 77 + " 适用范围限安卓")
+        for i in range(274)
+    ]
+    reg = indexed_chat(rows)
+    args = {"keyword": "Orchid", "limit": 274}
+    baseline, _ = invoke(reg, "lexical_search", args)
+    expanded, _ = invoke(reg, "lexical_search", {**args, "discussion": True})
+    assert baseline["data"]["transcript"].count("适用范围") == 274
+    assert expanded["data"]["transcript"].count("适用范围") == 274
+    assert expanded["model_projection"]["estimated_tokens"] <= 16_000
+
+
+def test_discussion_links_skip_unsafe_urls_and_untrusted_citations(indexed_chat):
+    rows = [
+        make_message("a", 1, 1000, "Orchid https://example.org/demo https://user@example.net/private https://evil.org/[m1-2]"),
+        make_message("b", 2, 2000, "无关分享 https://example.org/off-topic"),
+    ]
+    _, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
+    final = finalize_answer_gracefully(
+        "案例 [m1-1] [[cite:2]]。", run_id=ctx.run_id, tool_results=tuple(ctx.tool_results), scope=ctx.scope,
+    )
+    answer = final.artifact.answer_text
+    assert "https://example.org/demo" in answer
+    assert "private" not in answer and "evil.org" not in answer and "off-topic" not in answer
+
+
+@pytest.mark.parametrize("question", ["Orchid 2026.12.12 发了什么", "Orchid 8.7% 是多少", "Orchid 看过 https://example.org/8.7 吗", "Orchid 和其他产品 Sprout 8.7 怎么样"])
+def test_discussion_does_not_add_unrelated_numbers(indexed_chat, question):
+    registry = indexed_chat([make_message("a", 1, 1000, "Orchid"), make_message("b", 2, 2000, "8.7")])
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid", "discussion": True}, call_id="a")]),
+        ModelStep(output=[assistant_message("已读。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    result = asyncio.run(runtime.run(AgentRunRequest(question, ExecutionScope(), available_capabilities=("lexical_search",))))
+    record, = result.tool_results
+    assert record.query_scope_snapshot["discussion"]["extra_keywords"] == ()
+    assert {i.message.source_message_id for i in record.message_items if i.is_hit} == {"a"}
+
+
+@pytest.mark.parametrize(("question", "keyword", "extra"), [
+    ("Node.js 22.14.0 评价如何", "Node.js", {"22.14.0"}),
+    ("Claude Opus 4.6 群里用过吗", "Claude Opus", {"4.6"}),
+    ("今天的Orchid8.7sprout怎么样", "Orchid 8.7", {"Orchid", "8.7", "sprout"}),
+    ("今天的Orchid-8.7-Sprout怎么样", "Orchid 8.7", {"Orchid", "8.7", "Sprout"}),
+    ("评价下orchid 8.7 sprout吧", "8.7", {"orchid", "sprout"}),
+    ("Does the price change by 8.7 over time?", "8.7", set()),
+    ("Orchid 8.7 报错后怎么重试", "Orchid 8.7 报错", set()),
+])
+def test_version_aliases_respect_spelling_and_additional_constraints(question, keyword, extra):
+    assert set(discussion_keywords(question, keyword)) == extra
+
+
+@pytest.mark.parametrize(("tool", "first_args", "rejected_args"), [
+    ("lexical_search", {}, {"limit": 61}),
+    ("hybrid_search", {"query": "Orchid 的讨论"}, {"query": " "}),
+    ("hybrid_search", {"query": "8.7"}, {"query": "8.7", "keyword": ""}),
+])
+def test_rejected_search_does_not_cancel_valid_supplementary_search(indexed_chat, tool, first_args, rejected_args):
+    rows = [make_message("a", 1, 1000, "Orchid"), make_message("b", 2, 2000, "8.7 的作品")]
+    calls = [
+        function_call(tool, {"keyword": "Orchid", "discussion": True, **first_args}, call_id="a"),
+        function_call(tool, {"keyword": "8.7", "discussion": True, **rejected_args}, call_id="b"),
+    ]
+    model = ScriptedModel([ModelStep(output=calls), ModelStep(output=[assistant_message("已读。")])])
+    runtime = OpenAIAgentsRuntimeAdapter(indexed_chat(rows), model=model, settings=_dynamic_settings())
+    req = AgentRunRequest("Orchid 8.7 怎么样？", ExecutionScope(max_results=60), available_capabilities=(tool,))
+    result = asyncio.run(runtime.run(req))
+    first = result.tool_results[0]
+    assert result.tool_calls[1].status == "error"
+    assert {i.message.source_message_id for i in first.message_items if i.is_hit} == {"a", "b"}
+
+
+def test_hidden_neighbor_cannot_be_cited_using_a_guessed_handle(indexed_chat):
+    rows = [make_message("a", 1, 1000, "Orchid 首测")]
+    rows.extend(make_message(str(i), i, i * 1000, f"邻居{i}", sender_uid=f"u{i}") for i in range(2, 6))
+    payload, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
+    record, = ctx.tool_results
+    assert len(record.message_items) == 5 and "m1-5" not in payload["data"]["transcript"]
+    final = finalize_answer_gracefully(
+        "第一条 [m1-1]。隐藏邻居 [m1-5]。", run_id=ctx.run_id, tool_results=(record,), scope=ctx.scope,
+    )
+    assert final.diagnostics.status != "valid"
+    assert record.resolve_source_handle("m1-5") is None
+    assert record.resolve_source_handle("m1-1") == ("message", record.message_items[0])
+    assert final.artifact is not None and "邻居5" not in str(final.artifact.evidence_items)
+
+
+def test_multiple_long_reviews_spend_remaining_budget_on_complete_posts(indexed_chat):
+    rows = [make_message(str(i), i, MIDNIGHT + i, "Orchid " + "长" * 6000 + f"结论{i}") for i in range(3)]
+    payload, _ = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
+    transcript = payload["data"]["transcript"]
+    assert payload["model_projection"]["estimated_tokens"] <= 16_000
+    assert transcript.count("Orchid") == 3
+    assert transcript.count("结论") == 2 and transcript.count("next_offset=") == 1
+
+
+def test_attached_links_preserve_markdown_punctuation(indexed_chat):
+    url = "https://example.org/demo/*preview*/index.html"
+    rows = [make_message("a", 1, 1000, "Orchid " + url)]
+    _, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
+    final = finalize_answer_gracefully("演示 [m1-1]。", run_id=ctx.run_id, tool_results=tuple(ctx.tool_results), scope=ctx.scope)
+    assert f"<{url}>" in final.artifact.answer_text

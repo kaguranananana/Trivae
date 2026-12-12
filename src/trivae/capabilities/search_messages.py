@@ -50,6 +50,7 @@ class SearchMessagesCapability:
 
         query = LexicalQuery(
             keyword=request.keyword,
+            discussion=request.discussion,
             session_ids=filters.session_ids,
             start_timestamp=filters.start_timestamp,
             end_timestamp=filters.end_timestamp,

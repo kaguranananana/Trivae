@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import replace
+from itertools import zip_longest
 
 from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION, split_forward_message_id
 from trivae.data.storage.sqlite_lexical_text import (
@@ -325,6 +327,11 @@ def lexical_match_union(query: LexicalQuery, *, scored: bool) -> tuple[str, list
     return " UNION ALL ".join(branches), [*bound, *bound]
 
 
+def _searches(query: LexicalQuery) -> tuple[LexicalQuery, ...]:
+    extra = query.discussion.extra_keywords if query.discussion else ()
+    return (query, *(replace(query, keyword=word, discussion=None) for word in extra))
+
+
 def count_lexical_hits(
     connection: sqlite3.Connection,
     query: LexicalQuery,
@@ -344,7 +351,9 @@ def count_lexical_hits(
             shared_fingerprint=shared_fingerprint,
             shared_lock=shared_lock,
         )
-        union_sql, parameters = lexical_match_union(query, scored=False)
+        parts = [lexical_match_union(q, scored=False) for q in _searches(query)]
+        union_sql = " UNION ".join(f"SELECT * FROM ({sql})" for sql, _ in parts)
+        parameters = [value for _, values in parts for value in values]
         row = connection.execute(f"SELECT COUNT(*) AS total FROM ({union_sql})", parameters).fetchone()
         if row is None:
             raise RetrievalError("Lexical count returned no scalar row")
@@ -371,15 +380,27 @@ def read_lexical_hits(
             shared_fingerprint=shared_fingerprint,
             shared_lock=shared_lock,
         )
-        union_sql, parameters = lexical_match_union(query, scored=True)
-        rows = connection.execute(
-            f"""
-            {union_sql}
-            ORDER BY lexical_score ASC, timestamp ASC, missing_seq ASC, order_seq ASC, internal_message_id ASC
-            LIMIT ?
-            """,
-            [*parameters, query.limit],
-        ).fetchall()
+        searches = _searches(query)
+        batches = []
+        for search in searches:
+            sql, params = lexical_match_union(search, scored=True)
+            batches.append(connection.execute(
+                sql + " ORDER BY lexical_score ASC, timestamp ASC, missing_seq ASC, order_seq ASC, internal_message_id ASC LIMIT ?",
+                [*params, search.limit],
+            ).fetchall())
+        # BM25 分数不能跨查询直接比较。按各路名次轮流取，水合前去重并应用同一个 limit。
+        rows: list[sqlite3.Row] = []
+        matched: dict[str, tuple[str, ...]] = {}
+        for group in zip_longest(*batches):
+            for search, candidate in zip(searches, group, strict=True):
+                if candidate is None or (mid := str(candidate["internal_message_id"])) in matched:
+                    continue
+                rows.append(candidate)
+                matched[mid] = search.terms
+                if len(rows) == query.limit:
+                    break
+            if len(rows) == query.limit:
+                break
         hits: list[MessageHit] = []
         # 批量水合普通消息（每批 400 条），消除高达 1,000–2,000 次 N+1 单行 SELECT。
         ordinary_ids = [
@@ -411,7 +432,7 @@ def read_lexical_hits(
             hits.append(
                 MessageHit(
                     message=message,
-                    matched_terms=query.terms,
+                    matched_terms=matched[mid],
                     score=float(row["lexical_score"]),
                     score_type="fts5_bm25",
                 )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Mapping
 
@@ -112,6 +113,8 @@ class ToolResultRecord:
     message_items: tuple[ToolMessageItem, ...] = ()
     structured_items: tuple[ToolStructuredItem, ...] = ()
     limitations: tuple[str, ...] = ()
+    # SDK 完成预算裁剪后冻结可见集合。非模型调用没有投影，直接使用原有结果。
+    projected_message_handles: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         _set_texts(self, ("run_id", "tool_call_id", "tool_result_id", "tool_name"), max_chars=512)
@@ -133,6 +136,12 @@ class ToolResultRecord:
     def model_scope_id(self) -> str:
         return self.tool_call_id.rsplit("/", 1)[-1]
 
+    def model_messages(self) -> Iterator[tuple[str, ToolMessageItem]]:
+        for index, item in enumerate(self.message_items, start=1):
+            handle = f"m{self.model_scope_id}-{index}"
+            if self.projected_message_handles is None or handle in self.projected_message_handles:
+                yield handle, item
+
     def message_source_handle(self, item: ToolMessageItem) -> str:
         try:
             return f"m{self.model_scope_id}-{self.message_items.index(item) + 1}"
@@ -150,8 +159,8 @@ class ToolResultRecord:
     ) -> tuple[Literal["message", "structured"], ToolMessageItem | ToolStructuredItem] | None:
         prefix = f"{self.model_scope_id}-"
         if source_id.startswith(f"m{prefix}"):
-            for index, item in enumerate(self.message_items, start=1):
-                if f"m{prefix}{index}" == source_id:
+            for handle, item in self.model_messages():
+                if handle == source_id:
                     return "message", item
         elif source_id.startswith(f"s{prefix}"):
             for index, s_item in enumerate(self.structured_items, start=1):
@@ -177,6 +186,7 @@ def _message_items(
     messages: tuple[MessageProjection, ...],
     *,
     hit_ids: set[str] | None = None,
+    content_limit: int = MAX_SAFE_EXCERPT_CHARS,
     content_page: Mapping[str, Any] | None = None,
 ) -> tuple[ToolMessageItem, ...]:
     items: list[ToolMessageItem] = []
@@ -186,7 +196,7 @@ def _message_items(
             continue
         seen.add(message.internal_message_id)
         content = message.normalized_content
-        maximum, offset, total_chars = MAX_SAFE_EXCERPT_CHARS, 0, len(content)
+        maximum, offset, total_chars = content_limit, 0, len(content)
         if content_page is not None and message.internal_message_id == content_page["message_id"]:
             maximum, offset, total_chars = MAX_MESSAGE_CONTENT_PAGE_CHARS, content_page["offset"], content_page["total_chars"]
         bounded = replace(message, normalized_content=content[:maximum])
@@ -391,6 +401,7 @@ def build_tool_result_record(
         message_items = _message_items(
             tuple(hit.message for hit in data.hits) + data.expanded_messages,
             hit_ids={hit.message.internal_message_id for hit in data.hits},
+            content_limit=MAX_MESSAGE_CONTENT_PAGE_CHARS if data.query.discussion else MAX_SAFE_EXCERPT_CHARS,
         )
         query_snapshot = data.query.to_dict()
     elif isinstance(data, SemanticRetrievalResult):

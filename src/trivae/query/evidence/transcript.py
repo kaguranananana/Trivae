@@ -28,6 +28,7 @@ _KEEP_META_DETAIL_KEYS = frozenset({
     "has_more_replies",
     "include_replies",
     "returned_hits",
+    "search_keywords",
     "lexical_total_hits",
     "lexical_candidates",
     "semantic_candidates",

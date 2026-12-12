@@ -484,6 +484,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return RuntimeContext(
             run_id=run_id or f"run-{uuid.uuid4().hex}",
             tool_identity_prefix=request.request_id,
+            question=request.query,
             scope=request.scope,
             capability_registry=self.capability_registry,
             available_capabilities=request.available_capabilities,

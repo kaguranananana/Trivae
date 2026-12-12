@@ -433,7 +433,7 @@ def _finalize_source(
         raise _model_error("SCOPE_VIOLATION", "source result scope does not match the current trusted scope", source_path)
 
     if isinstance(reference, MessageSource):
-        msg_item = next((i for i in matched.message_items if i.result_item_id == reference.result_item_id), None)
+        msg_item = next((i for _, i in matched.model_messages() if i.result_item_id == reference.result_item_id), None)
         if msg_item is None:
             raise _model_error("UNRESOLVED_MESSAGE_SOURCE", "message result item does not exist", f"{source_path}.result_item_id")
         message = msg_item.message

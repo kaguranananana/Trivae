@@ -19,6 +19,7 @@ from trivae.config.limits import (
     RECENT_MESSAGES_DEFAULT_AMOUNT,
 )
 from trivae.retrieval.context import MAX_CONTEXT_EXPANSION_MESSAGES, MessageContextResult
+from trivae.retrieval.discussion import DiscussionSearch
 from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.identity import FindMembersResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
@@ -280,6 +281,7 @@ class SearchMessagesInput:
     context_before: int = 2
     context_after: int = 2
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
+    discussion: DiscussionSearch | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.keyword, str):
@@ -415,6 +417,7 @@ class HybridSearchInput:
     context_after: int = 0
     dense_top_k: int = 40
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
+    discussion: DiscussionSearch | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))

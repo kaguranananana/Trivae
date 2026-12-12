@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 讨论检索补搜、长文与作品网址
+
+- 调用方漏搜版本号、模型只看短预览、网址依赖模型重抄，三处都能单独复现。讨论模式按同轮同范围补齐明确的名称和版本词。默认索引保留近邻参与者的补充和回复，用余量展开长评并列出网址。已引用讨论消息中的原网址可随引用补入正文。精确查询、模型配置、校准策略和正式评测保持原样。校准的证据索引与回读、引用共用预算裁剪后的可见消息集合。范围与限制见[现行契约](architecture/overview.md#让检索方式服从问题)。
+- 临时脚本 `uv run --no-sync python "$p/check.py" old` 与 `new` 在隔离的 `EvaluationWorkspace` 中比较 `7cc3a12a` 和工作树。相同 675 条合成群聊和名称检索下，展示消息 554 → 172 条，其中预设闲聊 519 → 135 条，估算证据 13,361 → 5,356 tokens。找回仅含版本号的导航站和长评结尾，保留色板网址、透明背景限制和跨段回复。另用 925 条合成消息，固定同轮搜 GPT、Astra 和最近 200 条。新版在 GPT 那一路补搜 6.3，作品网址可见数 1 → 2，长评结尾恢复，三次展示的预设闲聊合计 735 → 339 条（含重复）。未接触线上库、主冻结库或现行评测结果。
+- 真实模型 `deepseek-flash` 在合成题两次都给出两条网址。首轮 `trace-fa2f3e7362e94ad1961f2bbb68a3128f` 的末段归错了字体问题的发言人。修正合成数据中指错消息的回复后，`trace-38e0eaa939894c52b686bcff519bccb4` 两次搜索、两次回读，三条限制归属正确，末句对未讨论内容仍有过度概括。两次输入有差异，不能据此推断准确率。标准隔离冒烟 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 最后一次调用 `lexical_search` 和 `get_message_context`，`trace-1a85237216624d83a30bdaea3eac4d6f` 有效绑定提问和回复，同时引用了三条旁支。
+- `uv run ruff check src tests`、`uv run mypy`、`git diff --check` 和 `uv run pytest -q tests/test_repo_guardrails.py` 通过。`uv run pytest -q --tb=short -rs` 通过 1,016 项，跳过可选 launchd 测试。`pnpm -C web lint && pnpm -C web test && pnpm -C web build` 通过 97 项测试，`.agents/skills/verify-trivae/verify-web.sh` 通过，逐张复核 13 张截图。无数据库迁移，回滚可用 `git revert <本次提交>`。
+- High 独立审查复现并修复隐藏编号可被引用、无效请求占用补搜词、复合名称漏搜、多篇长文未用完预算和 Markdown 标点破坏自动链接。`~/.agents/skills/codex-review/run-review.sh --deep -m gpt-6.2-sol` 主审及 `--round 2 --focus` 复检后，修复无效混合请求仍可能抢占补搜词的问题，新增空语义问题、空关键词回归并重跑验证。存量问题另记，回复数量标记可能包含本次所选日期之外的回复，实际返回的回复仍受范围约束。
+
 ## 2026-12-12 · 讨论检索改动前后的同题对照
 
 - 核对两次同题、无历史上下文的 `deepseek-flash` Trace 和网页回答。两次请求相隔约 106 分钟，群聊仍在增加。耗时 71.3 → 29.9 秒，工具调用 4 轮 11 次 → 1 轮 3 次。网页去重命中 220 → 228 条，引用 29 → 28 条，正文网址 4 → 0 个。两次均因一节缺来源降级，保留了回答。单例不代表整体质量。

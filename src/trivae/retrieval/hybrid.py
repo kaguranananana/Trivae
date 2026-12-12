@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Literal
 
 from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT, MAX_LEXICAL_RESULT_LIMIT, MAX_SEMANTIC_RESULT_LIMIT
 from trivae.retrieval.context import ContextExpander, context_scope
+from trivae.retrieval.discussion import DiscussionSearch
 from trivae.retrieval.lexical import LexicalRetrieval
 from trivae.retrieval.semantic.contracts import (
     SemanticIndexStale,
@@ -37,6 +38,7 @@ class HybridQuery(SearchScope):
 
     query: str = ""
     keyword: str | None = None
+    discussion: DiscussionSearch | None = field(default=None, kw_only=True)
     limit: int = DEFAULT_LEXICAL_RESULT_LIMIT
     context_before: int = 0
     context_after: int = 0
@@ -68,6 +70,7 @@ class HybridQuery(SearchScope):
             **self.scope_dict(),
             "query": self.query,
             "keyword": self.keyword,
+            **({"discussion": self.discussion.to_dict()} if self.discussion else {}),
             "limit": self.limit,
             "context_before": self.context_before,
             "context_after": self.context_after,
@@ -128,6 +131,7 @@ class HybridRetrieval:
         lex_limit = min(max(query.limit * 2, 40), MAX_LEXICAL_RESULT_LIMIT)
         lex_query = LexicalQuery(
             keyword=lex_keyword,
+            discussion=query.discussion,
             limit=lex_limit,
             context_before=0,
             context_after=0,
@@ -187,7 +191,7 @@ class HybridRetrieval:
             if semantic_error is not None and mid in lex_hits_by_id
             else MessageHit(
                 message=messages_by_id[mid],
-                matched_terms=lex_result.query.terms if mid in lex_ranks else (),
+                matched_terms=lex_hits_by_id[mid].matched_terms if mid in lex_ranks else (),
                 score=round(-neg_score, 6),
                 score_type="rrf",
             )
@@ -236,6 +240,7 @@ class HybridRetrieval:
             "returned_hits": len(hits),
             **(expansion.diagnostics() if expansion else {}),
             "lexical_total_hits": lex_result.total_hits,
+            "search_keywords": lex_result.metadata.details.get("search_keywords"),
             "lexical_candidates": len(lex_ranks),
             "semantic_candidates": len(sem_ranks),
             "rrf_k": RRF_K,

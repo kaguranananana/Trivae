@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -24,6 +25,46 @@ from trivae.query.runtime.runtime_projection import (
     _project_usage_mapping,
     _public_value,
 )
+from trivae.retrieval.discussion import discussion_keywords
+
+
+def _supplemental_keywords(question: str, output: tuple[dict[str, object], ...]) -> dict[str, tuple[str, ...]]:
+    """按同轮工具的实际检索范围去重。执行时各请求仍独立接受 SDK 和 Capability 校验。"""
+
+    searches = []
+    covered: dict[str, set[str]] = {}
+    for item in output:
+        name, call_id = item.get("name"), item.get("call_id")
+        if name not in ("lexical_search", "hybrid_search", "search_messages") or not isinstance(call_id, str):
+            continue
+        args = item.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                continue  # 无法识别的调用不参与补搜去重，参数错误仍由 SDK 处理。
+        if not isinstance(args, dict):
+            continue
+        keyword = args.get("keyword")
+        if keyword is None and name == "hybrid_search":
+            keyword = args.get("query")
+        if not isinstance(keyword, str) or not keyword.strip():
+            continue
+        if not args.get("discussion", name == "hybrid_search"):
+            continue
+        # 只有同一工具、除字面词外参数一致的讨论请求能相互替代。混合检索的语义问题也必须一致。
+        # 不在调度层复制参数校验，越界 limit 等不同约束不能提前占用合法请求的补搜词。
+        options = {k: v for k, v in args.items() if k != "keyword"}
+        scope = json.dumps([name, options], sort_keys=True)
+        covered.setdefault(scope, set()).add(keyword.strip().casefold())
+        searches.append((call_id, scope, keyword))
+    plan = {}
+    for call_id, scope, keyword in searches:
+        extra = tuple(word for word in discussion_keywords(question, keyword) if word.casefold() not in covered[scope])
+        covered[scope].update(word.casefold() for word in extra)
+        plan[call_id] = extra
+    return plan
+
 
 RuntimeEventType = Literal[
     "run_started",
@@ -176,6 +217,7 @@ class _RuntimeHooks(RunHooks[RuntimeContext]):
                 (str(_public_value(item, "name")), str(_public_value(item, "call_id")))
                 for item in output if _item_type(item) == "function_call"
             ]
+            runtime_context.supplemental_keywords = _supplemental_keywords(runtime_context.question, observable_output or ())
             self._reserve_budget_stop_results(runtime_context, calls)
         self._state.expected_tool_results = function_call_count
         if function_call_count == 0:

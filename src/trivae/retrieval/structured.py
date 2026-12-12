@@ -16,6 +16,7 @@ from trivae.config.limits import (
     MAX_STRUCTURED_RESULT_ITEMS,
     MAX_TOOL_RESULT_MESSAGE_ITEMS,
 )
+from trivae.retrieval.discussion import DiscussionSearch
 
 
 class RetrievalError(Exception):
@@ -353,9 +354,10 @@ class SearchScope(ScopeFilters):
 
 @dataclass(frozen=True)
 class LexicalQuery(SearchScope):
-    """有界的关键词 query，默认在 Retrieval Core 内自动扩展局部上下文。"""
+    """保留精确词法查询；讨论模式可额外检索独立的字面词。"""
 
     keyword: str = ""
+    discussion: DiscussionSearch | None = field(default=None, kw_only=True)
     limit: int | None = DEFAULT_LEXICAL_RESULT_LIMIT
     context_before: int = 2
     context_after: int = 2
@@ -378,16 +380,13 @@ class LexicalQuery(SearchScope):
 
     @property
     def terms(self) -> tuple[str, ...]:
-        """按空白拆分多关键词；FTS 表达式会在 data/storage 中安全引用这些词。"""
-
         return tuple(part for part in self.keyword.split() if part)
 
     def to_dict(self) -> dict[str, object]:
-        """返回 lexical filters 与 bounded context 参数。"""
-
         result = {
             **self.scope_dict(),
             "keyword": self.keyword,
+            **({"discussion": self.discussion.to_dict()} if self.discussion else {}),
             "limit": self.limit,
             "context_before": self.context_before,
             "context_after": self.context_after,
