@@ -10,6 +10,7 @@ from datetime import datetime
 from trivae.capabilities.contracts import BEIJING_TIMEZONE, format_timestamp_beijing
 from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import (
+    NO_RESULT_KIND,
     AnswerArtifact,
     EvidenceItem,
     MessageSource,
@@ -18,17 +19,17 @@ from trivae.query.evidence import (
     ToolResultRecord,
     ToolStructuredItem,
     answer_source_summaries,
-    has_incomplete_empty_result_evidence,
-    has_verified_zero_result_evidence,
     source_reference_key,
 )
 from trivae.query.evidence.inline_citations import (
     artifact_index_to_handle_map,
     restore_inline_citation_handles,
 )
+from trivae.query.evidence.tool_records import ReplyKey, reply_key
 from trivae.query.evidence.transcript import project_resolved_time_range_for_model
+from trivae.query.evidence.zero_result import classify_empty_result
 from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
-from trivae.retrieval.structured import MessageProjection, message_sort_key
+from trivae.retrieval.structured import message_sort_key
 
 _MAX_EVIDENCE_PACK_BYTES = 28_000
 _MAX_OTHER_HITS = 15
@@ -36,7 +37,6 @@ _NEIGHBOR_WINDOW = 3
 _MAX_SNIPPET_CHARS = 160
 _MAX_MESSAGE_CHARS = 900
 
-_ReplyKey = tuple[str, str | None, str | None, str]
 _EntryKey = tuple[str, str]
 
 
@@ -44,20 +44,10 @@ _EntryKey = tuple[str, str]
 class _EvidenceIndex:
     by_entry_key: dict[_EntryKey, tuple[str, ToolMessageItem]]
     preferred_by_msg_id: dict[str, _EntryKey]
-    reply_key_to_entry_key: dict[_ReplyKey, _EntryKey]
+    reply_key_to_entry_key: dict[ReplyKey, _EntryKey]
     structured_entries: list[tuple[str, ToolResultRecord, ToolStructuredItem]]
     handle_by_struct_key: dict[tuple[str, str, str], str]
     record_entry_sequences: list[list[_EntryKey]]
-
-
-def _reply_key(message: MessageProjection, source_message_id: str) -> _ReplyKey:
-    fwd = message.forward
-    return (
-        message.session_id,
-        None if fwd is None else fwd.parent_message_id,
-        None if fwd is None else fwd.container_path,
-        source_message_id,
-    )
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -95,7 +85,7 @@ def _index_tool_results(tool_results: tuple[ToolResultRecord, ...]) -> _Evidence
     """按精确 (tool_result_id, result_item_id) 建立索引，避免长消息不同分页被覆盖或改绑。"""
     by_entry_key: dict[_EntryKey, tuple[str, ToolMessageItem]] = {}
     preferred_by_msg_id: dict[str, _EntryKey] = {}
-    reply_key_to_entry_key: dict[_ReplyKey, _EntryKey] = {}
+    reply_key_to_entry_key: dict[ReplyKey, _EntryKey] = {}
     structured_entries: list[tuple[str, ToolResultRecord, ToolStructuredItem]] = []
     handle_by_struct_key: dict[tuple[str, str, str], str] = {}
     record_entry_sequences: list[list[_EntryKey]] = []
@@ -115,7 +105,7 @@ def _index_tool_results(tool_results: tuple[ToolResultRecord, ...]) -> _Evidence
             ):
                 preferred_by_msg_id[msg_id] = entry_key
             if item.message.source_message_id is not None:
-                reply_key_to_entry_key.setdefault(_reply_key(item.message, item.message.source_message_id), entry_key)
+                reply_key_to_entry_key.setdefault(reply_key(item.message, item.message.source_message_id), entry_key)
         if seq:
             record_entry_sequences.append(seq)
         for idx, s_item in enumerate(record.structured_items, start=1):
@@ -163,7 +153,7 @@ def _format_evidence_line(
         tags.append("TRUNCATED")
     reply_info = ""
     if msg.reply_to_source_message_id is not None:
-        parent_key = index.reply_key_to_entry_key.get(_reply_key(msg, msg.reply_to_source_message_id))
+        parent_key = index.reply_key_to_entry_key.get(reply_key(msg, msg.reply_to_source_message_id))
         if parent_key is not None and parent_key in index.by_entry_key:
             p_handle, p_item = index.by_entry_key[parent_key]
             p_author = p_item.message.sender_name or p_item.message.sender_user_id or "unknown"
@@ -338,7 +328,6 @@ def build_calibration_evidence_pack(
     tool_results: tuple[ToolResultRecord, ...],
     *,
     max_bytes: int = _MAX_EVIDENCE_PACK_BYTES,
-    prior_context: tuple[object, ...] = (),
 ) -> tuple[str, dict[str, object], int, int, bool]:
     """从当前 Run 的 ToolResultRecord 构造去重、保留分页精度、按时间线排列的证据核验包。"""
     index = _index_tool_results(tool_results)
@@ -362,7 +351,7 @@ def build_calibration_evidence_pack(
     for entry_key in cited_keys:
         msg = index.by_entry_key[entry_key][1].message
         if msg.reply_to_source_message_id is not None:
-            parent = index.reply_key_to_entry_key.get(_reply_key(msg, msg.reply_to_source_message_id))
+            parent = index.reply_key_to_entry_key.get(reply_key(msg, msg.reply_to_source_message_id))
             if parent is not None and parent not in cited_set and parent not in parent_keys:
                 parent_keys.append(parent)
     for seq in index.record_entry_sequences:
@@ -412,9 +401,8 @@ def build_empty_output_recovery_prompt(
     max_bytes: int = _MAX_EVIDENCE_PACK_BYTES,
 ) -> str:
     """当 Provider 在无工具终态意外返回纯空白文本时，复用主合成资格判定构造确定性 Markdown 恢复提示。"""
-    zero_allowed = has_verified_zero_result_evidence(tool_results)
-    incomplete_empty = has_incomplete_empty_result_evidence(tool_results)
-    if zero_allowed or incomplete_empty:
+    outcome = classify_empty_result(tool_results)
+    if outcome is not None:
         scope_facts = [
             {
                 "tool": r.tool_name,
@@ -424,7 +412,7 @@ def build_empty_output_recovery_prompt(
             }
             for r in tool_results
         ]
-        if zero_allowed:
+        if outcome == NO_RESULT_KIND:
             rule = (
                 "Host-verified no_result eligibility: allowed. Report strictly what Tool Execution Facts actually executed: "
                 "only cite a Beijing Time (UTC+8) range if query_scope explicitly contains concrete start/end bounds (never output UTC timestamps; never invent timestamps for an empty archive or null bounds); "

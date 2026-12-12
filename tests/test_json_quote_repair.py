@@ -12,6 +12,7 @@ from trivae.bootstrap.application import create_application
 from trivae.capabilities import ExecutionScope
 from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import (
+    AnswerFinalizationError,
     ToolMessageItem,
     ToolResultRecord,
     finalize_answer,
@@ -113,8 +114,9 @@ def test_finalize_answer_gracefully_repairs_quotes_without_weakening_strict_vali
         '"limitations":[]}'
     )
     # Strict finalize_answer remains strict.
-    with pytest.raises(Exception):
+    with pytest.raises(AnswerFinalizationError) as error:
         finalize_answer(raw, run_id=record.run_id, tool_results=(record,), scope=ExecutionScope())
+    assert error.value.code == "INVALID_ANSWER_ARTIFACT"
 
     result = finalize_answer_gracefully(raw, run_id=record.run_id, tool_results=(record,), scope=ExecutionScope())
     assert result.error is None

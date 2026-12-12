@@ -88,16 +88,11 @@ class _FailingRuntime:
         async def _iterator() -> AsyncIterator[RuntimeEvent]:
             yield _runtime_event("run_started")
             raise RuntimeError("provider exploded")
-            yield _runtime_event("completed", result=_completed_result())  # pragma: no cover
 
         return _iterator()
 
     async def run(self, request: AgentRunRequest) -> RuntimeResult:
         raise RuntimeError("provider exploded")
-
-
-def _ndjson_lines(raw: bytes) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
 
 
 def _scope_all() -> Any:

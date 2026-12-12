@@ -44,6 +44,18 @@ from trivae.retrieval.structured import (
     StructuredMessageResult,
 )
 
+ReplyKey = tuple[str, str | None, str | None, str]
+
+
+def reply_key(message: MessageProjection, source_message_id: str) -> ReplyKey:
+    fwd = message.forward
+    return (
+        message.session_id,
+        None if fwd is None else fwd.parent_message_id,
+        None if fwd is None else fwd.container_path,
+        source_message_id,
+    )
+
 
 @dataclass(frozen=True)
 class ToolMessageItem:

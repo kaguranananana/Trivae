@@ -29,8 +29,6 @@ from trivae.query.completion import CompletionObservation, CompletionProviderErr
 from trivae.query.evidence import (
     ToolResultProjectionError,
     ToolResultRecord,
-    has_incomplete_empty_result_evidence,
-    has_verified_zero_result_evidence,
 )
 from trivae.query.runtime.budget import (
     ToolResultBudgetConfig,
@@ -660,15 +658,10 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
     ) -> str:
         """统一生成当前轮次的动态预算与终态资格提示。"""
 
-        tool_results = tuple(context.tool_results)
-        zero_allowed = bool(tool_results) and has_verified_zero_result_evidence(tool_results)
-        incomplete_allowed = bool(tool_results) and has_incomplete_empty_result_evidence(tool_results)
         return build_runtime_dynamic_instructions(
             consumed_tool_rounds=state.tool_rounds,
             max_tool_rounds=self.max_tool_rounds,
-            tool_results=tool_results,
-            zero_result_allowed=zero_allowed,
-            incomplete_empty_allowed=incomplete_allowed,
+            tool_results=tuple(context.tool_results),
             finalizing=state.finalizing,
             tool_result_budget_exhausted=context.tool_result_budget_exhausted,
         )

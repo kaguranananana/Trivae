@@ -2,7 +2,7 @@
 
 Providers in ``json_object`` mode (notably DeepSeek when quoting Chinese/English phrases)
 occasionally emit an unescaped ``"`` inside a JSON string value, prematurely terminating the
-string and causing ``AnswerDeltaParseError`` / ``JSONDecodeError``.
+string and causing ``JSONDecodeError``.
 
 This module repairs *only* that exact syntax defect and refuses all other malformed JSON
 shapes (truncated streams, trailing commas, broken escapes, invalid keys, non-object roots).
@@ -64,7 +64,7 @@ def _looks_like_value_terminator(text: str, quote_index: int, container: _Contai
     return False
 
 
-def repair_unescaped_json_quotes(raw: str) -> tuple[str, int] | None:
+def repair_unescaped_json_quotes(raw: object) -> tuple[str, int] | None:
     """Escape unescaped ASCII ``"`` inside JSON string values of an object payload.
 
     Returns ``(repaired_json, escaped_quote_count)`` if and only if:

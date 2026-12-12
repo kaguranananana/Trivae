@@ -4,6 +4,12 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 清理重复的回答处理逻辑与失效的评测自检
+
+- [空检索判定](../src/trivae/query/evidence/zero_result.py)统一供运行时提示、空白恢复和最终校验使用。严格校验与恢复复用解码结果，检索投影与校准共用回复定位键，流式输出按分片处理空白并共用一份正文缓存。保留原提示词和引用校验。与 `e4132ac4` 离线对照，5,184 组双工具状态与 2,500 组随机分片输出一致。
+- [A/B 脚本](../scripts/run_eval_v2_e2e_ab.py)候选组自检曾调用已删除的流式 JSON 修复函数而报 `AttributeError`，现直接检查最终回答。两组 `_verify_arm_wiring` 在独立进程通过，未跑付费评测。[静态检查](../pyproject.toml)增加 Ruff 未用参数、循环闭包、重复分支、异常处理等规则，查询包启用 mypy 不可达检查，默认 mypy 纳入两份评测脚本。
+- `uv run ruff check src tests`、`uv run mypy src`（162 文件）、`uv run mypy`（164 文件）、`uv run pytest -q -rs`（925 passed, 1 skipped）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（92 passed）均退出 0。首次全量测试发现仍有调用方传入 `QueryStreamAdapter(trace_id=...)`，保留该入参并移除无用存储。修正后台截图过早的问题后 `.agents/skills/verify-trivae/verify-web.sh` 退出 0，11 张截图复看通过。`.agents/skills/verify-trivae/verify-agent.sh` 退出 0，`gpt-6.2-sol` 使用 `lexical_search`、`get_message_context` 绑定原消息和回复，`trace-c084c112d4404fa9a6d7bec158b23307`。回滚用 `git revert <commit>`，无数据迁移。
+
 ## 2026-12-11 · 原生 Markdown + 行内引用主回答契约（去 JSON 外壳）、默认检索工具面收口与 SQLite WAL 上限护栏
 
 - **需求背景**：云端实时 Trace 暴露出两类结构病因：① `trace-6d25fd516c6547ecb8b3b44b1538d2dc`（「前天半夜到底聊了什么」）中 `deepseek-flash` 在 `json_object` 模式下吐出嵌套 4 层 `{"claims": [...]}` 且未闭合括号的畸形 JSON，流式解析器 `AnswerArtifactDeltaParser` 抛 `ANSWER_DELTA_PARSE_ERROR` 穿透 observer 反向杀死已完成运行并丢弃 961 条证据；② `trace-3ba6bf09b32f49b1a2f6110d0263fe4b` 中默认工具面同时暴露重叠的 `lexical_search`、`semantic_search`、`hybrid_search`，导致模型手拆 `lexical_search + semantic_search` 并行绕开 `hybrid_search` RRF 融合；另核实云端 `trivae.sqlite3-wal` 保留历史迁移留下的 516MB 稀疏高水位（活跃仅 1,078 页）。

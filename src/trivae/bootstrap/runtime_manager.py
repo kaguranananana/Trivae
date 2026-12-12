@@ -66,9 +66,6 @@ class DynamicRuntimeManager:
             self._pinned_runtime = runtime
             self._pinned_orchestrator = None
 
-    def has_pinned_runtime(self) -> bool:
-        return self._pinned_runtime is not None
-
     def resolve_provider_readiness(self, *, group_id: str | None = None) -> ProviderReadiness:
         """基于当前生效配置计算 Provider 就绪态（不发起网络请求）。"""
 

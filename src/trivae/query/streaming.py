@@ -97,7 +97,7 @@ def project_tool_result_structure(record: ToolResultRecord) -> dict[str, object]
     budget = WEB_TOOL_RESULT_MAX_ITEMS
     items: list[dict[str, object]] = []
 
-    for index, item in enumerate(record.message_items, start=1):
+    for item in record.message_items:
         if len(items) >= budget:
             break
         message = item.message
@@ -171,31 +171,26 @@ class _AnswerDeltaTextFilter:
 
     def __init__(self) -> None:
         self._started = False
-        self._trailing_whitespace = ""
+        self._trailing_whitespace: list[str] = []
 
     def feed(self, chunk: str) -> str:
         if not isinstance(chunk, str):
             raise TypeError("answer delta chunk must be a string")
-        output: list[str] = []
-        for character in chunk:
-            if not self._started:
-                if character.isspace():
-                    continue
-                self._started = True
-                output.append(character)
-                continue
-            if character.isspace():
-                self._trailing_whitespace += character
-                continue
-            if self._trailing_whitespace:
-                output.append(self._trailing_whitespace)
-                self._trailing_whitespace = ""
-            output.append(character)
-        return "".join(output)
-
-    def finish(self) -> str:
-        self._trailing_whitespace = ""
-        return ""
+        if not self._started:
+            chunk = chunk.lstrip()
+            if not chunk:
+                return ""
+            self._started = True
+        body = chunk.rstrip()
+        if not body:
+            self._trailing_whitespace.append(chunk)
+            return ""
+        # 只有后续正文出现，上一片末尾的空白才属于正文。
+        content = "".join(self._trailing_whitespace) + body
+        self._trailing_whitespace.clear()
+        if len(body) < len(chunk):
+            self._trailing_whitespace.append(chunk[len(body):])
+        return content
 
 
 _SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
@@ -213,7 +208,6 @@ class QueryStreamAdapter:
         provisional_answer_streaming: bool = False,
     ) -> None:
         self._handler = handler
-        self._trace_id = trace_id
         self._thinking_visibility_policy = thinking_visibility_policy
         # False（默认）＝既有保守语义：正文在 turn_completed 后一次 flush，Tool turn 叙述不进入 answer。
         # True（Web）＝content delta 立即以 provisional answer.delta 流出；Tool 边界发 answer.superseded
@@ -221,15 +215,12 @@ class QueryStreamAdapter:
         self._provisional_answer_streaming = provisional_answer_streaming
         self._sequence = 0
         self._answer_filter = _AnswerDeltaTextFilter()
-        self._saw_content_delta = False
         self._turn_had_tool = False
-        self._pending_answer_fragments: list[str] = []
+        self._turn_fragments: list[str] = []
         # Thinking 生命周期由 adapter 显式跟踪，确保每个模型回合形成独立过程段。
         self._thinking_active = False
         # 当前开放段已接收到的 delta 可见性；summary 与 provider reasoning 不合并成同一段。
         self._active_thinking_visibility: ThinkingVisibility | None = None
-        # provisional 模式下本回合已流出的正文，供 Tool 边界 superseded 时降级。
-        self._provisional_turn_text: list[str] = []
         self._search_hit_message_ids: set[tuple[str, str]] = set()
 
     def handle_runtime_event(self, event: RuntimeEvent) -> None:
@@ -238,25 +229,23 @@ class QueryStreamAdapter:
         if event.type == "turn_started":
             # 每个模型 turn 拥有独立输出文档；Tool round 的 provisional output 不能污染最终答案流。
             self._answer_filter = _AnswerDeltaTextFilter()
-            self._saw_content_delta = False
             self._turn_had_tool = False
-            self._pending_answer_fragments = []
-            self._provisional_turn_text = []
+            self._turn_fragments = []
             self._start_thinking(event.sequence)
             return
         if event.type in {"tool_started", "tool_completed"}:
             # 模型在发起 Tool 前可能先输出说明文字；这些不是最终答案，先标记后统一丢弃。
             self._complete_thinking(event.sequence)
             self._turn_had_tool = True
-            if self._provisional_answer_streaming and self._provisional_turn_text:
+            if self._provisional_answer_streaming and self._turn_fragments:
                 # provisional 模式：本回合正文已经流出，Tool 边界确认它只是叙述，
                 # 显式通知消费方降级（Web 把它折进过程组），而不是默默蒸发。
                 self._emit(
                     "answer.superseded",
-                    content="".join(self._provisional_turn_text),
+                    content="".join(self._turn_fragments),
                     source_sequence=event.sequence,
                 )
-                self._provisional_turn_text = []
+                self._turn_fragments = []
             if event.type == "tool_completed" and event.tool_result is not None:
                 projection = project_tool_result_structure(event.tool_result)
                 if event.tool_result.tool_name in _SEARCH_TOOL_NAMES:
@@ -293,26 +282,20 @@ class QueryStreamAdapter:
             if not event.text:
                 return
             self._complete_thinking(event.sequence)
-            self._saw_content_delta = True
             content = self._answer_filter.feed(event.text)
             if not content:
                 return
+            self._turn_fragments.append(content)
             if self._provisional_answer_streaming:
-                # 立即流出 provisional 正文；是否成为最终答案由 Tool 边界 / turn 边界裁决。
-                self._provisional_turn_text.append(content)
                 self._emit(
                     "answer.delta",
                     content=content,
                     provisional=True,
                     source_sequence=event.sequence,
                 )
-                return
-            # 保守模式（CLI/TUI 默认）：只有确认本 turn 没有 Tool 后才把正文交给消费者。
-            self._pending_answer_fragments.append(content)
             return
         if event.type == "turn_completed":
             self._complete_thinking(event.sequence)
-            self._answer_filter.finish()
             self._flush_answer_turn(event.sequence)
             return
         if event.type == "usage_update" and event.usage:
@@ -320,8 +303,7 @@ class QueryStreamAdapter:
             return
         if event.type in {"completed", "failed", "aborted"}:
             self._complete_thinking(event.sequence)
-            if event.type == "completed" and self._saw_content_delta:
-                self._answer_filter.finish()
+            if event.type == "completed":
                 # SDK-independent injected runtimes may omit turn_completed；terminal boundary仍需 flush。
                 self._flush_answer_turn(event.sequence)
 
@@ -362,14 +344,9 @@ class QueryStreamAdapter:
     def _flush_answer_turn(self, source_sequence: int) -> None:
         """只提交无 Tool turn 的正文；带 Tool 的模型说明保持在 provisional 边界内。"""
 
-        fragments = self._pending_answer_fragments
-        self._pending_answer_fragments = []
-        if self._provisional_answer_streaming:
-            # provisional 正文已在 content_delta 即时流出：无 Tool 的 turn 视为确认，
-            # 不重复发 answer.delta；有 Tool 的 turn 已在 Tool 边界发过 answer.superseded。
-            self._provisional_turn_text = []
-            return
-        if self._turn_had_tool:
+        fragments = self._turn_fragments
+        self._turn_fragments = []
+        if self._provisional_answer_streaming or self._turn_had_tool:
             return
         for fragment in fragments:
             self._emit("answer.delta", content=fragment, source_sequence=source_sequence)
@@ -377,7 +354,6 @@ class QueryStreamAdapter:
     def handle_normalized_event(self, event: NormalizedQueryEvent) -> None:
         """只映射已有真实业务边界；未知 operation 不产生伪造状态。"""
 
-        self._trace_id = event.trace_id
         metadata = self._metadata(event)
         common: dict[str, object] = {
             "trace_id": event.trace_id,

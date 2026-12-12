@@ -7,20 +7,19 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
 from trivae.capabilities.contracts import ExecutionScope
+from trivae.query import json_repair
 from trivae.query.evidence.finalization import (
+    _finalize_decoded_answer,
     _finalize_source,
     _parse_model_source,
     _parse_source,
     _record_index,
-    compile_model_no_result_answer,
-    finalize_answer,
     finalize_artifact_surface,
-    parse_model_no_result_candidate,
 )
 from trivae.query.evidence.inline_citations import merge_inline_claim_sources
 from trivae.query.evidence.markdown_answer import (
     build_recovered_markdown_artifact,
-    is_structured_answer_envelope,
+    decode_answer_output,
 )
 from trivae.query.evidence.models import (
     NO_RESULT_KIND,
@@ -49,7 +48,6 @@ from trivae.query.evidence.types import (
     _model_error,
     _text,
 )
-from trivae.query.evidence.zero_result import has_verified_zero_result_evidence
 
 _FATAL_GRACEFUL_CODES = frozenset({
     "INVALID_PROVENANCE", "SCOPE_VIOLATION", "MESSAGE_SOURCE_MISMATCH",
@@ -373,29 +371,22 @@ def finalize_answer_gracefully(
     """先走 strict finalizer，局部错误才进入有界 deterministic recovery。"""
 
     repaired_quotes_count = 0
-    effective_output = output
     try:
-        artifact = finalize_answer(effective_output, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids)
-    except AnswerFinalizationError as initial_error:
-        strict_error = initial_error
-        if strict_error.code == "INVALID_ANSWER_ARTIFACT" and isinstance(output, str) and is_structured_answer_envelope(output.strip()):
-            import trivae.query.evidence as evidence_pkg
+        decoded = decode_answer_output(output)
+    except AnswerFinalizationError as error:
+        if error.code != "INVALID_ANSWER_ARTIFACT":
+            return _recovery_error_result(error)
+        repaired = json_repair.repair_unescaped_json_quotes(output)
+        if repaired is None:
+            return _recovery_error_result(error)
+        repaired_output, repaired_quotes_count = repaired
+        decoded = json.loads(repaired_output)
 
-            if (repaired := evidence_pkg.repair_unescaped_json_quotes(output)) is not None:
-                effective_output, repaired_quotes_count = repaired
-                try:
-                    artifact = finalize_answer(effective_output, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids)
-                except AnswerFinalizationError as repaired_err:
-                    strict_error = repaired_err
-                else:
-                    return FinalizationResult(
-                        artifact=artifact,
-                        diagnostics=FinalizationDiagnostics(
-                            status="valid", user_answer_preserved=True, degradation_codes=("repaired_unescaped_json_quotes",),
-                            normalization_count=repaired_quotes_count,
-                            validated_citation_count=sum(len(i.sources) for i in artifact.evidence_items),
-                        ),
-                    )
+    try:
+        artifact = _finalize_decoded_answer(
+            decoded, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids
+        )
+    except AnswerFinalizationError as strict_error:
         if strict_error.code in _FATAL_GRACEFUL_CODES or strict_error.code == "INVALID_FINAL_OUTPUT":
             return _recovery_error_result(strict_error)
         state = _FinalizationRecoveryState()
@@ -404,30 +395,16 @@ def finalize_answer_gracefully(
             state.add_code("repaired_unescaped_json_quotes")
             state.normalization_count += repaired_quotes_count
         try:
-            normalized = effective_output.strip() if isinstance(effective_output, str) else ""
-            if not normalized:
-                return _recovery_error_result(strict_error)
-            binding_targets: tuple[tuple[str, str], ...]
-            if is_structured_answer_envelope(normalized):
-                try:
-                    decoded = json.loads(normalized)
-                except json.JSONDecodeError:
-                    return _recovery_error_result(strict_error)
-                if not isinstance(decoded, Mapping):
-                    return _recovery_error_result(strict_error)
-                if decoded.get("kind") == NO_RESULT_KIND:
-                    no_result = parse_model_no_result_candidate(normalized)
-                    if not has_verified_zero_result_evidence(tool_results):
-                        return _recovery_error_result(_model_error("INVALID_FINAL_OUTPUT", "zero-result final answer lacks verified complete-and-empty retrieval evidence"))
-                    recovered, binding_targets = compile_model_no_result_answer(no_result), ()
-                elif "claims" in decoded:
-                    recovered, binding_targets = _recovery_candidate_artifact(decoded, has_tool_results=bool(tool_results), state=state)
-                else:
-                    recovered, binding_targets = _recovery_full_artifact(decoded, has_tool_results=bool(tool_results), state=state)
-            else:
+            if isinstance(decoded, str):
                 recovered, binding_targets = _recovery_markdown_artifact(
-                    normalized, has_tool_results=bool(tool_results), state=state
+                    decoded, has_tool_results=bool(tool_results), state=state
                 )
+            elif decoded.get("kind") == NO_RESULT_KIND:
+                return _recovery_error_result(strict_error)
+            elif "claims" in decoded:
+                recovered, binding_targets = _recovery_candidate_artifact(decoded, has_tool_results=bool(tool_results), state=state)
+            else:
+                recovered, binding_targets = _recovery_full_artifact(decoded, has_tool_results=bool(tool_results), state=state)
             hydrated = _hydrate_recovered_evidence(
                 recovered.evidence_items, run_id=run_id, tool_results=tool_results,
                 scope=scope, accepted_run_ids=accepted_run_ids, state=state,
@@ -466,5 +443,10 @@ def finalize_answer_gracefully(
         )
     return FinalizationResult(
         artifact=artifact,
-        diagnostics=FinalizationDiagnostics("valid", True, validated_citation_count=sum(len(i.sources) for i in artifact.evidence_items)),
+        diagnostics=FinalizationDiagnostics(
+            "valid", True,
+            degradation_codes=("repaired_unescaped_json_quotes",) if repaired_quotes_count else (),
+            normalization_count=repaired_quotes_count,
+            validated_citation_count=sum(len(i.sources) for i in artifact.evidence_items),
+        ),
     )

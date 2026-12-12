@@ -97,7 +97,7 @@ def test_api_key_judge_request_uses_selected_model_parameters_and_no_retries():
     )
     with patch("trivae.query.runtime.model_completion.AsyncOpenAI", return_value=context) as constructor:
         completion = asyncio.run(
-            complete_json(settings, system_prompt="score", user_prompt="payload", session_id="run-1")
+            complete_json(settings, system_prompt="score", user_prompt="payload")
         )
     assert constructor.call_args.kwargs["api_key"] == "api-key-fixture"
     assert constructor.call_args.kwargs["max_retries"] == 0
@@ -148,7 +148,7 @@ def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client():
         patch("trivae.query.runtime.model_completion.AsyncOpenAI") as api_client,
     ):
         completion = asyncio.run(
-            complete_json(settings, system_prompt="judge prompt", user_prompt="case", session_id="run-2")
+            complete_json(settings, system_prompt="judge prompt", user_prompt="case")
         )
     constructor.assert_called_once_with(model="gpt-6.1-sol", auth=auth, reasoning_effort="medium")
     model._payload.assert_called_once()

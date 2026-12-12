@@ -8,7 +8,13 @@ from typing import Any, Callable, Mapping
 
 from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_utc
 from trivae.config.limits import DEFAULT_TOOL_RESULT_TOKEN_BUDGET, MAX_MESSAGE_CONTENT_PAGE_CHARS
-from trivae.query.evidence.tool_records import ToolMessageItem, ToolResultRecord, _semantic_literal_ids
+from trivae.query.evidence.tool_records import (
+    ReplyKey,
+    ToolMessageItem,
+    ToolResultRecord,
+    _semantic_literal_ids,
+    reply_key,
+)
 from trivae.query.evidence.transcript import (
     INDEX_PREVIEW_CHARS,
     MIN_DEDUP_CONTENT_CHARS,
@@ -29,7 +35,6 @@ from trivae.query.evidence.types import (
 from trivae.retrieval.context import MessageContextResult
 from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
-from trivae.retrieval.structured import MessageProjection
 
 _STRUCTURED_LIST_FIELDS = (("candidates", "candidate"), ("tables", "table"), ("rows", "SQL row"))
 
@@ -55,15 +60,10 @@ def _set_model_message_content(
         entry["next_content_offset"] = end if end < entry["content_total_chars"] else None
 
 
-def _reply_identity(message: MessageProjection, source_message_id: str) -> tuple[str, str | None, str | None, str]:
-    fwd = message.forward
-    return (message.session_id, None if fwd is None else fwd.parent_message_id, None if fwd is None else fwd.container_path, source_message_id)
-
-
 def _model_message_projection(
     item: ToolMessageItem,
     source_id: str,
-    reply_handles: Mapping[tuple[str, str | None, str | None, str], str | None],
+    reply_handles: Mapping[ReplyKey, str | None],
     *,
     maximum_chars: int = MAX_MODEL_MESSAGE_CHARS,
     include_content_range: bool = False,
@@ -89,7 +89,7 @@ def _model_message_projection(
             "hit": item.is_hit,
         }
         if message.reply_to_source_message_id is not None:
-            if (target := reply_handles.get(_reply_identity(message, message.reply_to_source_message_id))) is not None:
+            if (target := reply_handles.get(reply_key(message, message.reply_to_source_message_id))) is not None:
                 entry["reply_to_source_id"] = target
         return entry, (entry, item.is_hit, message.normalized_content, item.content_truncated, dedup_key)
 
@@ -106,7 +106,7 @@ def _model_message_projection(
         entry["content_total_chars"] = item.content_total_chars if item.content_total_chars is not None else len(message.normalized_content)
     _set_model_message_content(entry, message.normalized_content, maximum_chars, item.content_truncated)
     if message.reply_to_source_message_id is not None:
-        if (target := reply_handles.get(_reply_identity(message, message.reply_to_source_message_id))) is not None:
+        if (target := reply_handles.get(reply_key(message, message.reply_to_source_message_id))) is not None:
             entry["reply_to_source_id"] = target
     if message.forward is not None:
         entry.update({
@@ -158,10 +158,10 @@ def _project_model_data(
     projected = dict(data)
     scope_id = record.model_scope_id
     by_internal_id = {item.message.internal_message_id: (idx, item) for idx, item in enumerate(record.message_items)}
-    reply_handles: dict[tuple[str, str | None, str | None, str], str | None] = {}
+    reply_handles: dict[ReplyKey, str | None] = {}
     for idx, item in enumerate(record.message_items):
         if item.message.source_message_id is not None:
-            key = _reply_identity(item.message, item.message.source_message_id)
+            key = reply_key(item.message, item.message.source_message_id)
             reply_handles[key] = None if key in reply_handles else f"m{scope_id}-{idx + 1}"
     by_locator = {(item.locator_kind, item.locator): (idx, item) for idx, item in enumerate(record.structured_items)}
     slots: list[tuple[list[dict[str, object]], dict[str, object], dict[str, object], bool, str, bool, tuple[str, int]]] = []
@@ -418,7 +418,8 @@ def project_tool_result_for_model(
         )
         return _projection_size(payload) <= max_bytes
 
-    if not fits():
+    within_budget = fits()
+    if not within_budget:
         # 被 hit 指向的上游原消息排在普通邻居前面，预算裁剪时先删无关邻居再删上游原消息。
         ordinary_context = tuple(sorted(
             (slot for slot in slots if not slot[3] and id(slot[2]) not in context_reply_targets),
@@ -426,62 +427,55 @@ def project_tool_result_for_model(
         ))
         context_base = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
 
-        def apply_context_omission(count: int) -> set[int]:
+        removed: set[int] = set()
+
+        def try_context(count: int) -> bool:
+            nonlocal omitted_context_messages, truncated, removed
             removed = {id(slot[2]) for slot in ordinary_context[len(ordinary_context) - count :]}
             for container, original in context_base.values():
                 container[:] = [entry for entry in original if id(entry) not in removed]
-            return removed
-
-        def try_context(count: int) -> bool:
-            nonlocal omitted_context_messages, truncated
-            apply_context_omission(count)
             omitted_context_messages, truncated = count, count > 0
             return fits()
 
         low = _binary_search_min(len(ordinary_context), try_context)
-        removed = apply_context_omission(low)
-        omitted_context_messages, truncated = low, low > 0
+        within_budget = try_context(low)
         slots = [slot for slot in slots if id(slot[2]) not in removed]
 
-    if not fits():
+    if not within_budget:
         maxima = (96, 64, 32) if detail == "index" else (512, 384, 256, 192, 128, 96, 64, 32)
         for maximum in maxima:
             for _c, entry, _r, _h, full_content, canonical_truncated, _dk in slots:
                 if "content" in entry and entry["source_id"] not in protected_source_ids:
                     _set_model_message_content(entry, full_content, maximum, canonical_truncated)
             truncated = True
-            if fits():
+            within_budget = fits()
+            if within_budget:
                 break
-        else:
-            hit_slots = tuple(slot for slot in slots if slot[3])
-            if not hit_slots:
-                raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
-            base_contents = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
-            context_omitted_before_hits = omitted_context_messages
 
-            def apply_hit_omission(count: int) -> int:
-                omitted = {id(slot[2]) for slot in hit_slots[len(hit_slots) - count :]}
-                retained = {slot[1]["source_id"] for slot in hit_slots[: len(hit_slots) - count]}
-                removed_replies = {eid for eid, target in context_reply_targets.items() if target not in retained}
-                omitted.update(removed_replies)
-                for container, original in base_contents.values():
-                    container[:] = [entry for entry in original if id(entry) not in omitted]
-                return len(removed_replies)
+    if not within_budget:
+        hit_slots = tuple(slot for slot in slots if slot[3])
+        if not hit_slots:
+            raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
+        base_contents = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
+        context_omitted_before_hits = omitted_context_messages
 
-            def try_hits(count: int) -> bool:
-                nonlocal omitted_context_messages, omitted_hit_messages, truncated
-                omitted_context_messages = context_omitted_before_hits + apply_hit_omission(count)
-                omitted_hit_messages, truncated = count, True
-                return fits()
+        def try_hits(count: int) -> bool:
+            nonlocal omitted_context_messages, omitted_hit_messages
+            cutoff = len(hit_slots) - count
+            omitted = {id(slot[2]) for slot in hit_slots[cutoff:]}
+            retained = {slot[1]["source_id"] for slot in hit_slots[:cutoff]}
+            removed_replies = {eid for eid, target in context_reply_targets.items() if target not in retained}
+            omitted.update(removed_replies)
+            for container, original in base_contents.values():
+                container[:] = [entry for entry in original if id(entry) not in omitted]
+            omitted_context_messages = context_omitted_before_hits + len(removed_replies)
+            omitted_hit_messages = count
+            return fits()
 
-            low = _binary_search_min(len(hit_slots), try_hits)
-            omitted_context_messages = context_omitted_before_hits + apply_hit_omission(low)
-            omitted_hit_messages, truncated = low, True
-            if not fits():
-                raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
+        low = _binary_search_min(len(hit_slots), try_hits)
+        if not try_hits(low):
+            raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
 
-    if _projection_size(payload) > max_bytes:
-        raise ToolResultProjectionError("model tool result projection exceeds its token budget")
     if seen_messages is not None:
         final_visible = _projected_source_ids(working_data)
         is_full_view = detail == "full"

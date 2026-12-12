@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -113,6 +114,32 @@ class NoResultFinalizationTests(unittest.TestCase):
             envelope=envelope,
             scope=self.scope,
         )
+
+    def test_markdown_and_explicit_outcomes_require_the_same_retrieval_proof(self) -> None:
+        complete = self._record(empty_window=True, tool_call_id="tc-empty")
+        partial = self._record_with_envelope(status="partial", data=None, tool_call_id="tc-partial")
+        failed = self._record_with_envelope(status="error", data=None, tool_call_id="tc-failed")
+        hit = self._record(empty_window=False, tool_call_id="tc-hit")
+        summary = "没有检索到匹配消息。"
+        for records, expected in (
+            ((complete,), "no_result"),
+            ((partial,), "insufficient_evidence"),
+            ((complete, partial), "insufficient_evidence"),
+            ((partial, failed), None),
+            ((hit, partial), None),
+        ):
+            with self.subTest(records=[r.tool_call_id for r in records]):
+                markdown = finalize_answer_gracefully(summary, run_id="run-x", tool_results=records, scope=self.scope)
+                self.assertEqual(markdown.diagnostics.status == "valid", expected is not None)
+                for kind in ("no_result", "insufficient_evidence"):
+                    payload = json.dumps({"summary": summary, "kind": kind})
+                    explicit = finalize_answer_gracefully(payload, run_id="run-x", tool_results=records, scope=self.scope)
+                    if kind == expected:
+                        self.assertEqual(explicit.artifact, markdown.artifact)
+                        self.assertEqual(explicit.diagnostics.status, "valid")
+                    else:
+                        self.assertIsNone(explicit.artifact)
+                        self.assertEqual(explicit.diagnostics.error_code, "INVALID_FINAL_OUTPUT")
 
     def test_unverified_or_incomplete_tool_results_reject_no_result(self) -> None:
         from types import SimpleNamespace

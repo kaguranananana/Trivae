@@ -1,5 +1,9 @@
 """Final synthesis and retrieval system prompt; trusted local context is never placed here."""
 
+from trivae.query.evidence.models import INSUFFICIENT_EVIDENCE_KIND, NO_RESULT_KIND
+from trivae.query.evidence.tool_records import ToolResultRecord
+from trivae.query.evidence.zero_result import classify_empty_result
+
 SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes group chat history using the available tools.
 
 ## 0. Scope, Refusal & Confidentiality
@@ -151,9 +155,7 @@ def build_runtime_dynamic_instructions(
     *,
     consumed_tool_rounds: int,
     max_tool_rounds: int,
-    tool_results: tuple[object, ...],
-    zero_result_allowed: bool,
-    incomplete_empty_allowed: bool,
+    tool_results: tuple[ToolResultRecord, ...],
     finalizing: bool,
     tool_result_budget_exhausted: bool,
 ) -> str:
@@ -168,15 +170,16 @@ def build_runtime_dynamic_instructions(
         "no additional round."
     ]
     if tool_results:
-        eligibility = "allowed" if zero_result_allowed else "unavailable"
+        outcome = classify_empty_result(tool_results)
+        eligibility = "allowed" if outcome == NO_RESULT_KIND else "unavailable"
         status_line = f"Host-verified no_result eligibility: {eligibility}. "
-        if incomplete_empty_allowed:
+        if outcome == INSUFFICIENT_EVIDENCE_KIND:
             status_line += (
                 "Host-verified insufficient_evidence eligibility: allowed. "
                 "Report plainly in Markdown that no matches were found in the recoverable material "
                 "and explain incomplete coverage; do not claim the full scope is empty or invent handles. "
             )
-        elif not zero_result_allowed:
+        elif outcome is None:
             status_line += (
                 "Do not claim the full scope is empty for the current tool history. "
                 "Synthesize available facts in Markdown with inline handles (`[mN-K]`/`[sN-K]`); "

@@ -673,16 +673,17 @@ class AnswerCalibrationTests(unittest.TestCase):
         )
         draft_fin = finalize_answer_gracefully(draft_json, run_id="run-cal", tool_results=(record,), scope=scope)
         prior = (ModelContextMessage("user", "本次查询的参考时间为 2026-10-28T12:00:00+08:00。请以此解释问题中的相对时间。"),)
-        pack, _, _, _, _ = build_calibration_evidence_pack(draft_fin.artifact, (record,), prior_context=prior)
+        pack, draft, _, _, _ = build_calibration_evidence_pack(draft_fin.artifact, (record,))
         self.assertIn("+08:00", pack)
         self.assertNotIn("(UTC ", pack)
-        # 即使历史上下文包含非北京时区偏移，证据包也必须稳定使用北京时间 +08:00。
-        other_tz_prior = (ModelContextMessage("user", "Reference time 2026-10-28T12:00:00-05:00"),)
-        other_tz_pack, _, _, _, _ = build_calibration_evidence_pack(
-            draft_fin.artifact, (record,), prior_context=other_tz_prior
-        )
-        self.assertIn("+08:00", other_tz_pack)
-        self.assertNotIn("-05:00", other_tz_pack)
+        # 参考时间属于用户上下文，不能改写证据包里的北京时间。
+        from trivae.query.calibration_evidence import build_calibration_prompt
+
+        other_tz = ModelContextMessage("user", "Reference time 2026-10-28T12:00:00-05:00")
+        prompt = build_calibration_prompt(QueryRequest("重连怎么办", scope, prior_context=(other_tz,)), pack, draft)
+        self.assertIn(other_tz.content, prompt)
+        self.assertTrue(prompt.endswith(pack + "\n"))
+        self.assertNotIn("-05:00", pack)
         recovery = build_empty_output_recovery_prompt("ChatGPT 重连怎么办", prior, (record,))
         self.assertIn("+08:00", recovery)
         self.assertNotIn("(UTC ", recovery)

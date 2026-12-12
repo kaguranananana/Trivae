@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from typing import Any
 
 from trivae.query.evidence.inline_citations import extract_inline_citation_handles
 from trivae.query.evidence.models import (
@@ -28,7 +29,7 @@ from trivae.query.evidence.types import (
 _SECTION_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,3}[ \t]+\S")
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 _STRUCTURED_ENVELOPE_KEYS = frozenset({"claims", "content_blocks", "answer"})
-_STRUCTURED_ENVELOPE_KINDS = frozenset({NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND})
+_STRUCTURED_ENVELOPE_KINDS = (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND)
 _STRUCTURED_ENVELOPE_PREFIX_RE = re.compile(
     r'^\{\s*(?:"(?:claims|content_blocks|answer)"\s*:|"kind"\s*:\s*"(?:no_result|insufficient_evidence)")'
 )
@@ -36,18 +37,23 @@ _STRUCTURED_ENVELOPE_PREFIX_RE = re.compile(
 _SAFE_BLOCK_SPLIT_CHARS = MAX_FIELD_CHARS - 400
 
 
-def is_structured_answer_envelope(normalized: str) -> bool:
-    """区分旧版 Trivae 结构化 JSON 信封与正文恰好以 `{` 开头（如配置片段）的 Markdown。"""
+def decode_answer_output(output: str) -> str | Mapping[str, Any]:
+    """识别旧版 JSON 信封，其余内容（包括配置示例）保持 Markdown 原文。"""
 
+    if not isinstance(output, str) or not output.strip():
+        raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
+    normalized = output.strip()
     if not normalized.startswith("{"):
-        return False
+        return normalized
     try:
         decoded = json.loads(normalized)
-    except json.JSONDecodeError:
-        return bool(_STRUCTURED_ENVELOPE_PREFIX_RE.match(normalized))
-    if not isinstance(decoded, Mapping):
-        return False
-    return bool(_STRUCTURED_ENVELOPE_KEYS.intersection(decoded.keys())) or decoded.get("kind") in _STRUCTURED_ENVELOPE_KINDS
+    except json.JSONDecodeError as exc:
+        if _STRUCTURED_ENVELOPE_PREFIX_RE.match(normalized):
+            raise _model_error("INVALID_ANSWER_ARTIFACT", "structured final answer is not valid JSON") from exc
+        return normalized
+    if _STRUCTURED_ENVELOPE_KEYS.intersection(decoded) or decoded.get("kind") in _STRUCTURED_ENVELOPE_KINDS:
+        return decoded
+    return normalized
 
 
 def _update_fence_state(line: str, fence: tuple[str, int] | None) -> tuple[str, int] | None:

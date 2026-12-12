@@ -15,7 +15,7 @@ from trivae.query.evidence.inline_citations import (
 )
 from trivae.query.evidence.markdown_answer import (
     compile_markdown_answer,
-    is_structured_answer_envelope,
+    decode_answer_output,
 )
 from trivae.query.evidence.models import (
     INSUFFICIENT_EVIDENCE_KIND,
@@ -52,10 +52,7 @@ from trivae.query.evidence.types import (
     extract_urls,
     scope_snapshot,
 )
-from trivae.query.evidence.zero_result import (
-    has_incomplete_empty_result_evidence,
-    has_verified_zero_result_evidence,
-)
+from trivae.query.evidence.zero_result import classify_empty_result
 from trivae.retrieval.structured import MessageProjection
 
 
@@ -71,8 +68,7 @@ def _decode_json_object(output: str, label: str) -> Mapping[str, Any]:
     return decoded
 
 
-def _parse_empty_outcome(output: str, kind: str) -> ModelAnswerNoResult:
-    decoded = _decode_json_object(output, "no-result answer")
+def _parse_empty_outcome(decoded: Mapping[str, Any], kind: str) -> ModelAnswerNoResult:
     if decoded.get("kind") != kind:
         raise _model_error("INVALID_MODEL_CANDIDATE", f"answer kind must be {kind}", "kind")
     if "claims" in decoded:
@@ -87,7 +83,7 @@ def _parse_empty_outcome(output: str, kind: str) -> ModelAnswerNoResult:
 
 
 def parse_model_no_result_candidate(output: str) -> ModelAnswerNoResult:
-    return _parse_empty_outcome(output, NO_RESULT_KIND)
+    return _parse_empty_outcome(_decode_json_object(output, "no-result answer"), NO_RESULT_KIND)
 
 
 def compile_model_no_result_answer(candidate: ModelAnswerNoResult) -> AnswerArtifact:
@@ -216,7 +212,10 @@ def _parse_model_source(raw: object, path: str) -> tuple[str, SourceRelation]:
 def parse_model_answer_candidate(output: str) -> ModelAnswerCandidate:
     """解析新的 semantic-only final contract，不接受 host-owned Artifact bookkeeping。"""
 
-    decoded = _decode_json_object(output, "model answer candidate")
+    return _parse_claims(_decode_json_object(output, "model answer candidate"))
+
+
+def _parse_claims(decoded: Mapping[str, Any]) -> ModelAnswerCandidate:
     claims: list[ModelAnswerClaim] = []
     for idx, raw_claim in enumerate(_payload_list(decoded, "claims")):
         path = f"claims[{idx}]"
@@ -543,46 +542,48 @@ def finalize_answer(
 ) -> AnswerArtifact:
     """完成“解析 → 结构校验 → provenance 校验 → trusted hydrate”的提交前流程。"""
 
-    normalized = output.strip() if isinstance(output, str) else output
-    if isinstance(normalized, str) and is_structured_answer_envelope(normalized):
-        try:
-            decoded = json.loads(normalized)
-        except json.JSONDecodeError:
-            decoded = None
-        if isinstance(decoded, Mapping) and decoded.get("kind") == INSUFFICIENT_EVIDENCE_KIND:
-            outcome = _parse_empty_outcome(normalized, INSUFFICIENT_EVIDENCE_KIND)
-            if not has_incomplete_empty_result_evidence(tool_results):
-                raise _model_error("INVALID_FINAL_OUTPUT", "insufficient-evidence answer lacks incomplete empty retrieval")
-            return finalize_artifact_surface(
-                AnswerArtifact((AnswerContentBlock("insufficient-evidence", outcome.summary),), limitations=(*outcome.limitations, INSUFFICIENT_EVIDENCE_KIND)),
-                tool_results,
-            )
-        if isinstance(decoded, Mapping) and decoded.get("kind") == NO_RESULT_KIND:
-            no_result = parse_model_no_result_candidate(normalized)
-            if not has_verified_zero_result_evidence(tool_results):
+    return _finalize_decoded_answer(
+        decode_answer_output(output), run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids
+    )
+
+
+def _finalize_decoded_answer(
+    decoded: str | Mapping[str, Any],
+    *,
+    run_id: str | None,
+    tool_results: tuple[ToolResultRecord, ...],
+    scope: ExecutionScope,
+    accepted_run_ids: tuple[str, ...],
+) -> AnswerArtifact:
+    if isinstance(decoded, str):
+        if tool_results and not extract_inline_citation_handles(decoded):
+            outcome = classify_empty_result(tool_results)
+            if outcome is not None:
+                return _finalize_empty_answer(outcome, ModelAnswerNoResult(decoded), tool_results)
+        candidate = compile_markdown_answer(decoded, has_tool_results=bool(tool_results))
+    elif decoded.get("kind") in (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND):
+        kind = decoded["kind"]
+        empty = _parse_empty_outcome(decoded, kind)
+        if classify_empty_result(tool_results) != kind:
+            if kind == NO_RESULT_KIND:
                 raise _model_error("INVALID_FINAL_OUTPUT", "zero-result final answer lacks verified complete-and-empty retrieval evidence")
-            return finalize_artifact_surface(compile_model_no_result_answer(no_result), tool_results)
-        candidate = (
-            compile_model_answer_candidate(parse_model_answer_candidate(normalized), has_tool_results=bool(tool_results))
-            if isinstance(decoded, Mapping) and "claims" in decoded
-            else parse_answer_output(output)
-        )
+            raise _model_error("INVALID_FINAL_OUTPUT", "insufficient-evidence answer lacks incomplete empty retrieval")
+        return _finalize_empty_answer(kind, empty, tool_results)
+    elif "claims" in decoded:
+        candidate = compile_model_answer_candidate(_parse_claims(decoded), has_tool_results=bool(tool_results))
     else:
-        if not isinstance(normalized, str) or not normalized:
-            raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
-        if tool_results and not extract_inline_citation_handles(normalized):
-            if has_verified_zero_result_evidence(tool_results):
-                return finalize_artifact_surface(
-                    AnswerArtifact((AnswerContentBlock("answer", normalized),)),
-                    tool_results,
-                )
-            if has_incomplete_empty_result_evidence(tool_results):
-                return finalize_artifact_surface(
-                    AnswerArtifact(
-                        (AnswerContentBlock("insufficient-evidence", normalized),),
-                        limitations=(INSUFFICIENT_EVIDENCE_KIND,),
-                    ),
-                    tool_results,
-                )
-        candidate = compile_markdown_answer(normalized, has_tool_results=bool(tool_results))
+        candidate = _parse_candidate(decoded)
     return validate_answer_artifact(candidate, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids)
+
+
+def _finalize_empty_answer(
+    kind: str, empty: ModelAnswerNoResult, tool_results: tuple[ToolResultRecord, ...]
+) -> AnswerArtifact:
+    if kind == NO_RESULT_KIND:
+        artifact = compile_model_no_result_answer(empty)
+    else:
+        artifact = AnswerArtifact(
+            (AnswerContentBlock("insufficient-evidence", empty.summary),),
+            limitations=(*empty.limitations, INSUFFICIENT_EVIDENCE_KIND),
+        )
+    return finalize_artifact_surface(artifact, tool_results)

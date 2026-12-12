@@ -25,7 +25,7 @@ from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_DIR = ROOT / "data/evaluation/eval-v2-20261122"
@@ -67,16 +67,11 @@ def _install_baseline_patches() -> None:
     # 1. Disable JSON unescaped-quote repair across all call sites.
     import trivae.query.evidence as evidence_mod
     import trivae.query.json_repair as json_repair_mod
-    import trivae.query.orchestrator as orchestrator_mod
-    import trivae.query.streaming as streaming_mod
 
     def _disabled_repair(_raw: str) -> None:
         return None
 
     json_repair_mod.repair_unescaped_json_quotes = _disabled_repair  # type: ignore[assignment]
-    streaming_mod.repair_unescaped_json_quotes = _disabled_repair  # type: ignore[assignment]
-    evidence_mod.repair_unescaped_json_quotes = _disabled_repair  # type: ignore[assignment]
-    orchestrator_mod.repair_unescaped_json_quotes = _disabled_repair  # type: ignore[assignment]
 
     # 2. Revert R2 (SemanticRetrieval capacity truncation to pre-ce553277 time order).
     source = subprocess.run(
@@ -116,7 +111,7 @@ def _install_baseline_patches() -> None:
             envelope = replace(envelope, data=reverted_data)
         return orig_project(envelope, record, *args, **kwargs)
 
-    evidence_mod.project_tool_result_for_model = _baseline_project_tool_result_for_model  # type: ignore[assignment]
+    evidence_mod.project_tool_result_for_model = _baseline_project_tool_result_for_model
 
 
 def _verify_arm_wiring(arm: str) -> None:
@@ -125,15 +120,13 @@ def _verify_arm_wiring(arm: str) -> None:
     import trivae.bootstrap.application as app_mod
     import trivae.query.evidence as evidence_mod
     import trivae.query.runtime.openai_tools as tools_mod
-    import trivae.query.streaming as streaming_mod
     from trivae.query.evidence import finalize_answer_gracefully
 
     raw_quote_bad = (
         '{"claims":[{"text":"关键不是"不断提醒"","finding":"f","criterion":"c",'
         '"sufficiency":"sufficient","sources":[],"limitations":[]}],"limitations":[]}'
     )
-    probe_json = evidence_mod.repair_unescaped_json_quotes(raw_quote_bad)
-    probe_stream = streaming_mod.repair_unescaped_json_quotes(raw_quote_bad)
+    res = finalize_answer_gracefully(raw_quote_bad, run_id="r", tool_results=(), scope=app_mod.ExecutionScope())
 
     if arm == "baseline":
         assert app_mod.SemanticRetrieval.__module__ == "trivae.retrieval.semantic._ab_baseline_retrieval", (
@@ -141,14 +134,10 @@ def _verify_arm_wiring(arm: str) -> None:
         )
         assert tools_mod.project_tool_result_for_model is evidence_mod.project_tool_result_for_model
         assert tools_mod.project_tool_result_for_model.__name__ == "_baseline_project_tool_result_for_model"
-        assert probe_json is None and probe_stream is None
-        res = finalize_answer_gracefully(raw_quote_bad, run_id="r", tool_results=(), scope=app_mod.ExecutionScope())
         assert res.error is not None and res.error.code == "INVALID_ANSWER_ARTIFACT"
     else:
         assert app_mod.SemanticRetrieval.__module__ == "trivae.retrieval.semantic.retrieval"
         assert tools_mod.project_tool_result_for_model.__name__ == "project_tool_result_for_model"
-        assert probe_json is not None and probe_stream is not None
-        res = finalize_answer_gracefully(raw_quote_bad, run_id="r", tool_results=(), scope=app_mod.ExecutionScope())
         assert res.error is None and res.diagnostics.degradation_codes == ("repaired_unescaped_json_quotes",)
     print(f"[{arm}] wiring self-check PASSED", flush=True)
 
@@ -269,6 +258,7 @@ async def _run_arm_async(arm: str, record_dir: Path, case_filter: list[str] | No
     from trivae.config.settings import load_settings
     from trivae.evaluation.capability_conditions import FORMAL_RUNTIME, FORMAL_TOOLS
     from trivae.evaluation.contracts import EvaluationCaseBundle, EvaluationSuite
+    from trivae.evaluation.store import SQLiteEvaluationStore
     from trivae.evaluation.variant import ControlledVariant
     from trivae.evaluation.workspace import EvaluationWorkspace
 
@@ -385,8 +375,8 @@ async def _run_arm_async(arm: str, record_dir: Path, case_filter: list[str] | No
                             await asyncio.sleep(5 * attempt)
                             continue
                         # Find the persisted run recorded before exception was re-raised.
-                        all_saved = app.evaluation_store.list_runs()
-                        matching = [r for r in all_saved if r.case_id == case.case_id]
+                        store = cast(SQLiteEvaluationStore, app.evaluation_store)
+                        matching = store.list_runs(case_id=case.case_id)
                         if matching:
                             run = matching[-1]
                         break
@@ -408,7 +398,7 @@ async def _run_arm_async(arm: str, record_dir: Path, case_filter: list[str] | No
                         )
                         telemetry = _extract_trace_telemetry(trace_dict)
                     if run.terminal_status == "completed" and run.query_result:
-                        conv_id = run.query_result.get("conversation_id")
+                        conv_id = cast(str | None, run.query_result.get("conversation_id"))
                         artifact = _read_lossless_answer_artifact(workspace.database_path, conv_id)
                         if artifact is not None:
                             (cdir / "answer_artifact.json").write_text(
@@ -588,7 +578,6 @@ async def _run_judge_async(
                         settings,
                         system_prompt=system_prompt,
                         user_prompt=json.dumps(payload, ensure_ascii=False),
-                        session_id=f"{run.run_id}-{rubric_version}-a{attempt}",
                     )
                     dt = round(time.perf_counter() - t0, 2)
                     (out_case / "response.json").write_text(
@@ -606,13 +595,13 @@ async def _run_judge_async(
                     store.save_review(review)
                     review_dict = review.to_dict()
                     review_file.write_text(json.dumps(review_dict, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    qa = review_dict["quality_axes"]
+                    qa = review.quality_axes
                     axis_str = " ".join(f"{ax}={qa[ax]['score']}" for ax in expected_axes)
-                    prio = review_dict.get("adjudication_priority")
+                    prio = review.adjudication_priority
                     prio_str = f" prio={prio}" if prio else ""
                     print(
                         f"[judge] ({idx:02d}/{len(queue)}) {arm}/{cid}: {axis_str}{prio_str} "
-                        f"diags={len(review_dict.get('diagnostics', []))} ({dt}s)",
+                        f"diags={len(review.diagnostics)} ({dt}s)",
                         flush=True,
                     )
                     last_exc = None
@@ -727,7 +716,6 @@ async def _run_pairwise_async(
                             settings,
                             system_prompt=PAIRWISE_JUDGE_PROMPT,
                             user_prompt=json.dumps(payload, ensure_ascii=False),
-                            session_id=f"pw-{cid}-{order_name}-a{attempt}",
                         )
                         dt = round(time.perf_counter() - t0, 2)
                         (out_case / f"response-{order_name}.json").write_text(
@@ -935,12 +923,10 @@ def _generate_report(
 
         b_scores = {ax: (br["quality_axes"][ax]["score"] if br else None) for ax in axes}
         c_scores = {ax: (cr["quality_axes"][ax]["score"] if cr else None) for ax in axes}
-        deltas = {
-            ax: (c_scores[ax] - b_scores[ax])
-            if (isinstance(b_scores[ax], int) and isinstance(c_scores[ax], int))
-            else None
-            for ax in axes
-        }
+        deltas = {}
+        for ax in axes:
+            baseline, candidate = b_scores[ax], c_scores[ax]
+            deltas[ax] = candidate - baseline if isinstance(baseline, int) and isinstance(candidate, int) else None
 
         entry: dict[str, Any] = {
             "case_id": cid,
@@ -957,7 +943,7 @@ def _generate_report(
             "candidate_diags": len(cr.get("diagnostics", [])) if cr else None,
         }
         per_case.append(entry)
-        if all(isinstance(b_scores[ax], int) and isinstance(c_scores[ax], int) for ax in axes):
+        if all(delta is not None for delta in deltas.values()):
             paired_both.append(entry)
             if sem_used:
                 sem_used_paired.append(entry)

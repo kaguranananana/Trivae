@@ -127,7 +127,7 @@ try {
   await capture('06-admin-overview-desktop.png')
 
   await page.getByTestId('admin-nav-models').click()
-  await page.getByTestId('admin-tab-models').waitFor({ timeout: 10000 })
+  await page.getByTestId('admin-web-model-select').waitFor({ timeout: 10000 })
   await assertNoHorizontalOverflow('desktop-admin-models')
   await capture('07-admin-models-desktop.png')
 

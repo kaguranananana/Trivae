@@ -67,7 +67,6 @@ async def main_async(args: argparse.Namespace) -> None:
                 settings,
                 system_prompt=judge_prompt,
                 user_prompt=json.dumps(payload, ensure_ascii=False),
-                session_id=run.run_id,
             )
             (args.record_dir / "response.json").write_text(
                 json.dumps(completion_record(completion), ensure_ascii=False, indent=2) + "\n"

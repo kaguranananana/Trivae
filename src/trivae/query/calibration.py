@@ -183,7 +183,7 @@ class EvidenceAnswerCalibrator:
             return CalibrationOutcome("aborted", draft_finalization, "aborted_before_calibration", draft_claim_count=draft_claim_count)
 
         evidence_pack, draft_payload, msg_count, struct_count, cited_complete = build_calibration_evidence_pack(
-            draft_artifact, tool_results, prior_context=request.prior_context
+            draft_artifact, tool_results
         )
         if msg_count == 0 and struct_count == 0:
             return CalibrationOutcome("skipped", draft_finalization, "empty_evidence_pack", draft_claim_count=draft_claim_count)

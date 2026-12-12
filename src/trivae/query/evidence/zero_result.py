@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from typing import Literal
 
+from trivae.query.evidence.models import INSUFFICIENT_EVIDENCE_KIND, NO_RESULT_KIND
 from trivae.query.evidence.tool_records import ToolResultRecord
 
 
@@ -55,8 +57,6 @@ _INCOMPLETE_ZERO_SIGNALS = frozenset(
 def _is_complete_empty_retrieval_record(record: ToolResultRecord) -> bool:
     """单个 retrieval record 是否构成“明确成功且完整确定为空”的证据。"""
 
-    if record.tool_name not in _RETRIEVAL_TOOL_NAMES:
-        return False
     # error/partial envelope 一律不构成 proof；error_code 同时记录在 limitations。
     if record.status != "ok":
         return False
@@ -97,29 +97,20 @@ def _is_auxiliary_sql_aggregate(
     return True
 
 
-def has_verified_zero_result_evidence(tool_results: tuple[ToolResultRecord, ...]) -> bool:
-    """kind=no_result 的 positive-proof 判定。
+def classify_empty_result(
+    tool_results: tuple[ToolResultRecord, ...],
+) -> Literal["no_result", "insufficient_evidence"] | None:
+    """根据检索执行事实决定唯一允许的空结果类型，None 表示没有空结果证明。"""
 
-    必须同时满足：
-    1. 至少一次相关 retrieval 调用存在记录；
-    2. 所有相关 retrieval 调用都 status=ok 且无 partial/error/incomplete coverage/
-       truncation 信号（任何一条失败路径都会让"没有数据"结论不完备）；
-    3. 当前 run 无候选消息或普通结构化数据行；明确时间窗的完整零条证明可与
-       数值型 SQL 聚合统计并存，统计行本身仍是可引用事实。
-    """
-
-    retrieval_records = [
-        record for record in tool_results if record.tool_name in _RETRIEVAL_TOOL_NAMES
-    ]
+    retrieval_records = [record for record in tool_results if record.tool_name in _RETRIEVAL_TOOL_NAMES]
     if not retrieval_records:
-        return False
-    if any(
-        not _is_complete_empty_retrieval_record(record)
-        for record in retrieval_records
-    ):
-        return False
+        return None
+    if not all(_is_complete_empty_retrieval_record(record) for record in retrieval_records):
+        if any(record.status == "error" for record in tool_results) or tool_results_have_result_facts(tool_results):
+            return None
+        return INSUFFICIENT_EVIDENCE_KIND
     if not tool_results_have_result_facts(tool_results):
-        return True
+        return NO_RESULT_KIND
     # get_recent_messages 对明确时间窗返回 complete/0 时，SQL 的聚合统计行不表示
     # 该时间窗存在消息。其他检索和任意消息/非聚合行仍按原契约拒绝 no_result。
     recent = next(
@@ -132,27 +123,24 @@ def has_verified_zero_result_evidence(tool_results: tuple[ToolResultRecord, ...]
         None,
     )
     if recent is None or any(record.message_items for record in tool_results):
-        return False
+        return None
     start = recent.query_scope_snapshot.get("start_timestamp")
     end = recent.query_scope_snapshot.get("end_timestamp")
     if not isinstance(start, int) or not isinstance(end, int):
-        return False
-    return all(
+        return None
+    if all(
         record.tool_name == "get_schema"
         or not record.structured_items
         or _is_auxiliary_sql_aggregate(record, start_timestamp=start, end_timestamp=end)
         for record in tool_results
-    )
+    ):
+        return NO_RESULT_KIND
+    return None
+
+
+def has_verified_zero_result_evidence(tool_results: tuple[ToolResultRecord, ...]) -> bool:
+    return classify_empty_result(tool_results) == NO_RESULT_KIND
 
 
 def has_incomplete_empty_result_evidence(tool_results: tuple[ToolResultRecord, ...]) -> bool:
-    """成功读取了可恢复材料但覆盖不完整且没有可引用事实时，可正式表达取证不足。"""
-
-    retrieval = tuple(record for record in tool_results if record.tool_name in _RETRIEVAL_TOOL_NAMES)
-    # 工具执行失败继续显式失败；这个结果形态只处理真实的部分覆盖空检索。
-    if not retrieval or any(record.status == "error" for record in tool_results):
-        return False
-    if tool_results_have_result_facts(tool_results):
-        return False
-    return any(not _is_complete_empty_retrieval_record(record) for record in retrieval)
-
+    return classify_empty_result(tool_results) == INSUFFICIENT_EVIDENCE_KIND

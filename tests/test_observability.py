@@ -16,7 +16,7 @@ from trivae.observability.contracts import NormalizedQueryEvent, TraceContractEr
 from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import SQLiteTraceStore, TraceStoreError
 from trivae.query.contracts import QueryRequest
-from trivae.query.runtime.contracts import AgentRunRequest, RuntimeErrorInfo, RuntimeEvent, RuntimeResult
+from trivae.query.runtime.contracts import AgentRunRequest, RuntimeEvent, RuntimeResult
 
 
 class _CompletedRuntime:
@@ -32,27 +32,6 @@ class _CompletedRuntime:
             termination="completed",
             tool_calls=(),
             run_id="runtime-run-1",
-        )
-
-
-class _FailedRuntime:
-    """返回显式 Runtime failure，验证 Query terminal 不会伪装成成功。"""
-
-    async def run(self, request):
-        """返回 runtime-owned failure。"""
-
-        return RuntimeResult(
-            final_answer=None,
-            provider="test-provider",
-            model="test-model",
-            termination="failed",
-            tool_calls=(),
-            error=RuntimeErrorInfo(
-                code="RUNTIME_TEST_FAILURE",
-                message="test runtime failure",
-                category="test",
-            ),
-            run_id="runtime-failed-1",
         )
 
 

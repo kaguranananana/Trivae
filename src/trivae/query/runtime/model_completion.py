@@ -13,7 +13,6 @@ from trivae.auth import ChatGPTAuthManager
 from trivae.config.model_capabilities import resolve_reasoning_effort
 from trivae.config.settings import ModelSettings
 from trivae.query.runtime.chatgpt_responses import (
-    ChatGPTResponsesError,
     ChatGPTResponsesModel,
     project_response_usage,
 )
@@ -48,7 +47,6 @@ async def complete_json(
     *,
     system_prompt: str,
     user_prompt: str,
-    session_id: str,
 ) -> ModelCompletion:
     """Request one JSON object; subscription models use OAuth and the official Responses stream."""
 
@@ -58,7 +56,6 @@ async def complete_json(
         settings,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        session_id=session_id,
     )
 
 
@@ -81,8 +78,6 @@ async def _complete_chatgpt(settings: ModelSettings, *, system_prompt: str, user
     started = perf_counter()
     try:
         response, transport = await model.collect_response(payload)
-    except ChatGPTResponsesError:
-        raise
     finally:
         await model.close()
     content = response.output_text
@@ -117,7 +112,6 @@ async def _complete_api_key(
     *,
     system_prompt: str,
     user_prompt: str,
-    session_id: str,
 ) -> ModelCompletion:
     reasoning_effort = resolve_reasoning_effort(provider=settings.provider, model_name=settings.model_name)
     request: dict[str, object] = {

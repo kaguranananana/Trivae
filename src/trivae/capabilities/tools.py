@@ -41,7 +41,6 @@ from trivae.retrieval.structured import (
     StructuredMessageResult,
 )
 
-RetrievalToolData = RetrievalResult | SemanticRetrievalResult | HybridRetrievalResult
 ToolInput = (
     SearchMessagesInput
     | SemanticSearchInput

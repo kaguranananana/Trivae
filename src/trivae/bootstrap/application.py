@@ -640,7 +640,6 @@ class TrivaeApplication:
         # 一个 adapter 同时消费 normalized facts 与 Runtime delta，并独立分配 Query live sequence。
         stream_adapter = QueryStreamAdapter(
             dispatch_stream_event,
-            trace_id=trace_id,
             thinking_visibility_policy=self._resolve_thinking_policy(thinking_visibility_policy),
             provisional_answer_streaming=provisional_answer_streaming,
         )

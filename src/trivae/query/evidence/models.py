@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Mapping, TypeAlias
+from typing import Final, Literal, Mapping, TypeAlias
 
 from trivae.query.evidence.types import (
     _MISSING_STRUCTURED_VALUE,
@@ -424,8 +424,8 @@ class ModelAnswerCandidate:
         object.__setattr__(self, "limitations", _limitations("candidate limitations", self.limitations))
 
 
-NO_RESULT_KIND = "no_result"
-INSUFFICIENT_EVIDENCE_KIND = "insufficient_evidence"
+NO_RESULT_KIND: Final = "no_result"
+INSUFFICIENT_EVIDENCE_KIND: Final = "insufficient_evidence"
 
 
 @dataclass(frozen=True)

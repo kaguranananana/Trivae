@@ -43,14 +43,25 @@ target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = [
+    "E4", "E7", "E9", "F", "I",
+    "ARG001", "B007", "B012", "B017", "B018", "B023", "SIM114", "TRY203",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Test doubles and fixtures often require a caller-defined signature.
+"tests/**" = ["ARG001"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["src"]
+files = ["src", "scripts/judge_capability.py", "scripts/run_eval_v2_e2e_ab.py"]
 check_untyped_defs = true
 disallow_untyped_defs = true
 warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = "trivae.query.*"
+warn_unreachable = true
 
 [dependency-groups]
 dev = [

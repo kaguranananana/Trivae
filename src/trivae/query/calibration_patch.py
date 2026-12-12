@@ -7,10 +7,11 @@ import re
 from collections.abc import Mapping
 from typing import Literal
 
-from trivae.query.calibration_evidence import _index_tool_results, _reply_key
+from trivae.query import json_repair
+from trivae.query.calibration_evidence import _index_tool_results
 from trivae.query.evidence import ToolResultRecord
 from trivae.query.evidence.inline_citations import extract_inline_citation_handles
-from trivae.query.json_repair import repair_unescaped_json_quotes
+from trivae.query.evidence.tool_records import reply_key
 
 _OVERGENERALIZE_RE = re.compile(
     r"共识|一致认为|大家普遍|普遍认为|主流观点|主流做法|最主流|常见做法|常见折中|相当一部分|倾向判断|多数人|大家都|高性价比|通行做法|被提到最多|最省事|最典型|最值得关注|常有"
@@ -59,7 +60,7 @@ def build_static_risk_flags(
             else:
                 distinct_authors.add(author)
             if msg.reply_to_source_message_id is not None:
-                pk = index.reply_key_to_entry_key.get(_reply_key(msg, msg.reply_to_source_message_id))
+                pk = index.reply_key_to_entry_key.get(reply_key(msg, msg.reply_to_source_message_id))
                 if pk is not None and pk in index.by_entry_key:
                     p_handle = index.by_entry_key[pk][0]
                     if p_handle not in source_set:
@@ -88,13 +89,10 @@ def apply_calibration_patch(
     try:
         decoded = json.loads(raw)
     except (TypeError, ValueError):
-        repaired = repair_unescaped_json_quotes(raw)
+        repaired = json_repair.repair_unescaped_json_quotes(raw)
         if repaired is None:
             return "invalid", None, 0
-        try:
-            decoded = json.loads(repaired[0])
-        except (TypeError, ValueError):
-            return "invalid", None, 0
+        decoded = json.loads(repaired[0])
     if not isinstance(decoded, Mapping):
         return "invalid", None, 0
     if "claims" in decoded:

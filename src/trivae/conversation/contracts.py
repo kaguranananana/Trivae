@@ -283,9 +283,7 @@ class ConversationScopeSelector:
     def __post_init__(self) -> None:
         if self.allowed_session_ids is None:
             return
-        if isinstance(self.allowed_session_ids, (str, bytes)) or not isinstance(
-            self.allowed_session_ids, (tuple, list)
-        ):
+        if not isinstance(self.allowed_session_ids, (tuple, list)):
             raise ConversationError("selector session identity must be a tuple of session ids or None")
         normalized = [_required_text("selector session id", item) for item in self.allowed_session_ids]
         if not normalized:

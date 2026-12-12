@@ -7,10 +7,10 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Iterable, Literal
 
 from trivae.observability.contracts import FailureInfo
+from trivae.query import json_repair
 from trivae.query.calibration import AnswerCalibrator, execute_orchestrator_calibration
 from trivae.query.contracts import QueryDiagnostic, QueryRequest, QueryResult
 from trivae.query.evidence import MAX_CONTENT_BLOCKS, FinalizationErrorInfo, finalize_answer_gracefully
-from trivae.query.json_repair import repair_unescaped_json_quotes
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntime, RuntimeEvent, RuntimeResult
 
 if TYPE_CHECKING:
@@ -35,12 +35,12 @@ class QueryOrchestrator:
     def _answer_candidate_observation(output: str | None) -> dict[str, object]:
         """提取不含正文的 candidate 形状指标，供 Trace 定位答案深度层级。"""
 
-        if not isinstance(output, str) or not output.strip():
+        if not isinstance(output, str) or not output.lstrip().startswith("{"):
             return {}
         try:
             decoded = json.loads(output)
         except (TypeError, ValueError):
-            repaired = repair_unescaped_json_quotes(output)
+            repaired = json_repair.repair_unescaped_json_quotes(output)
             if repaired is None:
                 return {}
             decoded = json.loads(repaired[0])
