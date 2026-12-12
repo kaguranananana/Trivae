@@ -34,7 +34,7 @@ Canonical 库新增 `canonical_message_changes(revision, old_session_id, old_tim
 
 增量在一个 `BEGIN IMMEDIATE` 事务中执行：
 
-1. 获得写锁后重新检查 base revision、identity 和 metadata/vector 完整性。
+1. 获得写锁后重新检查 base revision、identity 和 metadata/vector 完整性。两侧的 vector_id 都是唯一主键，按编号交集计算缺失和孤立向量的数量。用时间索引读取 metadata 编号，避免逐条回查 vec0。更新后的完整性校验和续建使用同一规则。
 2. 把受影响旧块的输入及 float32 向量保存到 SQLite TEMP 表，成对删除该范围 vec0 和 metadata。
 3. 用原 Chunker 生成新块；按输入全文相等从 TEMP 池取回旧向量。Parent 或 Child ID 变了但模型输入不变时，同样可以复用。
 4. 只有缺失的输入调用 provider；输入全部可复用或纯 void 变化时不 preload 模型。新 metadata 与对应向量仍成对写入。
@@ -47,6 +47,8 @@ Canonical 库新增 `canonical_message_changes(revision, old_session_id, old_tim
 Canonical 与 semantic 是两个数据库，最终检查和提交不是跨库全局事务；检查后立刻发生的新 Canonical 提交仍可能使刚发布索引变旧，但检索动态比较 revision 会拒绝它，下轮处理新的变更。不能据 completed 单独声称当前数据库一定 fresh。
 
 ## 自动导入与运维
+
+云端的[资源配置](../../deploy/systemd/trivae-semantic-update.service.d/resources.conf)只作用于定时索引服务。在 2 GiB 主机上设置 640 MiB 内存软限制、每连接 16 MiB SQLite 缓存上限，关闭 SQLite 内存映射，调低 CPU 和磁盘调度优先级。安装到同名服务的 `.service.d/` 目录后运行 `systemctl daemon-reload`，下轮启动生效。卸载时移走该配置并重新加载。保持[每 15 分钟调度](../../deploy/systemd/trivae-semantic-update.timer)，完整性校验仍在每次更新时执行。
 
 链路为 `稳定 QCE 快照 → Canonical 文件事务与位置日志 → 持久索引队列 → lexical rebuild → semantic update → queue ack`。
 

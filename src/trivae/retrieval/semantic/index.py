@@ -792,34 +792,25 @@ class SQLiteSemanticIndex:
     def _vector_row_counts(self, dimension: int) -> tuple[int, int, int, int]:
         """续建与完整性检查共享 metadata/vector 一一对应检查，不读取向量正文。"""
 
-        metadata_count = int(self._connection.execute("SELECT COUNT(*) FROM semantic_chunks").fetchone()[0])
         table = self._vector_table(dimension)
         exists = self._connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
         ).fetchone()
-        if exists is None and metadata_count == 0:
+        if exists is None and self._connection.execute("SELECT 1 FROM semantic_chunks LIMIT 1").fetchone() is None:
             # 模型首次调用前失败时，vec 表尚未创建，零块是合法未完成状态。
             return 0, 0, 0, 0
-        vector_count = int(self._connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        missing = int(
-            self._connection.execute(
-                f"""
-                SELECT COUNT(*) FROM semantic_chunks AS c
-                LEFT JOIN {table} AS v ON v.vector_id = c.vector_id
-                WHERE v.vector_id IS NULL
-                """
-            ).fetchone()[0]
-        )
-        orphan = int(
-            self._connection.execute(
-                f"""
-                SELECT COUNT(*) FROM {table} AS v
-                LEFT JOIN semantic_chunks AS c ON c.vector_id = v.vector_id
-                WHERE c.vector_id IS NULL
-                """
-            ).fetchone()[0]
-        )
-        return metadata_count, vector_count, missing, orphan
+        # 两侧 vector_id 都是唯一主键。只顺序读取编号做交集，避免对 vec0 逐块随机查向量。
+        # 时间索引覆盖 rowid（即 vector_id），无需遍历存放 embedding_input 的宽表。
+        metadata_count, vector_count, paired = self._connection.execute(
+            f"""
+            WITH vectors AS MATERIALIZED (SELECT vector_id FROM {table})
+            SELECT (SELECT COUNT(*) FROM semantic_chunks), (SELECT COUNT(*) FROM vectors), COUNT(*) FROM (
+                SELECT vector_id FROM semantic_chunks INDEXED BY semantic_chunks_session_time
+                INTERSECT SELECT vector_id FROM vectors
+            )
+            """
+        ).fetchone()
+        return metadata_count, vector_count, metadata_count - paired, vector_count - paired
 
     def _create_vector_table(self, dimension: int) -> None:
         table = self._vector_table(dimension)

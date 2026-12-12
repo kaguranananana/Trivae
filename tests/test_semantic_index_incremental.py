@@ -280,3 +280,39 @@ def test_wal_upgrade_preserves_an_already_open_legacy_reader(tmp_path: Path) -> 
         if writer:
             writer.close()
         legacy.close()
+
+
+def test_vector_pair_check_avoids_per_chunk_lookups_and_rejects_disjoint_ids(tmp_path: Path) -> None:
+    """校验成本不能包含逐行 vec0 点查。两表等长但缺失和孤立同时存在也要拒绝。"""
+
+    index = SQLiteSemanticIndex(tmp_path / "paired.sqlite3")
+    try:
+        index.start_rebuild(IDENTITY, 128, canonical_revision=7)
+        index.insert_chunks(tuple((chunk(str(n), n, "样本"), (1.0, 0.0, 0.0)) for n in range(128)))
+        index.update_progress(128)
+        index.finish("completed")
+
+        connection = index._connection
+        statements: list[str] = []
+        connection.set_trace_callback(statements.append)
+        try:
+            assert index._vector_row_counts(3) == (128, 128, 0, 0)
+        finally:
+            connection.set_trace_callback(None)
+        # 包括 sqlite-vec 内部执行的 SQL，允许固定开销和按块扫描。
+        assert len(statements) < 32, len(statements)
+
+        with connection:
+            # 仅移动两个编号，保持两侧行数与状态表一致，排除数量不符导致的拒绝。
+            connection.execute("UPDATE semantic_chunks SET vector_id = vector_id + 128 WHERE vector_id IN (1, 2)")
+        assert index._vector_row_counts(3) == (128, 128, 2, 2)
+        report = index.integrity_report(IDENTITY)
+        assert report.status == "invalid"
+        assert (report.missing_vector_count, report.orphan_vector_count) == (2, 2)
+        with pytest.raises(SemanticIndexStorageError, match="metadata/vector mismatch"):
+            with index.incremental_transaction(
+                IDENTITY, 128, base_revision=7, canonical_revision=8, forwarded_message_count=0,
+            ):
+                pytest.fail("unpaired vector identities must block incremental publication")
+    finally:
+        index.close()
