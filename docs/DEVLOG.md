@@ -4,6 +4,11 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 云端向量索引调度
+
+- 近四轮增量更新耗时 71–115 秒，将 [systemd 定时器](../deploy/systemd/trivae-semantic-update.timer) 从每两小时改为每 15 分钟，沿用原有 oneshot 服务。云端临时文件通过 `systemd-analyze verify`，`systemd-analyze calendar --iterations=5` 确认跨小时仍间隔 15 分钟。
+- 云端只重启定时器，自动补跑 16:03:48–16:05:15（退出 0），下一次 16:15，Web 和 OneBot 均 active。回滚时从 `/opt/trivae/.timer-backup-QKEhApyc/` 恢复同名文件到 `/etc/systemd/system/`，再执行 `systemctl daemon-reload && systemctl restart trivae-semantic-update.timer`。
+
 ## 2026-12-12 · 对话入口、模型配置与 QQ 群管理
 
 - 复现了环境模型与可选列表不符、群目录仅列本地且等待统计、切换后台丢草稿、查询详情残留旧结果。网页和 QQ 从 YAML 选择，后台按文件版本保存模型与通道，密钥另存。群目录从接收端的反向 WS 同步，分群只保存已改项，采集与 @ 回复互不覆盖。保留旧版显式选择直到首次保存通道。
