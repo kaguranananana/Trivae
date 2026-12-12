@@ -326,6 +326,12 @@ class TrivaeApplication:
             raise RuntimeError("semantic index builder is not configured")
         return self._semantic_builder.update()
 
+    def scheduled_semantic_update(self) -> tuple[SemanticBuildStats, dict[str, object]]:
+        if self._semantic_index is None:
+            raise RuntimeError("semantic index is not configured")
+        with self.read_snapshot():
+            return self._semantic_index.scheduled_update(self.update_semantic_index, self.validate_semantic_index)
+
     def semantic_index_status(self) -> SemanticIndexStatusReport:
         """返回当前 provider/chunker 与 derived index 的可运维状态。"""
 

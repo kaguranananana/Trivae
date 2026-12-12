@@ -251,8 +251,9 @@ def test_incremental_update_commits_pinned_snapshot_under_concurrent_writes(tmp_
         assert_full_equivalent(application, tmp_path, current)
 
 
+@pytest.mark.parametrize("extra_args", [[], ["--scheduled"]])
 def test_cli_semantic_update_validates_pinned_snapshot_under_concurrent_writes(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra_args: list[str]
 ) -> None:
     """CLI `trivae semantic update` 在并发写入下应以 0 退出并如实分离本轮校验与实时滞后。"""
 
@@ -277,7 +278,7 @@ def test_cli_semantic_update_validates_pinned_snapshot_under_concurrent_writes(
             return super().embed_documents(texts)
 
     with patch('trivae.interfaces.cli.semantic.create_embedding_provider', return_value=CliConcurrentProvider()):
-        exit_code = cli_main(['semantic', 'update', '--database', str(database)])
+        exit_code = cli_main(['semantic', 'update', '--database', str(database), *extra_args])
 
     assert exit_code == 0
     assert fired["done"] is True
@@ -389,7 +390,8 @@ def test_gap_boundaries_include_old_and_new_components(tmp_path: Path, change: s
         assert_full_equivalent(application, tmp_path, current)
 
 
-def test_abrupt_process_exit_rolls_back_vec_and_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_abrupt_process_exit_rolls_back_vec_and_metadata(tmp_path: Path, scheduled: bool) -> None:
     """子进程写入 vec0 后直接退出，重开必须只看到旧发布版本，再完成局部重放。"""
 
     import subprocess
@@ -399,7 +401,10 @@ def test_abrupt_process_exit_rolls_back_vec_and_metadata(tmp_path: Path) -> None
     with create_application(database, semantic_provider=_ResumeProvider()) as application:
         import_messages(application, tmp_path, messages(0, 12) + messages(100, 12))
         current = builder(application)
-        current.update()
+        if scheduled:
+            application.scheduled_semantic_update()
+        else:
+            current.update()
         previous = rows(current.store)
         revision = current.store.state().canonical_revision
         import_messages(application, tmp_path, messages(12, 4), 'new.json')
@@ -418,14 +423,21 @@ with create_application(Path(sys.argv[1]), semantic_provider=_ResumeProvider()) 
         original(chunks)
         os._exit(73)
     current.store.insert_chunks = stop_after_write
-    current.update()
-''', str(database)], capture_output=True, text=True)
+    if sys.argv[2] == "True":
+        application.scheduled_semantic_update()
+    else:
+        current.update()
+''', str(database), str(scheduled)], capture_output=True, text=True)
     assert process.returncode == 73, process.stderr
     with create_application(database, semantic_provider=_ResumeProvider()) as application:
         current = builder(application)
         assert rows(current.store) == previous
         assert current.store.state().canonical_revision == revision
-        stats = current.update()
+        if scheduled:
+            stats, report = application.scheduled_semantic_update()
+            assert report["scope"] == "full" and report["reason"] == "baseline"
+        else:
+            stats = current.update()
         assert stats.build_mode == 'incremental'
         assert stats.reused_chunk_count > stats.embedding_count
         assert_full_equivalent(application, tmp_path, current)

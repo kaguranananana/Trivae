@@ -137,7 +137,10 @@ def _run_semantic_command(args: argparse.Namespace) -> int:
         ) as application:
             rebuild: dict[str, object] | None = None
             integrity: dict[str, object] | None = None
-            if args.semantic_command == "update":
+            if args.semantic_command == "update" and args.scheduled:
+                stats, integrity = application.scheduled_semantic_update()
+                rebuild = stats.to_dict()
+            elif args.semantic_command == "update":
                 # 增量更新与完整性校验共享同一 WAL 只读快照，避免 OneBot 并发写入导致刚发布即误报 stale；
                 # 退出快照后再读取实时 status，如实汇报本轮发布水位与当前最新 lag。
                 with application.read_snapshot():

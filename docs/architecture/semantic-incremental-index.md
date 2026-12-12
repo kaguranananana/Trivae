@@ -30,11 +30,11 @@ Canonical 库新增 `canonical_message_changes(revision, old_session_id, old_tim
 
 派生索引增加 nullable `semantic_chunks.embedding_input` 与 `semantic_index_state.embedding_input_format`。保存的是 Chunker 已限制长度的实际模型输入，默认最多 6000 字符，仅用来证明向量输入相等；Citation、正文恢复与最终证据继续读 Canonical。这是对原来仅存范围元数据的必要扩展：同边界正文可改，项目又禁止内容指纹，只靠 ID 无法判断可复用性。
 
-只有 identity 完全相同、上版状态 completed、原生／内部覆盖完整且全部输入凭据存在时，才允许作为增量基线。旧格式在下一次需要更新时完整重建一次；未完成的新格式全量构建在同快照仍使用既有 resume，跨快照先完整重建。模型／维度／pooling／query instruction／Chunker version 或 config 改变也使用完整 rebuild。CLI 的 `trivae semantic rebuild` 与 `--resume` 保留。
+增量基线要求 identity 完全相同、上版状态 completed、原生／内部覆盖完整、输入格式可回放。手动更新每次查全部输入，定时更新沿用上次全检和后续逐轮检查结果。旧格式在下一次需要更新时完整重建一次；未完成的新格式全量构建在同快照仍使用既有 resume，跨快照先完整重建。模型／维度／pooling／query instruction／Chunker version 或 config 改变也使用完整 rebuild。CLI 的 `trivae semantic rebuild` 与 `--resume` 保留。
 
 增量在一个 `BEGIN IMMEDIATE` 事务中执行：
 
-1. 获得写锁后重新检查 base revision、identity 和 metadata/vector 完整性。两侧的 vector_id 都是唯一主键，按编号交集计算缺失和孤立向量的数量。用时间索引读取 metadata 编号，避免逐条回查 vec0。更新后的完整性校验和续建使用同一规则。
+1. 获得写锁后重新检查 base revision 和 identity。手动更新先核对全部 metadata/vector 配对，定时更新核对本轮起始快照并在提交前按下文的范围检查。两侧的 vector_id 都是唯一主键，按编号交集计算缺失和孤立向量的数量。用时间索引读取 metadata 编号，避免逐条回查 vec0。更新后的完整性校验和续建使用同一规则。
 2. 把受影响旧块的输入及 float32 向量保存到 SQLite TEMP 表，成对删除该范围 vec0 和 metadata。
 3. 用原 Chunker 生成新块；按输入全文相等从 TEMP 池取回旧向量。Parent 或 Child ID 变了但模型输入不变时，同样可以复用。
 4. 只有缺失的输入调用 provider；输入全部可复用或纯 void 变化时不 preload 模型。新 metadata 与对应向量仍成对写入。
@@ -48,7 +48,13 @@ Canonical 与 semantic 是两个数据库，最终检查和提交不是跨库全
 
 ## 自动导入与运维
 
-云端的[资源配置](../../deploy/systemd/trivae-semantic-update.service.d/resources.conf)只作用于定时索引服务。在 2 GiB 主机上设置 640 MiB 内存软限制、每连接 16 MiB SQLite 缓存上限，关闭 SQLite 内存映射，调低 CPU 和磁盘调度优先级。安装到同名服务的 `.service.d/` 目录后运行 `systemctl daemon-reload`，下轮启动生效。卸载时移走该配置并重新加载。保持[每 15 分钟调度](../../deploy/systemd/trivae-semantic-update.timer)，完整性校验仍在每次更新时执行。
+云端的[资源配置](../../deploy/systemd/trivae-semantic-update.service.d/resources.conf)只作用于定时索引服务。在 2 GiB 主机上设置 640 MiB 内存软限制、每连接 16 MiB SQLite 缓存上限，关闭 SQLite 内存映射，调低 CPU 和磁盘调度优先级。安装到同名服务的 `.service.d/` 目录后运行 `systemctl daemon-reload`，下轮启动生效。卸载时移走该配置并重新加载。保持[每 15 分钟调度](../../deploy/systemd/trivae-semantic-update.timer)。
+
+同目录的[校验配置](../../deploy/systemd/trivae-semantic-update.service.d/validation.conf)启用 `trivae semantic update --scheduled`。移走此文件并重新加载即可恢复每轮全检。手动 `semantic update`、`semantic rebuild` 仍执行原有完整性校验。
+
+- 日常轮次在增量事务中按主键核对旧输入和向量，删除后确认两侧均已移除，再读回本轮所有写入的向量及对应元数据，检查维度、有限值和归一化要求。按实际增删推算块数。输出 `integrity.scope=incremental` 及检查的增删数，含重新写入的复用块。无变化时 `scope=unchanged`，只核对状态和水位。
+- 北京时间 03:00 起首轮执行全检，停机后补检。首次启用、重建、续建、状态不符或上轮未正常结束也要求全检。即使未新增消息也执行。全检核对所有编号配对、总数和输入是否齐全，向量范数与原消息范围沿用抽样检查。输出 `scope=full` 和触发原因。未涉及的历史损坏可能到全检才发现。零块且两侧为空、覆盖完整的索引可通过检查，检索仍要求至少一个块。定时重建和续建须在发布 completed 前通过全检。
+- 派生库单行表 `semantic_validation` 保存检查日及索引状态，不含聊天内容或向量。每轮开始独立提交凭据失效，成功且状态未再变化才恢复。增量检查失败回滚，原索引保留，下轮先核查异常基线。失败不会自动付费重嵌入全库。旧版程序忽略该表，无需回滚库。
 
 链路为 `稳定 QCE 快照 → Canonical 文件事务与位置日志 → 持久索引队列 → lexical rebuild → semantic update → queue ack`。
 

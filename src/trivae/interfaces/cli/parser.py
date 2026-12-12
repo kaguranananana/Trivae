@@ -113,6 +113,7 @@ def _configure_semantic_parser(subparsers: Any) -> None:
     sub = semantic_parser.add_subparsers(dest="semantic_command", required=True)
     status = sub.add_parser("status", help="Show semantic provider/index identity and readiness")
     update = sub.add_parser("update", help="Incrementally update the semantic derived index for new changes")
+    update.add_argument("--scheduled", action="store_true", help="Validate changes with a daily full check at 03:00 UTC+8")
     rebuild = sub.add_parser("rebuild", help="Explicitly rebuild the semantic derived index")
     rebuild.add_argument("--resume", action="store_true", help="Resume an unfinished index with exactly matching source and index identity")
     smoke = sub.add_parser("smoke", help="Run one bounded semantic retrieval smoke against the local index")
