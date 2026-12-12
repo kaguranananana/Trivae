@@ -6,10 +6,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from time import perf_counter
 
-from trivae.config.limits import MAX_AUTOMATIC_CONTEXT_SOURCE_HITS
 from trivae.retrieval.context import (
     ContextExpander,
     ContextRange,
+    context_scope,
 )
 from trivae.retrieval.semantic.chunking import (
     DEFAULT_SEMANTIC_CHUNK_CONFIG,
@@ -170,7 +170,7 @@ class SemanticRetrieval:
         accepted: list[tuple[SemanticHit, int]] = []
         recovered_ranges: list[ContextRange] = []
         recovered_cores: list[tuple[MessageProjection, ...]] = []
-        accepted_message_ids: set[str] = set()
+        representatives: list[str] = []
         preferred_message_ids: dict[str, None] = {}
         ranked_message_ids: dict[str, None] = {}
         for recovered in ranked_candidates:
@@ -178,11 +178,15 @@ class SemanticRetrieval:
             messages = recovered.messages
             matching_messages = recovered.matching_messages
             # 仅按 occurrence ID 消除 overlap 重复；不同父消息/群的同文转发仍各自保留。
-            message_ids = {message.internal_message_id for message in matching_messages}
-            if message_ids <= accepted_message_ids:
+            message_ids = tuple(message.internal_message_id for message in matching_messages)
+            # 每个新命中段至少有一条不同的可引用原文。优先选该段的字面匹配，避免长段挤走后面的讨论。
+            representative = next(
+                (mid for mid in (*recovered.literal_message_ids, *message_ids) if mid not in ranked_message_ids), None
+            )
+            if representative is None:
                 continue
-            accepted_message_ids.update(message_ids)
-            ranked_message_ids.update(dict.fromkeys(message.internal_message_id for message in matching_messages))
+            representatives.append(representative)
+            ranked_message_ids.update(dict.fromkeys(message_ids))
             # 按重排后的候选和 occurrence 顺序保存真实字面证据，后续容量裁剪优先保留它们。
             preferred_message_ids.update(dict.fromkeys(recovered.literal_message_ids))
             # 邻居窗口的两端必须是真实命中，避免拿其他发送者作为受限 context 的 anchor。
@@ -216,15 +220,15 @@ class SemanticRetrieval:
                 break
 
         ranges = tuple(recovered_ranges)
+        priority = tuple(dict.fromkeys((*representatives, *preferred_message_ids, *ranked_message_ids)))
         expansion = self.context_expander.expand_ranges(
             ranges,
             before=query.context_before,
             after=query.context_after,
             # 保留 semantic 的 bounded context 语义，同时不越过 ToolResultRecord 的 item bound。
-            limit=min(max(limit, limit * 32), self.expansion_message_limit),
-            scope=query,
-            # 字面证据优先，其余核心沿用检索排名；时间排序只用于展示，不能反向淘汰高排名命中。
-            preferred_primary_message_ids=tuple(dict.fromkeys((*preferred_message_ids, *ranked_message_ids))),
+            limit=min(query.message_limit, self.expansion_message_limit),
+            scope=context_scope(query),
+            preferred_primary_message_ids=priority,
             # 请求上下文时，语义命中的明确回复与词法命中使用相同的关系恢复策略。
             include_direct_replies=True,
             preloaded_cores=tuple(recovered_cores),
@@ -236,12 +240,7 @@ class SemanticRetrieval:
         expanded_ids = {message.internal_message_id for message in expanded_messages}
         # 只将实际返回的字面 occurrence 交给 Host；未通过过滤或已被容量省略的 ID 不形成来源。
         literal_message_ids = tuple(message_id for message_id in preferred_message_ids if message_id in expanded_ids)
-        literal_ids = set(literal_message_ids)
-        primary_message_ids = tuple(
-            message_id
-            for message_id in expansion.primary_message_ids
-            if message_id in expanded_ids and message_id in accepted_message_ids
-        )
+        retained_core_ids = set(expansion.primary_message_ids) & expanded_ids
         # 空 messages 是源文件的信息缺口，不能因本次没有命中就宣称检索覆盖完整。
         missing_forward_nodes = self.repository.forward_content_gaps(query)
         pool_exhausted = len(candidates) >= candidate_pool
@@ -307,11 +306,7 @@ class SemanticRetrieval:
                     "score_type": "cosine_similarity",
                     "context_before": query.context_before,
                     "context_after": query.context_after,
-                    "expanded_candidate_messages": expansion.candidate_count,
-                    "context_source_hits": expansion.context_source_hits,
-                    "reply_source_hits": expansion.reply_source_hits,
-                    "expanded_reply_messages": expansion.expanded_reply_messages,
-                    "context_source_budget": MAX_AUTOMATIC_CONTEXT_SOURCE_HITS,
+                    **expansion.diagnostics(),
                     "known_gaps": (
                         *(("ann_candidate_pool",) if pool_exhausted else ()),
                         *known_gaps,
@@ -320,11 +315,7 @@ class SemanticRetrieval:
                     "unexpanded_forward_nodes": missing_forward_nodes[:20],
                 },
             ),
-            primary_message_ids=literal_message_ids + tuple(
-                message_id
-                for message_id in ranked_message_ids
-                if message_id in primary_message_ids and message_id not in literal_ids
-            ),
+            primary_message_ids=tuple(mid for mid in priority if mid in retained_core_ids),
         )
 
     def _read_candidate_messages(self, candidate: SemanticIndexCandidate) -> tuple[MessageProjection, ...]:

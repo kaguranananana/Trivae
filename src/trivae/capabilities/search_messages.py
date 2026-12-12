@@ -11,7 +11,7 @@ from trivae.capabilities.contracts import (
 from trivae.capabilities.scope import search_scope
 from trivae.config.limits import MAX_LEXICAL_RESULT_LIMIT
 from trivae.retrieval.lexical import LexicalRetrieval
-from trivae.retrieval.structured import LexicalQuery, RetrievalResult, SenderFollowups
+from trivae.retrieval.structured import LexicalQuery, RetrievalResult
 
 
 class SearchMessagesCapability:
@@ -32,7 +32,6 @@ class SearchMessagesCapability:
             "context_before",
             "context_after",
             "time_range",
-            "followups",
         ),
     )
 
@@ -57,10 +56,10 @@ class SearchMessagesCapability:
             sender_user_ids=request.sender_user_ids,
             message_types=request.message_types,
             limit=request.limit,
+            message_limit=scope.max_results,
             context_before=request.context_before,
             context_after=request.context_after,
             resolved_time_range=window,
-            followups=SenderFollowups(request.followups, scope.max_results) if request.followups else None,
         )
         return self.retrieval.search(query)
 

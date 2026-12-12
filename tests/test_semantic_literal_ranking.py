@@ -156,6 +156,16 @@ class SemanticLiteralRankingTests(unittest.TestCase):
         self.assertEqual(store.search_limits, [80])
         self.assertEqual(provider.query_texts, ["mixed needle"])
 
+    def test_tight_message_capacity_covers_each_semantic_hit(self) -> None:
+        groups = [(_message(1, "Related"), _message(2, "Exact Query"), _message(3, "Exact Query")), (_message(4, "Alternative"),)]
+        retrieval, _, _ = _retrieval(groups)
+        for text, first in (("different wording", 1), ("Exact Query", 2)):
+            result = retrieval.search(_query(text, limit=2, message_limit=2))
+            self.assertEqual([hit.dense_rank for hit in result.hits], [1, 2])
+            self.assertEqual([m.seq for m in result.expanded_messages], [first, 4])
+            self.assertEqual(len(result.primary_message_ids), 2)
+            self.assertTrue(result.truncated)
+
     def test_no_literal_preserves_dense_rank_and_existing_message_order(self) -> None:
         """无字面匹配时仍按 dense 排名选候选，消息展示保持既有时间顺序。"""
 
@@ -260,7 +270,7 @@ class SemanticLiteralRankingTests(unittest.TestCase):
         self.assertIn("Exact Query", transcript)
         self.assertNotIn("literal_message_ids", json.dumps(payload, ensure_ascii=False))
 
-        # 非字面查询时，100 条容量按 dense rank 保留最高分范围，并在投影中保持时间顺序展示。
+        # 12 段各保留一条，剩余 88 个位置按 dense rank 补齐，展示保持时间顺序。
         groups_dense = [
             tuple(_message(110 - (rank - 1) * 10 + offset, "Related discussion") for offset in range(10))
             for rank in range(1, 13)
@@ -273,7 +283,7 @@ class SemanticLiteralRankingTests(unittest.TestCase):
         self.assertEqual(len(dense_ids), 100)
         self.assertTrue(dense_result.partial and dense_result.truncated)
         self.assertTrue({f"session:m{i}" for i in range(110, 120)} <= dense_ids)
-        self.assertNotIn("session:m0", dense_ids)
+        self.assertEqual(dense_ids, {f"session:m{i}" for i in (0, 10, *range(20, 28), *range(30, 120))})
         self.assertEqual(
             list(dense_result.expanded_messages),
             sorted(dense_result.expanded_messages, key=lambda m: m.timestamp),
@@ -298,6 +308,7 @@ class SemanticLiteralRankingTests(unittest.TestCase):
         }
         visible_ids = {by_handle[h] for h in extract_transcript_source_ids(dense_proj["data"]["transcript"])}
         self.assertTrue({f"session:m{i}" for i in range(110, 120)} <= visible_ids)
+        self.assertTrue({f"session:m{i}" for i in range(0, 120, 10)} <= visible_ids)
         self.assertLessEqual(dense_proj["model_projection"]["estimated_tokens"], 1200)
 
 

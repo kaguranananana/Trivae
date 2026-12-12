@@ -780,6 +780,15 @@ class SemanticRetrievalTests(unittest.TestCase):
                     ),
                     scope,
                 ).data
+                bounded = application.invoke_tool(
+                    "semantic_search",
+                    SemanticSearchInput(
+                        query="这种项目实际用起来如何", limit=1, dense_top_k=1, context_before=1, context_after=1
+                    ),
+                    ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=base + 145_000, max_results=1),
+                ).data
+                self.assertEqual([m.internal_message_id for m in bounded.expanded_messages], ["qq:100:anchor"])
+                self.assertTrue(bounded.truncated)
                 self.assertEqual(result.hits, without_context.hits)
                 self.assertNotIn("qq:100:reply", {m.internal_message_id for m in without_context.expanded_messages})
                 record = build_tool_result_record(

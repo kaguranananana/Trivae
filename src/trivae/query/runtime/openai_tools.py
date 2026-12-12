@@ -28,6 +28,7 @@ from trivae.capabilities.contracts import (
 )
 from trivae.capabilities.registry import CapabilityRegistry, ToolRequest
 from trivae.config.limits import (
+    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_LEXICAL_RESULT_LIMIT,
     DEFAULT_MEMBER_RESULT_LIMIT,
     DEFAULT_RECENT_MESSAGES_LIMIT,
@@ -176,7 +177,10 @@ def _clamp_context_window(
     runtime_context: RuntimeContext,
     context_before: int,
     context_after: int,
+    discussion: bool = False,
 ) -> tuple[int, int]:
+    if discussion and not (context_before or context_after):
+        context_before = context_after = DEFAULT_CONTEXT_WINDOW
     limit = runtime_context.context_window_limit
     if limit is None:
         return context_before, context_after
@@ -471,8 +475,8 @@ class SearchMessagesSDKToolAdapter:
         if self.tool_name == "lexical_search":
             description = (
                 "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
-                "For discussions set discussion=true to include same-author follow-ups. Use calendar for named days. "
-                "For bounded topics omit limit for broad recall. Use get_message_context for replies."
+                "Use discussion=true for nearby context and explicit replies. Use calendar for named days. "
+                "For bounded topics omit limit for broad recall. Limit counts hits only."
             )
         else:
             description = "Legacy exact lexical search; prefer lexical_search."
@@ -519,7 +523,7 @@ class SearchMessagesSDKToolAdapter:
 
             def _build(runtime_context: RuntimeContext) -> SearchMessagesInput:
                 start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
-                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
+                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after, discussion)
                 return SearchMessagesInput(
                     keyword=keyword,
                     session_ids=None if session_ids is None else tuple(session_ids),
@@ -528,7 +532,6 @@ class SearchMessagesSDKToolAdapter:
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     message_types=None if message_types is None else tuple(message_types),
                     limit=limit,
-                    followups=runtime_context.followups if discussion else 0,
                     context_before=clamped_before,
                     context_after=clamped_after,
                 )
@@ -647,7 +650,7 @@ class HybridSearchSDKToolAdapter:
         description = (
             "Combined FTS5 lexical + semantic embedding search fused with RRF in one call. "
             "Use when a topic mixes exact terms (optional keyword) with paraphrased discussion (query). "
-            "Includes same-author follow-ups for discussions. Use calendar for named days."
+            "Includes nearby context and replies by default. Set discussion=false for hits only."
         )
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
@@ -678,7 +681,7 @@ class HybridSearchSDKToolAdapter:
         ) -> dict[str, object]:
             def _build(runtime_context: RuntimeContext) -> HybridSearchInput:
                 start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
-                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
+                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after, discussion)
                 return HybridSearchInput(
                     query=query,
                     keyword=keyword,
@@ -688,7 +691,6 @@ class HybridSearchSDKToolAdapter:
                     sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
                     message_types=None if message_types is None else tuple(message_types),
                     limit=limit,
-                    followups=runtime_context.followups if discussion else 0,
                     context_before=clamped_before,
                     context_after=clamped_after,
                     dense_top_k=dense_top_k,
@@ -741,12 +743,12 @@ class GetMessageContextSDKToolAdapter:
             context_before: Annotated[int, Field(strict=True, ge=0, description=(
                 "Number of messages before the anchor to include; this is a message count, not a "
                 "duration in minutes or seconds. Use 0 when earlier context is unnecessary."
-            ))] = 8,
+            ))] = DEFAULT_CONTEXT_WINDOW,
             context_after: Annotated[int, Field(strict=True, ge=0, description=(
                 "Number of messages after the anchor to include; this is a message count, not a "
                 "duration in minutes or seconds. Increase it when checking later replies or advice; "
                 "a small value cannot establish that no reply exists."
-            ))] = 8,
+            ))] = DEFAULT_CONTEXT_WINDOW,
             include_replies: Annotated[bool, Field(strict=True, description=(
                 "Retrieve explicit direct replies to the anchor in the trusted session/time scope, "
                 "regardless of distance. Does not recursively follow replies. Default false."
@@ -945,9 +947,8 @@ class GetRecentMessagesSDKToolAdapter:
         )
         description = (
             "Read chronological messages in a time window for time-determined overviews or topic discovery. "
-            "Defaults to last 2 days anchored at archive_latest. Start with limit=20; continue with exact host next_cursor "
-            "or pass min_chars (e.g. 60-100) with larger limit (e.g. 300-500) to skip short chatter and cover substantive "
-            "discussions across dense windows. Pass canonical user_id in sender_user_ids when filtering by a person."
+            "Defaults to last 2 days anchored at archive_latest. Continue with the exact host next_cursor. "
+            "Pass canonical user_id in sender_user_ids when filtering by a person."
         )
 
         @function_tool(
@@ -985,8 +986,7 @@ class GetRecentMessagesSDKToolAdapter:
                     null for a topic-wide query. Never pass a display name, nickname, group card, or UIN.
                 cursor: Optional host-issued continuation cursor. When present, pass it back exactly;
                     omit calendar and time_range. Never edit its scope/position.
-                min_chars: Optional minimum message character length to skip brief chatter/reactions
-                    and focus on substantive shares, discussions, or digests in dense windows.
+                min_chars: Optional minimum character length. Excludes all shorter messages, including answers.
                 limit: Positive message count no greater than the trusted result bound.
             """
 

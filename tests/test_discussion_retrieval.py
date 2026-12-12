@@ -88,7 +88,7 @@ def invoke(registry, name, args, *, scope=None, context_window_limit=None):
 
 @pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
 def test_calendar_discussion_preserves_late_hit_and_qualifier(discussion, name):
-    args = {"keyword": "Alpha", "calendar": "today", "limit": 30, "discussion": True}
+    args = {"keyword": "Alpha", "calendar": "today", "limit": 30, "discussion": True, "context_after": 2}
     if name == "hybrid_search":
         args["query"] = "Alpha 的体验如何"
     with patch(
@@ -100,16 +100,16 @@ def test_calendar_discussion_preserves_late_hit_and_qualifier(discussion, name):
     assert record.query_scope_snapshot["end_timestamp"] == int(NOW.timestamp() * 1000) + 1
     assert payload["data"]["resolved_time_range"]["resolved_start_time"].startswith("2026-12-12 00:00")
     assert payload["data"]["returned_hits"] == 30
-    assert payload["data"]["shown_messages"] == 31
+    assert payload["data"]["shown_messages"] == 32
     projection = project_tool_result_structure(record)["result"]
     assert projection["resolved_time_range"]["resolved_start_timestamp"] == MIDNIGHT
     items = record.message_items
     assert len([item for item in items if item.is_hit]) == 30
     assert items[29].message.source_message_id == "anchor"
-    assert [m.message.source_message_id for m in items if not m.is_hit] == ["qualifier"]
-    assert "[m1-31]" in payload["data"]["transcript"] and "但比之前好多了" in payload["data"]["transcript"]
+    assert [m.message.source_message_id for m in items if not m.is_hit] == ["interrupt", "qualifier"]
+    assert "[m1-32]" in payload["data"]["transcript"] and "但比之前好多了" in payload["data"]["transcript"]
     final = finalize_answer_gracefully(
-        "有人觉得说话还不自然，但有进步 [m1-30, m1-31]。", run_id=ctx.run_id, tool_results=(record,), scope=ctx.scope
+        "有人觉得说话还不自然，但有进步 [m1-30, m1-32]。", run_id=ctx.run_id, tool_results=(record,), scope=ctx.scope
     )
     assert final.diagnostics.status == "valid"
     assert final.diagnostics.validated_citation_count == 2
@@ -125,7 +125,7 @@ def test_calendar_recent_uses_beijing_day_and_monday(discussion, calendar, offse
     assert query["end_timestamp"] == (start + 86400000 * days if days else int(NOW.timestamp() * 1000) + 1)
 
 
-def test_followups_respect_time_and_capacity(discussion):
+def test_neighbors_respect_time_and_capacity(discussion):
     args = {
         "keyword": "Alpha",
         "discussion": True,
@@ -134,10 +134,13 @@ def test_followups_respect_time_and_capacity(discussion):
         "limit": 30,
     }
     _, ctx = invoke(discussion, "lexical_search", args)
-    assert len(ctx.tool_results[0].message_items) == 30
+    assert [m.message.source_message_id for m in ctx.tool_results[0].message_items if not m.is_hit] == ["interrupt"]
     args["end_timestamp"] += 1
     _, ctx = invoke(discussion, "lexical_search", args)
-    assert len(ctx.tool_results[0].message_items) == 31
+    assert [m.message.source_message_id for m in ctx.tool_results[0].message_items if not m.is_hit] == [
+        "interrupt",
+        "qualifier",
+    ]
     _, ctx = invoke(discussion, "lexical_search", args, scope=ExecutionScope(max_results=30))
     assert len(ctx.tool_results[0].message_items) == 30
     assert "retrieval_truncated" in ctx.tool_results[0].limitations
@@ -163,8 +166,13 @@ def test_discussion_is_opt_in_for_exact_lookup_and_keeps_explicit_neighbors(disc
     _, ctx = invoke(discussion, "lexical_search", args)
     assert len(ctx.tool_results[0].message_items) == 30
     assert all(item.is_hit for item in ctx.tool_results[0].message_items)
-    _, ctx = invoke(discussion, "lexical_search", {**args, "discussion": True, "context_after": 2})
-    assert "qualifier" in {item.message.source_message_id for item in ctx.tool_results[0].message_items}
+    _, ctx = invoke(discussion, "lexical_search", {**args, "discussion": True})
+    assert [m.message.source_message_id for m in ctx.tool_results[0].message_items if not m.is_hit] == [
+        "interrupt",
+        "qualifier",
+        "reply",
+        "late",
+    ]
 
 
 def test_same_second_overlapping_hits_and_batch_boundary(indexed_chat):
@@ -278,3 +286,148 @@ def test_empty_forward_previews_do_not_displace_own_text(indexed_chat, name):
         "附带的说明",
         "实际试了，很稳定",
     ]
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+@pytest.mark.parametrize("mode", ["after", "before", "discussion"])
+def test_hit_limit_is_independent_of_context_window(indexed_chat, name, mode):
+    items = [
+        make_message("previous", 1, MIDNIGHT, "周五截止", sender_uid="teacher"),
+        make_message("anchor", 2, MIDNIGHT + 1000, "数据库作业交到哪里？", sender_uid="student"),
+        make_message("next", 3, MIDNIGHT + 2000, "直接交给助教", sender_uid="tutor"),
+    ]
+    registry = indexed_chat(items)
+    args = {
+        "keyword": "数据库作业",
+        "limit": 1,
+        "discussion": mode == "discussion",
+        "sender_user_ids": ["qq:uid:student"],
+    }
+    if name == "hybrid_search":
+        args["query"] = "作业安排"
+    if mode != "discussion":
+        args["context_" + mode] = 1
+    expected = {"anchor"}
+    if mode != "before":
+        expected.add("next")
+    if mode != "after":
+        expected.add("previous")
+    payload, ctx = invoke(registry, name, args)
+    assert payload["data"]["returned_hits"] == 1
+    assert {item.message.source_message_id for item in ctx.tool_results[0].message_items} == expected
+    assert [item.message.source_message_id for item in ctx.tool_results[0].message_items if item.is_hit] == ["anchor"]
+    assert all(m.message.normalized_content in payload["data"]["transcript"] for m in ctx.tool_results[0].message_items)
+    bounded, ctx = invoke(registry, name, args, scope=ExecutionScope(max_results=1))
+    assert [item.message.source_message_id for item in ctx.tool_results[0].message_items] == ["anchor"]
+    assert bounded["data"]["truncated"] is True
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_discussion_preserves_correction_and_late_reply_across_speakers(indexed_chat, name):
+    rows = [
+        make_message("a", 1, MIDNIGHT, "答辩改到周三了"),
+        make_message("b", 2, MIDNIGHT + 1000, "我再确认一下"),
+        make_message("c", 3, MIDNIGHT + 2000, "等教务通知"),
+        make_message("d", 4, MIDNIGHT + 61000, "更正，还是周五"),
+    ]
+    rows.extend(make_message(f"other{i}", 5 + i, MIDNIGHT + 62000 + i, "闲聊", sender_uid="other") for i in range(30))
+    rows.append(make_message("r", 36, MIDNIGHT + 86400000, "在三楼教室", sender_uid="admin", reply_to="a"))
+    registry = indexed_chat(rows)
+    args = {"keyword": "答辩", "limit": 1, "discussion": True}
+    if name == "hybrid_search":
+        args["query"] = "答辩安排"
+    payload, ctx = invoke(registry, name, args)
+    assert "更正，还是周五" in payload["data"]["transcript"]
+    assert "在三楼教室" in payload["data"]["transcript"]
+    assert "->m1-1" in payload["data"]["transcript"]
+    assert len(ctx.tool_results[0].message_items) < len(rows)
+    _, scoped = invoke(registry, name, {**args, "calendar": "today"})
+    assert "r" not in {m.message.source_message_id for m in scoped.tool_results[0].message_items}
+    _, small = invoke(registry, name, args, scope=ExecutionScope(max_results=2))
+    assert {m.message.source_message_id for m in small.tool_results[0].message_items} == {"a", "r"}
+    assert "retrieval_truncated" in small.tool_results[0].limitations
+
+
+def test_discussion_reads_parent_without_needing_a_keyword_in_parent(indexed_chat):
+    rows = [make_message("a", 1, MIDNIGHT, "实验报告要打印吗", sender_uid="student")]
+    rows.extend(make_message(f"p{i}", 2 + i, MIDNIGHT + 1000 + i, "闲聊") for i in range(30))
+    rows.append(make_message("r", 32, MIDNIGHT + 90000, "电子版就可以", sender_uid="teacher", reply_to="a"))
+    payload, _ = invoke(indexed_chat(rows), "lexical_search", {"keyword": "电子版", "limit": 1, "discussion": True})
+    assert "实验报告要打印吗" in payload["data"]["transcript"]
+    assert "电子版就可以" in payload["data"]["transcript"]
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_visible_window_preserves_nearest_turns_across_all_hits(indexed_chat, name):
+    """预算容不下完整窗口时，晚出现的命中也应保留紧邻的问答。"""
+    items = []
+    for i in range(2000):
+        group, offset = divmod(i, 20)
+        content = {8: f"前情{group}。", 9: f"Beta 进度{group}？", 10: f"回复{group}。", 11: f"补充{group}。"}.get(
+            offset, "其他话题"
+        )
+        items.append(make_message(str(i), i, MIDNIGHT + i * 1000, content, sender_uid=f"u{offset}"))
+    args = {"keyword": "Beta", "discussion": True, "limit": 100}
+    if name == "hybrid_search":
+        args["query"] = "Beta 进展"
+    payload, ctx = invoke(indexed_chat(items), name, args)
+    data = payload["data"]
+    assert data["returned_hits"] == 100
+    assert data["shown_messages"] < len(ctx.tool_results[0].message_items)
+    assert payload["model_projection"]["estimated_tokens"] <= 16_000
+    for group in range(100):
+        for label in ("前情", "回复", "补充"):
+            assert f"{label}{group}。" in data["transcript"]
+
+
+def test_many_replies_do_not_remove_the_only_visible_hit(indexed_chat):
+    items = [make_message("root", 0, MIDNIGHT, "Beta 什么时候发布")]
+    items.extend(make_message(str(i), i, MIDNIGHT + i * 1000, "我也想知道", reply_to="root") for i in range(1, 1401))
+    payload, _ = invoke(indexed_chat(items), "lexical_search", {"keyword": "Beta", "discussion": True})
+    assert "Beta 什么时候发布" in payload["data"]["transcript"]
+    assert "我也想知道" in payload["data"]["transcript"]
+    assert payload["model_projection"]["omitted_hit_messages"] == 0
+    assert payload["model_projection"]["omitted_context_messages"] > 0
+
+
+def test_dense_unrelated_neighbors_do_not_shorten_hits_that_fit(indexed_chat):
+    items = []
+    for i in range(2000):
+        content = "Alpha " + "说明" * 26 + "仅限试用版" if i % 20 == 9 else "无关讨论" * 18
+        items.append(make_message(str(i), i, MIDNIGHT + i * 1000, content))
+    registry = indexed_chat(items)
+    for mode in (False, True):
+        payload, _ = invoke(registry, "lexical_search", {"keyword": "Alpha", "limit": 100, "discussion": mode})
+        assert payload["data"]["transcript"].count("仅限试用版") == 100
+        assert payload["model_projection"]["estimated_tokens"] <= 16_000
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_replying_hit_keeps_its_parent_before_other_replies(indexed_chat, name):
+    rows = [
+        make_message("parent", 0, MIDNIGHT, "周五开会吗？"),
+        make_message("answer", 1, MIDNIGHT + 1000, "Alpha 组可以", reply_to="parent"),
+        make_message("extra", 2, MIDNIGHT + 2000, "还有名额吗", reply_to="answer"),
+    ]
+    args = {"keyword": "Alpha", "context_before": 1, "limit": 1}
+    if name == "hybrid_search":
+        args["query"] = "开会"
+    payload, _ = invoke(indexed_chat(rows), name, args, scope=ExecutionScope(max_results=2))
+    assert "周五开会吗？" in payload["data"]["transcript"]
+    assert "->m1-2" in payload["data"]["transcript"]
+    assert "还有名额吗" not in payload["data"]["transcript"]
+
+
+def test_forward_context_retains_adjacent_turn_in_its_container(indexed_chat):
+    rows = [make_message(str(i), i, i * 1000, f"上文{i}") for i in range(1, 9)]
+    rows.append(make_message("hit", 9, 9000, "Alpha 提问"))
+    registry = indexed_chat([make_forward_message("root", MIDNIGHT, rows)])
+    payload, _ = invoke(
+        registry,
+        "lexical_search",
+        {"keyword": "Alpha", "context_before": 8, "limit": 1},
+        scope=ExecutionScope(max_results=2),
+    )
+    assert "Alpha 提问" in payload["data"]["transcript"]
+    assert "上文8" in payload["data"]["transcript"]
+    assert "上文1" not in payload["data"]["transcript"]

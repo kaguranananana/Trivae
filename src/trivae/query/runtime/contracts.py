@@ -9,7 +9,6 @@ from typing import Literal, Mapping, Protocol
 
 from trivae.capabilities.contracts import BEIJING_TIMEZONE, CapabilityContractError, ExecutionScope
 from trivae.capabilities.registry import CapabilityRegistry
-from trivae.config.limits import MAX_SENDER_FOLLOWUPS
 from trivae.query.evidence import ToolResultRecord
 from trivae.query.runtime.budget import (
     ToolResultBudgetCall,
@@ -165,11 +164,6 @@ class RuntimeContext:
 
     # 每次提问只取一次时钟，避免跨午夜或跨轮查询漂移；归档滚动窗口仍由 Capability 解析。
     query_time: datetime = field(default_factory=lambda: datetime.now(BEIJING_TIMEZONE))
-
-    @property
-    def followups(self) -> int:
-        limit = self.context_window_limit
-        return MAX_SENDER_FOLLOWUPS if limit is None else min(MAX_SENDER_FOLLOWUPS, limit)
 
     def time_bounds(
         self, calendar: CalendarPeriod | None, start: int | None, end: int | None,

@@ -51,7 +51,7 @@ from trivae.data.storage.sqlite_readonly_sql import (
 from trivae.data.storage.sqlite_readonly_sql import (
     read_public_schema as _read_public_schema,
 )
-from trivae.data.storage.sqlite_reply_read import read_reply_targets_for_anchors, read_sender_followups
+from trivae.data.storage.sqlite_reply_read import read_reply_targets_for_anchors, read_search_neighbors
 from trivae.retrieval.identity import FindMembersResult, MemberQuery
 from trivae.retrieval.sql import SQL_QUERY_TIMEOUT_SECONDS, SchemaResult, SQLQuery, SQLQueryResult
 from trivae.retrieval.structured import (
@@ -496,10 +496,10 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
         return _count_direct_replies_for_messages(self._connection, messages, scope)
 
-    def read_sender_followups(
-        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, per_hit: int,
+    def read_search_neighbors(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, before: int, after: int, limit: int,
     ) -> tuple[MessageProjection, ...]:
-        return read_sender_followups(self._connection, anchors, scope, per_hit)
+        return read_search_neighbors(self._connection, anchors, scope, before, after, limit)
 
     def read_message_context(
         self, session_id: str, internal_message_id: str, before: int, after: int,

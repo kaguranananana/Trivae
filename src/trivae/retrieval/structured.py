@@ -13,7 +13,6 @@ from trivae.config.limits import (
     DEFAULT_STRUCTURED_RESULT_LIMIT,
     MAX_LEXICAL_RESULT_LIMIT,
     MAX_RECENT_MESSAGES_LIMIT,
-    MAX_SENDER_FOLLOWUPS,
     MAX_STRUCTURED_RESULT_ITEMS,
     MAX_TOOL_RESULT_MESSAGE_ITEMS,
 )
@@ -339,22 +338,21 @@ class AggregateQuery(ScopeFilters):
         return {**self.scope_dict(), "group_by": self.group_by}
 
 
-@dataclass(frozen=True)
-class SenderFollowups:
-    """补读后文的单条上限与含命中在内的总容量。"""
+@dataclass(frozen=True, kw_only=True)
+class SearchScope(ScopeFilters):
+    """由调用方限制命中与上下文的总消息数，独立于搜索的 limit。"""
 
-    per_hit: int
-    max_results: int
+    message_limit: int = MAX_TOOL_RESULT_MESSAGE_ITEMS
 
     def __post_init__(self) -> None:
-        _validate_limit("per_hit", self.per_hit)
-        _validate_limit("max_results", self.max_results)
-        if self.per_hit > MAX_SENDER_FOLLOWUPS or self.max_results > MAX_TOOL_RESULT_MESSAGE_ITEMS:
-            raise InvalidRetrievalQuery("sender follow-up bounds exceeded")
+        super().__post_init__()
+        _validate_limit("message_limit", self.message_limit)
+        if self.message_limit > MAX_TOOL_RESULT_MESSAGE_ITEMS:
+            raise InvalidRetrievalQuery("search message limit exceeds the transport bound")
 
 
 @dataclass(frozen=True)
-class LexicalQuery(ScopeFilters):
+class LexicalQuery(SearchScope):
     """有界的关键词 query，默认在 Retrieval Core 内自动扩展局部上下文。"""
 
     keyword: str = ""
@@ -362,7 +360,6 @@ class LexicalQuery(ScopeFilters):
     context_before: int = 2
     context_after: int = 2
     resolved_time_range: Mapping[str, object] | None = None
-    followups: SenderFollowups | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -371,8 +368,8 @@ class LexicalQuery(ScopeFilters):
             raise InvalidRetrievalQuery("keyword must be non-empty")
         object.__setattr__(self, "keyword", normalized_keyword)
         _validate_limit("limit", self.limit)
-        if self.limit is not None and self.limit > MAX_LEXICAL_RESULT_LIMIT:
-            raise InvalidRetrievalQuery(f"lexical limit must not exceed {MAX_LEXICAL_RESULT_LIMIT}")
+        if self.limit is not None and self.limit > min(self.message_limit, MAX_LEXICAL_RESULT_LIMIT):
+            raise InvalidRetrievalQuery(f"lexical limit must not exceed {min(self.message_limit, MAX_LEXICAL_RESULT_LIMIT)}")
         for name, value in (("context_before", self.context_before), ("context_after", self.context_after)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise InvalidRetrievalQuery(f"{name} must be a non-negative integer")
@@ -397,8 +394,6 @@ class LexicalQuery(ScopeFilters):
         }
         if self.resolved_time_range is not None:
             result["resolved_time_range"] = dict(self.resolved_time_range)
-        if self.followups:
-            result["followups"] = self.followups.per_hit
         return result
 
 
@@ -525,6 +520,8 @@ class RetrievalMetadata:
     ordering: str
     latency_ms: float
     details: Mapping[str, object] = field(default_factory=dict)
+    # 仅供 Host 在模型预算内取舍邻居，不在工具结果中暴露内部 ID。
+    context_priority: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -627,10 +624,15 @@ class CanonicalReadRepository(Protocol):
     def read_message_replies_scoped(self, anchor: MessageProjection, scope: ScopeFilters, limit: int) -> tuple[MessageProjection, ...]:
         """按明确回复关系读取同会话、同转发容器内的 bounded 回复。"""
 
-    def read_sender_followups(
-        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, per_hit: int,
+    def read_message_reply_targets_for_anchors(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
     ) -> tuple[MessageProjection, ...]:
-        """批量补读同群同一发言者的紧邻后文，保持独立消息身份。"""
+        """查找锚点所回复的原消息，排除锚点自身。"""
+
+    def read_search_neighbors(
+        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, before: int, after: int, limit: int,
+    ) -> tuple[MessageProjection, ...]:
+        """批量读取普通命中的同群邻居，按保留优先级返回。"""
 
     def read_message_replies_for_anchors(
         self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,

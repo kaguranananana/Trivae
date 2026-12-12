@@ -35,6 +35,7 @@ from trivae.query.evidence.types import (
 from trivae.retrieval.context import MessageContextResult
 from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
+from trivae.retrieval.structured import RetrievalResult
 
 _STRUCTURED_LIST_FIELDS = (("candidates", "candidate"), ("tables", "table"), ("rows", "SQL row"))
 
@@ -361,12 +362,7 @@ def project_tool_result_for_model(
     literal_ids = _semantic_literal_ids(envelope.data) if isinstance(envelope.data, SemanticRetrievalResult) else set()
     if isinstance(envelope.data, (SemanticRetrievalResult, HybridRetrievalResult)):
         primary_rank = {mid: rank for rank, mid in enumerate(envelope.data.primary_message_ids)}
-        source_rank = {
-            f"m{scope_id}-{i + 1}": primary_rank[item.message.internal_message_id]
-            for i, item in enumerate(record.message_items)
-            if item.message.internal_message_id in primary_rank
-        }
-        slots.sort(key=lambda slot: source_rank.get(str(slot[1]["source_id"]), len(primary_rank)))
+        slots.sort(key=lambda slot: primary_rank.get(slot[6][0], len(primary_rank)))
     protected_source_ids = {f"m{scope_id}-{i + 1}" for i, item in enumerate(record.message_items) if item.message.internal_message_id in literal_ids}
     hit_handles = {slot[1]["source_id"] for slot in slots if slot[3]}
     hit_reply_parent_handles = {
@@ -374,7 +370,6 @@ def project_tool_result_for_model(
         for slot in slots
         if slot[3] and isinstance(slot[1].get("reply_to_source_id"), str)
     }
-    context_reply_targets = {id(slot[2]): slot[1]["reply_to_source_id"] for slot in slots if not slot[3] and slot[1].get("reply_to_source_id") in hit_handles}
     all_slots = tuple(slots)
     raw_meta = canonical.get("meta")
     payload: dict[str, object] = {
@@ -430,51 +425,52 @@ def project_tool_result_for_model(
                 return True
         return False
 
-    # 讨论索引先缩短可回读的预览，尽量保留同一发言者的后文。原文读取沿用既有优先级。
-    compact_first = detail == "index" and bool(record.query_scope_snapshot.get("followups"))
-    within_budget = fits() or (compact_first and fit_previews())
-    if not within_budget:
-        # 被 hit 指向的上游原消息排在普通邻居前面，预算裁剪时先删无关邻居再删上游原消息。
-        ordinary_context = tuple(sorted(
-            (slot for slot in slots if not slot[3] and id(slot[2]) not in context_reply_targets),
-            key=lambda slot: slot[1]["source_id"] not in hit_reply_parent_handles,
-        ))
-        context_base = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
+    priority = envelope.data.metadata.context_priority if isinstance(envelope.data, (RetrievalResult, HybridRetrievalResult)) else ()
+    rank = {mid: i for i, mid in enumerate(priority)}
 
+    def trim_context(*, linked: bool) -> bool:
+        nonlocal slots
+        context_slots = sorted(
+            (slot for slot in slots if not slot[3] and linked == (
+                slot[1]["source_id"] in hit_reply_parent_handles or slot[1].get("reply_to_source_id") in hit_handles
+            )),
+            key=lambda slot: (slot[1]["source_id"] not in hit_reply_parent_handles, rank.get(slot[6][0], len(rank))),
+        )
+        if not context_slots:
+            return False
+        context_base = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
+        already_omitted = omitted_context_messages
         removed: set[int] = set()
 
         def try_context(count: int) -> bool:
             nonlocal omitted_context_messages, truncated, removed
-            removed = {id(slot[2]) for slot in ordinary_context[len(ordinary_context) - count :]}
+            removed = {id(slot[2]) for slot in context_slots[len(context_slots) - count :]}
             for container, original in context_base.values():
                 container[:] = [entry for entry in original if id(entry) not in removed]
-            omitted_context_messages, truncated = count, compact_first or count > 0
+            omitted_context_messages, truncated = already_omitted + count, True
             return fits()
 
-        low = _binary_search_min(len(ordinary_context), try_context)
-        within_budget = try_context(low)
+        # 普通邻居先让出空间。只有命中和明确回复本身也装不下，才缩短它们的预览。
+        if not linked and detail == "index" and not try_context(len(context_slots)):
+            fit_previews()
+        low = _binary_search_min(len(context_slots), try_context)
+        fits_now = try_context(low)
         slots = [slot for slot in slots if id(slot[2]) not in removed]
+        return fits_now
 
-    if not within_budget and not compact_first:
-        within_budget = fit_previews()
-
+    within_budget = fits() or trim_context(linked=False) or fit_previews() or trim_context(linked=True)
     if not within_budget:
         hit_slots = tuple(slot for slot in slots if slot[3])
         if not hit_slots:
             raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
         base_contents = {id(slot[0]): (slot[0], list(slot[0])) for slot in slots}
-        context_omitted_before_hits = omitted_context_messages
 
         def try_hits(count: int) -> bool:
-            nonlocal omitted_context_messages, omitted_hit_messages
+            nonlocal omitted_hit_messages
             cutoff = len(hit_slots) - count
             omitted = {id(slot[2]) for slot in hit_slots[cutoff:]}
-            retained = {slot[1]["source_id"] for slot in hit_slots[:cutoff]}
-            removed_replies = {eid for eid, target in context_reply_targets.items() if target not in retained}
-            omitted.update(removed_replies)
             for container, original in base_contents.values():
                 container[:] = [entry for entry in original if id(entry) not in omitted]
-            omitted_context_messages = context_omitted_before_hits + len(removed_replies)
             omitted_hit_messages = count
             return fits()
 

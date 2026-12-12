@@ -24,8 +24,7 @@ from trivae.retrieval.structured import (
     MessageHit,
     MessageProjection,
     RetrievalMetadata,
-    ScopeFilters,
-    SenderFollowups,
+    SearchScope,
     message_sort_key,
 )
 
@@ -33,7 +32,7 @@ RRF_K = 60
 
 
 @dataclass(frozen=True)
-class HybridQuery(ScopeFilters):
+class HybridQuery(SearchScope):
     """混合检索输入：同时接收自然语言 query（语义）与可选精确 keyword（词法）。"""
 
     query: str = ""
@@ -43,7 +42,6 @@ class HybridQuery(ScopeFilters):
     context_after: int = 0
     dense_top_k: int = 40
     resolved_time_range: Mapping[str, object] | None = None
-    followups: SenderFollowups | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -56,8 +54,8 @@ class HybridQuery(ScopeFilters):
             object.__setattr__(self, "keyword", self.keyword.strip())
         if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit <= 0:
             raise InvalidRetrievalQuery("hybrid limit must be a positive integer")
-        if self.limit > MAX_LEXICAL_RESULT_LIMIT:
-            raise InvalidRetrievalQuery(f"hybrid limit must not exceed {MAX_LEXICAL_RESULT_LIMIT}")
+        if self.limit > min(self.message_limit, MAX_LEXICAL_RESULT_LIMIT):
+            raise InvalidRetrievalQuery(f"hybrid limit must not exceed {min(self.message_limit, MAX_LEXICAL_RESULT_LIMIT)}")
         if isinstance(self.context_before, bool) or not isinstance(self.context_before, int) or self.context_before < 0:
             raise InvalidRetrievalQuery("context_before must be non-negative")
         if isinstance(self.context_after, bool) or not isinstance(self.context_after, int) or self.context_after < 0:
@@ -77,8 +75,6 @@ class HybridQuery(ScopeFilters):
         }
         if self.resolved_time_range is not None:
             payload["resolved_time_range"] = dict(self.resolved_time_range)
-        if self.followups:
-            payload["followups"] = self.followups.per_hit
         return payload
 
 
@@ -199,15 +195,15 @@ class HybridRetrieval:
         )
         primary_ids = tuple(hit.message.internal_message_id for hit in hits)
 
-        if (query.context_before > 0 or query.context_after > 0 or query.followups) and hits:
+        expansion = None
+        if (query.context_before > 0 or query.context_after > 0) and hits:
             expansion = self.context_expander.expand(
                 hits,
                 before=query.context_before,
                 after=query.context_after,
-                limit=query.limit,
-                scope=context_scope(query) if query.followups else query,
-                include_direct_replies=True,
-                followups=query.followups,
+                limit=query.message_limit,
+                scope=context_scope(query),
+                search=True,
             )
             expanded_messages = expansion.messages
             exp_partial, exp_truncated = expansion.partial, expansion.truncated
@@ -238,6 +234,7 @@ class HybridRetrieval:
         )
         details: dict[str, object] = {
             "returned_hits": len(hits),
+            **(expansion.diagnostics() if expansion else {}),
             "lexical_total_hits": lex_result.total_hits,
             "lexical_candidates": len(lex_ranks),
             "semantic_candidates": len(sem_ranks),
@@ -281,6 +278,7 @@ class HybridRetrieval:
                     else "rrf(fts5_bm25, cosine_similarity) DESC"
                 ),
                 latency_ms=(perf_counter() - started) * 1000,
+                context_priority=expansion.context_priority if expansion else (),
                 details=details,
             ),
         )

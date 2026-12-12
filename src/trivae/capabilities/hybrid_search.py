@@ -11,7 +11,6 @@ from trivae.capabilities.contracts import (
 from trivae.capabilities.scope import search_scope
 from trivae.config.limits import MAX_LEXICAL_RESULT_LIMIT
 from trivae.retrieval.hybrid import HybridQuery, HybridRetrieval, HybridRetrievalResult
-from trivae.retrieval.structured import SenderFollowups
 
 
 class HybridSearchCapability:
@@ -37,7 +36,6 @@ class HybridSearchCapability:
             "context_after",
             "dense_top_k",
             "time_range",
-            "followups",
         ),
     )
 
@@ -61,10 +59,10 @@ class HybridSearchCapability:
             sender_user_ids=request.sender_user_ids,
             message_types=request.message_types,
             limit=request.limit,
+            message_limit=scope.max_results,
             context_before=request.context_before,
             context_after=request.context_after,
             dense_top_k=request.dense_top_k,
             resolved_time_range=window,
-            followups=SenderFollowups(request.followups, scope.max_results) if request.followups else None,
         )
         return self.retrieval.search(query)

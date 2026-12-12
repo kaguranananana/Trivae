@@ -18,7 +18,7 @@ from trivae.retrieval.structured import (
     ForwardProvenance,
     MessageProjection,
     RetrievalMetadata,
-    ScopeFilters,
+    SearchScope,
 )
 
 
@@ -441,7 +441,7 @@ class SemanticChunkRange:
 
 
 @dataclass(frozen=True)
-class SemanticQuery(ScopeFilters):
+class SemanticQuery(SearchScope):
     """有界语义查询；scope 字段沿用 Lexical/Structured 的 canonical 语义。"""
 
     query: str = ""
@@ -458,10 +458,9 @@ class SemanticQuery(ScopeFilters):
         object.__setattr__(self, "query", self.query.strip())
         if self.limit is None or isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit <= 0:
             raise SemanticQueryError("semantic limit must be a positive bounded integer")
-        if self.limit > MAX_SEMANTIC_RESULT_LIMIT:
-            raise SemanticQueryError(
-                f"semantic limit must not exceed {MAX_SEMANTIC_RESULT_LIMIT}"
-            )
+        maximum = min(self.message_limit, MAX_SEMANTIC_RESULT_LIMIT)
+        if self.limit > maximum:
+            raise SemanticQueryError(f"semantic limit must not exceed {maximum}")
         for name, value in (
             ("context_before", self.context_before),
             ("context_after", self.context_after),

@@ -63,6 +63,7 @@ class SemanticSearchCapability:
             source_message_id=request.source_message_id,
             reply_to_source_message_id=request.reply_to_source_message_id,
             limit=request.limit,
+            message_limit=scope.max_results,
             context_before=request.context_before,
             context_after=request.context_after,
             dense_top_k=request.dense_top_k,

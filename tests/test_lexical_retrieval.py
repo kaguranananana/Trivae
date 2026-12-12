@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from tests.test_ingestion import make_message, write_export
@@ -45,9 +46,13 @@ class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
         self.assertTrue(all(message.session_id == "qq:100" for message in result.expanded_messages))
 
     def test_context_merge_dedup_and_hit_preservation(self) -> None:
-        result = self.lexical.search(
-            LexicalQuery(keyword="alpha", session_ids=("qq:100",), limit=5, context_before=2, context_after=2)
-        )
+        query = LexicalQuery(keyword="alpha", session_ids=("qq:100",), limit=5, context_before=2, context_after=2)
+        full = self.lexical.search(query)
+        self.assertEqual(len(full.hits), 5)
+        self.assertEqual(full.returned_messages, 6)
+        self.assertIn("qq:100:shared-source", {m.internal_message_id for m in full.expanded_messages})
+        self.assertFalse(full.truncated)
+        result = self.lexical.search(replace(query, message_limit=5))
         hit_ids = {hit.message.internal_message_id for hit in result.hits}
         expanded_ids = [message.internal_message_id for message in result.expanded_messages]
 

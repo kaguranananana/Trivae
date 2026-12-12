@@ -217,7 +217,12 @@ def test_reply_handle_does_not_point_to_omitted_neighbor():
         tool_result_id="reply-budget/tool-call/1/result", tool_name="lexical_search", envelope=envelope, scope=scope)
     full = project_tool_result_for_model(envelope, record, token_budget=16_000)
     assert "->m1-2" in full["data"]["transcript"]
-    bounded = project_tool_result_for_model(envelope, record, token_budget=300)
+    compact = project_tool_result_for_model(envelope, record, token_budget=300)
+    assert compact["model_projection"]["estimated_tokens"] <= 300
+    assert compact["model_projection"]["omitted_context_messages"] == 0
+    assert "->m1-2" in compact["data"]["transcript"]
+    bounded = project_tool_result_for_model(envelope, record, token_budget=220)
+    assert "实际使用反馈" in bounded["data"]["transcript"]
     assert bounded["model_projection"]["omitted_context_messages"] == 1
     assert "->m1-2" not in bounded["data"]["transcript"]
 

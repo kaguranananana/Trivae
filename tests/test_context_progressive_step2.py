@@ -261,7 +261,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             metadata=RetrievalMetadata(filters={}, ordering="cos", latency_ms=0.0), primary_message_ids=(),
         )
         fake_repo = SimpleNamespace(
-            read_message_context_scoped=lambda **kw: (),
+            read_search_neighbors=lambda *a, **kw: (),
             read_message_replies_for_anchors=lambda *a, **kw: (),
         )
         hybrid = HybridRetrieval(

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal, Mapping, Sequence, TypeGuard
 
 from trivae.config.limits import (
+    DEFAULT_CONTEXT_WINDOW,
     DEFAULT_LEXICAL_RESULT_LIMIT,
     DEFAULT_MEMBER_RESULT_LIMIT,
     DEFAULT_RECENT_MESSAGES_LIMIT,
@@ -14,7 +15,6 @@ from trivae.config.limits import (
     DEFAULT_TRUSTED_RESULT_LIMIT,
     MAX_MESSAGE_CONTENT_PAGE_CHARS,
     MAX_RECENT_MESSAGES_LIMIT,
-    MAX_SENDER_FOLLOWUPS,
     MAX_TRUSTED_RESULT_LIMIT,
     RECENT_MESSAGES_DEFAULT_AMOUNT,
 )
@@ -73,11 +73,6 @@ def _is_strict_int(value: object) -> TypeGuard[int]:
 def _require_positive_int(value: object, message: str) -> None:
     if not _is_strict_int(value) or value <= 0:
         raise CapabilityContractError(message)
-
-
-def _validate_followups(value: int) -> None:
-    if not _is_strict_int(value) or not 0 <= value <= MAX_SENDER_FOLLOWUPS:
-        raise CapabilityContractError(f"followups must be within 0..{MAX_SENDER_FOLLOWUPS}")
 
 
 def _require_non_negative_ints(*pairs: tuple[str, object]) -> None:
@@ -285,7 +280,6 @@ class SearchMessagesInput:
     context_before: int = 2
     context_after: int = 2
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
-    followups: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.keyword, str):
@@ -298,7 +292,6 @@ class SearchMessagesInput:
         normalized_time_range = RelativeTimeRange.from_value(self.time_range)
         object.__setattr__(self, "time_range", normalized_time_range)
         _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
-        _validate_followups(self.followups)
         _require_positive_int(self.limit, "limit must be positive")
         _require_non_negative_ints(("context_before", self.context_before), ("context_after", self.context_after))
 
@@ -422,7 +415,6 @@ class HybridSearchInput:
     context_after: int = 0
     dense_top_k: int = 40
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
-    followups: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
@@ -436,7 +428,6 @@ class HybridSearchInput:
         normalized_time_range = RelativeTimeRange.from_value(self.time_range)
         object.__setattr__(self, "time_range", normalized_time_range)
         _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
-        _validate_followups(self.followups)
         _require_positive_int(self.limit, "limit must be positive")
         _require_non_negative_ints(
             ("context_before", self.context_before), ("context_after", self.context_after), ("dense_top_k", self.dense_top_k),
@@ -450,8 +441,8 @@ class GetMessageContextInput:
     """get_message_context 的稳定 message locator 与 bounded 窗口字段。"""
 
     message_id: str
-    context_before: int = 8
-    context_after: int = 8
+    context_before: int = DEFAULT_CONTEXT_WINDOW
+    context_after: int = DEFAULT_CONTEXT_WINDOW
     include_replies: bool = False
     content_offset: int = 0
     content_limit: int = MAX_MESSAGE_CONTENT_PAGE_CHARS

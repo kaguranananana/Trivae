@@ -303,7 +303,6 @@ class _CapabilityTool:
                 "limit": request.limit,
                 "context_before": request.context_before,
                 "context_after": request.context_after,
-                "followups": request.followups,
                 "time_range": None if request.time_range is None else request.time_range.to_dict(),
             }
         if isinstance(request, SemanticSearchInput):
@@ -333,7 +332,6 @@ class _CapabilityTool:
                 "sender_user_ids": request.sender_user_ids, "message_types": request.message_types,
                 "limit": request.limit, "context_before": request.context_before,
                 "context_after": request.context_after, "dense_top_k": request.dense_top_k,
-                "followups": request.followups,
                 "time_range": None if request.time_range is None else request.time_range.to_dict(),
             }
         if isinstance(request, GetMessageContextInput):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from time import perf_counter
 
-from trivae.config.limits import MAX_AUTOMATIC_CONTEXT_SOURCE_HITS
 from trivae.retrieval.context import ContextExpander, context_scope
 from trivae.retrieval.structured import (
     ORDERING_DESCRIPTION,
@@ -33,10 +32,9 @@ class LexicalRetrieval:
             hits=hits,
             before=query.context_before,
             after=query.context_after,
-            limit=query.limit if query.limit is not None else 0,
+            limit=query.message_limit,
             scope=context_scope(query),
-            include_direct_replies=True,
-            followups=query.followups,
+            search=True,
         )
         gaps = self.repository.forward_content_gaps(query)
         latency_ms = (perf_counter() - started) * 1000
@@ -63,15 +61,12 @@ class LexicalRetrieval:
                 filters=query.to_dict(),
                 ordering="FTS5 score ASC, " + ORDERING_DESCRIPTION,
                 latency_ms=latency_ms,
+                context_priority=expansion.context_priority,
                 details={
                     "returned_hits": len(hits),
-                    "expanded_candidate_messages": expansion.candidate_count,
+                    **expansion.diagnostics(),
                     "context_before": query.context_before,
                     "context_after": query.context_after,
-                    "context_source_hits": expansion.context_source_hits,
-                    "context_source_budget": MAX_AUTOMATIC_CONTEXT_SOURCE_HITS,
-                    "reply_source_hits": expansion.reply_source_hits,
-                    "expanded_reply_messages": expansion.expanded_reply_messages,
                     "unexpanded_forward_nodes": len(gaps),
                     "unexpanded_forward_locations": gaps[:20],
                 },

@@ -36,10 +36,10 @@ RECENT_MESSAGES_DEFAULT_AMOUNT = 2
 DEFAULT_MEMBER_RESULT_LIMIT = 20
 MAX_MEMBER_RESULT_LIMIT = MAX_STRUCTURED_RESULT_ITEMS
 
-# 自动 context 只允许有限数量的 direct hit 读取邻居，避免 broad query 的 N+1 放大。
+# 逐条读取的转发容器和语义范围限制锚点数，避免 N+1 放大。普通消息使用批量读取。
 MAX_AUTOMATIC_CONTEXT_SOURCE_HITS = 20
-# 话题检索批量补读同一发言者的后文，不递归展开。
-MAX_SENDER_FOLLOWUPS = 2
+# 讨论搜索与显式原文回读共用可调整的前后文默认宽度。
+DEFAULT_CONTEXT_WINDOW = 8
 
 # 显式原文读取按字符分页；它独立于引用卡片的1000字摘录，超长消息可继续读取。
 MAX_MESSAGE_CONTENT_PAGE_CHARS = 8_000
