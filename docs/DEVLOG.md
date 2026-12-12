@@ -4,6 +4,12 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 讨论检索改动前后的同题对照
+
+- 核对两次同题、无历史上下文的 `deepseek-flash` Trace 和网页回答。两次请求相隔约 106 分钟，群聊仍在增加。耗时 71.3 → 29.9 秒，工具调用 4 轮 11 次 → 1 轮 3 次。网页去重命中 220 → 228 条，引用 29 → 28 条，正文网址 4 → 0 个。两次均因一节缺来源降级，保留了回答。单例不代表整体质量。
+- 新版按当天搜产品通称和名称，另取最近 200 条，没单搜版本号或回读长文。三次返回累计展示 3,160 条（含重复和前后文），没有因预算丢整条消息。[默认索引预览](../src/trivae/query/evidence/transcript.py)仍会截短长文。网页引用中有完整发布页地址，正文没给链接，另有评价漏掉同一人的转折、引用与判断不符。普通 Trace 截短记录，无法逐条确认未引用的作品是否进入模型输入。
+- `uv run --no-sync python` 临时合成库复现了只含版本号的作品帖超出邻域时漏搜、长文末尾链接需补读，以及同一条短链接消息写出或省略网址均通过[引用校验](../src/trivae/query/evidence/finalization.py)。`uv run --no-sync pytest -q tests/test_discussion_retrieval.py tests/test_lexical_retrieval.py tests/test_capabilities.py tests/test_evidence.py --tb=short` 通过 95 项。隔离冒烟 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 调用 `lexical_search` 和 `get_message_context`，`trace-f43b5aba066b4dc0a8dc341e0812d8f4` 正确引用提问和回复。本次只记录排查结果。
+
 ## 2026-12-12 · 分开搜索命中与前后文的容量
 
 - 修前 9 个用例复现命中占满返回容量、跨人回答和前文遗漏等问题。[讨论检索](architecture/overview.md#让检索方式服从问题)改为批读同群前后文和明确回复，移除同人、60 秒、两条的补读限制。确认过宽的窗口会让按时间裁剪遗漏后段对话，改为优先保留命中和明确回复，再从各命中向外扩。长回复串可单独裁剪，避免连同提问被全部省略。收起固定网站和固定页长的检索指令。校准和评测保持原状，未部署。
