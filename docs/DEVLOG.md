@@ -4,6 +4,12 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 群聊讨论回答质量排查
+
+- 对照单次 Trace 和网页来源，发现摘要漏掉同一发言者 4 秒后的转折。首节缺少引用，回答以 `completed_degraded` 保留。全程约 71 秒，其中未限日期的两次检索约 48 秒。无法据此推断整体召回率。
+- `uv run --no-sync python` 临时合成库复现了[上下文容量限制](../src/trivae/retrieval/context.py)。101 条命中取 100 条时，`context_after=2` 仍没有邻居，单独调用 `get_message_context` 取后 1 条可补回转折。给概括性判断绑定单条有效来源即可通过结构校验，语义支持度需另查。
+- `uv run --no-sync pytest -q tests/test_lexical_retrieval.py tests/test_capabilities.py tests/test_evidence.py tests/test_repo_guardrails.py --tb=short` 通过 66 项。`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 通过，使用 `lexical_search` 和 `get_message_context`，绑定了目标回复及 5 条合成干扰消息。后续对照可分别检查关键转折是否保留、引用是否切题。本次只记录排查结果。
+
 ## 2026-12-12 · 云端向量索引调度
 
 - 近四轮增量更新耗时 71–115 秒，将 [systemd 定时器](../deploy/systemd/trivae-semantic-update.timer) 从每两小时改为每 15 分钟，沿用原有 oneshot 服务。云端临时文件通过 `systemd-analyze verify`，`systemd-analyze calendar --iterations=5` 确认跨小时仍间隔 15 分钟。
