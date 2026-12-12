@@ -1,41 +1,30 @@
 ---
 name: verify-trivae
-description: "Trivae 端到端真实验收：改前端/Web 时必跑真实 Chrome 浏览器 E2E 并逐张看图自审修正；改查询/Prompt/工具/模型/校准链路时直接跑真实大模型有限轮次冒烟测试（无需询问用户）。两个入口均运行在隔离合成数据上，不替代常规 pytest。"
+description: Trivae 开发交付前按变更范围执行检查。覆盖静态检查、回归、Web 浏览器截图自审与查询链路真实模型冒烟。
 ---
 
-# Verify Trivae：浏览器看图自审 + 真实大模型冒烟
+# Trivae 验证
 
-本 Skill 只负责常规单测覆盖不到的**两类真实端到端闭环**（不要重复教怎么跑 `pytest`/`ruff`/`mypy`）。
+按实际影响选取下列检查，跨范围时合并执行。修复后重跑受影响的检查。报告实际命令、关键结果或退出码，以及未验证的部分。
 
-## 1. Web 浏览器 E2E + 看图自审（改 `web/` 或前后端交互时必跑）
+## 本地检查
 
-```bash
-.agents/skills/verify-trivae/verify-web.sh
-```
+| 影响范围 | 执行命令 |
+| --- | --- |
+| 文档、项目指令、技能说明 | `uv run pytest -q tests/test_repo_guardrails.py`，核对修改过的命令与路径 |
+| Python、测试、构建配置 | `uv run ruff check src tests`、`uv run mypy`、`uv run pytest` |
+| `.github/workflows/` | 用 PyYAML 的 `BaseLoader` 解析变更文件，按目标事件核对 `on`、分支和路径过滤、作业条件及步骤顺序。在隔离环境运行受影响的本地命令，标明仅能在 GitHub 验证的部分 |
+| Web 或前后端交互 | `pnpm -C web lint && pnpm -C web test && pnpm -C web build`，并完成浏览器验收 |
+| 查询主链路、Prompt、工具、模型适配或校准 | 完成相应代码检查和真实模型冒烟 |
 
-脚本自动用隔离合成群聊启动本机 FastAPI + 正式构建的 Vue 静态前端 + 本机真实 Chrome（仅替身模型，零 LLM 费用），走完「选群 → 输入提问 → 渲染带来源回答 → 点开右侧分栏回读原文 → 校验不遮挡与 Trace 落库 → 切换移动端窄屏复验」，并输出 5 张截图（`SCREENSHOT:` 行）：
+[仓库测试](../../../tests/test_repo_guardrails.py)检查生产模块行数、TestCase 继承和现行文档链接。每项生产契约由一处测试主责，优先覆盖真实失败输入和相邻合法输入。对确定性缺陷检查旧实现能否复现、修后能否拦截。禁止纯文案 grep 测试，一次性实验脚本不纳入默认测试。
 
-- `01-empty-scope.png` / `02-answer-desktop.png` / `03-source-split-desktop.png`（桌面 `1280×850`）
-- `04-answer-mobile.png` / `05-source-mobile.png`（移动端 `390×844`）
+## 浏览器验收
 
-**视觉自审闭环（必须执行）：**
-1. 跑完后用读图工具逐张查看本次产出的全部截图（不要只看退出码）。
-2. 检查排版层次、对齐间距、文字截断、元素遮挡、窄屏挤压与可读性。
-3. 发现任何视觉或交互问题，直接修改代码、重跑 `verify-web.sh` 并复看新截图，确认无误再交付。
-4. 改动引用校验或脚本断言时，可用 `.agents/skills/verify-trivae/verify-web.sh --negative-control` 验证伪造引用必然失败（预期非零退出码）。
+运行 `.agents/skills/verify-trivae/verify-web.sh`。真实 Chrome 连接隔离的 FastAPI、Vue 和 SQLite，使用替身模型。按输出中每个 `SCREENSHOT:` 路径逐张读图，检查桌面和移动端的引用、来源分栏、状态面板及后台。关注遮挡、截断、溢出和交互状态。修正后重跑并复看。修改引用验证时可用 `--negative-control` 确认伪造引用会触发预期失败。
 
-## 2. 真实大模型冒烟（改查询/Prompt/工具/模型/校准链路时直接跑，无需询问用户）
+## 真实模型冒烟
 
-```bash
-.agents/skills/verify-trivae/verify-agent.sh
-# 需要指定其他已配置 profile 时：
-.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash
-```
+运行 `.agents/skills/verify-trivae/verify-agent.sh`，可用 `--model <profile_id>` 指定已配置模型。单条有限轮次冒烟已获授权。使用隔离合成群聊，核实工具调用和原消息引用，报告 `model_name`、`tools` 和 `trace_id`。单次冒烟只能证明链路可用，判断语义质量变化需对照代表性评测样例。
 
-- 默认复用本机 `.env` / `config/models.yaml` / OAuth 已配置的查询模型，在**临时隔离合成群聊**上跑 1 条有限轮次真实查询（≤6 模型轮次、≤4 工具轮次、120s 超时），验证真实模型自主调用工具并引用目标原消息。
-- 已获用户默认授权，每次涉及 Agent/查询/模型链路改动直接执行，**不要停下来询问是否允许调用真实模型**。
-
-## 隔离与汇报底线
-
-- 严禁触碰真实群聊数据库或打印任何密钥；所有证据留在 `data/evaluation/verify-trivae/`（已 gitignore）。
-- 汇报必须给出实际执行的命令、退出码、截图自审发现与修正（如有）或真实模型 `model_name`/`tools`/`trace_id`；不把 `verify-web.sh` 的替身结果说成真实模型验证。
+两类端到端证据保存在 `data/evaluation/verify-trivae/`。不得使用真实群聊库或输出密钥。

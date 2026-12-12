@@ -4,6 +4,11 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 精简 Agent 指令，按变更范围验证并审查根因
+
+- [项目入口](../AGENTS.md)保留核心约束，[verify-trivae](../.agents/skills/verify-trivae/SKILL.md)集中维护验证命令和适用范围，浏览器验收以脚本实际输出为准。[审查准则](../REVIEW.md)要求用触发路径检查规则归属、异常出口、重复逻辑和防复发证据。全局技能与审查脚本由本机维护，未纳入项目版本控制。
+- `uv run ruff check src tests`、`uv run mypy src`、`uv run mypy`、`uv run pytest -q -rs`（943 passed, 1 skipped）、`uv run pytest -q tests/test_repo_guardrails.py`（3 passed）均退出 0。7 个技能通过 `quick_validate.py`，审查脚本通过 `bash -n`。临时仓库以模拟 CLI 验证空工作区跳过、缺少 REVIEW 或无效基线返回 2、未跟踪文件触发只读 `--deep` 主审、`--base HEAD --round 2 --focus` 传参、复检缺少说明返回 2、第三轮返回 3。实际调用 `run-review.sh --deep -m gpt-6.2-sol` 检查审查内容。按主审建议补上 CI 验证，使用 PyYAML 核对触发事件和步骤，保留与 CI 同范围的 `uv run mypy`。回滚项目用 `git revert <commit>`，全局配置从本机改前备份单独恢复。
+
 ## 2026-12-12 · 收紧空结果与校准校验，合并配置与运行时重复路径
 
 - 新增回归在旧实现上 5 项失败。[SQL 统计](../src/trivae/retrieval/sql.py)用 SQLGlot 解析 SQLite 查询结构，保留混合列、分组和有命中的过滤统计作为事实。两类空结论都禁止通过宽松恢复夹带断言。JSON 修复复用标准库解码字符串，拒绝吞并缺逗号的对象字段。
