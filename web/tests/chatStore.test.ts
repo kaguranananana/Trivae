@@ -226,7 +226,7 @@ describe('chat store stream routing', () => {
 
   it('creates a scoped conversation when the selector differs from the opened conversation', async () => {
     const chat = useChatStore()
-    const selectedScope = { mode: 'sessions' as const, session_ids: ['qq:831907794'] }
+    const selectedScope = { mode: 'sessions' as const, session_ids: ['qq:31001'] }
     const requestBodies: Array<Record<string, unknown>> = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)

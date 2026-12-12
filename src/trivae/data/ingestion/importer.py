@@ -56,7 +56,7 @@ class SharedImporter:
                 )
                 continue
 
-            batches.append(self._import_parsed_export(parsed))
+            batches.append(self.import_parsed_export(parsed))
 
         return ImportRunSummary(batches=tuple(batches))
 
@@ -76,10 +76,10 @@ class SharedImporter:
                     )
                 )
                 continue
-            batches.append(self._import_parsed_export(parsed))
+            batches.append(self.import_parsed_export(parsed))
         return ImportRunSummary(batches=tuple(batches))
 
-    def _import_parsed_export(self, parsed: ParsedExport) -> ImportBatchSummary:
+    def import_parsed_export(self, parsed: ParsedExport) -> ImportBatchSummary:
         """以一个文件为 transaction，处理该文件的所有 normalized messages。"""
 
         self.store.begin()

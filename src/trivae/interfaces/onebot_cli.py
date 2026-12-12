@@ -160,7 +160,7 @@ def create_onebot_app(
         except (WebSocketDisconnect, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=503, detail="获取 QQ 群列表失败，请稍后重试") from exc
         return {"groups": groups, "startup_defaults": {
-            "ingest_group_ids": None if service.startup_group_ids is None else sorted(service.startup_group_ids),
+            "ingest_group_ids": sorted(service.startup_group_ids),
             "reply_group_ids": sorted(group_reply_handler.allowed_group_ids) if group_reply_handler else [],
             "private_reply_user_ids": sorted(private_reply_handler.allowed_user_ids) if private_reply_handler else [],
         }}
@@ -376,7 +376,7 @@ def configure_onebot_parser(subparsers: Any) -> None:
         "--group-id",
         action="append",
         default=None,
-        help=f"Optional QQ group ID allowlist; repeat or comma-separate (falls back to {ENV_ONEBOT_GROUP_IDS})",
+        help=f"QQ group IDs to collect (default: none); repeat or comma-separate (falls back to {ENV_ONEBOT_GROUP_IDS})",
     )
     serve.add_argument(
         "--reply-private-user-id",
@@ -405,7 +405,7 @@ def run_onebot_server(settings: OneBotServerSettings) -> int:
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    group_summary = sorted(settings.allowed_group_ids) if settings.allowed_group_ids else "all"
+    group_summary = sorted(settings.allowed_group_ids or ())
     reply_users = sorted(settings.reply_private_user_ids) if settings.reply_private_user_ids else "disabled"
     reply_groups = sorted(settings.reply_group_ids) if settings.reply_group_ids else "disabled"
     logger.info(

@@ -12,6 +12,7 @@ import type {
   AdminUsageResponseDTO,
   GroupControlRuleDTO,
   GroupStatsDTO,
+  ImportResultDTO,
   ModelProfileInput,
   SemanticJobStatusDTO,
 } from '@/types/admin'
@@ -50,6 +51,16 @@ export const adminApi = {
   logout: () => adminRequest<{ status: string }>('/api/admin/auth/logout', { method: 'POST' }),
 
   overview: () => adminRequest<AdminOverviewDTO>('/api/admin/overview'),
+
+  checkWebModel: () => adminRequest<{ model: string }>('/api/admin/models/check', { method: 'POST' }),
+
+  importQce: (file: File) => adminRequest<ImportResultDTO>('/api/admin/imports/qce', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Trivae-Filename': encodeURIComponent(file.name) },
+    body: file,
+  }),
+
+  rebuildLexical: () => adminRequest<{ indexed: number }>('/api/admin/imports/lexical', { method: 'POST' }),
 
   getConfig: () => adminRequest<AdminConfigResponseDTO>('/api/admin/config'),
 

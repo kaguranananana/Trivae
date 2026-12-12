@@ -30,14 +30,14 @@ def _write_qce_sample(path: Path) -> None:
     payload = {
         "metadata": {"version": "5.0.0"},
         "chatInfo": {
-            "name": "小奶龙AI群",
+            "name": "示例AI群",
             "type": "group",
-            "peerUid": "831907794",
+            "peerUid": "31001",
             "selfUin": "999999",
         },
         "messages": [
             {
-                "id": "7400000000000000001",
+                "id": "41001",
                 "seq": 100,
                 "timestamp": 1765300000000,
                 "type": "text",
@@ -66,7 +66,7 @@ class OneBotIngestionTests(unittest.TestCase):
             db_path = root / "trivae.sqlite3"
             raw_dir = root / "raw"
             raw_dir.mkdir()
-            _write_qce_sample(raw_dir / "group_831907794.json")
+            _write_qce_sample(raw_dir / "group_31001.json")
 
             with SQLiteCanonicalStore(db_path) as store:
                 summary = SharedImporter(store).import_directory(raw_dir)
@@ -79,13 +79,13 @@ class OneBotIngestionTests(unittest.TestCase):
             finally:
                 lexical.close()
 
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"31001"}) as service:
                 outcome = service.ingest_event(
                     {
                         "post_type": "message",
                         "message_type": "group",
                         "self_id": 888888,
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10001,
                         "time": 1765334400,
                         "message_id": 5001,
@@ -98,8 +98,8 @@ class OneBotIngestionTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(outcome.status, "inserted")
-                self.assertEqual(outcome.session_id, "qq:831907794")
-                self.assertEqual(outcome.internal_message_id, "qq:831907794:onebot:5001")
+                self.assertEqual(outcome.session_id, "qq:31001")
+                self.assertEqual(outcome.internal_message_id, "qq:31001:onebot:5001")
                 self.assertTrue(outcome.lexical_synced)
 
                 # 重复投递保持幂等，不重复入库且不破坏词法水位。
@@ -108,7 +108,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         "post_type": "message",
                         "message_type": "group",
                         "self_id": 888888,
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10001,
                         "time": 1765334400,
                         "message_id": 5001,
@@ -124,9 +124,9 @@ class OneBotIngestionTests(unittest.TestCase):
 
             with SQLiteCanonicalStore(db_path) as store:
                 session_row = store.connection.execute(
-                    "SELECT name, last_message_timestamp FROM chat_sessions WHERE session_id = 'qq:831907794'"
+                    "SELECT name, last_message_timestamp FROM chat_sessions WHERE session_id = 'qq:31001'"
                 ).fetchone()
-                self.assertEqual(session_row["name"], "小奶龙AI群")
+                self.assertEqual(session_row["name"], "示例AI群")
                 self.assertEqual(session_row["last_message_timestamp"], 1765334400000)
 
                 users = store.connection.execute("SELECT user_id, platform_uin, remark FROM users").fetchall()
@@ -139,7 +139,7 @@ class OneBotIngestionTests(unittest.TestCase):
                     str(row["detail"])
                     for row in store.connection.execute(
                         "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(source_record_index), -1) + 1 "
-                        "FROM message_sources WHERE source_id = 'onebot11:qq:831907794'"
+                        "FROM message_sources WHERE source_id = 'onebot11:qq:31001'"
                     ).fetchall()
                 )
                 self.assertIn("idx_message_sources_source_record", plan_text)
@@ -150,22 +150,22 @@ class OneBotIngestionTests(unittest.TestCase):
                 hits = repo.read_lexical_hits(
                     LexicalQuery(
                         keyword="实时消息",
-                        session_ids=("qq:831907794",),
+                        session_ids=("qq:31001",),
                         limit=5,
                     )
                 )
-                self.assertEqual([hit.message.internal_message_id for hit in hits], ["qq:831907794:onebot:5001"])
+                self.assertEqual([hit.message.internal_message_id for hit in hits], ["qq:31001:onebot:5001"])
 
                 han_hits = repo.read_lexical_hits(
                     LexicalQuery(
                         keyword="猫",
-                        session_ids=("qq:831907794",),
+                        session_ids=("qq:31001",),
                         limit=5,
                     )
                 )
                 self.assertEqual(
                     [hit.message.internal_message_id for hit in han_hits],
-                    ["qq:831907794:onebot:5001"],
+                    ["qq:31001:onebot:5001"],
                 )
             finally:
                 repo.close()
@@ -313,7 +313,7 @@ class OneBotIngestionTests(unittest.TestCase):
     def test_fresh_db_without_lexical_index_ingests_without_faking_readiness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "fresh.sqlite3"
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"555666"}) as service:
                 outcome = service.ingest_event(
                     {
                         "post_type": "message",
@@ -332,7 +332,7 @@ class OneBotIngestionTests(unittest.TestCase):
         token = "secret-onebot-token-123"
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "receiver.sqlite3"
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"777888"}) as service:
                 app = create_onebot_app(service, token=token)
                 client = TestClient(app)
 
@@ -467,7 +467,7 @@ class OneBotIngestionTests(unittest.TestCase):
     def test_cq_string_message_preserves_reply_and_rich_elements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "cq.sqlite3"
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"123456"}) as service:
                 outcome = service.ingest_event(
                     {
                         "post_type": "message",
@@ -497,26 +497,26 @@ class OneBotIngestionTests(unittest.TestCase):
             db_path = root / "reverse_order.sqlite3"
             raw_dir = root / "raw"
             raw_dir.mkdir()
-            _write_qce_sample(raw_dir / "group_831907794.json")
+            _write_qce_sample(raw_dir / "group_31001.json")
 
             live_event = {
                 "post_type": "message",
                 "message_type": "group",
-                "group_id": 831907794,
+                "group_id": 31001,
                 "user_id": 10001,
                 "time": 1765334800,
                 "message_id": 9101,
                 "sender": {"nickname": "Alice"},
                 "message": [{"type": "text", "data": {"text": "先到的一条实时消息"}}],
             }
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"31001"}) as service:
                 first = service.ingest_event(live_event)
                 self.assertEqual(first.status, "inserted")
 
             with SQLiteCanonicalStore(db_path) as store:
                 SharedImporter(store).import_directory(raw_dir)
 
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"31001"}) as service:
                 redelivered = service.ingest_event(live_event)
                 self.assertEqual(redelivered.status, "duplicate")
 
@@ -526,14 +526,14 @@ class OneBotIngestionTests(unittest.TestCase):
 
             uin_only_dir = root / "raw_uin_only"
             uin_only_dir.mkdir()
-            (uin_only_dir / "group_831907794_uin.json").write_text(
+            (uin_only_dir / "group_31001_uin.json").write_text(
                 json.dumps(
                     {
                         "metadata": {"version": "5.0.0"},
-                        "chatInfo": {"name": "小奶龙AI群", "type": "group", "peerUid": "831907794"},
+                        "chatInfo": {"name": "示例AI群", "type": "group", "peerUid": "31001"},
                         "messages": [
                             {
-                                "id": "7400000000000000002",
+                                "id": "41002",
                                 "seq": 102,
                                 "timestamp": 1765300010000,
                                 "type": "text",
@@ -549,7 +549,7 @@ class OneBotIngestionTests(unittest.TestCase):
             with SQLiteCanonicalStore(db_path) as store:
                 SharedImporter(store).import_directory(uin_only_dir)
 
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"31001"}) as service:
                 self.assertEqual(service.ingest_event(uid_live).status, "duplicate")
 
     def test_storage_busy_returns_503_and_keeps_ws_connected_with_error_count(self) -> None:
@@ -598,7 +598,7 @@ class OneBotIngestionTests(unittest.TestCase):
             finally:
                 lexical.close()
 
-            with OneBotIngestService(db_path) as service:
+            with OneBotIngestService(db_path, allowed_group_ids={"123456"}) as service:
                 service.ingest_event(
                     {
                         "post_type": "message",
@@ -671,7 +671,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "private",
-                                    "self_id": 2529876084,
+                                    "self_id": 32001,
                                     "user_id": 99999,
                                     "time": 1765336000,
                                     "message_id": 1001,
@@ -685,12 +685,12 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "private",
-                                    "self_id": 2529876084,
+                                    "self_id": 32001,
                                     "user_id": 10086,
                                     "time": 1765336005,
                                     "message_id": 1002,
                                     "sender": {"user_id": 10086, "nickname": "主人"},
-                                    "message": [{"type": "text", "data": {"text": "小奶龙群今天聊了啥"}}],
+                                    "message": [{"type": "text", "data": {"text": "示例群今天聊了啥"}}],
                                 }
                             )
                         )
@@ -701,11 +701,11 @@ class OneBotIngestionTests(unittest.TestCase):
                         # 合并转发仅包含最终回答气泡，不包含用户提问节点，且清理 Markdown 与直角引号。
                         self.assertEqual(len(nodes), 2)
                         self.assertEqual(nodes[0]["type"], "node")
-                        self.assertEqual(nodes[0]["data"]["user_id"], "2529876084")
+                        self.assertEqual(nodes[0]["data"]["user_id"], "32001")
                         self.assertEqual(nodes[0]["data"]["nickname"], "Trivae")
                         self.assertEqual(
                             nodes[0]["data"]["content"],
-                            [{"type": "text", "data": {"text": "已检索到关于“小奶龙群今天聊了啥”的结论："}}],
+                            [{"type": "text", "data": {"text": "已检索到关于“示例群今天聊了啥”的结论："}}],
                         )
                         self.assertEqual(
                             nodes[1]["data"]["content"],
@@ -716,7 +716,7 @@ class OneBotIngestionTests(unittest.TestCase):
                     health = client.get("/healthz").json()
                     self.assertEqual(health["replied"], 1)
                     self.assertEqual(health["ignored"], 1)
-                    self.assertEqual(seen_questions, ["小奶龙群今天聊了啥"])
+                    self.assertEqual(seen_questions, ["示例群今天聊了啥"])
             finally:
                 handler.close()
 
@@ -761,7 +761,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "private",
-                                    "self_id": 2529876084,
+                                    "self_id": 32001,
                                     "user_id": 10086,
                                     "time": 1765336010,
                                     "message_id": 1010,
@@ -776,7 +776,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "private",
-                                    "self_id": 2529876084,
+                                    "self_id": 32001,
                                     "user_id": 10086,
                                     "time": 1765336011,
                                     "message_id": 1011,
@@ -798,7 +798,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "private",
-                                    "self_id": 2529876084,
+                                    "self_id": 32001,
                                     "user_id": 10086,
                                     "time": 1765336020,
                                     "message_id": 1012,
@@ -826,7 +826,7 @@ class OneBotIngestionTests(unittest.TestCase):
             db_path = root / "trivae.sqlite3"
             raw_dir = root / "raw"
             raw_dir.mkdir()
-            _write_qce_sample(raw_dir / "group_831907794.json")
+            _write_qce_sample(raw_dir / "group_31001.json")
 
             with SQLiteCanonicalStore(db_path) as store:
                 SharedImporter(store).import_directory(raw_dir)
@@ -840,16 +840,16 @@ class OneBotIngestionTests(unittest.TestCase):
             try:
                 # 先热身读取，验证增量写入含子树的合并转发后不触发全表重扫且子消息立即命中。
                 self.assertEqual(
-                    len(repo.read_lexical_hits(LexicalQuery(keyword="FTS5", session_ids=("qq:831907794",), limit=5))),
+                    len(repo.read_lexical_hits(LexicalQuery(keyword="FTS5", session_ids=("qq:31001",), limit=5))),
                     1,
                 )
-                with OneBotIngestService(db_path) as service:
+                with OneBotIngestService(db_path, allowed_group_ids={"31001"}) as service:
                     outcome = service.ingest_event(
                         {
                             "post_type": "message",
                             "message_type": "group",
                             "self_id": 888888,
-                            "group_id": 831907794,
+                            "group_id": 31001,
                             "user_id": 10001,
                             "time": 1765334500,
                             "message_id": 6001,
@@ -888,12 +888,12 @@ class OneBotIngestionTests(unittest.TestCase):
                 repo._connection.set_trace_callback(sql_log.append)
                 try:
                     hits = repo.read_lexical_hits(
-                        LexicalQuery(keyword="magpie", session_ids=("qq:831907794",), limit=5)
+                        LexicalQuery(keyword="magpie", session_ids=("qq:31001",), limit=5)
                     )
                 finally:
                     repo._connection.set_trace_callback(None)
                 self.assertEqual(len(hits), 1)
-                self.assertEqual(hits[0].message.internal_message_id, "qq:831907794:onebot:6001#forward:0.0")
+                self.assertEqual(hits[0].message.internal_message_id, "qq:31001:onebot:6001#forward:0.0")
                 self.assertIn("yetone/magpie", hits[0].message.normalized_content)
                 self.assertFalse(
                     any("SELECT COUNT(*) AS total FROM messages_fts" in sql for sql in sql_log),
@@ -901,13 +901,13 @@ class OneBotIngestionTests(unittest.TestCase):
                 )
 
                 # 先入库未展开转发，再重投带 content 的完整转发（enriched）须增量同步 FTS 而不致索引过期。
-                with OneBotIngestService(db_path) as service:
+                with OneBotIngestService(db_path, allowed_group_ids={"31001"}) as service:
                     unexpanded_out = service.ingest_event(
                         {
                             "post_type": "message",
                             "message_type": "group",
                             "self_id": 888888,
-                            "group_id": 831907794,
+                            "group_id": 31001,
                             "user_id": 10001,
                             "time": 1765334520,
                             "message_id": 6002,
@@ -923,7 +923,7 @@ class OneBotIngestionTests(unittest.TestCase):
                             "post_type": "message",
                             "message_type": "group",
                             "self_id": 888888,
-                            "group_id": 831907794,
+                            "group_id": 31001,
                             "user_id": 10001,
                             "time": 1765334520,
                             "message_id": 6002,
@@ -951,10 +951,10 @@ class OneBotIngestionTests(unittest.TestCase):
                     self.assertEqual(enriched_out.status, "duplicate")
                     self.assertTrue(enriched_out.lexical_synced)
                 enriched_hits = repo.read_lexical_hits(
-                    LexicalQuery(keyword="补齐后的转发干货词条", session_ids=("qq:831907794",), limit=5)
+                    LexicalQuery(keyword="补齐后的转发干货词条", session_ids=("qq:31001",), limit=5)
                 )
                 self.assertEqual(len(enriched_hits), 1)
-                self.assertEqual(enriched_hits[0].message.internal_message_id, "qq:831907794:onebot:6002#forward:0.0")
+                self.assertEqual(enriched_hits[0].message.internal_message_id, "qq:31001:onebot:6002#forward:0.0")
             finally:
                 repo.close()
 
@@ -986,7 +986,7 @@ class OneBotIngestionTests(unittest.TestCase):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute(
-                    "UPDATE messages SET content_json = ? WHERE internal_message_id = 'qq:831907794:onebot:6001'",
+                    "UPDATE messages SET content_json = ? WHERE internal_message_id = 'qq:31001:onebot:6001'",
                     (legacy_content,),
                 )
                 conn.commit()
@@ -1001,7 +1001,7 @@ class OneBotIngestionTests(unittest.TestCase):
             repo2 = SQLiteCanonicalReadRepository(db_path)
             try:
                 legacy_hits = repo2.read_lexical_hits(
-                    LexicalQuery(keyword="旧版落盘转发正文", session_ids=("qq:831907794",), limit=5)
+                    LexicalQuery(keyword="旧版落盘转发正文", session_ids=("qq:31001",), limit=5)
                 )
                 self.assertEqual(len(legacy_hits), 1)
             finally:
@@ -1017,7 +1017,7 @@ class OneBotIngestionTests(unittest.TestCase):
             db_path = root / "trivae.sqlite3"
             raw_dir = root / "raw"
             raw_dir.mkdir()
-            _write_qce_sample(raw_dir / "group_831907794.json")
+            _write_qce_sample(raw_dir / "group_31001.json")
             with SQLiteCanonicalStore(db_path) as store:
                 SharedImporter(store).import_directory(raw_dir)
             lexical = SQLiteLexicalIndex(db_path)
@@ -1027,7 +1027,7 @@ class OneBotIngestionTests(unittest.TestCase):
                 lexical.close()
 
             repo = SQLiteCanonicalReadRepository(db_path)
-            service = OneBotIngestService(db_path)
+            service = OneBotIngestService(db_path, allowed_group_ids={"31001"})
             try:
                 orig_count = lex_read_mod._count_fts_rows
                 injected = False
@@ -1042,7 +1042,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 "post_type": "message",
                                 "message_type": "group",
                                 "self_id": 888888,
-                                "group_id": 831907794,
+                                "group_id": 31001,
                                 "user_id": 10001,
                                 "time": 1765334600,
                                 "message_id": 7001,
@@ -1056,7 +1056,7 @@ class OneBotIngestionTests(unittest.TestCase):
 
                 with patch.object(lex_read_mod, "_count_fts_rows", side_effect=_count_with_concurrent_onebot_insert):
                     self.assertEqual(
-                        repo.count_lexical_hits(LexicalQuery(keyword="FTS5", session_ids=("qq:831907794",), limit=5)),
+                        repo.count_lexical_hits(LexicalQuery(keyword="FTS5", session_ids=("qq:31001",), limit=5)),
                         1,
                     )
                     # 并发写已改变 data_version，紧随其后的同线程与跨线程检索均不应再次全表计数。
@@ -1064,7 +1064,7 @@ class OneBotIngestionTests(unittest.TestCase):
                     repo._connection.set_trace_callback(sql_log.append)
                     try:
                         hits = repo.read_lexical_hits(
-                            LexicalQuery(keyword="并发期间", session_ids=("qq:831907794",), limit=5)
+                            LexicalQuery(keyword="并发期间", session_ids=("qq:31001",), limit=5)
                         )
                     finally:
                         repo._connection.set_trace_callback(None)
@@ -1076,7 +1076,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         repo._connection.set_trace_callback(worker_sql.append)
                         try:
                             res = repo.read_lexical_hits(
-                                LexicalQuery(keyword="并发期间", session_ids=("qq:831907794",), limit=5)
+                                LexicalQuery(keyword="并发期间", session_ids=("qq:31001",), limit=5)
                             )
                             self.assertEqual(len(res), 1)
                         finally:
@@ -1098,7 +1098,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 "post_type": "message",
                                 "message_type": "group",
                                 "self_id": 888888,
-                                "group_id": 831907794,
+                                "group_id": 31001,
                                 "user_id": 10001,
                                 "time": 1765334700,
                                 "message_id": 7002,
@@ -1110,7 +1110,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         return orig_iter(batch_size, scope)
 
                     with patch.object(repo, "_iter_forward_trees", side_effect=_iter_with_concurrent_write):
-                        self.assertEqual(repo.forward_content_gaps(ScopeFilters(session_ids=("qq:831907794",))), ())
+                        self.assertEqual(repo.forward_content_gaps(ScopeFilters(session_ids=("qq:31001",))), ())
                         self.assertEqual(repo.forward_content_gaps(ScopeFilters()), ())
             finally:
                 service.close()
@@ -1127,14 +1127,14 @@ class OneBotIngestionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "canonical.sqlite3"
             base_sec = int(time.time()) - 300
-            with OneBotIngestService(db_path, allowed_group_ids=("831907794",)) as service:
+            with OneBotIngestService(db_path, allowed_group_ids=("31001",)) as service:
                 # 断线前数据库已有的一条旧消息。
                 first = service.ingest_event(
                     {
                         "post_type": "message",
                         "message_type": "group",
                         "self_id": 888888,
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10001,
                         "time": base_sec,
                         "message_id": 9001,
@@ -1164,7 +1164,7 @@ class OneBotIngestionTests(unittest.TestCase):
                 # 模拟 NapCat 在 WS 重连后响应两页 get_group_msg_history（跨页去重 + 命中已有消息后停止）。
                 page_1 = [
                     {
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10002,
                         "time": base_sec + 200,
                         "message_id": 9003,
@@ -1173,7 +1173,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         "message": [{"type": "text", "data": {"text": "离线期间漏掉消息B"}}],
                     },
                     {
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10002,
                         "time": base_sec + 100,
                         "message_id": 9002,
@@ -1184,7 +1184,7 @@ class OneBotIngestionTests(unittest.TestCase):
                 ]
                 page_2 = [
                     {
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10001,
                         "time": base_sec - 120,
                         "message_id": 9000,
@@ -1193,7 +1193,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         "message": [{"type": "text", "data": {"text": "更早历史边界消息"}}],
                     },
                     {
-                        "group_id": 831907794,
+                        "group_id": 31001,
                         "user_id": 10001,
                         "time": base_sec,
                         "message_id": 9001,
@@ -1211,7 +1211,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 "post_type": "message",
                                 "message_type": "group",
                                 "self_id": 888888,
-                                "group_id": 831907794,
+                                "group_id": 31001,
                                 "user_id": 10002,
                                 "time": base_sec + 280,
                                 "message_id": 9004,
@@ -1222,7 +1222,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         )
                         req1 = ws.receive_json()
                         self.assertEqual(req1["action"], "get_group_msg_history")
-                        self.assertEqual(req1["params"]["group_id"], "831907794")
+                        self.assertEqual(req1["params"]["group_id"], "31001")
                         self.assertNotIn("message_seq", req1["params"])
                         ws.send_json({"status": "ok", "retcode": 0, "echo": req1["echo"], "data": {"messages": page_1}})
 
@@ -1267,7 +1267,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 "post_type": "message",
                                 "message_type": "group",
                                 "self_id": 888888,
-                                "group_id": 831907794,
+                                "group_id": 31001,
                                 "user_id": 10002,
                                 "time": base_sec + 600,
                                 "message_id": 9006,
@@ -1293,7 +1293,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 "data": {
                                     "messages": [
                                         {
-                                            "group_id": 831907794,
+                                            "group_id": 31001,
                                             "user_id": 10002,
                                             "time": base_sec + 400,
                                             "message_id": 9005,
@@ -1302,7 +1302,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                             "message": [{"type": "text", "data": {"text": "同连接离线漏收消息"}}],
                                         },
                                         {
-                                            "group_id": 831907794,
+                                            "group_id": 31001,
                                             "user_id": 10002,
                                             "time": base_sec + 200,
                                             "message_id": 9003,
@@ -1325,9 +1325,9 @@ class OneBotIngestionTests(unittest.TestCase):
 
             repo = SQLiteCanonicalReadRepository(db_path)
             try:
-                hits_a = repo.read_lexical_hits(LexicalQuery(keyword="漏掉消息A", session_ids=("qq:831907794",), limit=5))
-                hits_b = repo.read_lexical_hits(LexicalQuery(keyword="漏掉消息B", session_ids=("qq:831907794",), limit=5))
-                hits_c = repo.read_lexical_hits(LexicalQuery(keyword="同连接离线漏收消息", session_ids=("qq:831907794",), limit=5))
+                hits_a = repo.read_lexical_hits(LexicalQuery(keyword="漏掉消息A", session_ids=("qq:31001",), limit=5))
+                hits_b = repo.read_lexical_hits(LexicalQuery(keyword="漏掉消息B", session_ids=("qq:31001",), limit=5))
+                hits_c = repo.read_lexical_hits(LexicalQuery(keyword="同连接离线漏收消息", session_ids=("qq:31001",), limit=5))
                 self.assertEqual(len(hits_a), 1)
                 self.assertEqual(len(hits_b), 1)
                 self.assertEqual(len(hits_c), 1)
@@ -1347,7 +1347,7 @@ class OneBotIngestionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "canonical.sqlite3"
             now_sec = int(time.time())
-            with OneBotIngestService(db_path, allowed_group_ids=("831907794",)) as service:
+            with OneBotIngestService(db_path, allowed_group_ids=("31001",)) as service:
 
                 async def scenario() -> None:
                     client_holder: list[OneBotWsActionClient] = []
@@ -1361,7 +1361,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                 "data": {
                                     "messages": [
                                         {
-                                            "group_id": 831907794,
+                                            "group_id": 31001,
                                             "user_id": 10001,
                                             "time": now_sec - 72 * 3600,
                                             "message_id": 9100,
@@ -1369,7 +1369,7 @@ class OneBotIngestionTests(unittest.TestCase):
                                             "message": [{"type": "text", "data": {"text": "72小时前旧消息"}}],
                                         },
                                         {
-                                            "group_id": 831907794,
+                                            "group_id": 31001,
                                             "user_id": 10002,
                                             "time": now_sec - 3600,
                                             "message_id": 9101,
@@ -1412,10 +1412,10 @@ class OneBotIngestionTests(unittest.TestCase):
                     [
                         "TRIVAE_SMTP_HOST=smtp.qq.com",
                         "TRIVAE_SMTP_PORT=465",
-                        "TRIVAE_SMTP_USERNAME=sender@qq.com",
+                        "TRIVAE_SMTP_USERNAME=sender@example.com",
                         "TRIVAE_SMTP_PASSWORD=secret-auth-code",
-                        "TRIVAE_MAIL_FROM=sender@qq.com",
-                        "TRIVAE_MAIL_TO=2813288477@qq.com",
+                        "TRIVAE_MAIL_FROM=sender@example.com",
+                        "TRIVAE_MAIL_TO=alerts@example.com",
                     ]
                 )
                 + "\n",
@@ -1426,7 +1426,7 @@ class OneBotIngestionTests(unittest.TestCase):
                 state_file=state_file,
                 offline_minutes=15,
                 mail_env_file=mail_env,
-                webui_url="http://47.117.164.61:8888",
+                webui_url="http://192.0.2.10:8888",
             )
             sent: list[tuple[str, str, str]] = []
 
@@ -1453,8 +1453,8 @@ class OneBotIngestionTests(unittest.TestCase):
             )
             self.assertEqual(r2.action, "alert_sent")
             self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0][0], "2813288477@qq.com")
-            self.assertIn("http://47.117.164.61:8888", sent[0][2])
+            self.assertEqual(sent[0][0], "alerts@example.com")
+            self.assertIn("http://192.0.2.10:8888", sent[0][2])
 
             # 持续离线 30 分钟 -> 防抖不重复发送。
             r3 = check_onebot_health_and_notify(
@@ -1491,12 +1491,12 @@ class OneBotIngestionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "group_reply.sqlite3"
             handler = OneBotGroupReplyHandler(
-                allowed_group_ids={"831907794"},
+                allowed_group_ids={"31001"},
                 query_runner=fake_runner,
                 cooldown_seconds=0.0,
             )
             try:
-                with OneBotIngestService(db_path, allowed_group_ids=("831907794", "999999")) as service:
+                with OneBotIngestService(db_path, allowed_group_ids=("31001", "999999")) as service:
                     app = create_onebot_app(
                         service,
                         token=token,
@@ -1512,13 +1512,13 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "group",
-                                    "self_id": 2529876084,
+                                    "self_id": 32001,
                                     "group_id": 999999,
                                     "user_id": 10001,
                                     "time": 1765336100,
                                     "message_id": 2001,
                                     "message": [
-                                        {"type": "at", "data": {"qq": "2529876084"}},
+                                        {"type": "at", "data": {"qq": "32001"}},
                                         {"type": "text", "data": {"text": " 不在回复白名单的群"}},
                                     ],
                                 }
@@ -1533,13 +1533,13 @@ class OneBotIngestionTests(unittest.TestCase):
                             ),
                             (
                                 2003,
-                                2529876084,
-                                [{"type": "at", "data": {"qq": "2529876084"}}, {"type": "text", "data": {"text": " 自己"}}],
+                                32001,
+                                [{"type": "at", "data": {"qq": "32001"}}, {"type": "text", "data": {"text": " 自己"}}],
                             ),
                             (
                                 2004,
                                 10003,
-                                [{"type": "at", "data": {"qq": "2529876084"}}, {"type": "text", "data": {"text": "   "}}],
+                                [{"type": "at", "data": {"qq": "32001"}}, {"type": "text", "data": {"text": "   "}}],
                             ),
                         ):
                             ws.send_text(
@@ -1547,8 +1547,8 @@ class OneBotIngestionTests(unittest.TestCase):
                                     {
                                         "post_type": "message",
                                         "message_type": "group",
-                                        "self_id": 2529876084,
-                                        "group_id": 831907794,
+                                        "self_id": 32001,
+                                        "group_id": 31001,
                                         "user_id": uid,
                                         "time": 1765336100 + msg_id,
                                         "message_id": msg_id,
@@ -1561,14 +1561,14 @@ class OneBotIngestionTests(unittest.TestCase):
                         mention_event = {
                             "post_type": "message",
                             "message_type": "group",
-                            "self_id": 2529876084,
-                            "group_id": 831907794,
+                            "self_id": 32001,
+                            "group_id": 31001,
                             "user_id": 345678,
                             "time": 1765336200,
                             "message_id": 2005,
                             "sender": {"user_id": 345678, "nickname": "原昵称", "card": "群名片张三"},
                             "message": [
-                                {"type": "at", "data": {"qq": "2529876084"}},
+                                {"type": "at", "data": {"qq": "32001"}},
                                 {"type": "text", "data": {"text": " 帮我看下 "}},
                                 {"type": "at", "data": {"qq": "77777", "name": "李四"}},
                                 {"type": "text", "data": {"text": " 今天聊了啥"}},
@@ -1577,7 +1577,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         ws.send_text(json.dumps(mention_event))
                         outbound = json.loads(ws.receive_text())
                         self.assertEqual(outbound["action"], "send_group_forward_msg")
-                        self.assertEqual(outbound["params"]["group_id"], 831907794)
+                        self.assertEqual(outbound["params"]["group_id"], 31001)
                         nodes = outbound["params"]["messages"]
                         self.assertEqual(len(nodes), 3)
                         answer_texts = [node["data"]["content"][0]["data"]["text"] for node in nodes]
@@ -1586,7 +1586,7 @@ class OneBotIngestionTests(unittest.TestCase):
                         self.assertEqual(answer_texts[2], "【2. 性能调优】\n• 开启 WAL 与覆盖索引。")
                         for node in nodes:
                             self.assertEqual(node["type"], "node")
-                            self.assertEqual(node["data"]["user_id"], "2529876084")
+                            self.assertEqual(node["data"]["user_id"], "32001")
                             self.assertEqual(node["data"]["nickname"], "Trivae")
                             self.assertNotIn("[[cite:", node["data"]["content"][0]["data"]["text"])
                             self.assertNotIn("###", node["data"]["content"][0]["data"]["text"])
@@ -1601,13 +1601,13 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "group",
-                                    "self_id": 2529876084,
-                                    "group_id": 831907794,
+                                    "self_id": 32001,
+                                    "group_id": 31001,
                                     "user_id": 345679,
                                     "time": 1765336210,
                                     "message_id": 2006,
                                     "sender": {"user_id": 345679, "nickname": "王五"},
-                                    "message": "[CQ:at,qq=2529876084] 总结本周链接",
+                                    "message": "[CQ:at,qq=32001] 总结本周链接",
                                 }
                             )
                         )
@@ -1626,8 +1626,8 @@ class OneBotIngestionTests(unittest.TestCase):
                     self.assertEqual(
                         seen_calls,
                         [
-                            ("831907794", "帮我看下 @李四 今天聊了啥"),
-                            ("831907794", "总结本周链接"),
+                            ("31001", "帮我看下 @李四 今天聊了啥"),
+                            ("31001", "总结本周链接"),
                         ],
                     )
             finally:
@@ -1664,12 +1664,12 @@ class OneBotIngestionTests(unittest.TestCase):
                 return None
 
         fake_app = _FakeApp()
-        handler = OneBotGroupReplyHandler(allowed_group_ids={"831907794"}, database_path=Path("unused.sqlite3"))
+        handler = OneBotGroupReplyHandler(allowed_group_ids={"31001"}, database_path=Path("unused.sqlite3"))
         handler._application = fake_app  # type: ignore[assignment]
         try:
-            answer = asyncio.run(handler._run_query("831907794", "最近有啥推荐"))
+            answer = asyncio.run(handler._run_query("31001", "最近有啥推荐"))
             self.assertEqual(len(captured_requests), 1)
-            self.assertEqual(captured_requests[0].scope.allowed_session_ids, ("qq:831907794",))
+            self.assertEqual(captured_requests[0].scope.allowed_session_ids, ("qq:31001",))
             self.assertEqual(
                 captured_requests[0].available_capabilities,
                 ("lexical_search", "hybrid_search", "get_recent_messages", "get_message_context"),
@@ -1679,7 +1679,7 @@ class OneBotIngestionTests(unittest.TestCase):
             self.assertEqual(answer, "结论如下：详见 https://example.com/a?x=1。")
 
             fake_app.sem_status = "missing"
-            asyncio.run(handler._run_query("831907794", "仅词法查询"))
+            asyncio.run(handler._run_query("31001", "仅词法查询"))
             self.assertEqual(
                 captured_requests[1].available_capabilities,
                 ("lexical_search", "get_recent_messages", "get_message_context"),
@@ -1705,7 +1705,7 @@ class OneBotIngestionTests(unittest.TestCase):
             errors = 0
 
             async def fake_runner(group_id: str, question: str) -> str:
-                if group_id == "831907794":
+                if group_id == "31001":
                     started.set()
                     await release.wait()
                 return f"{group_id}:{question}"
@@ -1715,14 +1715,14 @@ class OneBotIngestionTests(unittest.TestCase):
                 echo = str(payload["echo"])
                 params = payload["params"]
                 assert isinstance(params, dict)
-                if params["group_id"] == 831907794:
+                if params["group_id"] == 31001:
                     client.resolve_response({"status": "ok", "retcode": 0, "echo": echo})
                 else:
                     client.resolve_response({"status": "failed", "retcode": 1200, "wording": "risk control", "echo": echo})
 
             client = OneBotWsActionClient(send_action)
             handler = OneBotGroupReplyHandler(
-                allowed_group_ids={"831907794", "777888"},
+                allowed_group_ids={"31001", "777888"},
                 query_runner=fake_runner,
                 cooldown_seconds=60.0,
             )
@@ -1731,11 +1731,11 @@ class OneBotIngestionTests(unittest.TestCase):
                 return {
                     "post_type": "message",
                     "message_type": "group",
-                    "self_id": 2529876084,
+                    "self_id": 32001,
                     "group_id": group_id,
                     "user_id": user_id,
                     "message": [
-                        {"type": "at", "data": {"qq": "2529876084"}},
+                        {"type": "at", "data": {"qq": "32001"}},
                         {"type": "text", "data": {"text": f" {text}"}},
                     ],
                 }
@@ -1749,16 +1749,16 @@ class OneBotIngestionTests(unittest.TestCase):
                 errors += 1
 
             try:
-                self.assertTrue(handler.schedule_reply(_event(831907794, 1001, "第一问"), client, on_replied=_on_replied, on_error=_on_error))
+                self.assertTrue(handler.schedule_reply(_event(31001, 1001, "第一问"), client, on_replied=_on_replied, on_error=_on_error))
                 await started.wait()
                 # 同群并发 @ 必须静默拒绝。
-                self.assertFalse(handler.schedule_reply(_event(831907794, 1002, "并发第二问"), client, on_replied=_on_replied, on_error=_on_error))
+                self.assertFalse(handler.schedule_reply(_event(31001, 1002, "并发第二问"), client, on_replied=_on_replied, on_error=_on_error))
                 # 另一个白名单群不受阻塞；本次模拟 NapCat 发送失败，计入 errors 而非 replied。
                 self.assertTrue(handler.schedule_reply(_event(777888, 1003, "另一群提问"), client, on_replied=_on_replied, on_error=_on_error))
                 release.set()
                 await asyncio.gather(*list(handler._tasks))
-                # 831907794 刚发送成功，仍在 60s 冷却期内 -> 跳过。
-                self.assertFalse(handler.schedule_reply(_event(831907794, 1004, "冷却期内提问"), client, on_replied=_on_replied, on_error=_on_error))
+                # 31001 刚发送成功，仍在 60s 冷却期内 -> 跳过。
+                self.assertFalse(handler.schedule_reply(_event(31001, 1004, "冷却期内提问"), client, on_replied=_on_replied, on_error=_on_error))
                 # 777888 上一次发卡失败，不应被误锁进冷却期。
                 self.assertTrue(handler.schedule_reply(_event(777888, 1005, "失败后重试"), client, on_replied=_on_replied, on_error=_on_error))
                 await asyncio.gather(*list(handler._tasks))
@@ -1796,12 +1796,12 @@ class OneBotIngestionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "group_disconnect.sqlite3"
             handler = OneBotGroupReplyHandler(
-                allowed_group_ids={"831907794"},
+                allowed_group_ids={"31001"},
                 query_runner=fake_runner,
                 cooldown_seconds=60.0,
             )
             try:
-                with OneBotIngestService(db_path, allowed_group_ids=("831907794",)) as service:
+                with OneBotIngestService(db_path, allowed_group_ids=("31001",)) as service:
                     app = create_onebot_app(
                         service,
                         token=token,
@@ -1817,13 +1817,13 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "group",
-                                    "self_id": 2529876084,
-                                    "group_id": 831907794,
+                                    "self_id": 32001,
+                                    "group_id": 31001,
                                     "user_id": 10001,
                                     "time": 1765336300,
                                     "message_id": 3001,
                                     "message": [
-                                        {"type": "at", "data": {"qq": "2529876084"}},
+                                        {"type": "at", "data": {"qq": "32001"}},
                                         {"type": "text", "data": {"text": " 断线前提问"}},
                                     ],
                                 }
@@ -1840,13 +1840,13 @@ class OneBotIngestionTests(unittest.TestCase):
                                 {
                                     "post_type": "message",
                                     "message_type": "group",
-                                    "self_id": 2529876084,
-                                    "group_id": 831907794,
+                                    "self_id": 32001,
+                                    "group_id": 31001,
                                     "user_id": 10002,
                                     "time": 1765336310,
                                     "message_id": 3002,
                                     "message": [
-                                        {"type": "at", "data": {"qq": "2529876084"}},
+                                        {"type": "at", "data": {"qq": "32001"}},
                                         {"type": "text", "data": {"text": " 重连后提问"}},
                                     ],
                                 }
@@ -1867,7 +1867,7 @@ class OneBotIngestionTests(unittest.TestCase):
                     health = client.get("/healthz").json()
                     self.assertEqual(health["replied"], 1)
                     self.assertEqual(health["errors"], 0)
-                    self.assertIn("831907794", handler._last_reply_monotonic)
+                    self.assertIn("31001", handler._last_reply_monotonic)
             finally:
                 handler.close()
 
@@ -1948,12 +1948,12 @@ class OneBotIngestionTests(unittest.TestCase):
         with patch("trivae.interfaces.onebot_cli.run_onebot_server", side_effect=fake_run_server):
             with patch.dict(
                 os.environ,
-                {"TRIVAE_ONEBOT_TOKEN": "tok", "TRIVAE_ONEBOT_REPLY_GROUP_IDS": "831907794,777888"},
+                {"TRIVAE_ONEBOT_TOKEN": "tok", "TRIVAE_ONEBOT_REPLY_GROUP_IDS": "31001,777888"},
                 clear=True,
             ):
                 args = parser.parse_args(["onebot", "serve"])
                 self.assertEqual(run_onebot_command(args), 0)
-                self.assertEqual(captured[-1].reply_group_ids, frozenset({"831907794", "777888"}))
+                self.assertEqual(captured[-1].reply_group_ids, frozenset({"31001", "777888"}))
 
             with patch.dict(os.environ, {"TRIVAE_ONEBOT_TOKEN": "tok"}, clear=True):
                 args = parser.parse_args(["onebot", "serve", "--reply-group-id", "123456"])

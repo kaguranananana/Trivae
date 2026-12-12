@@ -78,7 +78,7 @@ SMTP接受表示服务器已接收，不等同于已经进入收件箱；进程�
 - 已配置 [QCE 增量导出](../../scripts/qce-incremental/README.md)（10:00、22:00），使用 `bash scripts/qce-incremental/install_launchd.sh --digest-label com.trivae.daily-digest --enable`。需保持本机 QCE 和 QQ 在线。
 - 已有程序提供 JSON，只定时入库（10:30、22:30），使用 `./scripts/macos/install-import.sh --digest-label com.trivae.daily-digest --enable`。
 
-2026-10-27排查期间新增的QQ快捷登录自启动已撤销：用户报告QQ账号被冻结，启动日志存在登录态失效后重复快捷登录。该服务已禁用，启动配置及代码已移除。用户自行登录后明确授权继续采集和推送，同时要求不要自行启动QQ；随后只恢复原导出入库任务及独立邮件worker，继续连接已经运行的本机QCE。QQ/NapCat启动、重启及自动登录均不在该授权范围内；关闭QCE或登录失效时任务只暴露连接或业务错误，不通过启动QQ恢复。任务加载成功不等于实际导出、发信或自然晚间触发已验收。
+定时任务只连接已运行的本机 QCE，不会启动 QQ 或尝试自动登录。若登录失效，先手动恢复并检查缺失时间段，再补采。任务已加载不代表导出和发信成功。
 
 若现有导入使用自定义数据库、raw目录或label，更新导入时应继续传入这些已有参数。`--digest-label` 可选，未配置时导入行为保持原契约；北京时间22点之后的成功导入才dispatch，上午、失败、文件待稳定或索引pending都不会触发。日报没有第二个固定发送时间，也没有失败后自动反复发信的KeepAlive。导入退出码只代表导入及dispatch，邮件结果必须查看日报状态与日志，不能以导入成功代替邮件成功。
 

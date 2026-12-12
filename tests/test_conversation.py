@@ -113,15 +113,15 @@ def _member_artifact() -> AnswerArtifact:
         locator_kind="row",
         locator="candidates[0]",
         value_snapshot={
-            "user_id": "qq:uid:u_1ydqFBvSr5sBw7Q1X5bwcw",
+            "user_id": "qq:uid:u_example_member",
             "platform": "qq",
-            "platform_user_id": "u_1ydqFBvSr5sBw7Q1X5bwcw",
-            "platform_uin": "2867277364",
-            "display_name": "👻",
-            "nickname": "👻",
+            "platform_user_id": "u_example_member",
+            "platform_uin": "33001",
+            "display_name": "🦊",
+            "nickname": "🦊",
             "remark": None,
-            "memberships": [{"session_id": "qq:1040412855"}],
-            "matches": [{"field": "platform_uin", "value": "2867277364"}],
+            "memberships": [{"session_id": "qq:31002"}],
+            "matches": [{"field": "platform_uin", "value": "33001"}],
         },
     )
     return AnswerArtifact(
@@ -266,8 +266,8 @@ class SQLiteConversationStoreTests(unittest.TestCase):
             store.close()
 
         context = restored.to_model_context()[1]
-        self.assertIn("user_id=qq:uid:u_1ydqFBvSr5sBw7Q1X5bwcw", context.content)
-        self.assertIn("platform_uin=2867277364", context.content)
+        self.assertIn("user_id=qq:uid:u_example_member", context.content)
+        self.assertIn("platform_uin=33001", context.content)
         self.assertIn("pass the exact user_id above to sender_user_ids", context.content)
         self.assertNotIn("run-member/tool-result/1", context.content)
         self.assertNotIn("candidates[0]", context.content)

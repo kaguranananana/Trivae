@@ -4,6 +4,8 @@
 
 ## 当前能力
 
+- [首次使用](../README.md#用-docker-启动)支持 Docker Compose 本机启动、后台测试网页模型、导入 QCE 单文件与确认群聊来源。上传后自动建全文索引，向量索引独立更新。OneBot 未配置启动名单时只采集后台明确开启的群。
+
 - **对话和管理后台**支持保留对话草稿进入模型配置或群聊管理。后台可新增和修改模型，保存网页与 QQ 选择到 YAML。在线群名单通过 NapCat 反向 WebSocket 拉取，独立于本地消息统计，支持逐群设置采集、@ 回复、模型和限额。接收端与网页需同步升级。
 
 - **数据与查询**：支持 QQChatExporter JSON（V5 / 0.1.0），SQLite 保存规范化消息，FTS5 和 sqlite-vec 提供检索。Web、CLI 与评测共用查询链路，支持多轮会话、工具调用（默认检索面收口为 `lexical_search` + `hybrid_search`）、原生 Markdown + 行内 `[mN-K]`/`[sN-K]` 最终回答编译（[markdown_answer.py](../src/trivae/query/evidence/markdown_answer.py)）、来源回读、双向回复链上游原消息补全（[sqlite_reply_read.py](../src/trivae/data/storage/sqlite_reply_read.py)）、无损投影压缩（[projection.py](../src/trivae/query/evidence/projection.py)）、面向模型的北京时间（UTC+8）统一呈现、可选独立证据核验校准（[calibration.py](../src/trivae/query/calibration.py)，`TRIVAE_ANSWER_CALIBRATION_ENABLED` 默认关闭，可在 `/admin` 热切换，根据引用的发言者、转发与回复关系提示核验，空操作或冲突修订保留初稿，含校准补丁 JSON 引号容错 [json_repair.py](../src/trivae/query/json_repair.py)）、Prompt Cache 前缀稳定性优化与 Trace。网页及 QQ 初始模型为 `deepseek-flash`，独立配置的 `defaults.query` 及 Evaluation Agent profile 均为 `gpt-6.2-sol`（见 [models.yaml](../config/models.yaml)）。调用链见[系统架构](architecture/overview.md)，模型与预算见[配置指南](guides/configuration.md)。

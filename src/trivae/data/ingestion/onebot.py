@@ -172,7 +172,7 @@ class OneBotIngestService:
         allowed_group_ids: Collection[str] | None = None,
         control_store: RuntimeControlStore | None = None,
     ) -> None:
-        normalized_groups: frozenset[str] | None = None
+        normalized_groups: frozenset[str] = frozenset()
         if allowed_group_ids is not None:
             parsed: set[str] = set()
             for raw_group_id in allowed_group_ids:
@@ -199,12 +199,12 @@ class OneBotIngestService:
         self.close()
 
     @property
-    def startup_group_ids(self) -> frozenset[str] | None:
+    def startup_group_ids(self) -> frozenset[str]:
         return self._allowed_group_ids
 
     @property
-    def allowed_group_ids(self) -> frozenset[str] | None:
-        """返回当前生效的白名单群号（结合启动配置与控制面热更新；未限制时为 None）。"""
+    def allowed_group_ids(self) -> frozenset[str]:
+        """返回当前生效的白名单群号（结合启动配置与控制面热更新；未授权时为空集）。"""
 
         return effective_ingest_group_ids(
             control_store=self._control_store,

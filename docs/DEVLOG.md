@@ -4,17 +4,24 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 首次使用与网页导入
+
+- 提供本机 Compose 入口，持久化模型配置与数据。首次使用页复用模型设置和群权限，管理员可导入单个 QCE 文件并在目标群核对来源。文件导入沿用共享解析、互斥和消息去重，单独报告索引失败。
+- 未指定启动群时默认不采集，已有明确规则继续生效。公开示例使用合成身份，移除未被读取的旧回放文件。升级前检查 [群聊配置](guides/configuration.md#qq-群和权限)。
+- 隔离容器中验证首次设置、重复导入、示例群切换和持久化。后台测试覆盖权限、文件限制、同名增量、部分成功与索引重试。真实模型在隔离合成群聊中检索并回读原话。
+- `NO_PROXY='*' no_proxy='*' uv run pytest -q` 通过 1,021 项，跳过 1 项。代理覆盖仅限测试进程。`uv run ruff check src tests deploy/container.py`、`uv run mypy`、前端 lint、98 项测试和构建通过。运行 `verify-web.sh` 并逐张核对 13 张截图，`verify-agent.sh --model deepseek-flash` 通过。
+
 ## 2026-12-12 · 讨论检索上线与后续发布约定
 
 - 北京时间 19:18，`git merge --ff-only 545144ba` 并推送 `main`，用 `git archive 545144ba src/trivae` 发布后端。部署前比对 `a03e8d4a` 的 164 个文件，确认定时索引已结束且 Web 无活动连接。服务端预检、切换后 167 个文件和原版本备份均通过 SHA-256 校验。未更换依赖、网页静态文件或线上配置，未操作线上库。
-- `systemctl` 确认 Web、OneBot 与索引定时器运行正常，首页与静态文件一致，`/api/readiness` 数据库和模型就绪，`/healthz` 确认机器人在线、连接数 1、错误 0。部署前后向量索引均为 `stale`，索引标识匹配，无最近错误，上轮更新 19:17:40 退出 0，新消息仍在累积。只在部署版本仍为 `545144ba` 且索引空闲时可用云端 `/opt/trivae/.release-545144ba-ZIKRwrn5/rollback.sh` 恢复旧源码并复查。
+- 发布后 Web、OneBot 与定时器均正常，机器人在线。向量索引有新增消息待处理，索引标识匹配，无最近错误。旧版源码和回滚脚本仅在服务器保留。
 - 根据用户授权，将已验收的可上线改动由 Codex 自动发布写入[项目约定](../AGENTS.md)。`uv run pytest -q tests/test_repo_guardrails.py` 通过 3 项，`git diff --check` 与 `~/.agents/skills/codex-review/run-review.sh --deep -m gpt-6.2-sol` 通过。仅改项目指令和日志无需再次重启服务。
 
 ## 2026-12-12 · 讨论检索补搜、长文与作品网址
 
 - 调用方漏搜版本号、模型只看短预览、网址依赖模型重抄，三处都能单独复现。讨论模式按同轮同范围补齐明确的名称和版本词。默认索引保留近邻参与者的补充和回复，用余量展开长评并列出网址。已引用讨论消息中的原网址可随引用补入正文。精确查询、模型配置、校准策略和正式评测保持原样。校准的证据索引与回读、引用共用预算裁剪后的可见消息集合。范围与限制见[现行契约](architecture/overview.md#让检索方式服从问题)。
 - 临时脚本 `uv run --no-sync python "$p/check.py" old` 与 `new` 在隔离的 `EvaluationWorkspace` 中比较 `7cc3a12a` 和工作树。相同 675 条合成群聊和名称检索下，展示消息 554 → 172 条，其中预设闲聊 519 → 135 条，估算证据 13,361 → 5,356 tokens。找回仅含版本号的导航站和长评结尾，保留色板网址、透明背景限制和跨段回复。另用 925 条合成消息，固定同轮搜 GPT、Astra 和最近 200 条。新版在 GPT 那一路补搜 6.3，作品网址可见数 1 → 2，长评结尾恢复，三次展示的预设闲聊合计 735 → 339 条（含重复）。未接触线上库、主冻结库或现行评测结果。
-- 真实模型 `deepseek-flash` 在合成题两次都给出两条网址。首轮 `trace-fa2f3e7362e94ad1961f2bbb68a3128f` 的末段归错了字体问题的发言人。修正合成数据中指错消息的回复后，`trace-38e0eaa939894c52b686bcff519bccb4` 两次搜索、两次回读，三条限制归属正确，末句对未讨论内容仍有过度概括。两次输入有差异，不能据此推断准确率。标准隔离冒烟 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 最后一次调用 `lexical_search` 和 `get_message_context`，`trace-1a85237216624d83a30bdaea3eac4d6f` 有效绑定提问和回复，同时引用了三条旁支。
+- 真实模型 `deepseek-flash` 在合成题两次都给出两条网址。首轮 本地记录 的末段归错了字体问题的发言人。修正合成数据中指错消息的回复后，本地记录 两次搜索、两次回读，三条限制归属正确，末句对未讨论内容仍有过度概括。两次输入有差异，不能据此推断准确率。标准隔离冒烟 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 最后一次调用 `lexical_search` 和 `get_message_context`，本地记录 有效绑定提问和回复，同时引用了三条旁支。
 - `uv run ruff check src tests`、`uv run mypy`、`git diff --check` 和 `uv run pytest -q tests/test_repo_guardrails.py` 通过。`uv run pytest -q --tb=short -rs` 通过 1,016 项，跳过可选 launchd 测试。`pnpm -C web lint && pnpm -C web test && pnpm -C web build` 通过 97 项测试，`.agents/skills/verify-trivae/verify-web.sh` 通过，逐张复核 13 张截图。无数据库迁移，回滚可用 `git revert <本次提交>`。
 - High 独立审查复现并修复隐藏编号可被引用、无效请求占用补搜词、复合名称漏搜、多篇长文未用完预算和 Markdown 标点破坏自动链接。`~/.agents/skills/codex-review/run-review.sh --deep -m gpt-6.2-sol` 主审及 `--round 2 --focus` 复检后，修复无效混合请求仍可能抢占补搜词的问题，新增空语义问题、空关键词回归并重跑验证。存量问题另记，回复数量标记可能包含本次所选日期之外的回复，实际返回的回复仍受范围约束。
 
@@ -22,14 +29,14 @@
 
 - 核对两次同题、无历史上下文的 `deepseek-flash` Trace 和网页回答。两次请求相隔约 106 分钟，群聊仍在增加。耗时 71.3 → 29.9 秒，工具调用 4 轮 11 次 → 1 轮 3 次。网页去重命中 220 → 228 条，引用 29 → 28 条，正文网址 4 → 0 个。两次均因一节缺来源降级，保留了回答。单例不代表整体质量。
 - 新版按当天搜产品通称和名称，另取最近 200 条，没单搜版本号或回读长文。三次返回累计展示 3,160 条（含重复和前后文），没有因预算丢整条消息。[默认索引预览](../src/trivae/query/evidence/transcript.py)仍会截短长文。网页引用中有完整发布页地址，正文没给链接，另有评价漏掉同一人的转折、引用与判断不符。普通 Trace 截短记录，无法逐条确认未引用的作品是否进入模型输入。
-- `uv run --no-sync python` 临时合成库复现了只含版本号的作品帖超出邻域时漏搜、长文末尾链接需补读，以及同一条短链接消息写出或省略网址均通过[引用校验](../src/trivae/query/evidence/finalization.py)。`uv run --no-sync pytest -q tests/test_discussion_retrieval.py tests/test_lexical_retrieval.py tests/test_capabilities.py tests/test_evidence.py --tb=short` 通过 95 项。隔离冒烟 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 调用 `lexical_search` 和 `get_message_context`，`trace-f43b5aba066b4dc0a8dc341e0812d8f4` 正确引用提问和回复。本次只记录排查结果。
+- `uv run --no-sync python` 临时合成库复现了只含版本号的作品帖超出邻域时漏搜、长文末尾链接需补读，以及同一条短链接消息写出或省略网址均通过[引用校验](../src/trivae/query/evidence/finalization.py)。`uv run --no-sync pytest -q tests/test_discussion_retrieval.py tests/test_lexical_retrieval.py tests/test_capabilities.py tests/test_evidence.py --tb=short` 通过 95 项。隔离冒烟 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 调用 `lexical_search` 和 `get_message_context`，本地记录 正确引用提问和回复。本次只记录排查结果。
 
 ## 2026-12-12 · 分开搜索命中与前后文的容量
 
 - 修前 9 个用例复现命中占满返回容量、跨人回答和前文遗漏等问题。[讨论检索](architecture/overview.md#让检索方式服从问题)改为批读同群前后文和明确回复，移除同人、60 秒、两条的补读限制。确认过宽的窗口会让按时间裁剪遗漏后段对话，改为优先保留命中和明确回复，再从各命中向外扩。长回复串可单独裁剪，避免连同提问被全部省略。收起固定网站和固定页长的检索指令。校准和评测保持原状，未部署。
 - 临时 SQLite 中 22,975 条合成消息，164 处命中。显式查 100 条并读后两条，模型可见的补充从 0 条恢复到 100 条。讨论模式放宽窗口后曾只剩 61 条补充，修正压缩顺序后恢复到 164 条。另用不同发言人、跨日回复、1,400 条回复挤占单条提问做回归。这些是检索与可见性检查，不代表最终回答质量。
 - 独立主审 `run-review.sh --deep -m gpt-6.2-sol` 提出 3 项重要问题和 1 项建议，新增 5 个用例修前均失败，修复后 `--round 2` 复检通过。现优先保留命中与明确回复的正文、被回复原消息、各语义命中段的独立原文和转发容器内最近邻。100 条合成命中的句尾限定语恢复到 100 条。另用随机窗口逐条核对 100 组相邻消息。1,000 个短命中压力样例中，单次 128k 预算可见 1,000 条补充，16k 保底容量只能看到 984 条命中、0 条补充，需按范围细查。
-- `uv run ruff check src tests`、`uv run mypy`、`git diff --check` 通过，`uv run pytest -q --tb=short -rs` 986 通过、1 项可选 launchd 冒烟跳过。`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 两轮隔离冒烟均通过。初验 `trace-3266f4987cf84fc39019d23c0422c202` 调用 `lexical_search`、`get_message_context`。修复后 `trace-da12df1a247d4d499d9dd6235d25fabf` 两次调用 `lexical_search`，正确绑定远距离回复，来源同时包含两条无关消息。冒烟只核实目标回复和链路，不能证明引用都恰当。无数据迁移，可单独 revert 本次提交。
+- `uv run ruff check src tests`、`uv run mypy`、`git diff --check` 通过，`uv run pytest -q --tb=short -rs` 986 通过、1 项可选 launchd 冒烟跳过。`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 两轮隔离冒烟均通过。初验 本地记录 调用 `lexical_search`、`get_message_context`。修复后 本地记录 两次调用 `lexical_search`，正确绑定远距离回复，来源同时包含两条无关消息。冒烟只核实目标回复和链路，不能证明引用都恰当。无数据迁移，可单独 revert 本次提交。
 
 ## 2026-12-12 · 讨论检索和回答体验
 
@@ -38,7 +45,7 @@
 - 用临时合成库重建 22,975 条消息，164 条命中各有一条跨插话补充。精确搜索取 100 条、后文窗口为 2 时展示 100 条命中和 0 条补充。讨论模式取 100 条时为 100 和 100，默认检索量时为 164 和 164。对照只检查工具返回给模型的消息，不代表真实群聊的覆盖率。
 - `run-review.sh --deep -m gpt-6.2-sol` 主审提出三项重要问题和一项建议，四个失败用例均已复现并修复。讨论模式先缩短索引预览再裁掉上下文，同轮多路检索共享余额，转发复用索引的作者正文提取规则，两种讨论检索都允许补读不同类型的后文。使用相同参数追加 `--round 2 --focus` 复查，未发现遗留问题或新回归。
 - `uv run ruff check src tests`、`uv run mypy`、`uv run pytest -q --tb=short -rs` 通过（969 通过，1 跳过）。`pnpm -C web lint && pnpm -C web test && pnpm -C web build` 通过 97 项，`.agents/skills/verify-trivae/verify-web.sh` 通过，逐张核对 13 张桌面及移动端截图。`uv run pytest -q tests/test_repo_guardrails.py` 通过 3 项。
-- `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 通过。模型 `deepseek-flash` 调用 `lexical_search`、`get_message_context`，`trace-ffdcf852bf2f48d18a34a7311720b9af` 返回有效回答，引用包含目标回复和三条干扰消息。修复后重跑 `trace-fd79e9a48a174e819f0c956138b2ecbd` 只引用目标回复和原消息。无数据库迁移，回滚时撤销本次提交。
+- `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 通过。模型 `deepseek-flash` 调用 `lexical_search`、`get_message_context`，本地记录 返回有效回答，引用包含目标回复和三条干扰消息。修复后重跑 本地记录 只引用目标回复和原消息。无数据库迁移，回滚时撤销本次提交。
 
 ## 2026-12-12 · 群聊讨论回答质量排查
 
@@ -49,13 +56,13 @@
 ## 2026-12-12 · 云端向量索引调度
 
 - 近四轮增量更新耗时 71–115 秒，将 [systemd 定时器](../deploy/systemd/trivae-semantic-update.timer) 从每两小时改为每 15 分钟，沿用原有 oneshot 服务。云端临时文件通过 `systemd-analyze verify`，`systemd-analyze calendar --iterations=5` 确认跨小时仍间隔 15 分钟。
-- 云端只重启定时器，自动补跑 16:03:48–16:05:15（退出 0），下一次 16:15，Web 和 OneBot 均 active。回滚时从 `/opt/trivae/.timer-backup-QKEhApyc/` 恢复同名文件到 `/etc/systemd/system/`，再执行 `systemctl daemon-reload && systemctl restart trivae-semantic-update.timer`。
+- 仅重启定时器，补跑成功，Web 和 OneBot 均正常。回滚时恢复旧版定时器并重新加载服务配置。
 
 ## 2026-12-12 · 对话入口、模型配置与 QQ 群管理
 
 - 复现了环境模型与可选列表不符、群目录仅列本地且等待统计、切换后台丢草稿、查询详情残留旧结果。网页和 QQ 从 YAML 选择，后台按文件版本保存模型与通道，密钥另存。群目录从接收端的反向 WS 同步，分群只保存已改项，采集与 @ 回复互不覆盖。保留旧版显式选择直到首次保存通道。
 - 临时 SQLite 库 100 个合成群、50 万条消息，FastAPI TestClient 请求 `/api/admin/groups` 预热后各 7 次，含消息统计与轻量目录的中位耗时分别为 23.07 ms 和 1.10 ms。未计入 QQ 网络和浏览器渲染，未访问真实群聊。另用回环 HTTP、模拟 NapCat 反向 WS 和独立控制库验证 100 个群、暂停与断开。通过两个本机模拟 Chat Completions 服务配置核对网页、QQ 与分群的实际请求型号和凭据。真实接收端需与 Web 同步升级并共用控制库。
-- `uv run ruff check src tests`、`uv run mypy`、`uv run pytest -q --tb=short`（953 通过、1 跳过）、`uv run pytest -q tests/test_repo_guardrails.py`（3 通过）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（97 通过）和 `.agents/skills/verify-trivae/verify-web.sh` 通过，逐张核对 13 张 Chrome 截图。隔离的 `verify-agent.sh --model deepseek-flash` 通过，`trace-ba117e8e30af426e8a586d0c21d1532f` 调用 `lexical_search` 和 `get_message_context` 并绑定原消息及回复，收尾标记为 `degraded`。
+- `uv run ruff check src tests`、`uv run mypy`、`uv run pytest -q --tb=short`（953 通过、1 跳过）、`uv run pytest -q tests/test_repo_guardrails.py`（3 通过）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（97 通过）和 `.agents/skills/verify-trivae/verify-web.sh` 通过，逐张核对 13 张 Chrome 截图。隔离的 `verify-agent.sh --model deepseek-flash` 通过，本地记录 调用 `lexical_search` 和 `get_message_context` 并绑定原消息及回复，收尾标记为 `degraded`。
 - `run-review.sh --deep -m gpt-6.2-sol` 主审发现 3 项重要问题和 1 项文档建议。已复现并修复升级前的显式选型失效、离开会话后慢请求改写后台地址、浏览器夹具继承用户模型的问题，并补充回滚构建步骤。使用相同参数追加 `--round 2 --focus` 复核这四项，无遗留问题。
 - 回滚可先切回原有单群模型，撤销本次提交，还原升级前的模型文件，运行 `pnpm -C web build` 后重启 Web 和 OneBot。未迁移消息库。旧版本对仅修改采集且未指定回复模式的群按关闭回复处理。
 
@@ -69,36 +76,36 @@
 - 新增回归在旧实现上 5 项失败。[SQL 统计](../src/trivae/retrieval/sql.py)用 SQLGlot 解析 SQLite 查询结构，保留混合列、分组和有命中的过滤统计作为事实。两类空结论都禁止通过宽松恢复夹带断言。JSON 修复复用标准库解码字符串，拒绝吞并缺逗号的对象字段。
 - 校准预检从同一份证据索引读取作者与回复关系，移除用词正则，拒绝空操作和重复修改。配置保存和局部更新共用事务，运行时统一预算默认值、取消与错误处理，单次模型调用归入 provider_models。未修改 Prompt 模板。适配器行数上限从 1179 降到 930。
 - 主审复现 `COUNT(1)` 和单个未转义引号的回归。补测后 SQL 支持字面量参数，JSON 允许单个漏转义、保留内嵌配置示例和相邻数组元素。离线对照 105 组中英文合成样例，`78679665` 正确还原 93 组，当前 105 组全部还原。复检发现相邻限制项各有漏转义时可能合并，已用原始输入复现、修正并补测。临时 SQLite 库 4 个连接各写 15 次，版本 1–60 连续，各连接可见 60 组配置。
-- `uv run ruff check src tests`、`uv run mypy src`（162 文件）、`uv run mypy`（164 文件）、`uv run pytest -q -rs`（943 passed, 1 skipped）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（92 passed）均退出 0。A/B 两组仅运行 `_verify_arm_wiring`，均通过。`.agents/skills/verify-trivae/verify-web.sh` 退出 0，逐张检查 11 张截图。`.agents/skills/verify-trivae/verify-agent.sh` 退出 0，`gpt-6.2-sol` 调用 lexical_search 和 get_message_context，最终回答 valid，`trace-5f3bb52cb7c64b378f68c465a26fa86c`。回滚用 `git revert <commit>` 后 `uv sync`，无数据迁移。
+- `uv run ruff check src tests`、`uv run mypy src`（162 文件）、`uv run mypy`（164 文件）、`uv run pytest -q -rs`（943 passed, 1 skipped）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（92 passed）均退出 0。A/B 两组仅运行 `_verify_arm_wiring`，均通过。`.agents/skills/verify-trivae/verify-web.sh` 退出 0，逐张检查 11 张截图。`.agents/skills/verify-trivae/verify-agent.sh` 退出 0，`gpt-6.2-sol` 调用 lexical_search 和 get_message_context，最终回答 valid，本地记录。回滚用 `git revert <commit>` 后 `uv sync`，无数据迁移。
 
 ## 2026-12-12 · 清理重复的回答处理逻辑与失效的评测自检
 
 - [空检索判定](../src/trivae/query/evidence/zero_result.py)统一供运行时提示、空白恢复和最终校验使用。严格校验与恢复复用解码结果，检索投影与校准共用回复定位键，流式输出按分片处理空白并共用一份正文缓存。保留原提示词和引用校验。与 `e4132ac4` 离线对照，5,184 组双工具状态与 2,500 组随机分片输出一致。
 - [A/B 脚本](../scripts/run_eval_v2_e2e_ab.py)候选组自检曾调用已删除的流式 JSON 修复函数而报 `AttributeError`，现直接检查最终回答。两组 `_verify_arm_wiring` 在独立进程通过，未跑付费评测。[静态检查](../pyproject.toml)增加 Ruff 未用参数、循环闭包、重复分支、异常处理等规则，查询包启用 mypy 不可达检查，默认 mypy 纳入两份评测脚本。
-- `uv run ruff check src tests`、`uv run mypy src`（162 文件）、`uv run mypy`（164 文件）、`uv run pytest -q -rs`（925 passed, 1 skipped）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（92 passed）均退出 0。首次全量测试发现仍有调用方传入 `QueryStreamAdapter(trace_id=...)`，保留该入参并移除无用存储。修正后台截图过早的问题后 `.agents/skills/verify-trivae/verify-web.sh` 退出 0，11 张截图复看通过。`.agents/skills/verify-trivae/verify-agent.sh` 退出 0，`gpt-6.2-sol` 使用 `lexical_search`、`get_message_context` 绑定原消息和回复，`trace-c084c112d4404fa9a6d7bec158b23307`。回滚用 `git revert <commit>`，无数据迁移。
+- `uv run ruff check src tests`、`uv run mypy src`（162 文件）、`uv run mypy`（164 文件）、`uv run pytest -q -rs`（925 passed, 1 skipped）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（92 passed）均退出 0。首次全量测试发现仍有调用方传入 `QueryStreamAdapter(trace_id=...)`，保留该入参并移除无用存储。修正后台截图过早的问题后 `.agents/skills/verify-trivae/verify-web.sh` 退出 0，11 张截图复看通过。`.agents/skills/verify-trivae/verify-agent.sh` 退出 0，`gpt-6.2-sol` 使用 `lexical_search`、`get_message_context` 绑定原消息和回复，本地记录。回滚用 `git revert <commit>`，无数据迁移。
 
 ## 2026-12-11 · 原生 Markdown + 行内引用主回答契约（去 JSON 外壳）、默认检索工具面收口与 SQLite WAL 上限护栏
 
-- **需求背景**：云端实时 Trace 暴露出两类结构病因：① `trace-6d25fd516c6547ecb8b3b44b1538d2dc`（「前天半夜到底聊了什么」）中 `deepseek-flash` 在 `json_object` 模式下吐出嵌套 4 层 `{"claims": [...]}` 且未闭合括号的畸形 JSON，流式解析器 `AnswerArtifactDeltaParser` 抛 `ANSWER_DELTA_PARSE_ERROR` 穿透 observer 反向杀死已完成运行并丢弃 961 条证据；② `trace-3ba6bf09b32f49b1a2f6110d0263fe4b` 中默认工具面同时暴露重叠的 `lexical_search`、`semantic_search`、`hybrid_search`，导致模型手拆 `lexical_search + semantic_search` 并行绕开 `hybrid_search` RRF 融合；另核实云端 `trivae.sqlite3-wal` 保留历史迁移留下的 516MB 稀疏高水位（活跃仅 1,078 页）。
+- **需求背景**：云端实时 Trace 暴露出两类结构病因：① 本地记录中 `deepseek-flash` 在 `json_object` 模式下吐出嵌套 4 层 `{"claims": [...]}` 且未闭合括号的畸形 JSON，流式解析器 `AnswerArtifactDeltaParser` 抛 `ANSWER_DELTA_PARSE_ERROR` 穿透 observer 反向杀死已完成运行并丢弃 961 条证据；② 本地记录 中默认工具面同时暴露重叠的 `lexical_search`、`semantic_search`、`hybrid_search`，导致模型手拆 `lexical_search + semantic_search` 并行绕开 `hybrid_search` RRF 融合；另核实云端 `trivae.sqlite3-wal` 保留历史迁移留下的 516MB 稀疏高水位（活跃仅 1,078 页）。
 - **改动落地**：
   - **主回答切换原生 Markdown + 行内 `[mN-K]`/`[sN-K]` 契约**：新增 [markdown_answer.py](../src/trivae/query/evidence/markdown_answer.py)（CommonMark 代码围栏感知的 `###` 切块、超 3600 字符或 >20 引用自动按空行/行边界细分并保住标题前缀不拆孤立块、`is_structured_answer_envelope` 精确区分旧 JSON 信封与正文开头的配置片段）；在 [finalization.py](../src/trivae/query/evidence/finalization.py) 与 [recovery.py](../src/trivae/query/evidence/recovery.py) 接入原生 Markdown 严格校验（每节需绑定合法引用，完整/不完整空检索由 Host 确定性归类 `no_result`/`insufficient_evidence`，伪造引用仍严格拦截并剥离）；在 [streaming.py](../src/trivae/query/streaming.py) 与 [collector.py](../src/trivae/observability/collector.py) 删除 460 行逐字符 JSON 流状态机与 `AnswerDeltaParseError` 旁路，改为首尾去空白的直通正文流；在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py)、[chatgpt_responses.py](../src/trivae/query/runtime/chatgpt_responses.py)、[runtime_hooks.py](../src/trivae/query/runtime/runtime_hooks.py)、[prompt.py](../src/trivae/query/runtime/prompt.py) 与 [calibration_evidence.py](../src/trivae/query/calibration_evidence.py) 移除主 Agent 及空白恢复的 `json_object` 模式（校准 JSON patch 仍保留 `json_mode=True` 与 `json_repair.py`）。
   - **默认检索工具面正交收口与 WAL 上限**：在 [contracts.py](../src/trivae/query/contracts.py) 与 [onebot_group_reply.py](../src/trivae/interfaces/onebot_group_reply.py) 将默认搜索工具面收口为 `lexical_search` + `hybrid_search`（底层 `semantic_search` 保留注册供 CLI 与评测消融显式指定）；在 [sqlite_pragmas.py](../src/trivae/data/storage/sqlite_pragmas.py) 为可写连接设置 `PRAGMA journal_size_limit = 67108864`（64MB）；同步更新 [PROJECT_STATUS.md](PROJECT_STATUS.md)、[overview.md](architecture/overview.md)、[getting-started.md](guides/getting-started.md) 及 [fixture_server.py](../.agents/skills/verify-trivae/scripts/fixture_server.py)。
 - **验证与审查**：
   - 经 2 轮独立 Codex `--deep` 审查闭环修复 7 项真问题（第 1 轮 4 Important + 1 Nit：无引用事实章节不可静默通过 strict 校验并同步消除校准误降级、超 4000 字单节自动拆块并包装 `AnswerContractError`、正文以 JSON 配置开头不误判旧信封、Responses 传输记录同步 `json_mode`；第 2 轮 2 Important：长连续列表预留 `[[cite:N]]` 展开余量且不拆孤立标题、`"kind"` 前缀仅匹配 `no_result`/`insufficient_evidence` 不误杀 K8s `{"kind":"Deployment"}`）。
-  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（162 文件，退出 `0`）、`uv run pytest -q`（**924 passed, 1 skipped**，退出 `0`）、`pnpm -C web test && pnpm -C web build`（**92 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，退出 `0`；`--negative-control` 按预期失败退出 `1`）、`.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`9.5s`，`valid`，`trace-114479caf8d3401884082fcb755b1f72`，退出 `0`）与 `--model deepseek-flash`（`3.9s`，`trace-2d7a230413c04d20ac484255cbe5c93e`，退出 `0`）。
-- **回滚说明**：单提交 `git revert <commit>` 即可完整回滚，无数据库 schema 变更；云端可从 `/opt/trivae/.backup-20261211-markdown-contract/` 还原 `src/trivae` 并重启 `trivae-web` / `trivae-onebot`。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（162 文件，退出 `0`）、`uv run pytest -q`（**924 passed, 1 skipped**，退出 `0`）、`pnpm -C web test && pnpm -C web build`（**92 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，退出 `0`；`--negative-control` 按预期失败退出 `1`）、`.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`9.5s`，`valid`，本地记录，退出 `0`）与 `--model deepseek-flash`（`3.9s`，本地记录，退出 `0`）。
+- **回滚说明**：回退该提交并重启 Web 和 OneBot，无数据库结构变化。
 
 ## 2026-12-11 · 增量向量索引 WAL 快照隔离、热尾撤回容忍、`hybrid_search` 显式降级与 `/admin` 索引状态纠偏
 
-- **需求背景**：云端实时 Trace（`trace-8004d43ce5c944beba92e646e5971562`）与 `trivae-semantic-update.service` 日志暴露出四项根因：① 7×24 实时 OneBot 写入导致 2 分钟 CPU 增量向量更新每次都因 `canonical_revision` 推进而回滚失败（连续 5 次退出码 1）；② 仅发生在未索引热尾的新消息撤回（`UPDATE recalled=1`）因 `lag_revisions != lag_message_count` 击穿 `lagging_tail` 容忍；③ `hybrid_search` 在语义路报 `SEMANTIC_INDEX_STALE`/`NOT_READY` 时直接抛错丢弃已算出的 FTS5 词法结果；④ `/admin` 总览卡片把主库「最近入库」放进「向量索引状态」卡片、隐藏外部定时任务 `last_error`，且前后端状态枚举漂移（前端判断 `'ready'` 而后端返回 `'completed'`）。
+- **需求背景**：云端实时 Trace（本地记录）与 `trivae-semantic-update.service` 日志暴露出四项根因：① 7×24 实时 OneBot 写入导致 2 分钟 CPU 增量向量更新每次都因 `canonical_revision` 推进而回滚失败（连续 5 次退出码 1）；② 仅发生在未索引热尾的新消息撤回（`UPDATE recalled=1`）因 `lag_revisions != lag_message_count` 击穿 `lagging_tail` 容忍；③ `hybrid_search` 在语义路报 `SEMANTIC_INDEX_STALE`/`NOT_READY` 时直接抛错丢弃已算出的 FTS5 词法结果；④ `/admin` 总览卡片把主库「最近入库」放进「向量索引状态」卡片、隐藏外部定时任务 `last_error`，且前后端状态枚举漂移（前端判断 `'ready'` 而后端返回 `'completed'`）。
 - **改动落地**：
   - **WAL 只读快照隔离与 CLI 同快照校验**：将可重入 `read_snapshot` 下沉至 [sqlite_pragmas.py](../src/trivae/data/storage/sqlite_pragmas.py) 供 [sqlite_lexical_read.py](../src/trivae/data/storage/sqlite_lexical_read.py)、[sqlite_forward.py](../src/trivae/data/storage/sqlite_forward.py) 与 [sqlite_read.py](../src/trivae/data/storage/sqlite_read.py) 共用，并在 [structured.py](../src/trivae/retrieval/structured.py) 与 [application.py](../src/trivae/bootstrap/application.py) 暴露 `read_snapshot()`；[builder.py](../src/trivae/retrieval/semantic/builder.py) 的 `update()` 与 [semantic.py](../src/trivae/interfaces/cli/semantic.py) 的 `trivae semantic update` 共享同一 WAL 只读快照，允许 OneBot 并发写入同时把索引原子推进并校验到固定快照水位，再于快照外读取实时 `status`。
   - **精确热尾不变量与 `hybrid_search` 显式降级**：在 [sqlite_forward.py](../src/trivae/data/storage/sqlite_forward.py) 新增 `read_session_change_min_timestamps`，[retrieval.py](../src/trivae/retrieval/semantic/retrieval.py) 在快照内校验所有变更（含新消息撤回）的旧/新时间戳均严格晚于各群已索引尾端且无整群改名；[hybrid.py](../src/trivae/retrieval/hybrid.py) 在语义路抛 `SemanticIndexStale`/`SemanticIndexUnavailable` 时保留 FTS5 词法结果并显式标为 `partial` + `known_gaps` + `semantic_degraded`（`semantic_search` 仍保持显式报错不静默降级）。
   - **状态投影与前端纠偏**：[contracts.py](../src/trivae/retrieval/semantic/contracts.py) 的 `from_state` 在 `building` 进行中不再被新消息覆盖为 `stale`；[system_status.py](../src/trivae/interfaces/web/system_status.py) 透出 `semantic.updated_at`；[contracts.ts](../web/src/types/contracts.ts)、[AdminOverviewTab.vue](../web/src/components/admin/AdminOverviewTab.vue) 与 [SystemStatusBar.vue](../web/src/components/sidebar/SystemStatusBar.vue) 收紧状态联合类型修复 `'ready' → 'completed'`，将「最近入库」迁回「今日入库消息」卡片，并在向量卡片与运维行显式展示同步时间、构建进度与外部定时任务 `last_error`。
 - **验证与审查**：
   - 经 2 轮独立 Codex `--deep` 审查闭环修复 4 项真问题：① `trivae semantic update` 在释放快照后校验实时 HEAD 误报 `SEMANTIC_INDEX_STALE`；② `/admin` 把外部 `building`/`failed` 态的 `updated_at` 误标成「最近同步于」；③ 构建期间有新消息入库时 `from_state` 把 `building` 覆盖成 `stale`；④ 将「构建始于」改为随批推进准确的「构建进度更新 / 最近进度」。
-  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、`uv run pytest -q`（**934 passed, 1 skipped**，退出 `0`）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（**92 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张截图视觉自审，退出 `0`）与 `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`11.3s`，`trace-bc2e0008f4f84ec0b43eeababf2737a9`，退出 `0`）。
-- **回滚说明**：单提交 `git revert <commit>` 并重跑 `pnpm -C web build` 即可完整回滚，无数据库 schema 变更；云端可从 `/opt/trivae/.backup-20261211-semantic-snapshot/` 还原 `src/trivae` 与 `web/dist` 并重启 `trivae-web` / `trivae-onebot`。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、`uv run pytest -q`（**934 passed, 1 skipped**，退出 `0`）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（**92 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张截图视觉自审，退出 `0`）与 `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`11.3s`，本地记录，退出 `0`）。
+- **回滚说明**：回退该提交并重新构建前端，无数据库结构变化。
 
 ## 2026-12-11 · 统一北京时间呈现、通用化去“评测腔” Prompt、默认关闭二次 Calibration 与 QQ 群短句直发
 
@@ -110,7 +117,7 @@
   - **QQ 群薄展示层短句直发**：在 [onebot_text.py](../src/trivae/interfaces/onebot_text.py) 新增 `is_short_plain_reply`（单行且 ≤120 字），在 [onebot_group_reply.py](../src/trivae/interfaces/onebot_group_reply.py) 对简短拒答/短回复直接发送 `send_group_msg`（`@提问者`），多行或长总结继续走 `send_group_forward_msg` 合并转发卡片；同步更新 [test_evidence.py](../tests/test_evidence.py)、[test_forward_evidence.py](../tests/test_forward_evidence.py)、[test_query_execution_core.py](../tests/test_query_execution_core.py)、[test_chatgpt_query.py](../tests/test_chatgpt_query.py) 与 [test_onebot_ingestion.py](../tests/test_onebot_ingestion.py)。
 - **验证与审查**：
   - 经 2 轮独立 Codex `--deep` 审查闭环修复 3 项真问题：① `project_resolved_time_range_for_model` 保留毫秒精度避免 `[start, end)` 排他上界遗漏最新消息；② `build_empty_output_recovery_prompt` 与 `calibration_evidence.py` 统一投影北京时间并移除历史非北京偏移改写；③ 补齐 `resolved_time_range=None` 空库边界的北京时间投影，同步 `overview.md` 架构图标签。
-  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、全量 `uv run pytest -q`（**932 passed, 1 skipped**，退出 `0`）、`pnpm -C web test && pnpm -C web build`（**90 passed** + 构建通过，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张桌面/移动端截图逐张看图自审通过，退出 `0`）、`.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`10.9s`，`trace-c877e2f386c645bf8b5580fc6baede73`，退出 `0`）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`3.4s`，`trace-9f60ae8051234b02879c539fe305d214`，退出 `0`），以及 `deepseek-flash` 隔离库真实拒答冒烟（「乐子吧你是」→ `0` 次工具调用、无 Prompt 泄露、单句礼貌拒答且命中 `is_short_plain_reply=True`）。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、全量 `uv run pytest -q`（**932 passed, 1 skipped**，退出 `0`）、`pnpm -C web test && pnpm -C web build`（**90 passed** + 构建通过，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张桌面/移动端截图逐张看图自审通过，退出 `0`）、`.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`10.9s`，本地记录，退出 `0`）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`3.4s`，本地记录，退出 `0`），以及 `deepseek-flash` 隔离库真实拒答冒烟（「乐子吧你是」→ `0` 次工具调用、无 Prompt 泄露、单句礼貌拒答且命中 `is_short_plain_reply=True`）。
 - **回滚说明**：单提交执行 `git revert <commit>` 并重跑 `pnpm -C web build` 即可完整回滚，无数据库 schema 变更；仅需恢复二次校准时可在 `/admin` 模型配置中切换为「强制开启」或设置 `TRIVAE_ANSWER_CALIBRATION_ENABLED=true`。
 
 ## 2026-12-11 · 统一管理后台（/admin）：动态模型热切换、分群权限与防刷护栏、Trace 思考/工具监控与运维面板
@@ -123,9 +130,9 @@
   - **暖白纸感管理后台前端**：新增 [admin.ts](../web/src/types/admin.ts)、[admin.ts (API)](../web/src/api/admin.ts)、[admin.css](../web/src/styles/admin.css) 及 [AdminConsole.vue](../web/src/components/admin/AdminConsole.vue)（总览与运维含 NapCat 扫码/手动补采/熔断/索引更新/测试邮件、模型配置、群聊与权限、思考与工具监控、用量与事件日志 5 大视图），接入 [App.vue](../web/src/App.vue) 与 [url.ts](../web/src/utils/url.ts)；同步扩展 [browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs) 与 [verify-web.sh](../.agents/skills/verify-trivae/verify-web.sh)（隔离宿主邮件配置 `TRIVAE_ADMIN_DISABLE_MAIL_ENV_FILES=1`）并新增 [test_admin_control_plane.py](../tests/test_admin_control_plane.py) 与 [AdminConsole.test.ts](../web/tests/AdminConsole.test.ts)。
 - **验证与审查**：
   - 经 2 轮独立 Codex `--deep` 审查闭环收敛：第 1 轮修复 9 项（反代免密拦截、`ingest_enabled=None` 防止部分 PATCH 误开白名单外采集、`update_config` 事务内原子合并防并发丢失、后台向量更新独立线程构造 Application、`SemanticUpdateRunner` 锁重入死锁、Vue `type="number"` 数字输入 `.trim()` 报错、禁止未通过引用核验的候选正文伪装最终回复、关联 `process_projection_json` 展示公开思考摘要、`verify-web.sh` 隔离宿主邮件配置）；第 2 轮复检再补齐 5 项收敛（`Authorization: Basic` 反代拦截、提交后失效配置缓存消除 `data_version` 竞态、前端仅在显式改动采集开关时下发 `ingest_enabled`、`verify-web.sh` 清空宿主 `TRIVAE_SMTP_*`/`TRIVAE_MAIL_*`、`text_truncated` 摘要截断标记）。公网反代部署务必配置 `TRIVAE_ADMIN_PASSWORD`。
-  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、全量 `uv run pytest -q`（**932 passed, 1 skipped**，退出 `0`）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（**90 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张桌面/移动端截图逐张看图自审修正状态灯/工具计数/中文索引文案/窄屏筛选栏与邮箱隔离）与 `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`15.4s`，`trace-fb78c86947e142d6aba53a1e76f7c8b3`，绑定 `qq:100:reply`/`qq:100:anchor`，退出 `0`）。
-  - **云端部署验收（`47.117.164.61`）**：备份至 `/opt/trivae/.backup-20261211-admin/` 后同步最新 `src/trivae/` 与 `web/dist/`；生成 600 权限 `/opt/trivae/.env.admin`（`TRIVAE_ADMIN_PASSWORD`）并通过 `/etc/systemd/system/trivae-web.service.d/admin.conf` 注入，重启 `trivae-onebot` / `trivae-web`（未重启 `napcat` 容器）。实机校验：`trivae-onebot`/`trivae-web`/`nginx` 全部 `active`，NapCat 自动重连并写入跨进程控制库事件（`ws_connections=1`、`bot_online=true`），`/admin` 返回 `200`，未鉴权 `/api/admin/overview` 与公网 `:8888/admin` 均返回 `401`，鉴权后 `/api/admin/overview`（`26.6ms`，`1,203,702` 总消息 / 今日 `3,800`）、`/api/admin/groups`（`129.5ms`，14 群覆盖索引聚合）、`/api/admin/traces`（`3.3ms`，12 条历史 Trace）、`/api/admin/onebot-qrcode`（在线态 `409`）均正常，`trivae-onebot` RSS `133MB` / `trivae-web` RSS `138MB`。
-- **回滚说明**：代码层执行 `git revert <commit>` 并重新构建 `pnpm -C web build`；无 `trivae.sqlite3` schema 变更。云端可移除 `/etc/systemd/system/trivae-web.service.d/admin.conf` 与 `/opt/trivae/.env.admin`，从 `/opt/trivae/.backup-20261211-admin/` 还原 `src/` 与 `web/dist/` 并执行 `systemctl daemon-reload && systemctl restart trivae-onebot trivae-web`；伴生控制库 `<db_name>.control.sqlite3`（及其 `-wal`/`-shm`）可直接移走或删除，回退后服务自动恢复仅读取启动期 `.env` / CLI 环境变量；控制面生效期间已合法写入 `trivae.sqlite3` 的群聊消息保留原记录并与 FTS5 一致，无需清理。
+  - 最终验证：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（161 文件，退出 `0`）、全量 `uv run pytest -q`（**932 passed, 1 skipped**，退出 `0`）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（**90 passed**，退出 `0`）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，11 张桌面/移动端截图逐张看图自审修正状态灯/工具计数/中文索引文案/窄屏筛选栏与邮箱隔离）与 `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`15.4s`，本地记录，绑定 `qq:100:reply`/`qq:100:anchor`，退出 `0`）。
+  - **部署验收**：同步后端与前端，启用独立管理口令。重启接收端和 Web，核对后台鉴权与连接状态。
+- **回滚说明**：回退前后端版本，保留伴生控制库与管理口令。
 
 ## 2026-12-11 · OneBot 11 群聊 @小号 与私聊合并转发问答
 
@@ -147,12 +154,12 @@
   - **OneBot 重连自动补漏与心跳在线态追踪**：新增 [onebot_backfill.py](../src/trivae/interfaces/onebot_backfill.py) 并在 [onebot.py](../src/trivae/data/ingestion/onebot.py) / [onebot_cli.py](../src/trivae/interfaces/onebot_cli.py) 接入 Reverse WS `echo` 响应路由与 `meta_event` 心跳 `bot_online` 状态追踪；WS 建连前与同连接首次收到离线心跳时冻结各群基线水位 `capture_group_baselines`，通过 NapCat `get_group_msg_history`（向前翻页 `reverse_order=True`、`parse_mult_msg=True`、受控回溯上限 48h / 每群 500 条）自动补录离线空窗期消息并同步增量 FTS5。
   - **掉线防抖邮件告警**：新增 [onebot_monitor.py](../src/trivae/interfaces/onebot_monitor.py) 并注册 `trivae onebot check-health` 子命令，直接复用 [mail.py](../src/trivae/digest/mail.py) SMTP 通道，支持持续断线阈值防抖（默认 15 分钟仅发一次告警，上线后发恢复通知并重置状态）。
   - **WebUI 左下角状态条与扫码弹层**：新增 [SystemStatusBar.vue](../web/src/components/sidebar/SystemStatusBar.vue) 并接入 [App.vue](../web/src/App.vue)、[client.ts](../web/src/api/client.ts)、[contracts.ts](../web/src/types/contracts.ts) 与 [style.css](../web/src/style.css)，融入暖杂志风侧栏底部；在线显示实时状态与今日新增，断线时侧栏与顶栏同步高亮提醒，点开弹层查看 4 项运行状态与最新二维码（5 秒自动检测重连上线）；同步在 [verify-web.sh](../.agents/skills/verify-trivae/verify-web.sh)、[fixture_server.py](../.agents/skills/verify-trivae/scripts/fixture_server.py) 与 [browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs) 隔离宿主 `TRIVAE_ONEBOT_*` 配置并补充状态弹窗截图校验。
-  - **云端自动部署（`47.117.164.61`）**：备份至 `/opt/trivae/.backup-20261211/` 后同步最新 `src/` 与暖杂志风 `web/dist/`；配置 `trivae-web.service.d/status.conf`（回环探活 + `napcat` 容器只读二维码）、写入 600 权限 `/opt/trivae/.env.alert`（收件 `2813288477@qq.com`）并启用每 5 分钟巡检 `trivae-onebot-monitor.timer`；重启 `trivae-onebot` / `trivae-web`（全程不重启 `napcat` 容器）。
+  - **部署**：启用采集状态检查、扫码重连和定时邮件巡检，告警收件人与凭据由本机配置提供。
 - **验证与审查**：
   - 离线校验：`uv run ruff check src tests`、`uv run mypy src`（152 文件）、全量 `uv run pytest -q`（**917 passed, 1 skipped**，后补测定向 38 passed 含 `test_repo_guardrails.py`）、`pnpm -C web test`（**88 passed**）、`pnpm -C web build` 与 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，6 张桌面/移动端/弹窗截图看图自审打磨中文索引文案与日期格式）全绿退出 `0`。
   - 经 2 轮独立 Codex `--deep` 审查闭环修复 7 项问题：非回环禁用二维码端点（`403 QR_LOCAL_ONLY`）、WS 建连前与同连接离线心跳冻结补采水位防实时消息竞态、NapCat 翻页方向修正为 `reverse_order=True`、心跳 `status.online=false` 离线感知并保持 `ignored` 契约、新群首次补采严守 `max_lookback_hours`、`verify-web.sh` 隔离宿主 OneBot 环境变量。
-  - 云端实机验收：`trivae-onebot` 重连即触发真实自动补漏（`ONEBOT_BACKFILL_DONE groups=6 inserted=3 duplicate=17 errors=0`）；`/api/system/status` 返回 `today_message_count=451`、`onebot.status="online"`、`bot_online=true`、`backfill_inserted=3`；`/api/system/onebot-qrcode` 在线态返回 `409 ONEBOT_ALREADY_ONLINE`；阿里云直连 `smtp.qq.com:465` 登录认证 `250 OK`；`trivae-onebot-monitor.timer` 已激活；公网 `:8888` Basic Auth 正常返回 `401`。
-- **回滚说明**：代码层执行 `git revert <commit>`；云端可停用 `systemctl disable --now trivae-onebot-monitor.timer`、移除 `/etc/systemd/system/trivae-web.service.d/status.conf` 与 `/opt/trivae/.env.alert`、从 `/opt/trivae/.backup-20261211/` 还原 `src/` 与 `web/dist/` 后 `systemctl daemon-reload && systemctl restart trivae-onebot trivae-web`。已通过自动补漏提交至 `trivae.sqlite3` 的合法历史消息（`source_id LIKE 'onebot11:qq:%'`）属于真实群聊增量记录，代码回退后会继续保留且与 FTS5 保持一致，无需删除。
+  - 实机验证重连补采、状态接口和在线态二维码保护。SMTP 接受告警邮件不代表收件箱到达。
+- **回滚说明**：停用巡检定时器，恢复上一版服务与状态配置。
 
 ## 2026-12-11 · 前端暖白纸感极简重构与对话归档功能
 
@@ -173,13 +180,13 @@
   - **真实大模型冒烟开箱即用**：重构 [verify-agent.sh](../.agents/skills/verify-trivae/verify-agent.sh) 与 [real_agent_smoke.py](../.agents/skills/verify-trivae/scripts/real_agent_smoke.py)，移除人工授权门禁与硬编码 `deepseek` 限制，默认复用本机 `.env` / `config/models.yaml` / OAuth 查询模型（可选 `--model <profile>`）在隔离合成库上跑有限轮次冒烟（≤6 模型轮次、≤4 工具轮次、清除实验性 `run_tool_evidence_budget` 覆盖以免未知 context window 模型触发 `ToolResultBudgetError`，并修正原提问的悬空指代）；同步 [AGENTS.md](../AGENTS.md)、[REVIEW.md](../REVIEW.md) 与 [PROJECT_STATUS.md](PROJECT_STATUS.md)（用户明确本次跳过 `codex-review`）。
 - **验证输出**：
   - `.agents/skills/verify-trivae/verify-web.sh` 退出 `0`（`BROWSER_E2E_PASS`，5 张桌面/移动端截图逐张看图自审无遮挡、无溢出）；`verify-web.sh --negative-control` 按预期失败（退出 `1`）。
-  - `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`13.8s`，`tools=["lexical_search", "get_message_context"]`，`trace-760f586ec21e4e30b85021e5fb09a7d2`）与 `--model deepseek-flash`（`7.0s`，`trace-5d0027c70e074bf78aa9dd65e4e15158`）均退出 `0` 并绑定 `qq:100:reply`。
+  - `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`13.8s`，`tools=["lexical_search", "get_message_context"]`，本地记录）与 `--model deepseek-flash`（`7.0s`，本地记录）均退出 `0` 并绑定 `qq:100:reply`。
   - `uv run ruff check src tests`、`uv run mypy src`（149 文件）与 `uv run pytest -q tests/test_repo_guardrails.py`（3 passed）均退出 `0`。
 - **回滚说明**：单提交 `git revert <commit>` 即可完整恢复原 `verify-trivae` 文件与 `AGENTS.md`/`REVIEW.md` 条文，无运行时数据或 schema 影响。
 
-## 2026-12-10 · 公网 Basic Auth 反代与阿里云 2C2G 线上慢查询/失败根因修复
+## 2026-12-10 · 公网 Basic Auth 反代与低配服务器线上慢查询/失败根因修复
 
-- **问题根因**（源自阿里云 `47.117.164.61` 实机提问 `trace-7d1f2d57e2e54a22a6a94f66bc554c85`，耗时 `197s` 并以 `TRUSTED_METADATA_UNAVAILABLE` 失败）：
+- **问题根因**：一次线上查询在 197 秒后以 `TRUSTED_METADATA_UNAVAILABLE` 失败。
   1. **OneBot 合并转发未适配 + 空正文引用崩溃**：NapCat/OneBot 11 将合并转发子节点放在 `forward.data.content` 而非 `data.messages`，导致 JoyeBot 精华合并转发被判为未展开且根正文被置空；叠加群内空消息段（`message: []`），模型引用后在 [finalization.py](../src/trivae/query/evidence/finalization.py) 触发 `canonical message excerpt is empty` 导致整篇已生成回答作废。
   2. **词法就绪全表扫 FTS5 与并发写丢缓存（`85.5s`）**：[sqlite_lexical_read.py](../src/trivae/data/storage/sqlite_lexical_read.py) 冷启动执行 `SELECT COUNT(*) FROM messages_fts`（云端实测 `31.4s`）+ `COUNT(*) FROM messages`（`7.8s`），期间 `trivae-onebot` 写入使 `PRAGMA data_version` 递增导致缓存未落盘，同次 `lexical_search` 连跑两遍。
   3. **Trace 与消息写入抢锁 + 百万行缺索引写锁阻塞（`70s+` `TRACE.APPEND_FAILED` & `ConversationPersistenceError`）**：[observability/sqlite.py](../src/trivae/observability/sqlite.py) 将 `traces`/`trace_events` 与主库共用 `trivae.sqlite3`；[onebot.py](../src/trivae/data/ingestion/onebot.py) 每条消息在 `BEGIN IMMEDIATE` 写事务内查 `MAX(source_record_index) FROM message_sources WHERE source_id = ?`，因缺少以 `source_id` 打头的覆盖索引导致全扫 117 万行（热盘 `104.8ms` / 冷盘 `23s`）；同时默认 `mmap_size=1GB` 在 2C2G 上将 `trivae-onebot` 推至 `716MB` RSS 与 `781MB` Swap。
@@ -188,24 +195,24 @@
   - [onebot_segments.py](../src/trivae/data/ingestion/onebot_segments.py)、[qq_forward.py](../src/trivae/data/ingestion/qq_forward.py)、[sqlite_lexical.py](../src/trivae/data/storage/sqlite_lexical.py)、[onebot.py](../src/trivae/data/ingestion/onebot.py)：递归归一化 OneBot `forward.data.content` 为标准 `messages` 树（并向后兼容已落盘旧记录），增量同步新增与 `enriched` 补齐的转发子消息至 `forwarded_messages`/`messages_fts`/`messages_han_fts`；[finalization.py](../src/trivae/query/evidence/finalization.py) 为合法无正文消息生成确定性只读摘要（`[未展开合并转发]`/`[已撤回消息]`/`[空消息]`）。
   - [sqlite_lexical_read.py](../src/trivae/data/storage/sqlite_lexical_read.py)、[sqlite_read.py](../src/trivae/data/storage/sqlite_read.py)：冷校验改查 `messages_fts_docsize` 与触发器维护的 `canonical_message_count`，修复并发写后缓存丢失并跨线程共享已验证指纹；`forward_content_gaps(scope)` 按群/时间范围走索引单快照查询，全局 `_read_forward_inventory` 包裹 `_read_snapshot`。
   - [observability/sqlite.py](../src/trivae/observability/sqlite.py)、[application.py](../src/trivae/bootstrap/application.py)、[sqlite.py](../src/trivae/data/storage/sqlite.py)、[sqlite_pragmas.py](../src/trivae/data/storage/sqlite_pragmas.py)：运行期 Trace 解耦至伴生库 `<db_name>.traces.sqlite3`（保留旧库只读兼容），新增 `idx_message_sources_source_record(source_id, source_record_index)` 覆盖索引，新增 `TRIVAE_SQLITE_MMAP_BYTES` / `TRIVAE_SQLITE_CACHE_KB` 内存上限环境变量（含显式 `0` 生效）。
-  - **云端运维（`47.117.164.61`）**：配置 Nginx `:8888` Basic Auth 反代（关闭 `/api/query/stream` 缓冲与压缩、屏蔽 `/api/traces/*/reveal|path`）、为 `trivae-onebot` / `trivae-web` 配置 `TRIVAE_SQLITE_MMAP_BYTES=0` 与 `TRIVAE_SQLITE_CACHE_KB=16384`、回填当日 9 条 OneBot 合并转发的 12 条子消息并创建 `idx_message_sources_source_record`（`_next_source_record_index` 从 `104.8ms` → `0.041ms`）。
+  - **运维**：调整反向代理的流式响应、SQLite 内存预算和消息来源索引，补齐转发子消息。
 - **验证与审查**：
   - 离线校验：`uv run ruff check src tests`、`uv run mypy src`（149 文件）与全量 `uv run pytest -q`（**912 passed, 1 skipped**，含新增 4 项故障回归与 `EXPLAIN QUERY PLAN` 索引护栏）均退出 `0`；经 2 轮 Codex `--deep` 独立审查闭环修复旧版 `data.content` 补齐、伴生 Trace 文件名防撞、零值 PRAGMA 与嵌套转发 `seq` 同步（为兼容既有本地库及 864k 冻结评测快照，刻意维持 `qq-forward-occurrence-v1` 不强制全库重建）。
-  - 云端公网实测（`http://47.117.164.61:8888/api/query/stream`，同问题「今天都聊啥有用的了」，`trace-e73ac2f461084fa596f8952793d746a3`）：端到端 **`197s 报错 → 21.33s 成功`**，`lexical_search` **`85.5s → 110ms`**，0 次工具失败、0 次 `TRACE.APPEND_FAILED`，产出 49 条可验证引用并包含 JoyeBot 合并转发内容；`trivae-onebot` RSS 从 `716MB` 降至 `130MB`、Swap `781MB → 354MB`。
-- **回滚说明**：云端可从 `/opt/trivae/.backup-20261210/` 还原改动源码并移除 `memory.conf` drop-in 后重启 `trivae-onebot` / `trivae-web`（公网入口可用 `systemctl disable --now nginx` 立即关闭）；修复期间写入 `<db>.traces.sqlite3` 的 Trace 仍保留在原目录，可通过 `SQLiteTraceStore` 或 `data/traces/<trace_id>.log` 回查；若回滚至不认识 `data.content` 的旧版代码且曾回填/重建转发索引，需用旧版代码重新执行 `trivae lexical rebuild` 以免旧解析器回读转发子消息失败。
+  - 线上同题实测从 197 秒报错改善到 21.33 秒成功，词法检索从 85.5 秒降至 110 毫秒，产出 49 条可验证引用。
+- **回滚说明**：恢复旧版源码和配置。若回退到不支持部分转发格式的版本，需要重建对应的检索索引。
 
-## 2026-12-10 · OpenAI 兼容在线 Embedding API 与阿里云 2C2G 全栈上云
+## 2026-12-10 · OpenAI 兼容在线 Embedding API 与低配服务器全栈上云
 
-- **需求背景**：为脱离本机 Mac 休眠限制并在阿里云 2C2G（免装 PyTorch / `sentence-transformers`）上保留完整 `sqlite-vec` 语义检索、混合检索与 24 小时 OneBot 实时入库，新增标准 OpenAI `/embeddings` HTTP Provider 并完成云端全栈部署。
+- **需求背景**：为脱离本机 Mac 休眠限制并在低配服务器（免装 PyTorch / `sentence-transformers`）上保留完整 `sqlite-vec` 语义检索、混合检索与 24 小时 OneBot 实时入库，新增标准 OpenAI `/embeddings` HTTP Provider 并完成云端全栈部署。
 - **改动落地**：
   - 新增 [embedding_api.py](../src/trivae/retrieval/semantic/embedding_api.py)（`OpenAICompatibleEmbeddingProvider` + `create_embedding_provider`），与 [embedding.py](../src/trivae/retrieval/semantic/embedding.py) 共享文本校验、query instruction 拼接与 float64 L2 归一化；支持 `TRIVAE_EMBEDDING_PROVIDER=openai-compatible`、`TRIVAE_EMBEDDING_BASE_URL`、`TRIVAE_EMBEDDING_KEY`、`TRIVAE_EMBEDDING_MODEL`、`TRIVAE_EMBEDDING_DIMENSION`、`TRIVAE_EMBEDDING_IDENTITY_PROVIDER`（允许在实测向量空间一致的前提下显式复用既有 `Qwen/Qwen3-Embedding-0.6B` 派生库）；HTTP 错误仅暴露状态码与受限 `error.type`/`error.code`，不回显响应正文或密钥。
   - 接入 [application.py](../src/trivae/bootstrap/application.py)、[import_indexes.py](../src/trivae/bootstrap/import_indexes.py)（语义待办懒加载 `.env` 局部字典）、[semantic.py](../src/trivae/interfaces/cli/semantic.py)（非侵入读取 `.env` 装配 provider）、[semantic/\_\_init\_\_.py](../src/trivae/retrieval/semantic/__init__.py) 与 [retrieval/\_\_init\_\_.py](../src/trivae/retrieval/__init__.py)；补充 [test_semantic_retrieval.py](../tests/test_semantic_retrieval.py) 4 项单测并修复 [test_onebot_ingestion.py](../tests/test_onebot_ingestion.py) 中 `test_cli_requires_explicit_token` 的 `os.environ` 隔离。
-  - **云端部署（`47.117.164.61`）**：配置 2G Swap、Docker `napcat`（`ghcr.io/napneko/nodenapcat:latest`，仅 `127.0.0.1:6099` 监听）、`/opt/trivae` 轻量环境（仅 47 包、零 PyTorch）、迁移 `trivae.sqlite3`（3.9G）与 `trivae.semantic.sqlite3`（960M），启用 `trivae-onebot.service`（`127.0.0.1:8711`）、`trivae-web.service`（`127.0.0.1:8000`，默认 `deepseek-flash`）与每 2 小时增量 `trivae-semantic-update.timer`。
+  - **云端部署**：使用轻量运行环境和在线向量服务，启用 Web、OneBot 和定时增量索引。
 - **验证与审查**：
   - 硅基流动 `Qwen/Qwen3-Embedding-0.6B` 与本机模型交叉验证余弦相似度：Doc `0.999813`、Query `0.999852`（退出 `0`）；本机真实增量 `trivae semantic update`（1,029 条 / 116 块 / 2.8s API）与 `trivae semantic smoke`（912ms）退出 `0`。
   - 离线校验：`uv run ruff check src tests`（退出 `0`）、`uv run mypy src`（149 文件，退出 `0`）、`uv run pytest -q tests/test_auto_import.py tests/test_semantic_retrieval.py tests/test_import_index_updates.py tests/test_repo_guardrails.py tests/test_onebot_ingestion.py`（**66 passed**，退出 `0`；此前全量 `907 passed, 1 skipped`）；2 轮 Codex 独立审查收敛至 `No issues found.`。
-  - 云端验证：`trivae-onebot`、`trivae-web`、`trivae-semantic-update.timer` 全部 `active`，`/healthz` 已连上云端 NapCat 并实时入库，`http://127.0.0.1:8000/api/readiness` 返回数据库/DeepSeek `ready`，云端 `semantic smoke`（热尾容忍 `lagging: True`）退出 `0`。
-- **回滚说明**：代码回滚可删除 [embedding_api.py](../src/trivae/retrieval/semantic/embedding_api.py) 并还原 `embedding.py`、`semantic/__init__.py`、`retrieval/__init__.py`、`application.py`、`import_indexes.py`、`interfaces/cli/semantic.py`、`tests/test_semantic_retrieval.py`、`tests/test_onebot_ingestion.py` 与本日志条目；云端可 `systemctl disable --now trivae-onebot trivae-web trivae-semantic-update.timer`（不影响 `napcat` 容器），且 `.env` 移除 `TRIVAE_EMBEDDING_PROVIDER` 即恢复本地 `sentence-transformers`。
+  - 云端验证通过，接收端在线，Web 就绪，语义检索冒烟成功。
+- **回滚说明**：切回原有嵌入服务配置与匹配的索引，并恢复旧版应用。
 
 ## 2026-12-10 · OneBot 11 实时群聊入库、词法增量同步与向量热尾容忍
 
@@ -231,7 +238,7 @@
 
 ## 2026-12-09 · 分栏来源上下文、统一引用角标、划词引用追问与可读性升级
 
-- **问题根因**（源自实机问答 Trace `trace-1d71db43955a4d9dbe4298990b1587b7` 及 UI 实测）：
+- **问题根因**（源自实机问答 Trace 本地记录 及 UI 实测）：
   1. 宽泛主题回答按原帖流水账平铺 8 个重叠大节、中后段压成 250+ 字文字墙与行内 `①②③④`，且虚线下划线原话与绿色圆形角标混用，阅读负担重；
   2. 点击来源以全屏遮罩 `<dialog>` 盖住主回答，且卡片同时展示摘录与需二次点击展开的完整原文，视觉重复；命中 QQ 合并转发子消息（如 JoyeBot 长回答）时，仅返回转发容器内消息，看不到外层群聊是谁 `@bot` 提问触发的；
   3. 缺少针对回答局部观点的轻量引用追问与原始消息锚点下钻入口。
@@ -243,7 +250,7 @@
 
 ## 2026-12-09 · 实用性优先检索与总结、校准去阻塞及前端核验提示
 
-- **问题根因**（源自实机长周报 Trace `trace-5be0e3bf3e5a478e8b00482204eabb9b`）：
+- **问题根因**（源自实机长周报 Trace 本地记录）：
   1. 3,901 条消息的大时间窗中，主 Agent 仅以 `limit=20–25` 盲抽 146 条（3.7%、耗用 6.4% 证据预算），且搜到 3 篇 bot 日报仅展开 1 篇，导致高价值项目/链接与深度讨论被水群淹没、输出沦为两句话报菜名；
   2. 独立校准在 `deepseek-flash` `reasoning_effort="low"` 下单次飙出 `8,140` reasoning tokens（非流式阻塞 `38.3s`，占总耗时 65%）；
   3. 前端「正在核验」状态仅挂在回答顶部头像旁，长文本滚到底部后完全不可见，输入框仍显示「正在检索与整理」，体感如卡死。

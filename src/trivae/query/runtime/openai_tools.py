@@ -740,7 +740,7 @@ class GetMessageContextSDKToolAdapter:
                 "Provide source_id or message_id, never both."
             ))] = None,
             message_id: Annotated[str | None, Field(description=(
-                "Legacy canonical internal message ID, for example qq:1039179741:7670742957499269309. "
+                "Legacy canonical internal message ID, for example qq:31003:41003. "
                 "Do not put a run-local mN-K source handle such as m1-1 here; use source_id for that. "
                 "Provide message_id or source_id, never both."
             ))] = None,

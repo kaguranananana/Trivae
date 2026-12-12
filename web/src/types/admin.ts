@@ -2,8 +2,21 @@
 
 import type { SystemStatusDTO } from '@/types/contracts'
 
-export type AdminTabId = 'overview' | 'models' | 'groups' | 'traces' | 'logs'
+export type AdminTabId = 'overview' | 'setup' | 'models' | 'groups' | 'traces' | 'logs'
 export type GroupReplyMode = 'off' | 'admins_only' | 'allowlist' | 'everyone'
+
+export interface ImportResultDTO {
+  session_id: string
+  name: string
+  received: number
+  inserted: number
+  duplicates: number
+  conflicts: number
+  enriched: number
+  errors: number
+  indexed: number | null
+  index_error?: string
+}
 
 export interface AdminAuthStatusDTO {
   auth_required: boolean

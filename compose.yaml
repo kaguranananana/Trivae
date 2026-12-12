@@ -1,0 +1,17 @@
+services:
+  web:
+    build:
+      context: .
+      args:
+        SEMANTIC: ${TRIVAE_DOCKER_SEMANTIC:-false}
+    init: true
+    ports:
+      - "127.0.0.1:${TRIVAE_WEB_PORT:-8710}:8710"
+    volumes:
+      - trivae-data:/app/data
+    environment:
+      TRIVAE_ADMIN_PASSWORD: ${TRIVAE_ADMIN_PASSWORD:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    restart: unless-stopped
+volumes:
+  trivae-data:

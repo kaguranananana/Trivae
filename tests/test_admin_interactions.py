@@ -217,3 +217,44 @@ def test_first_channel_save_takes_over_legacy_explicit_model_selection(admin, mo
     for channel in ("web", "onebot"):
         assert saved.json()["effective_models"][channel]["model"] == "deepseek-flash"
         assert resolve_effective_model_settings(app.control_store.read_config(), channel=channel).model_name == "deepseek-flash"
+
+
+def test_collection_requires_opt_in_and_survives_restart(admin, monkeypatch):
+    client, _, app = admin
+    monkeypatch.delenv("TRIVAE_ONEBOT_GROUP_IDS", raising=False)
+    event = dict(post_type="message", message_type="group", group_id=123, user_id=321,
+                 time=1765334500, message_id=1, message="合成试读消息")
+    path = app.store.database_path
+    with OneBotIngestService(path, control_store=app.control_store) as service:
+        assert service.ingest_event(event).reason == "group_not_allowed"
+        assert not service.allowed_group_ids
+        assert client.get("/api/admin/groups").json()["startup_defaults"]["ingest_group_ids"] == []
+        assert client.patch("/api/admin/groups/123", json={"ingest_enabled": True}).is_success
+    with OneBotIngestService(path, control_store=app.control_store) as service:
+        assert service.allowed_group_ids == {"123"}
+        assert service.ingest_event(event).status == "inserted"
+        assert service.ingest_event(dict(event, group_id=456)).reason == "group_not_allowed"
+        assert client.patch("/api/admin/groups/123", json={"ingest_enabled": False}).is_success
+        assert not service.allowed_group_ids
+        assert service.ingest_event(dict(event, message_id=2)).reason == "group_not_allowed"
+
+
+def test_model_probe_is_explicit_isolated_and_sanitized(admin):
+    client, _, _ = admin
+    url = "/api/admin/models/check"
+    with patch("trivae.interfaces.web.admin_models.OpenAIAgentsRuntimeAdapter", autospec=True) as adapter:
+        assert client.post(url).status_code == 415
+        adapter.assert_not_called()
+        runtime = adapter.return_value
+        runtime.complete_text_with_observation.return_value.content = "OK"
+        response = client.post(url, json={"query": "never forward this"})
+        assert response.status_code == 200
+        assert response.json() == {"model": adapter.call_args.kwargs["settings"].model_name}
+        runtime.complete_text_with_observation.assert_awaited_once_with(
+            "Reply with OK.", json_mode=False, max_tokens_override=128,
+        )
+        runtime.aclose.assert_awaited_once()
+        runtime.complete_text_with_observation.side_effect = RuntimeError("private-key")
+        failed = client.post(url, json={})
+        assert failed.status_code == 502 and "private-key" not in failed.text
+        assert runtime.aclose.await_count == 2

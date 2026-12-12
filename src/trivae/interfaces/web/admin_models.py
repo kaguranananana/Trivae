@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import uuid
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,28 @@ from trivae.config.runtime_control import (
     resolve_effective_model_settings,
 )
 from trivae.config.settings import SettingsError, load_settings
+from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+
+async def check_web_model(config: RuntimeControlConfig) -> dict[str, str]:
+    """Only send a fixed connection probe. No tools, sessions or chat data."""
+    try:
+        settings = resolve_effective_model_settings(config, channel="web")
+        async with aclosing(OpenAIAgentsRuntimeAdapter(settings=settings)) as runtime:
+            async with asyncio.timeout(30):
+                reply = await runtime.complete_text_with_observation(
+                    "Reply with OK.", json_mode=False, max_tokens_override=128,
+                )
+    except SettingsError as exc:
+        raise HTTPException(400, "请先保存有效的网页模型和凭据。") from exc
+    except TimeoutError as exc:
+        raise HTTPException(504, "等待模型回复超时，请检查网络和接口地址。") from exc
+    except Exception as exc:
+        # Provider errors may contain endpoint credentials or response text.
+        raise HTTPException(502, "连接失败，请检查模型 ID、接口地址、凭据和账户额度。") from exc
+    if not reply.content or not reply.content.strip():
+        raise HTTPException(502, "模型返回了空文本，请检查模型配置。")
+    return {"model": settings.model_name}
 
 
 def _effective(config: RuntimeControlConfig, channel: str, catalog: ModelCatalog) -> dict[str, object]:

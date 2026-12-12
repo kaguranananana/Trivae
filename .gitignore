@@ -37,24 +37,16 @@ tmp/
 
 .obsidian/
 
-data/raw/
-data/*.sqlite3
-# SQLite WAL 和共享内存与本机数据库配套保存，不提交派生侧文件。
-data/*.sqlite3-wal
-data/*.sqlite3-shm
-# 导入互斥锁保留原 inode，仅在本地使用，不纳入版本控制。
-data/*.sqlite3.import-once.lock
-# 真实 retrieval packet/标签/审计队列包含私有聊天正文，只允许本地保存。
-data/evaluation/
+# 本地群聊、索引、运行状态、导出与实验原件均不进入仓库。
+/data/
+/.trellis/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 # 私有研究原件原位保留；公开研究材料留在研究分支。
 research/agent-quality-20261029/rounds/outputs/
 research/agent-quality-20261029/rounds/scripts/R1_q4_adjudication.py
 research/agent-quality-20261029/.request-meter.lock
-# TUI /export 产出包含会话与聊天内容，仅本地保存。
-data/exports/
-# 日报正文、模型输入及邮件状态包含私有群聊材料，只在本机保存。
-data/digests/
-data/*.digest.lock
 # QCE 私人群配置、成功水位及进程锁仅保存在本机。
 scripts/qce-incremental/config.json
 scripts/qce-incremental/state.json

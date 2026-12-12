@@ -16,6 +16,7 @@ vi.mock('@/api/admin', () => ({
     qqGroups: vi.fn(),
     groupStats: vi.fn(),
     saveProfile: vi.fn(),
+    importQce: vi.fn(),
     patchGroup: vi.fn(),
     triggerBackfill: vi.fn(),
     semanticStatus: vi.fn(),
@@ -72,7 +73,7 @@ const mockOverview = {
     },
     onebot: {
       reply_paused: false,
-      admin_user_ids: ['2813288477'],
+      admin_user_ids: ['20001'],
       private_reply_enabled: true,
       private_reply_user_ids: null,
       default_group_cooldown_seconds: 15,
@@ -131,8 +132,8 @@ const mockGroups = {
   onebot: mockOverview.config.onebot,
   groups: [
     {
-      group_id: '831907794',
-      session_id: 'qq:831907794',
+      group_id: '31001',
+      session_id: 'qq:31001',
       name: '技术交流群',
       platform: 'qq',
       chat_type: 'group',
@@ -157,8 +158,8 @@ const mockGroups = {
       today_reply_count: 4,
     },
   ],
-  startup_defaults: { ingest_group_ids: ['831907794'], reply_group_ids: [], private_reply_user_ids: ['2813288477'] },
-  today_user_reply_counts: { '2813288477': 4 },
+  startup_defaults: { ingest_group_ids: ['31001'], reply_group_ids: [], private_reply_user_ids: ['20001'] },
+  today_user_reply_counts: { '20001': 4 },
 }
 
 describe('AdminConsole', () => {
@@ -171,18 +172,18 @@ describe('AdminConsole', () => {
     vi.mocked(adminApi.groups).mockResolvedValue(structuredClone(mockGroups))
     vi.mocked(adminApi.groupStats).mockResolvedValue({})
     vi.mocked(adminApi.qqGroups).mockResolvedValue({ error: { message: 'QQ 暂时离线' } })
-    vi.mocked(adminApi.patchGroup).mockResolvedValue({ group_id: '831907794', version: 3, rule: { ...mockGroups.groups[0]!.rule, reply_mode: 'everyone' } })
+    vi.mocked(adminApi.patchGroup).mockResolvedValue({ group_id: '31001', version: 3, rule: { ...mockGroups.groups[0]!.rule, reply_mode: 'everyone' } })
     vi.mocked(adminApi.traces).mockResolvedValue({
       total: 1,
       items: [
         {
           trace_id: 'trace-demo-1',
-          request_id: 'onebot-group:831907794:2813288477:a1b2c3d4',
+          request_id: 'onebot-group:31001:20001:a1b2c3d4',
           channel: 'qq_group',
-          group_id: '831907794',
-          user_id: '2813288477',
+          group_id: '31001',
+          user_id: '20001',
           query: '群里今天讨论了什么技术话题？',
-          scope_session_ids: ['qq:831907794'],
+          scope_session_ids: ['qq:31001'],
           started_at: '2026-12-11T15:10:00+08:00',
           terminal_at: '2026-12-11T15:10:03+08:00',
           terminal_outcome: 'ok',
@@ -201,12 +202,12 @@ describe('AdminConsole', () => {
     })
     vi.mocked(adminApi.traceDetail).mockResolvedValue({
       trace_id: 'trace-demo-1',
-      request_id: 'onebot-group:831907794:2813288477:a1b2c3d4',
+      request_id: 'onebot-group:31001:20001:a1b2c3d4',
       channel: 'qq_group',
-      group_id: '831907794',
-      user_id: '2813288477',
+      group_id: '31001',
+      user_id: '20001',
       query: '群里今天讨论了什么技术话题？',
-      scope: { allowed_session_ids: ['qq:831907794'] },
+      scope: { allowed_session_ids: ['qq:31001'] },
       started_at: '2026-12-11T15:10:00+08:00',
       terminal_at: '2026-12-11T15:10:03+08:00',
       terminal_status: 'completed',
@@ -235,7 +236,7 @@ describe('AdminConsole', () => {
       by_day: [{ date: '2026-12-11', queries: 18, errors: 1, input_tokens: 45000, output_tokens: 8000, cached_tokens: 22500 }],
       by_channel: [{ channel: 'qq_group', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000 }],
       by_model: [{ model: 'deepseek-flash', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000, cached_tokens: 12000 }],
-      by_group: [{ group_id: '831907794', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000 }],
+      by_group: [{ group_id: '31001', queries: 10, errors: 0, input_tokens: 20000, output_tokens: 4000 }],
       qq_reply_history: [],
     })
     vi.mocked(adminApi.events).mockResolvedValue({ items: mockOverview.recent_events })
@@ -255,6 +256,26 @@ describe('AdminConsole', () => {
 
     expect(adminApi.login).toHaveBeenCalledWith('secret123')
     expect(wrapper.find('[data-testid="admin-tab-overview"]').exists()).toBe(true)
+  })
+
+  it('only uploads the selected sample on confirmation and opens its own scope', async () => {
+    window.history.replaceState(null, '', '/admin?tab=setup')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    vi.mocked(adminApi.importQce).mockResolvedValue({
+      session_id: 'qq:demo-reading', name: '示例读书会', received: 2, inserted: 1,
+      errors: 0, conflicts: 0, duplicates: 1, enriched: 0, indexed: 2,
+    })
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    await wrapper.get('.example').trigger('click')
+    expect(adminApi.importQce).not.toHaveBeenCalled()
+    await wrapper.get('.import-sheet .primary').trigger('click')
+    await flushPromises()
+    expect(adminApi.importQce).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('重复 1 条')
+    await wrapper.get('.import-sheet .primary').trigger('click')
+    expect(wrapper.emitted('exit')).toEqual([['qq:demo-reading']])
+    wrapper.unmount()
   })
 
   it('navigates across models, groups, traces, and logs tabs and persists group rule changes', async () => {
@@ -281,11 +302,11 @@ describe('AdminConsole', () => {
     await wrapper.find('[data-testid="admin-nav-groups"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('技术交流群')
-    await wrapper.find('[data-testid="admin-group-reply-mode-831907794"]').setValue('everyone')
-    await wrapper.find('[data-testid="admin-group-save-831907794"]').trigger('click')
+    await wrapper.find('[data-testid="admin-group-reply-mode-31001"]').setValue('everyone')
+    await wrapper.find('[data-testid="admin-group-save-31001"]').trigger('click')
     await flushPromises()
     expect(adminApi.patchGroup).toHaveBeenCalledWith(
-      '831907794',
+      '31001',
       expect.objectContaining({ reply_mode: 'everyone' }),
     )
 
@@ -365,15 +386,15 @@ describe('AdminConsole', () => {
     vi.mocked(adminApi.qqGroups).mockReturnValueOnce(new Promise(resolve => { resolveLive = resolve }))
     const wrapper = mount(AdminConsole, { attachTo: document.body })
     await flushPromises()
-    expect(wrapper.find('[data-testid="admin-group-row-831907794"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="admin-group-row-31001"]').exists()).toBe(true)
     const newGroup = { ...mockGroups.groups[0]!, group_id: '222', name: '未入库群', in_qq: true, has_session: false }
     resolveLive({ ...structuredClone(mockGroups), groups: [...mockGroups.groups, newGroup] })
     await flushPromises()
     await wrapper.get('[data-testid="admin-group-reply-mode-222"]').setValue('allowlist')
-    await wrapper.get('[data-testid="admin-ingest-831907794"]').setValue(false)
-    await wrapper.get('[data-testid="admin-group-save-831907794"]').trigger('click')
+    await wrapper.get('[data-testid="admin-ingest-31001"]').setValue(false)
+    await wrapper.get('[data-testid="admin-group-save-31001"]').trigger('click')
     await flushPromises()
-    expect(adminApi.patchGroup).toHaveBeenCalledWith('831907794', { ingest_enabled: false })
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('31001', { ingest_enabled: false })
     expect(adminApi.groups).toHaveBeenCalledTimes(1)
     expect(wrapper.get<HTMLSelectElement>('[data-testid="admin-group-reply-mode-222"]').element.value).toBe('allowlist')
     wrapper.unmount()

@@ -278,14 +278,14 @@ class AdminControlPlaneTests(unittest.TestCase):
                 collector = TraceCollector(
                     trace_store,
                     trace_id="trace-qq-group-1",
-                    request_id="onebot-group:831907794:2813288477:abcd1234",
+                    request_id="onebot-group:31001:20001:abcd1234",
                 )
                 collector.emit(
                     stage="query",
                     operation="query.received",
                     phase="started",
                     operation_id="query",
-                    payload={"query": "今天大家推荐了什么书", "scope": {"allowed_session_ids": ["qq:831907794"]}},
+                    payload={"query": "今天大家推荐了什么书", "scope": {"allowed_session_ids": ["qq:31001"]}},
                 )
                 collector.emit(
                     stage="runtime",
@@ -347,14 +347,14 @@ class AdminControlPlaneTests(unittest.TestCase):
                 )
 
                 self.assertEqual(
-                    parse_trace_source("onebot-group:831907794:2813288477:abcd1234"),
-                    {"channel": "qq_group", "group_id": "831907794", "user_id": "2813288477"},
+                    parse_trace_source("onebot-group:31001:20001:abcd1234"),
+                    {"channel": "qq_group", "group_id": "31001", "user_id": "20001"},
                 )
                 listed = list_traces_summary(db_path, channel="qq_group", query_text="推荐")
                 self.assertEqual(listed["total"], 1)
                 items = listed["items"]
                 assert isinstance(items, list)
-                self.assertEqual(items[0]["group_id"], "831907794")
+                self.assertEqual(items[0]["group_id"], "31001")
                 self.assertEqual(items[0]["cache_hit_rate"], 0.6)
 
                 detail = project_trace_admin_detail(trace_store.read_trace("trace-qq-group-1"))
@@ -378,7 +378,7 @@ class AdminControlPlaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "trivae.sqlite3"
             # 先写入一条测试群聊消息，确保 /api/admin/groups 有真实会话数据
-            with OneBotIngestService(db_path) as ingest:
+            with OneBotIngestService(db_path, allowed_group_ids={"555666"}) as ingest:
                 ingest.ingest_event(_make_group_mention_event(group_id=555666, user_id=12345))
 
             catalog = Path(tmp) / "models.yaml"
@@ -467,7 +467,7 @@ class AdminControlPlaneTests(unittest.TestCase):
                     403,
                 )
                 self.assertEqual(
-                    local_client.get("/api/admin/overview", headers={"Host": "47.117.164.61:8888"}).status_code,
+                    local_client.get("/api/admin/overview", headers={"Host": "192.0.2.10:8888"}).status_code,
                     403,
                 )
                 self.assertEqual(

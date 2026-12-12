@@ -133,7 +133,7 @@ def collect_groups_dashboard(
     if directory is None:
         ingest = _parse_env_ids(ENV_ONEBOT_GROUP_IDS)
         defaults = {
-            "ingest_group_ids": None if ingest is None else sorted(ingest),
+            "ingest_group_ids": sorted(ingest or ()),
             "reply_group_ids": sorted(_parse_env_ids(ENV_ONEBOT_REPLY_GROUP_IDS) or ()),
             "private_reply_user_ids": sorted(_parse_env_ids(ENV_ONEBOT_REPLY_PRIVATE_USER_IDS) or ()),
         }

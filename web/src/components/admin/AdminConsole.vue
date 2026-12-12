@@ -6,12 +6,13 @@ import type { AdminAuthStatusDTO, AdminTabId } from '@/types/admin'
 import { readAdminTabFromUrl, writeAdminUrl } from '@/utils/url'
 import AdminGroupsTab from './AdminGroupsTab.vue'
 import AdminLogsTab from './AdminLogsTab.vue'
+import AdminSetupTab from './AdminSetupTab.vue'
 import AdminModelsTab from './AdminModelsTab.vue'
 import AdminOverviewTab from './AdminOverviewTab.vue'
 import AdminTracesTab from './AdminTracesTab.vue'
 
 const emit = defineEmits<{
-  exit: []
+  exit: [sessionId?: string]
 }>()
 
 const authStatus = ref<AdminAuthStatusDTO | null>(null)
@@ -30,6 +31,7 @@ watch(activeTab, () => {
 
 const navItems: Array<{ id: AdminTabId; label: string }> = [
   { id: 'overview', label: '总览' },
+  { id: 'setup', label: '开始与导入' },
   { id: 'models', label: '模型配置' },
   { id: 'groups', label: '群聊与权限' },
   { id: 'traces', label: '查询详情' },
@@ -155,6 +157,7 @@ onMounted(() => {
 
       <template v-else>
         <AdminOverviewTab v-if="activeTab === 'overview'" @navigate="switchTab" />
+        <AdminSetupTab v-else-if="activeTab === 'setup'" @navigate="switchTab" @ask="emit('exit', $event)" />
         <AdminModelsTab v-else-if="activeTab === 'models'" />
         <AdminGroupsTab v-else-if="activeTab === 'groups'" />
         <AdminTracesTab v-else-if="activeTab === 'traces'" />

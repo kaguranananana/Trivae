@@ -216,7 +216,8 @@ onMounted(refresh)
           <div>
             <h3>{{ syncing ? '正在同步 QQ 群…' : syncError ? '本地群聊与已配置群' : '当前 QQ 已加入 ' + joined.length + ' 个群' }}</h3>
             <p v-if="syncError" class="admin-hint" role="status">{{ syncError }}。当前只显示本地记录和规则。</p>
-            <p v-if="directory.startup_defaults.ingest_group_ids === null" class="admin-hint">默认采集所有群的新消息，可单独关闭。</p>
+            <p v-if="directory.startup_defaults.ingest_group_ids === null" class="admin-hint">旧接收端正在默认采集所有群，请同步升级。</p>
+            <p v-else-if="!directory.startup_defaults.ingest_group_ids.length" class="admin-hint">默认不采集。打开目标群的实时采集并保存后生效。</p>
             <p v-if="statsPending" class="admin-hint">正在统计消息，不影响设置权限。</p>
             <p v-if="statsError || modelsError" class="admin-hint is-danger">{{ statsError ? '消息统计加载失败' : '模型列表加载失败' }}</p>
           </div>

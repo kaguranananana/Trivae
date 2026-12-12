@@ -23,7 +23,8 @@ from trivae.observability.admin_reader import (
 from trivae.observability.sqlite import TraceStoreError
 
 from .admin_auth import AdminAuthGate
-from .admin_models import project_config, require_selectable, save_models
+from .admin_import import rebuild_lexical, upload_qce
+from .admin_models import check_web_model, project_config, require_selectable, save_models
 from .admin_ops import (
     SemanticUpdateRunner,
     collect_group_stats,
@@ -59,6 +60,18 @@ def create_admin_router(
     router = APIRouter(prefix="/admin")
     auth = AdminAuthGate(allow_local=allow_local, password=admin_password)
     semantic_runner = SemanticUpdateRunner(application.store.database_path, application.control_store)
+
+    @router.post("/imports/qce")
+    async def import_qce(request: Request) -> dict[str, object]:
+        auth.require(request)
+        return await upload_qce(request, application.store.database_path)
+
+    @router.post("/imports/lexical")
+    def build_lexical(request: Request) -> dict[str, int]:
+        auth.require(request)
+        if request.headers.get("content-type") != "application/json":
+            raise HTTPException(415, "需要 JSON 请求")
+        return rebuild_lexical(application.store.database_path)
 
     @router.get("/auth/status")
     def admin_auth_status(request: Request) -> dict[str, object]:
@@ -113,6 +126,13 @@ def create_admin_router(
     def admin_get_config(request: Request) -> dict[str, object]:
         auth.require(request)
         return project_config(application.control_store.read_config())
+
+    @router.post("/models/check")
+    async def admin_check_model(request: Request) -> dict[str, str]:
+        auth.require(request)
+        if request.headers.get("content-type") != "application/json":
+            raise HTTPException(415, "需要 JSON 请求")
+        return await check_web_model(application.control_store.read_config())
 
     @router.post("/models")
     def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:

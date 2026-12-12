@@ -13,6 +13,7 @@
 
 | 文档 | 适合什么时候阅读 |
 | --- | --- |
+| [Docker 与首次使用向导](../README.md#用-docker-启动) | 本机启动、配置模型、拖拽导入与追加记录 |
 | [本地安装与使用](guides/getting-started.md) | 首次安装、导入 QQChatExporter JSON、构建索引、启动 Web / CLI |
 | [配置、索引与故障定位](guides/configuration.md) | 调整模型 profile、OAuth、运行预算与排障 |
 | [QCE 本地增量导入与 macOS 调度](guides/qce-auto-import.md) | 配置本机 QCE 增量导出、去重入库与 launchd 定时任务 |

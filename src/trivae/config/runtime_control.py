@@ -170,7 +170,7 @@ class GroupControlRule:
     model_id: str | None = None
 
     def should_ingest(self, gid: str, allowed: Collection[str] | None) -> bool:
-        return (allowed is None or gid in allowed) if self.ingest_enabled is None else self.ingest_enabled
+        return (allowed is not None and gid in allowed) if self.ingest_enabled is None else self.ingest_enabled
 
     def effective_reply_mode(self, gid: str, allowed: Collection[str]) -> GroupReplyMode:
         return self.reply_mode or ("everyone" if gid in allowed else "off")
@@ -449,24 +449,14 @@ def effective_ingest_group_ids(
     *,
     control_store: RuntimeControlStore | None,
     startup_allowed_group_ids: Collection[str] | None,
-) -> frozenset[str] | None:
-    """计算当前需参与重连补采的有效群集合。"""
-
-    base: set[str] | None = None if startup_allowed_group_ids is None else set(startup_allowed_group_ids)
-    if control_store is None:
-        return None if base is None else frozenset(base)
-    groups = control_store.read_config().onebot.groups
-    if not groups:
-        return None if base is None else frozenset(base)
-    if base is None:
-        enabled = {gid for gid, rule in groups.items() if rule.ingest_enabled is True}
-        return frozenset(enabled) if enabled else None
-    for gid, rule in groups.items():
-        if rule.ingest_enabled is True:
-            base.add(gid)
-        elif rule.ingest_enabled is False:
-            base.discard(gid)
-    return frozenset(base)
+) -> frozenset[str]:
+    """补采和实时写入共用群授权规则，缺省不采集。"""
+    groups = control_store.read_config().onebot.groups if control_store else {}
+    candidates = set(startup_allowed_group_ids or ()) | groups.keys()
+    return frozenset(
+        gid for gid in candidates
+        if groups.get(gid, GroupControlRule()).should_ingest(gid, startup_allowed_group_ids)
+    )
 
 
 __all__ = [

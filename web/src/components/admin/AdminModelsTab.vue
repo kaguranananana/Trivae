@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
 import type { AdminConfigResponseDTO, ModelProfileInput, ModelProfileStatusDTO } from '@/types/admin'
 
+const emit = defineEmits<{ selected: [config: AdminConfigResponseDTO] }>()
 const data = ref<AdminConfigResponseDTO | null>(null)
 const busy = ref(false)
 const error = ref('')
@@ -62,6 +63,7 @@ function save() {
         answer_calibration_enabled: calibration.value,
       },
     }))
+    if (data.value) emit('selected', data.value)
     notice.value = '已写入模型配置文件，下次提问生效。'
   })
 }

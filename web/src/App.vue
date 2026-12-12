@@ -97,7 +97,14 @@ function openAdminConsole(tab: AdminTabId = 'overview'): void {
   enterAdminConsole()
 }
 
-async function exitAdminConsole(): Promise<void> {
+async function exitAdminConsole(sessionId?: string): Promise<void> {
+  if (sessionId) {
+    const selection = { kind: 'session', sessionId } as const
+    saveLastScope(selection)
+    writeNavigationToUrl(null, selection)
+    await returnToChat()
+    return
+  }
   writeNavigationToUrl(currentBuffer.value?.conversationId ?? null, selectedSourceScope.value)
   await returnToChat()
 }
@@ -578,6 +585,11 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
           <div v-else-if="!currentBuffer && scopeStore.catalogError" class="welcome">
             <button type="button" class="welcome-start" @click="readinessText = ''; returnToChat()">重新加载群聊</button>
           </div>
+          <div v-else-if="(!currentBuffer || isCenteredEmpty) && scopeStore.catalogLoaded && !scopeStore.sessions.length" class="welcome">
+            <h1>从一个群聊开始</h1>
+            <p>配置对话模型，导入记录，试着找回一句原话。</p>
+            <button type="button" class="welcome-start" data-testid="start-setup" @click="openAdminConsole('setup')">开始设置与导入 →</button>
+          </div>
           <div v-else-if="!currentBuffer" class="welcome welcome-fallback" data-testid="unselected-state">
             <h1>今天想了解什么？</h1>
             <button type="button" class="welcome-start" data-testid="welcome-start" @click="handleScopeSelect({ kind: 'all' })">
@@ -586,11 +598,7 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
           </div>
 
           <div v-else-if="isCenteredEmpty" class="welcome" data-testid="draft-state">
-            <template v-if="scopeStore.catalogLoaded && !scopeStore.sessions.length">
-              <h1>还没有聊天记录</h1>
-              <button type="button" class="welcome-start" @click="openAdminConsole('groups')">选择要采集的 QQ 群</button>
-            </template>
-            <h1 v-else>今天想了解什么？</h1>
+            <h1>今天想了解什么？</h1>
           </div>
 
           <template v-for="(item, index) in currentBuffer?.items ?? []" :key="item.id">
