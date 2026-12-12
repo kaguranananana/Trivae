@@ -69,14 +69,14 @@ SMTP接受表示服务器已接收，不等同于已经进入收件箱；进程�
 # 配置好发件信息并核对样稿后启用独立worker；安装本身不会发信。
 .venv/bin/python scripts/macos/launchd_import.py install --job digest --enable
 
-# 原导入时间仍为10:30和22:30；晚间全部导入及索引成功后才唤起日报。
-./scripts/macos/install-import.sh --digest-label com.trivae.daily-digest --enable
-
 # 日报有自己的进程状态、标准输出及错误日志。
 .venv/bin/python scripts/macos/launchd_import.py status --job digest
 ```
 
-使用QCE增量导出时，既有日历为每天10:00/22:00，晚间导出、入库和索引全部成功后再触发晚报。导出脚本只访问本机已就绪的QCE接口，不负责启动或登录QQ/NapCat。
+启用晚报后，按现在的导入方式**只选一条**命令。两个安装器会替换同名任务，选错纯入库会停止自动导出。
+
+- 已配置 [QCE 增量导出](../../scripts/qce-incremental/README.md)（10:00、22:00），使用 `bash scripts/qce-incremental/install_launchd.sh --digest-label com.trivae.daily-digest --enable`。需保持本机 QCE 和 QQ 在线。
+- 已有程序提供 JSON，只定时入库（10:30、22:30），使用 `./scripts/macos/install-import.sh --digest-label com.trivae.daily-digest --enable`。
 
 2026-10-27排查期间新增的QQ快捷登录自启动已撤销：用户报告QQ账号被冻结，启动日志存在登录态失效后重复快捷登录。该服务已禁用，启动配置及代码已移除。用户自行登录后明确授权继续采集和推送，同时要求不要自行启动QQ；随后只恢复原导出入库任务及独立邮件worker，继续连接已经运行的本机QCE。QQ/NapCat启动、重启及自动登录均不在该授权范围内；关闭QCE或登录失效时任务只暴露连接或业务错误，不通过启动QQ恢复。任务加载成功不等于实际导出、发信或自然晚间触发已验收。
 

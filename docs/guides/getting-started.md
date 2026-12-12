@@ -69,7 +69,11 @@ uv run trivae semantic status --database data/trivae.sqlite3
 uv run trivae import --raw-dir data/raw --database data/trivae.sqlite3
 ```
 
-**普通 `import` 不自动构建 FTS5 或语义索引，也不创建自动导入的文件工作队列。** 此时不能用队列为空证明索引新鲜，需要显式构建；已有数据库升级后的重建同样适用：
+**普通 `import` 不自动构建 FTS5 或语义索引，也不创建自动导入的文件工作队列。** 此时不能用队列为空证明索引新鲜，需要显式构建；已有数据库升级后的重建同样适用。
+
+### 首次构建全文索引
+
+仅使用 OneBot 的新库，收到首条消息后从这里开始。运行以下代码一次，再回到[实时接收](../../README.md#实时接收)更新向量索引。
 
 ```sh
 uv run python - <<'PY'
@@ -81,7 +85,11 @@ with create_application(Path("data/trivae.sqlite3")) as application:
     # 重建全文和转发派生投影，保留 Canonical 消息与原始来源。
     print(application.rebuild_lexical_index())
 PY
-# 完整重建独立的本地语义索引；首次会加载嵌入模型。
+```
+
+普通 `import` 用户继续完整重建独立的本地语义索引，首次会加载嵌入模型。
+
+```sh
 uv run trivae semantic rebuild --database data/trivae.sqlite3
 ```
 

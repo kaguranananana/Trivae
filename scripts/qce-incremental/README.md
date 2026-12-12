@@ -1,26 +1,66 @@
-# QCE 增量导出与 Trivae 导入流水线
+# 让 QCE 定期导出新消息
 
-由用户提供的 ChatGPT 脚本接入项目。仅使用 Python 标准库，调用本机 QCE API；消息入库、去重和索引复用 Trivae 正式入口。
+适用于能在同一台机器上运行 QQ Chat Exporter（QCE）和 Trivae 的用户。脚本依赖 Unix 的 `fcntl`，定时安装器使用 macOS 的 launchd。若已有程序定时生成 JSON，直接用[纯入库调度](../../docs/guides/qce-auto-import.md)，无需再导出一次。
 
-一次运行依次执行：
+## 先手动跑通一个群
 
-1. 加进程锁后读取每群成功水位，计算到当前时间前 15 分钟的窗口。
-2. 通过本机 QCE 的 `/api/system/info` 确认 `napcat.online=true`，再从上次成功水位前 30 分钟开始导出，跨过休眠或离线积压，不限于最近一天。NapCat 离线时 QCE 仍可能返回缓存并将空导出标为成功，因此离线会明确报错并保留原水位。
-3. 记录 QCE 返回的 taskId；等待完成并核对 JSON、群号和消息条数后，原子提交该群水位。零条消息同样有效。
-4. 等待新文件满足原导入器的 60 秒静置要求，再执行 `trivae import-once --update-indexes`。
-5. 入库和索引成功，且所有群已补至本轮截止时间后，晚间由原有入口唤起独立日报。
+1. 先完成[安装和首次导入](../../README.md#快速开始)。在本机启动 QCE，确认 QQ / NapCat 在线且能导出目标群。脚本从当前用户的 `~/.qq-chat-exporter/security.json` 读取令牌，不要把令牌复制到项目里。
+2. 在项目根目录运行以下命令，记下最后一行输出的绝对路径。
 
-导出水位说明 JSON 已成功保存；入库及索引状态继续由 SQLite 中的原有自动导入状态管理。导出成功、索引失败时保留各自状态，下次补偿。重复窗口复用项目现有消息身份去重。Canonical 与 semantic 数据库采用 WAL，使更新期间的 Web 读取保持已提交快照；未完成的新版本仍按原 readiness/freshness 契约报告，不能提前宣称就绪。在线备份使用 SQLite backup API，不能只复制主数据库文件。
+   ```sh
+   mkdir -p data/raw
+   cp -n scripts/qce-incremental/config.example.json scripts/qce-incremental/config.json
+   (cd data/raw && pwd -P)
+   ```
 
-## 本机配置
+3. 编辑 `scripts/qce-incremental/config.json`。把 `groups` 第一项的 `id` 和 `name` 换成获准采集的群号和群名，将上一步的路径填进 `output_dir`。确认 `base_url` 与本机 QCE API 的端口一致，示例为 `http://127.0.0.1:40653`。保留示例的其他字段。已有配置时请直接编辑。
+4. 预演并核对群号、时间范围。预演不连接 QCE，也不修改导出进度。默认首次从当前时间前 72 小时开始，到 15 分钟前为止。如果上次手动导出的截止时间更早，请先补齐间隔，或为这个群设置 `initial_start_time`（Unix 秒）。
 
-`config.json`、`state.json`、锁、日志和真实导出不提交到 Git。Token 每轮从 `~/.qq-chat-exporter/security.json` 读取，不复制到项目。
+   ```sh
+   .venv/bin/python scripts/qce-incremental/incremental_backup.py --dry-run
+   ```
+
+5. 确认后执行一次真实导出、入库和索引更新。新文件会先静置约一分钟。单独运行脚本不带 `--then-import` 时只导出。
+
+   ```sh
+   .venv/bin/python scripts/qce-incremental/incremental_backup.py --then-import --update-indexes
+   .venv/bin/python scripts/qce-incremental/incremental_backup.py --status
+   .venv/bin/python -m trivae import-once --database data/trivae.sqlite3 --status
+   .venv/bin/python -m trivae semantic status --database data/trivae.sqlite3
+   ```
+
+**分开检查导出和入库。** 第一个状态命令中的 `progress` 按群记录上次成功导出的截止时间 `end_time`、文件和条数。它只说明 QCE 已保存文件，零条也可能成功。再检查入库状态没有未完成文件或索引待办，向量索引为 `completed`，并从网页核对一条导出时间范围内的新消息。
+
+之后重跑同一条导出命令即可。每个群从上次成功截止时间往前重叠 30 分钟，已入库的 QCE 消息按身份去重。若导出成功但索引失败，保留 `state.json`，修复错误后按[单次执行与处理状态](../../docs/guides/qce-auto-import.md#单次执行与处理状态)补跑入库和索引。不要提交配置、状态、导出文件或日志。
+
+## macOS 定时运行
+
+先在终端成功构建一次本地向量索引。定时任务要求离线读取模型缓存。以下命令仅准备配置，检查输出的路径和时间。
 
 ```sh
-cp scripts/qce-incremental/config.example.json scripts/qce-incremental/config.json
-# 编辑群号及 output_dir；output_dir 必须是项目 data/raw 的绝对路径。
-.venv/bin/python scripts/qce-incremental/incremental_backup.py --dry-run
+bash scripts/qce-incremental/install_launchd.sh
 ```
+
+确认后再启用。这会立即补跑一次，并替换同名的纯入库任务。默认不发送日报。若已启用独立晚报任务，请改用[晚报指南里的 QCE 安装命令](../../docs/guides/daily-digest.md#接入晚间导入)，保留 `--digest-label`，不要切换成纯入库。
+
+```sh
+bash scripts/qce-incremental/install_launchd.sh --enable
+./scripts/macos/status-import.sh
+```
+
+每天本机时间 **10:00、22:00** 执行，`RunAtLoad` 登录补查；本机 `man launchd.plist` 明确说明休眠错过的日历事件会在唤醒后合并执行。关机期间依靠下次登录补查，不自动唤醒机器。
+
+`KeepAlive.SuccessfulExit=false` 配合 `ThrottleInterval=300`，非零退出后约五分钟再次补偿；成功后等下个日历。配置/认证持续错误会持续记录，需要修复实际问题。原任务仍在 QCE 运行时不重复提交；已明确失败或取消的任务在后续运行重新创建。恢复旧任务后尚未赶上本次截止时间，返回 75 再补齐一次。
+
+日志沿用 `~/Library/Logs/Trivae/com.trivae.import-once.stdout.log` 与对应 `stderr.log`。错误保留 traceback，不吞掉失败。
+
+移到其他项目目录或更换虚拟环境后，应更新本机 `output_dir` 并重新安装。停用整条流水线沿用 `./scripts/macos/uninstall-import.sh`，不会删除原始 JSON、SQLite 或成功水位。
+
+## WebUI 和运行边界
+
+如果 QCE 自带的计划任务也在导出相同群和时段，确认新任务正常后只保留一套调度。QCE 服务、QQ/NapCat 登录必须可用，无需保持浏览器页面打开。本脚本不负责启动 QCE 或登录 QQ。
+
+## 配置参考
 
 - `groups`：群号和群名。新加入的群可单独设置 `initial_start_time`（Unix 秒），例如沿用该群最后一条已入库消息的时间。该群首次成功后改用其导出水位。
 - `initial_lookback_hours: 72`：没有成功水位时的默认首次回溯长度。
@@ -31,35 +71,6 @@ cp scripts/qce-incremental/config.example.json scripts/qce-incremental/config.js
 - `task_timeout_minutes: 120`：单次等待异步任务的期限；超时保存 taskId，下次查询原任务。
 - `skip_resource_downloads: true`：按本机 QCE 契约跳过附件下载，保留消息结构及资源链接。
 - `output_dir`：明确指向项目 raw 目录，不使用 QCE 默认目录。
-
-本次本机配置取自 QCE 原有 8 个群任务；首次起点为 2026-10-16 00:00 +08:00，复查原批量历史导出后的区间。后续完全依赖各群成功水位。更早的历史不由这次复查覆盖，QCE 返回 completed 也不能证明 QQ 上游已同步全部历史。
-
-## 安装与查看
-
-```sh
-# 默认只准备配置，不启动真实导出。
-bash scripts/qce-incremental/install_launchd.sh --digest-label com.trivae.daily-digest
-
-# 注册并立即补查；替换原 com.trivae.import-once 的纯入库日历。
-bash scripts/qce-incremental/install_launchd.sh --digest-label com.trivae.daily-digest --enable
-
-# 导出进度、系统任务和入库状态分别查看。
-.venv/bin/python scripts/qce-incremental/incremental_backup.py --status
-./scripts/macos/status-import.sh
-.venv/bin/python -m trivae import-once --status
-```
-
-安装器复用 `launchd_import.py`，不再注册原脚本的 `local.qce.incremental`。每天本机时间 **10:00、22:00** 执行，`RunAtLoad` 登录补查；本机 `man launchd.plist` 明确说明休眠错过的日历事件会在唤醒后合并执行。关机期间依靠下次登录补查，不自动唤醒机器。
-
-`KeepAlive.SuccessfulExit=false` 配合 `ThrottleInterval=300`，非零退出后约五分钟再次补偿；成功后等下个日历。配置/认证持续错误会持续记录，需要修复实际问题。原任务仍在 QCE 运行时不重复提交；已明确失败或取消的任务在后续运行重新创建。恢复旧任务后尚未赶上本次截止时间，返回 75 再补齐一次。
-
-日志沿用 `~/Library/Logs/Trivae/com.trivae.import-once.stdout.log` 与对应 `stderr.log`。错误保留 traceback，不吞掉失败。只执行导出时直接运行脚本；要手动执行全链路，加 `--then-import --update-indexes`。`--dry-run` 不调用 QCE，也不修改水位。
-
-移到其他项目目录或更换虚拟环境后，应更新本机 `output_dir` 并重新安装。停用整条流水线沿用 `./scripts/macos/uninstall-import.sh`，不会删除原始 JSON、SQLite 或成功水位。
-
-## WebUI 和运行边界
-
-全链路实际验证后，可以停用 QCE WebUI 中对应的 8 个定时导出任务，保留手动导出能力。Trivae 的导入及独立日报任务仍需要保留。QCE 服务、QQ/NapCat 登录必须可用；无需浏览器页面保持打开。本脚本不负责启动 QCE、登录 QQ 或证明上游消息完整。
 
 30 分钟重叠和 15 分钟同步缓冲只覆盖相应边界，不能保证找回很久以后才同步到本机的旧消息；需要时明确扩大回查区间。创建 POST 已被服务接受但响应丢失的极短窗口，客户端尚无 taskId，当前 QCE 没有幂等创建契约，不能承诺服务端恰好一次；已返回 taskId 后会持久化并复用。
 
