@@ -330,7 +330,15 @@ def build_calibration_evidence_pack(
     max_bytes: int = _MAX_EVIDENCE_PACK_BYTES,
 ) -> tuple[str, dict[str, object], int, int, bool]:
     """从当前 Run 的 ToolResultRecord 构造去重、保留分页精度、按时间线排列的证据核验包。"""
-    index = _index_tool_results(tool_results)
+    return _build_calibration_evidence_pack(artifact, _index_tool_results(tool_results), max_bytes=max_bytes)
+
+
+def _build_calibration_evidence_pack(
+    artifact: AnswerArtifact,
+    index: _EvidenceIndex,
+    *,
+    max_bytes: int = _MAX_EVIDENCE_PACK_BYTES,
+) -> tuple[str, dict[str, object], int, int, bool]:
     cited_keys: list[_EntryKey] = []
     cited_struct_keys: set[tuple[str, str, str]] = set()
     for ev_item in artifact.evidence_items:

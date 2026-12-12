@@ -5,7 +5,10 @@ from typing import Literal
 ToolResultBudgetMode = Literal["fixed", "dynamic"]
 
 # 工具轮次按需使用；默认八个模型回合可容纳六轮检索和一次最终综合。
+DEFAULT_MAX_TURNS = 8
 DEFAULT_MAX_TOOL_ROUNDS = 6
+DEFAULT_MAX_OUTPUT_TOKENS = 16_384
+DEFAULT_COMPLETION_MAX_TOKENS = 2_048
 
 # lexical candidate 服务 inventory/broad recall；hard cap 仍阻止无界 FTS 读取。
 DEFAULT_LEXICAL_RESULT_LIMIT = 1_000

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
 from trivae.observability.contracts import FailureInfo
 from trivae.query.calibration_evidence import (
+    _build_calibration_evidence_pack,
+    _index_tool_results,
     build_calibration_evidence_pack,
     build_calibration_prompt,
     build_empty_output_recovery_prompt,
@@ -22,6 +24,7 @@ from trivae.query.completion import (
     CompletionCallback,
     CompletionProviderError,
     CompletionResult,
+    abort_is_set,
     invoke_completion,
 )
 from trivae.query.contracts import QueryRequest
@@ -52,15 +55,6 @@ class CalibrationAborted(Exception):
     """校准或空白恢复等待期间收到用户取消信号。"""
 
 
-def _abort_is_set(abort_event: object | None) -> bool:
-    if abort_event is None:
-        return False
-    is_set = getattr(abort_event, "is_set", None)
-    if not callable(is_set):
-        raise TypeError("abort_event must provide is_set() and wait()")
-    return bool(is_set())
-
-
 async def await_with_abort_and_timeout(
     coro: Awaitable[_T],
     *,
@@ -68,7 +62,7 @@ async def await_with_abort_and_timeout(
     abort_event: object | None = None,
 ) -> _T:
     """在支持超时与外部 abort_event 即时取消的前提下等待异步调用。"""
-    if _abort_is_set(abort_event):
+    if abort_is_set(abort_event):
         close = getattr(coro, "close", None)
         if callable(close):
             close()
@@ -82,7 +76,7 @@ async def await_with_abort_and_timeout(
     abort_task: asyncio.Task[object] = asyncio.ensure_future(wait_fn())
     try:
         done, _ = await asyncio.wait({work_task, abort_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-        if abort_task in done or _abort_is_set(abort_event):
+        if abort_task in done or abort_is_set(abort_event):
             raise CalibrationAborted("cancelled during execution")
         if work_task in done:
             return work_task.result()
@@ -179,11 +173,12 @@ class EvidenceAnswerCalibrator:
         if draft_artifact is None or not tool_results or not draft_artifact.evidence_items:
             return CalibrationOutcome("skipped", draft_finalization, "no_tool_backed_claims")
         draft_claim_count = len(draft_artifact.content_blocks)
-        if _abort_is_set(abort_event):
+        if abort_is_set(abort_event):
             return CalibrationOutcome("aborted", draft_finalization, "aborted_before_calibration", draft_claim_count=draft_claim_count)
 
-        evidence_pack, draft_payload, msg_count, struct_count, cited_complete = build_calibration_evidence_pack(
-            draft_artifact, tool_results
+        index = _index_tool_results(tool_results)
+        evidence_pack, draft_payload, msg_count, struct_count, cited_complete = _build_calibration_evidence_pack(
+            draft_artifact, index
         )
         if msg_count == 0 and struct_count == 0:
             return CalibrationOutcome("skipped", draft_finalization, "empty_evidence_pack", draft_claim_count=draft_claim_count)
@@ -194,7 +189,7 @@ class EvidenceAnswerCalibrator:
                 evidence_messages_included=msg_count,
                 evidence_structured_included=struct_count,
             )
-        risk_flags = build_static_risk_flags(draft_payload, tool_results)
+        risk_flags = build_static_risk_flags(draft_payload, index)
         prompt = build_calibration_prompt(request, evidence_pack, draft_payload, risk_flags=risk_flags)
         started = perf_counter()
 

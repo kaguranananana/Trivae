@@ -234,6 +234,25 @@ class NoResultFinalizationTests(unittest.TestCase):
         self.assertFalse(has_verified_zero_result_evidence((recent, conflicting)))
         self.assertFalse(has_verified_zero_result_evidence((recent, message_row)))
 
+    def test_numeric_columns_do_not_prove_a_global_aggregate(self) -> None:
+        recent = self._record(empty_window=True, tool_call_id="tc-recent")
+        for sql in (
+            "SELECT COUNT(*) AS n FROM messages GROUP BY sender_user_id",
+            "SELECT COUNT(*) AS n FROM messages UNION ALL SELECT timestamp FROM messages",
+            "SELECT MIN(timestamp, 0) AS n FROM messages",
+            "SELECT COUNT(*) OVER () AS n FROM messages",
+            "SELECT COUNT(*) AS n FROM messages WHERE timestamp >= 1",
+        ):
+            with self.subTest(sql=sql):
+                self.assertFalse(has_verified_zero_result_evidence((recent, self._sql_record(sql, {"n": 1}))))
+
+    def test_graceful_recovery_rejects_claims_on_empty_outcomes(self) -> None:
+        for kind in ("no_result", "insufficient_evidence"):
+            raw = json.dumps({"kind": kind, "claims": [{"text": "无证据断言"}]})
+            result = finalize_answer_gracefully(raw, run_id="run-x", tool_results=(), scope=self.scope)
+            self.assertIsNone(result.artifact)
+            self.assertIsNotNone(result.error)
+
     def _sql_record(
         self, sql: str, row: dict[str, object], *, call_id: str = "tc-sql"
     ) -> ToolResultRecord:
@@ -295,7 +314,12 @@ def test_next_model_input_receives_actual_finalizer_eligibility(tmp_path) -> Non
 
     cases = (
         (None, True, True),
+        ("SELECT COUNT(*) AS n, timestamp FROM messages", True, False),
+        ("SELECT /* global */ COUNT(*) AS n FROM messages; -- total", True, True),
+        ("SELECT MIN(timestamp), MAX(timestamp), COUNT(*) FROM messages LIMIT 1", True, True),
+        ("SELECT MIN(timestamp), MAX(timestamp), COUNT(*) FROM messages WHERE timestamp < 1000", True, True),
         ("SELECT COUNT(*) AS n FROM messages WHERE timestamp < 1000", True, True),
+        ("SELECT COUNT(1) AS n FROM messages WHERE timestamp < 1000", True, True),
         ("SELECT date(timestamp / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM messages GROUP BY day", True, False),
         ("SELECT COUNT(*) AS n FROM messages WHERE timestamp < 1000", False, False),
     )

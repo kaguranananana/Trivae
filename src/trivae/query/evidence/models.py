@@ -426,6 +426,7 @@ class ModelAnswerCandidate:
 
 NO_RESULT_KIND: Final = "no_result"
 INSUFFICIENT_EVIDENCE_KIND: Final = "insufficient_evidence"
+EMPTY_ANSWER_KINDS: Final = (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND)
 
 
 @dataclass(frozen=True)

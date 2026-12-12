@@ -4,6 +4,13 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-12 · 收紧空结果与校准校验，合并配置与运行时重复路径
+
+- 新增回归在旧实现上 5 项失败。[SQL 统计](../src/trivae/retrieval/sql.py)用 SQLGlot 解析 SQLite 查询结构，保留混合列、分组和有命中的过滤统计作为事实。两类空结论都禁止通过宽松恢复夹带断言。JSON 修复复用标准库解码字符串，拒绝吞并缺逗号的对象字段。
+- 校准预检从同一份证据索引读取作者与回复关系，移除用词正则，拒绝空操作和重复修改。配置保存和局部更新共用事务，运行时统一预算默认值、取消与错误处理，单次模型调用归入 provider_models。未修改 Prompt 模板。适配器行数上限从 1179 降到 930。
+- 主审复现 `COUNT(1)` 和单个未转义引号的回归。补测后 SQL 支持字面量参数，JSON 允许单个漏转义、保留内嵌配置示例和相邻数组元素。离线对照 105 组中英文合成样例，`78679665` 正确还原 93 组，当前 105 组全部还原。复检发现相邻限制项各有漏转义时可能合并，已用原始输入复现、修正并补测。临时 SQLite 库 4 个连接各写 15 次，版本 1–60 连续，各连接可见 60 组配置。
+- `uv run ruff check src tests`、`uv run mypy src`（162 文件）、`uv run mypy`（164 文件）、`uv run pytest -q -rs`（943 passed, 1 skipped）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（92 passed）均退出 0。A/B 两组仅运行 `_verify_arm_wiring`，均通过。`.agents/skills/verify-trivae/verify-web.sh` 退出 0，逐张检查 11 张截图。`.agents/skills/verify-trivae/verify-agent.sh` 退出 0，`gpt-6.2-sol` 调用 lexical_search 和 get_message_context，最终回答 valid，`trace-5f3bb52cb7c64b378f68c465a26fa86c`。回滚用 `git revert <commit>` 后 `uv sync`，无数据迁移。
+
 ## 2026-12-12 · 清理重复的回答处理逻辑与失效的评测自检
 
 - [空检索判定](../src/trivae/query/evidence/zero_result.py)统一供运行时提示、空白恢复和最终校验使用。严格校验与恢复复用解码结果，检索投影与校准共用回复定位键，流式输出按分片处理空白并共用一份正文缓存。保留原提示词和引用校验。与 `e4132ac4` 离线对照，5,184 组双工具状态与 2,500 组随机分片输出一致。

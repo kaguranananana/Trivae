@@ -8,6 +8,15 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 
+def abort_is_set(abort_event: object | None) -> bool:
+    if abort_event is None:
+        return False
+    is_set = getattr(abort_event, "is_set", None)
+    if not callable(is_set):
+        raise TypeError("abort_event must provide is_set() and wait()")
+    return bool(is_set())
+
+
 @dataclass(frozen=True)
 class CompletionObservation:
     """Provider completion 的安全观测投影，不携带 SDK response 对象。"""

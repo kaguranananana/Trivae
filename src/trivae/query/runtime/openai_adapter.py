@@ -7,17 +7,21 @@ import inspect
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextvars import Token
-from time import perf_counter
 from typing import Any, Literal, cast
 
 from agents import Agent, MaxTurnsExceeded, RunConfig, Runner, set_tracing_disabled
 from agents.model_settings import ModelSettings as SDKModelSettings
 from agents.run_config import CallModelData, ModelInputData
 from agents.tool import tool_namespace
-from openai import APIStatusError, AsyncOpenAI
+from openai import AsyncOpenAI
 
 from trivae.capabilities.registry import CapabilityRegistry
-from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
+from trivae.config.limits import (
+    DEFAULT_COMPLETION_MAX_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_TOOL_ROUNDS,
+    DEFAULT_MAX_TURNS,
+)
 from trivae.config.model_capabilities import ReasoningEffort, resolve_context_window, resolve_reasoning_effort
 from trivae.config.settings import ModelSettings, load_settings
 from trivae.query.calibration import (
@@ -25,7 +29,7 @@ from trivae.query.calibration import (
     extract_provider_error_details,
     recover_empty_final_output,
 )
-from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
+from trivae.query.completion import CompletionProviderError, CompletionResult, abort_is_set
 from trivae.query.evidence import (
     ToolResultProjectionError,
     ToolResultRecord,
@@ -37,9 +41,7 @@ from trivae.query.runtime.budget import (
 )
 from trivae.query.runtime.chatgpt_responses import (
     ChatGPTAuth,
-    ChatGPTResponsesError,
     ChatGPTResponsesModel,
-    project_response_usage,
 )
 from trivae.query.runtime.contracts import (
     AgentRunRequest,
@@ -65,13 +67,11 @@ from trivae.query.runtime.openai_tools import (
 )
 from trivae.query.runtime.prompt import SYSTEM_PROMPT, build_runtime_dynamic_instructions
 from trivae.query.runtime.provider_models import (
-    _DEFAULT_COMPLETION_MAX_TOKENS,
-    _DEFAULT_MAX_OUTPUT_TOKENS,
-    _FINAL_SYNTHESIS_RESPONSE_FORMAT,
     _PROVIDER_RESPONSE_OBSERVER,
     _ObservedChatCompletionsModel,
-    _provider_http_error_observation,
     _provider_response_shape,
+    complete_chat_text,
+    complete_responses_text,
 )
 from trivae.query.runtime.runtime_hooks import (
     RuntimeEventType,
@@ -106,110 +106,51 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         self._provider_client: AsyncOpenAI | None = None
         self._closed = False
         self._chatgpt_auth = chatgpt_auth
-        runtime_settings = settings
         if model is None:
-            # 只有显式创建真实 runtime 时才读取密钥并创建外部 client。
-            resolved_settings = settings or load_settings()
-            runtime_settings = resolved_settings
-            self._model, self._provider_client = self._build_openai_compatible_model(resolved_settings)
-            self._provider_name = resolved_settings.provider
-            self._model_name = resolved_settings.model_name
-            configured_max_turns = resolved_settings.max_turns
-            configured_max_tool_rounds = resolved_settings.max_tool_rounds
-            configured_max_output_tokens = resolved_settings.max_output_tokens
-            configured_completion_max_tokens = resolved_settings.completion_max_tokens
+            settings = settings or load_settings()
+            self._model, self._provider_client = self._build_openai_compatible_model(settings)
+            self._provider_name = settings.provider
+            self._model_name = settings.model_name
         else:
-            # ScriptedModel 等测试模型通过注入进入，不需要 provider key 或网络。
             self._model = model
-            self._provider_name = provider_name or (settings.provider if settings is not None else "injected")
-            self._model_name = model_name or (settings.model_name if settings is not None else "injected-model")
-            configured_max_turns = settings.max_turns if settings is not None else 8
-            # 注入模型与真实Provider共用轮次默认值，避免测试或其他入口仍停留在旧的三轮。
-            configured_max_tool_rounds = settings.max_tool_rounds if settings is not None else DEFAULT_MAX_TOOL_ROUNDS
-            configured_max_output_tokens = (
-                settings.max_output_tokens if settings is not None else _DEFAULT_MAX_OUTPUT_TOKENS
-            )
-            configured_completion_max_tokens = (
-                settings.completion_max_tokens
-                if settings is not None
-                else _DEFAULT_COMPLETION_MAX_TOKENS
-            )
+            self._provider_name = provider_name or (settings.provider if settings else "injected")
+            self._model_name = model_name or (settings.model_name if settings else "injected-model")
 
-        # 统一在 adapter 这一处解析 context，避免 Runtime 各处按 model name 写特判。
-        configured_mode = (
-            runtime_settings.tool_result_budget_mode if runtime_settings is not None else "dynamic"
-        )
-        if configured_mode == "fixed":
-            # fixed 是显式回归基线，不消费 context，也不把 registry 能力伪装进 Trace。
-            context_resolution = None
-        else:
-            context_resolution = resolve_context_window(
-                explicit_context_window_tokens=(
-                    runtime_settings.model_context_window_tokens if runtime_settings is not None else None
-                ),
+        self._runtime_settings = settings
+        configured_turns = settings.max_turns if settings else DEFAULT_MAX_TURNS
+        configured_rounds = settings.max_tool_rounds if settings else DEFAULT_MAX_TOOL_ROUNDS
+        self.max_turns = configured_turns if max_turns is None else max_turns
+        self.max_tool_rounds = configured_rounds if max_tool_rounds is None else max_tool_rounds
+        self.max_output_tokens = settings.max_output_tokens if settings else DEFAULT_MAX_OUTPUT_TOKENS
+        self.completion_max_tokens = settings.completion_max_tokens if settings else DEFAULT_COMPLETION_MAX_TOKENS
+        for name, value in (
+            ("max_turns", self.max_turns),
+            ("max_tool_rounds", self.max_tool_rounds),
+            ("max_output_tokens", self.max_output_tokens),
+            ("completion_max_tokens", self.completion_max_tokens),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+
+        budget = settings or ToolResultBudgetConfig()
+        mode = settings.tool_result_budget_mode if settings else "dynamic"
+        context = None
+        if mode == "dynamic":
+            context = resolve_context_window(
+                explicit_context_window_tokens=settings.model_context_window_tokens if settings else None,
                 provider=self._provider_name,
                 model_name=self._model_name,
             )
         self._tool_result_budget_config = ToolResultBudgetConfig(
-            mode=configured_mode,
-            context_window_tokens=(
-                None if context_resolution is None else context_resolution.context_window_tokens
-            ),
-            context_window_source=(
-                "not_used" if context_resolution is None else context_resolution.source
-            ),
-            per_call_tool_result_percent=(
-                runtime_settings.per_call_tool_result_percent
-                if runtime_settings is not None
-                else ToolResultBudgetConfig().per_call_tool_result_percent
-            ),
-            per_call_tool_result_cap=(
-                runtime_settings.per_call_tool_result_cap
-                if runtime_settings is not None
-                else ToolResultBudgetConfig().per_call_tool_result_cap
-            ),
-            run_tool_evidence_percent=(
-                runtime_settings.run_tool_evidence_percent
-                if runtime_settings is not None
-                else ToolResultBudgetConfig().run_tool_evidence_percent
-            ),
-            run_tool_evidence_cap=(
-                runtime_settings.run_tool_evidence_cap
-                if runtime_settings is not None
-                else ToolResultBudgetConfig().run_tool_evidence_cap
-            ),
-            run_tool_evidence_budget_override=(
-                runtime_settings.run_tool_evidence_budget if runtime_settings is not None else None
-            ),
+            mode=mode,
+            context_window_tokens=context.context_window_tokens if context else None,
+            context_window_source=context.source if context else "not_used",
+            per_call_tool_result_percent=budget.per_call_tool_result_percent,
+            per_call_tool_result_cap=budget.per_call_tool_result_cap,
+            run_tool_evidence_percent=budget.run_tool_evidence_percent,
+            run_tool_evidence_cap=budget.run_tool_evidence_cap,
+            run_tool_evidence_budget_override=settings.run_tool_evidence_budget if settings else None,
         )
-
-        self._runtime_settings = runtime_settings
-        self.max_turns = configured_max_turns if max_turns is None else max_turns
-        self.max_tool_rounds = (
-            configured_max_tool_rounds if max_tool_rounds is None else max_tool_rounds
-        )
-        self.max_output_tokens = configured_max_output_tokens
-        self.completion_max_tokens = configured_completion_max_tokens
-        if isinstance(self.max_turns, bool) or not isinstance(self.max_turns, int) or self.max_turns <= 0:
-            raise ValueError("max_turns must be a positive integer")
-        if (
-            isinstance(self.max_tool_rounds, bool)
-            or not isinstance(self.max_tool_rounds, int)
-            or self.max_tool_rounds <= 0
-        ):
-            raise ValueError("max_tool_rounds must be a positive integer")
-        if (
-            isinstance(self.max_output_tokens, bool)
-            or not isinstance(self.max_output_tokens, int)
-            or self.max_output_tokens <= 0
-        ):
-            raise ValueError("max_output_tokens must be a positive integer")
-        if (
-            isinstance(self.completion_max_tokens, bool)
-            or not isinstance(self.completion_max_tokens, int)
-            or self.completion_max_tokens <= 0
-        ):
-            raise ValueError("completion_max_tokens must be a positive integer")
 
     def _build_openai_compatible_model(self, settings: ModelSettings) -> tuple[Any, AsyncOpenAI | None]:
         """构造并保留兼容 Chat Completions 的 client，供 runtime 和 aclose 共用。"""
@@ -308,9 +249,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         provider_observer_token: Token[Callable[[Mapping[str, object]], None] | None] | None = None
 
         yield self._event(state, "run_started")
-        if self._abort_is_set(abort_event):
+        if abort_is_set(abort_event):
             state.aborted = True
-            result = self._aborted_result((), 0, state.run_id, ())
+            result = self._aborted_result(context, state)
             yield self._event(state, "aborted", result=result)
             return
 
@@ -399,12 +340,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 state.thinking_active = False
 
             if state.aborted:
-                result = self._aborted_result(
-                    tuple(context.tool_calls) if context is not None else (),
-                    state.tool_rounds,
-                    context.run_id if context is not None else None,
-                    tuple(context.tool_results) if context is not None else (),
-                )
+                result = self._aborted_result(context, state)
                 yield self._event(state, "aborted", result=result)
                 return
 
@@ -413,11 +349,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             if (
                 isinstance(final_output, str)
                 and not final_output.strip()
-                and context is not None
                 and context.tool_results
                 and (self._supports_provider_completion or self.supports_answer_calibration)
-                and not state.aborted
-                and not self._abort_is_set(abort_event)
+                and not abort_is_set(abort_event)
             ):
                 try:
                     recovered_text, usage = await recover_empty_final_output(
@@ -433,14 +367,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                         final_output = recovered_text
                 except CalibrationAborted:
                     state.aborted = True
-            if state.aborted or self._abort_is_set(abort_event):
+            if state.aborted or abort_is_set(abort_event):
                 state.aborted = True
-                result = self._aborted_result(
-                    tuple(context.tool_calls) if context is not None else (),
-                    state.tool_rounds,
-                    context.run_id if context is not None else None,
-                    tuple(context.tool_results) if context is not None else (),
-                )
+                result = self._aborted_result(context, state)
                 yield self._event(state, "aborted", result=result)
                 return
             if not isinstance(final_output, str) or not final_output.strip():
@@ -463,22 +392,17 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 provider=self._provider_name,
                 model=self._model_name,
                 termination="completed",
-                tool_calls=tuple(context.tool_calls) if context is not None else (),
+                tool_calls=tuple(context.tool_calls),
                 usage=usage,
                 tool_rounds=state.tool_rounds,
-                run_id=context.run_id if context is not None else None,
-                tool_results=tuple(context.tool_results) if context is not None else (),
+                run_id=context.run_id,
+                tool_results=tuple(context.tool_results),
             )
             state.settled = True
             yield self._event(state, "completed", result=result)
         except MaxTurnsExceeded as exc:
             if state.aborted:
-                result = self._aborted_result(
-                    tuple(context.tool_calls) if context is not None else (),
-                    state.tool_rounds,
-                    context.run_id if context is not None else None,
-                    tuple(context.tool_results) if context is not None else (),
-                )
+                result = self._aborted_result(context, state)
                 yield self._event(state, "aborted", result=result)
                 return
             # SDK absolute backstop 是显式失败，不与产品 tool budget finalization 混淆。
@@ -494,44 +418,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 usage=self._project_usage(streamed_result, observed=state.response_usage),
             )
             yield self._event(state, "failed", result=result)
-        except ToolResultBudgetExhausted as exc:
-            for event in self._flush_pending_events(state, skip_aborted_terminal=True):
-                yield event
-            # dynamic pool 耗尽是预算契约错误，使用稳定 code 暴露根因，不把异常正文送给 provider。
-            result = self._failed_result(
-                context,
-                state,
-                "TOOL_RESULT_BUDGET_EXHAUSTED",
-                "dynamic Tool Result run budget exhausted",
-                category="budget",
-                diagnostic_type=type(exc).__name__,
-                exception_type=type(exc).__name__,
-                usage=self._project_usage(streamed_result, observed=state.response_usage),
-            )
-            yield self._event(state, "failed", result=result)
-        except ToolResultBudgetError as exc:
-            for event in self._flush_pending_events(state, skip_aborted_terminal=True):
-                yield event
-            # 配置/结算契约错误必须与普通 provider runtime failure 区分，便于 Trace 定位。
-            result = self._failed_result(
-                context,
-                state,
-                "TOOL_RESULT_BUDGET_ERROR",
-                "Tool Result budget contract failed",
-                category="budget",
-                diagnostic_type=type(exc).__name__,
-                exception_type=type(exc).__name__,
-                usage=self._project_usage(streamed_result, observed=state.response_usage),
-            )
-            yield self._event(state, "failed", result=result)
         except Exception as exc:
-            if state.aborted:
-                result = self._aborted_result(
-                    tuple(context.tool_calls) if context is not None else (),
-                    state.tool_rounds,
-                    context.run_id if context is not None else None,
-                    tuple(context.tool_results) if context is not None else (),
-                )
+            if state.aborted and not isinstance(exc, ToolResultBudgetError):
+                result = self._aborted_result(context, state)
                 yield self._event(state, "aborted", result=result)
                 return
             for event in self._flush_pending_events(state, skip_aborted_terminal=True):
@@ -554,12 +443,17 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 else "TOOL_RESULT_PROJECTION_ERROR" if isinstance(budget_cause, ToolResultProjectionError)
                 else "TOOL_RESULT_BUDGET_ERROR" if budget_cause is not None else None
             )
-            # 对外只保留稳定 code/type；原始异常正文可能含 key、请求体或 provider 敏感内容。
+            if isinstance(exc, ToolResultBudgetExhausted):
+                message = "dynamic Tool Result run budget exhausted"
+            elif isinstance(exc, ToolResultBudgetError):
+                message = "Tool Result budget contract failed"
+            else:
+                message = str(exc) if safe_provider_error is not None else "agent runtime execution failed"
             result = self._failed_result(
                 context,
                 state,
                 budget_code or provider_error_code or "RUNTIME_ERROR",
-                str(exc) if safe_provider_error is not None else "agent runtime execution failed",
+                message,
                 category="budget" if budget_cause is not None else "terminal",
                 diagnostic_type=type(budget_cause).__name__ if budget_cause is not None else type(exc).__name__,
                 exception_type=type(exc).__name__,
@@ -838,42 +732,23 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             tool_results=tuple(context.tool_results) if context is not None else (),
         )
 
-    def _aborted_result(
-        self,
-        tool_calls: tuple[RuntimeToolCall, ...],
-        tool_rounds: int,
-        run_id: str | None,
-        tool_results: tuple[Any, ...],
-    ) -> RuntimeResult:
-        """构造 cancellation terminal result；取消不伪装成完成。"""
-
+    def _aborted_result(self, context: RuntimeContext | None, state: _RunState) -> RuntimeResult:
         return RuntimeResult(
             final_answer=None,
             provider=self._provider_name,
             model=self._model_name,
             termination="aborted",
-            tool_calls=tool_calls,
+            tool_calls=tuple(context.tool_calls) if context else (),
             error=RuntimeErrorInfo(
                 code="RUN_ABORTED",
                 message="agent run was cancelled",
                 category="cancellation",
                 diagnostic_type="abort_event",
             ),
-            tool_rounds=tool_rounds,
-            run_id=run_id,
-            tool_results=tool_results,
+            tool_rounds=state.tool_rounds,
+            run_id=state.run_id,
+            tool_results=tuple(context.tool_results) if context else (),
         )
-
-    @staticmethod
-    def _abort_is_set(abort_event: object | None) -> bool:
-        """读取 asyncio.Event 风格信号；未提供信号时不引入隐式取消源。"""
-
-        if abort_event is None:
-            return False
-        is_set = getattr(abort_event, "is_set", None)
-        if not callable(is_set):
-            raise TypeError("abort_event must provide is_set() and wait()")
-        return bool(is_set())
 
     @staticmethod
     def _start_abort_watcher(
@@ -931,7 +806,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             "reasoning_effort": effort,
         }
         if json_mode:
-            projection["response_format"] = dict(_FINAL_SYNTHESIS_RESPONSE_FORMAT)
+            projection["response_format"] = {"type": "json_object"}
         return projection
 
     def _calibration_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
@@ -998,7 +873,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         if self._closed:
             raise RuntimeError("runtime is closed")
         if isinstance(self._model, ChatGPTResponsesModel):
-            return await self._complete_chatgpt_text(prompt, json_mode=json_mode)
+            return await complete_responses_text(self._model, prompt, self._provider_name, json_mode=json_mode)
         if self._provider_client is None:
             raise RuntimeError("injected runtime model has no provider completion client")
         request_projection = self.completion_request_projection(
@@ -1006,89 +881,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             max_tokens_override=max_tokens_override,
             json_mode=json_mode,
         )
-        max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
-        started = perf_counter()
-        create_kwargs: dict[str, Any] = {
-            "model": self._model_name,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Return only the requested JSON or concise text."
-                    if json_mode
-                    else "Return only the requested Markdown answer.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "reasoning_effort": cast(ReasoningEffort | Literal["none"] | None, request_projection["reasoning_effort"]),
-        }
-        if json_mode:
-            create_kwargs["response_format"] = cast(Any, _FINAL_SYNTHESIS_RESPONSE_FORMAT)
-        try:
-            response = await self._provider_client.chat.completions.create(**create_kwargs)
-        except APIStatusError as exc:
-            # Router/Planner 已有 provider-neutral 失败观测通路；保留 HTTP 事实而不是只剩类型名。
-            raise CompletionProviderError(
-                f"provider completion failed (HTTP {exc.status_code})",
-                CompletionObservation(
-                    provider=self._provider_name,
-                    model=self._model_name,
-                    request=request_projection,
-                    latency_ms=(perf_counter() - started) * 1000,
-                    transport=_provider_http_error_observation(exc, stream=False),
-                ),
-            ) from exc
-        # 只读取公开 choices/message 字段；不保存 SDK response 或 raw repr。
-        choices = getattr(response, "choices", None)
-        choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
-        message = None if choice is None else getattr(choice, "message", None)
-        content = None if message is None else getattr(message, "content", None)
-        # finish_reason 是判断 Provider length 截断的关键事实，缺失时保持 None。
-        finish_reason = None if choice is None else getattr(choice, "finish_reason", None)
-        if not isinstance(finish_reason, str):
-            finish_reason = None
-        # usage 只投影常见的数字字段，不跨 boundary 传递 SDK Usage 对象。
-        usage = self._project_completion_usage(response)
-        observation = CompletionObservation(
-            provider=self._provider_name,
-            model=self._model_name,
-            request=request_projection,
-            latency_ms=(perf_counter() - started) * 1000,
-            finish_reason=finish_reason,
-            usage=usage,
-            response_content=content if isinstance(content, str) else None,
-        )
-        # content 非字符串时返回 None，让 SoftPlanner 将其归为 provider response 阶段失败。
-        return CompletionResult(content if isinstance(content, str) else None, observation)
-
-    async def _complete_chatgpt_text(self, prompt: str, *, json_mode: bool = True) -> CompletionResult:
-        """收集同一 Responses 流；按需启用 JSON mode 或原生 Markdown 恢复。"""
-
-        model = cast(ChatGPTResponsesModel, self._model)
-        started = perf_counter()
-        projection = model.request_projection(json_mode=json_mode)
-        instructions = "Return only the requested JSON." if json_mode else "Return only the requested Markdown answer."
-        payload = model._payload(
-            instructions, [{"role": "user", "content": prompt}],
-            SDKModelSettings(), [], None, [],
-            json_mode=json_mode,
-        )
-        try:
-            response, transport = await model.collect_response(payload)
-        except ChatGPTResponsesError as exc:
-            # 错误观测使用同一安全元数据，供 Router/Planner 的原 failure contract 归因。
-            exc.completion_observation = CompletionObservation(
-                provider=self._provider_name, model=self._model_name, request=projection,
-                latency_ms=(perf_counter() - started) * 1000, transport=exc.safe_observation,
-            )
-            raise
-        content = response.output_text
-        return CompletionResult(content, CompletionObservation(
-            provider=self._provider_name, model=response.model, request=projection,
-            latency_ms=(perf_counter() - started) * 1000, finish_reason="stop",
-            usage=project_response_usage(response), response_content=content, transport=transport,
-        ))
+        return await complete_chat_text(self._provider_client, prompt, request_projection)
 
     async def aclose(self) -> None:
         """幂等关闭 model 和 provider client，确保连接不会跨越 Application。"""
@@ -1120,14 +913,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             _project_usage_mapping(getattr(response, "usage", None)) or None
             for response in result.raw_responses
         )
-
-    @staticmethod
-    def _project_completion_usage(response: Any) -> dict[str, int | float] | None:
-        """把 Chat Completion usage 转成普通数字，保留 output token 诊断。"""
-
-        usage = getattr(response, "usage", None)
-        projected = _project_usage_mapping(usage)
-        return projected or None
 
 __all__ = [
     "OpenAIAgentsRuntimeAdapter",

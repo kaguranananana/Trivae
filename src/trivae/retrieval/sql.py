@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Mapping, Protocol
 
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 from trivae.config.limits import MAX_STRUCTURED_RESULT_ITEMS
 from trivae.retrieval.structured import Coverage, RetrievalError, RetrievalMetadata, ScopeFilters
 
@@ -223,3 +227,45 @@ class StructuredSQLRepository(Protocol):
 
     def execute_readonly_sql(self, query: SQLQuery, scope: ScopeFilters) -> SQLQueryResult:
         """在给定 trusted scope 的隔离 read connection 上执行 SQL。"""
+
+
+def is_auxiliary_message_statistic(sql: str, row: Mapping[str, object]) -> bool:
+    """仅接受全表单行统计，或能从统计值确认没有命中的过滤查询。"""
+    try:
+        statements = [
+            stmt for stmt in sqlglot.parse(sql, read="sqlite")
+            if stmt is not None and not isinstance(stmt, exp.Semicolon)
+        ]
+    except SqlglotError:
+        # SQLite 已经执行过查询。无法证明其形状时，保留该行作为事实。
+        return False
+    if len(statements) != 1 or not isinstance(statements[0], exp.Select):
+        return False
+    query = statements[0]
+    allowed = {"expressions", "from_", "where", "order", "limit", "offset", "distinct"}
+    if any(value for key, value in query.args.items() if key not in allowed):
+        return False
+    source = query.args.get("from_")
+    if not source or not isinstance(source.this, exp.Table) or source.this.name.lower() != "messages":
+        return False
+    if not row or len(query.selects) != len(row):
+        return False
+    filtered = query.args.get("where") is not None
+    for projection, value in zip(query.selects, row.values(), strict=True):
+        aggregate = projection.unalias()
+        if not isinstance(aggregate, (exp.Count, exp.Min, exp.Max)) or aggregate.expressions:
+            return False
+        argument = aggregate.this
+        if isinstance(argument, exp.Distinct):
+            if not all(isinstance(column, exp.Column) for column in argument.expressions):
+                return False
+        elif not isinstance(argument, (exp.Star, exp.Column, exp.Literal)):
+            return False
+        if value is not None and type(value) not in (int, float):
+            return False
+        # 不从 SQL 文本中猜测时间窗。过滤后 MIN/MAX 为 0 也可能来自实际消息。
+        if filtered:
+            empty_value = 0 if isinstance(aggregate, exp.Count) else None
+            if value != empty_value:
+                return False
+    return True

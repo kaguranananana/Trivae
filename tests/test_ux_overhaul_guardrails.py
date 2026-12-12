@@ -495,3 +495,49 @@ class UXOverhaulGuardrailsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_calibration_rejects_ambiguous_or_missing_operations() -> None:
+    draft = {"claims": [{"text": "original"}, {"text": "second"}]}
+    replace = {"index": 0, "text": "changed"}
+    for patch in (
+        {}, {"ok": False}, {"ok": True, "drop": False}, {"ok": True, "drop": [0]},
+        {"ok": False, "drop": [0, 0]}, {"ok": False, "replace": [replace, replace]},
+        {"ok": False, "drop": [0], "replace": [replace]},
+    ):
+        assert apply_calibration_patch(json.dumps(patch), draft) == ("invalid", None, 0)
+    assert draft["claims"][0]["text"] == "original"
+
+
+def test_calibration_uses_sender_identity_and_reply_edges_independent_of_wording() -> None:
+    from dataclasses import replace
+
+    from tests.test_evidence import _record
+    from trivae.query.calibration_evidence import _index_tool_results
+    from trivae.query.calibration_patch import build_static_risk_flags
+    from trivae.query.evidence import ToolMessageItem
+
+    record = _record()
+    first = record.message_items[0]
+    reply = replace(
+        first.message, internal_message_id="qq:100:m2", source_message_id="m2",
+        sender_user_id="qq:u2", sender_platform_id="u2", sender_uin="10002", reply_to_source_message_id="m1",
+    )
+    record = replace(record, message_items=(first, ToolMessageItem("message/qq:100:m2", reply)))
+    index = _index_tool_results((record,))
+    claims = [
+        {"text": "原文", "sources": ["m1-1", "m1-2"]},
+        {"text": "回复", "sources": ["m1-2"]},
+    ]
+    flags = build_static_risk_flags({"claims": claims}, index)
+    assert "speakers=2" in flags
+    assert flags.count("m1-2->m1-1") == 1
+    claims[0]["text"] = "最省事的套餐是免费套餐"
+    assert build_static_risk_flags({"claims": claims}, index) == flags
+
+
+def test_calibration_repair_preserves_adjacent_limitations() -> None:
+    raw = '{"ok":false,"limitations":["仅测 27" 显示器","仅测 "低耗" 档位"]}'
+    kind, patched, ops = apply_calibration_patch(raw, {"claims": [{"text": "原文"}]})
+    assert kind == "patched" and ops == 1 and patched is not None
+    assert json.loads(patched)["limitations"] == ['仅测 27" 显示器', '仅测 "低耗" 档位']

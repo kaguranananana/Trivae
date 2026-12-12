@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
+from time import perf_counter
 from typing import Any
 
+from agents.model_settings import ModelSettings as SDKModelSettings
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
-from openai import APIStatusError
+from openai import APIStatusError, AsyncOpenAI
 
+from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
+from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesError, ChatGPTResponsesModel, project_response_usage
 from trivae.query.runtime.runtime_projection import (
     _HIDDEN_ITEM_TYPES,
     _MODEL_ACTION_ITEM_TYPES,
@@ -18,11 +22,6 @@ from trivae.query.runtime.runtime_projection import (
     _project_usage_mapping,
 )
 
-# Provider 的 Chat Completions JSON mode 只约束最终文本形状，不改变 Trivae 的
-# AnswerArtifact、Citation 或 current-run provenance contract。
-_FINAL_SYNTHESIS_RESPONSE_FORMAT = {"type": "json_object"}
-_DEFAULT_MAX_OUTPUT_TOKENS = 16384
-_DEFAULT_COMPLETION_MAX_TOKENS = 2048
 _PROVIDER_RESPONSE_OBSERVER: ContextVar[Callable[[Mapping[str, object]], None] | None] = ContextVar(
     "trivae_provider_response_observer",
     default=None,
@@ -328,3 +327,83 @@ class _ObservedChatCompletionsModel(OpenAIChatCompletionsModel):
         if observer is not None and stream is not True:
             observer(_chat_completion_transport_observation(response))
         return response
+
+
+async def complete_chat_text(
+    client: AsyncOpenAI, prompt: str, request_projection: dict[str, object]
+) -> CompletionResult:
+    """保留请求投影作观测，剔除本地元数据后发送相同参数。"""
+    create_kwargs: dict[str, Any] = dict(request_projection)
+    provider = create_kwargs.pop("provider")
+    model = create_kwargs["model"]
+    json_mode = create_kwargs.pop("json_mode")
+    instructions = "Return only the requested JSON or concise text." if json_mode else "Return only the requested Markdown answer."
+    create_kwargs["messages"] = [
+        {"role": "system", "content": instructions},
+        {"role": "user", "content": prompt},
+    ]
+    started = perf_counter()
+    try:
+        response = await client.chat.completions.create(**create_kwargs)
+    except APIStatusError as exc:
+        # Router/Planner 已有 provider-neutral 失败观测通路；保留 HTTP 事实而不是只剩类型名。
+        raise CompletionProviderError(
+            f"provider completion failed (HTTP {exc.status_code})",
+            CompletionObservation(
+                provider=provider,
+                model=model,
+                request=request_projection,
+                latency_ms=(perf_counter() - started) * 1000,
+                transport=_provider_http_error_observation(exc, stream=False),
+            ),
+        ) from exc
+    # 只读取公开 choices/message 字段；不保存 SDK response 或 raw repr。
+    choices = getattr(response, "choices", None)
+    choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
+    message = None if choice is None else getattr(choice, "message", None)
+    content = None if message is None else getattr(message, "content", None)
+    # finish_reason 是判断 Provider length 截断的关键事实，缺失时保持 None。
+    finish_reason = None if choice is None else getattr(choice, "finish_reason", None)
+    if not isinstance(finish_reason, str):
+        finish_reason = None
+    # usage 只投影常见的数字字段，不跨 boundary 传递 SDK Usage 对象。
+    usage = _project_usage_mapping(getattr(response, "usage", None)) or None
+    observation = CompletionObservation(
+        provider=provider,
+        model=model,
+        request=request_projection,
+        latency_ms=(perf_counter() - started) * 1000,
+        finish_reason=finish_reason,
+        usage=usage,
+        response_content=content if isinstance(content, str) else None,
+    )
+    # content 非字符串时返回 None，让 SoftPlanner 将其归为 provider response 阶段失败。
+    return CompletionResult(content if isinstance(content, str) else None, observation)
+
+
+async def complete_responses_text(
+    model: ChatGPTResponsesModel, prompt: str, provider: str, *, json_mode: bool
+) -> CompletionResult:
+    started = perf_counter()
+    projection = model.request_projection(json_mode=json_mode)
+    instructions = "Return only the requested JSON." if json_mode else "Return only the requested Markdown answer."
+    payload = model._payload(
+        instructions, [{"role": "user", "content": prompt}],
+        SDKModelSettings(), [], None, [],
+        json_mode=json_mode,
+    )
+    try:
+        response, transport = await model.collect_response(payload)
+    except ChatGPTResponsesError as exc:
+        # 错误观测使用同一安全元数据，供 Router/Planner 的原 failure contract 归因。
+        exc.completion_observation = CompletionObservation(
+            provider=provider, model=model.model, request=projection,
+            latency_ms=(perf_counter() - started) * 1000, transport=exc.safe_observation,
+        )
+        raise
+    content = response.output_text
+    return CompletionResult(content, CompletionObservation(
+        provider=provider, model=response.model, request=projection,
+        latency_ms=(perf_counter() - started) * 1000, finish_reason="stop",
+        usage=project_response_usage(response), response_content=content, transport=transport,
+    ))

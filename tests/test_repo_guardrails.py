@@ -15,7 +15,7 @@ NEW_MODULE_LINE_LIMIT = 500
 # 501-600 line modules are capped at 600; >600 line modules allow minor fixes
 # (+30 lines headroom) while blocking new standalone features from being added.
 LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
-    "src/trivae/query/runtime/openai_adapter.py": 1179,
+    "src/trivae/query/runtime/openai_adapter.py": 930,
     "src/trivae/bootstrap/application.py": 1166,
     "src/trivae/query/streaming.py": 1034,
     "src/trivae/query/runtime/openai_tools.py": 1018,

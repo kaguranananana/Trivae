@@ -17,6 +17,7 @@ dependencies = [
     # semantic index 使用 sqlite-vec；sentence-transformers 放在可选 extra，避免检索-only 启动下载模型。
     "sqlite-vec>=0.1.9,<0.2",
     "uvicorn>=0.52.4",
+    "sqlglot>=30.40,<31",
 ]
 
 [project.optional-dependencies]

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import Literal
 
 from trivae.query.evidence.models import INSUFFICIENT_EVIDENCE_KIND, NO_RESULT_KIND
 from trivae.query.evidence.tool_records import ToolResultRecord
+from trivae.retrieval.sql import is_auxiliary_message_statistic
 
 
 def tool_results_have_result_facts(tool_results: tuple[ToolResultRecord, ...]) -> bool:
@@ -68,33 +68,20 @@ def _is_complete_empty_retrieval_record(record: ToolResultRecord) -> bool:
     return True
 
 
-def _is_auxiliary_sql_aggregate(
-    record: ToolResultRecord,
-    *,
-    start_timestamp: int,
-    end_timestamp: int,
-) -> bool:
-    """区分 SQL 统计行和实际候选消息；零结果仍由完整时间窗检索证明。"""
-
+def _is_auxiliary_sql_aggregate(record: ToolResultRecord) -> bool:
     if record.tool_name != "execute_sql" or record.status != "ok" or record.limitations:
         return False
+    if len(record.structured_items) != 1:
+        return False
+    item = record.structured_items[0]
     query = record.query_scope_snapshot.get("query")
     sql = query.get("sql") if isinstance(query, Mapping) else None
-    # SQL row 本身仍是可引用事实；这里只允许以聚合函数开头的数值统计作为辅助诊断。
-    if not isinstance(sql, str) or re.match(r"^\s*SELECT\s+(COUNT|MIN|MAX)\s*\(", sql, re.I) is None:
-        return False
-    for item in record.structured_items:
-        if item.locator_kind != "row" or not isinstance(item.value_snapshot, Mapping):
-            return False
-        values = tuple(item.value_snapshot.values())
-        # 文本/消息列不是纯统计，不能绕过 no_result 的候选事实拒绝规则。
-        if any(value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))) for value in values):
-            return False
-        # 同一时间窗的正计数与零条检索相冲突，必须显式拒绝而非猜测哪边正确。
-        if str(start_timestamp) in sql and str(end_timestamp) in sql:
-            if any(isinstance(value, (int, float)) and value > 0 for value in values):
-                return False
-    return True
+    return (
+        item.locator_kind == "row"
+        and isinstance(item.value_snapshot, Mapping)
+        and isinstance(sql, str)
+        and is_auxiliary_message_statistic(sql, item.value_snapshot)
+    )
 
 
 def classify_empty_result(
@@ -113,25 +100,20 @@ def classify_empty_result(
         return NO_RESULT_KIND
     # get_recent_messages 对明确时间窗返回 complete/0 时，SQL 的聚合统计行不表示
     # 该时间窗存在消息。其他检索和任意消息/非聚合行仍按原契约拒绝 no_result。
-    recent = next(
-        (
-            record for record in retrieval_records
-            if record.tool_name == "get_recent_messages"
-            and record.query_scope_snapshot.get("total_hits") == 0
-            and isinstance(record.query_scope_snapshot.get("resolved_time_range"), Mapping)
-        ),
-        None,
+    has_empty_window = any(
+        record.tool_name == "get_recent_messages"
+        and record.query_scope_snapshot.get("total_hits") == 0
+        and isinstance(record.query_scope_snapshot.get("resolved_time_range"), Mapping)
+        and type(record.query_scope_snapshot.get("start_timestamp")) is int
+        and type(record.query_scope_snapshot.get("end_timestamp")) is int
+        for record in retrieval_records
     )
-    if recent is None or any(record.message_items for record in tool_results):
-        return None
-    start = recent.query_scope_snapshot.get("start_timestamp")
-    end = recent.query_scope_snapshot.get("end_timestamp")
-    if not isinstance(start, int) or not isinstance(end, int):
+    if not has_empty_window or any(record.message_items for record in tool_results):
         return None
     if all(
         record.tool_name == "get_schema"
         or not record.structured_items
-        or _is_auxiliary_sql_aggregate(record, start_timestamp=start, end_timestamp=end)
+        or _is_auxiliary_sql_aggregate(record)
         for record in tool_results
     ):
         return NO_RESULT_KIND

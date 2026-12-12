@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
@@ -11,8 +12,8 @@ from trivae.query import json_repair
 from trivae.query.evidence.finalization import (
     _finalize_decoded_answer,
     _finalize_source,
+    _parse_evidence_source,
     _parse_model_source,
-    _parse_source,
     _record_index,
     finalize_artifact_surface,
 )
@@ -22,7 +23,7 @@ from trivae.query.evidence.markdown_answer import (
     decode_answer_output,
 )
 from trivae.query.evidence.models import (
-    NO_RESULT_KIND,
+    EMPTY_ANSWER_KINDS,
     AnswerArtifact,
     AnswerContentBlock,
     CitationBinding,
@@ -44,7 +45,6 @@ from trivae.query.evidence.types import (
     AnswerContractError,
     AnswerFinalizationError,
     EvidenceSufficiency,
-    SourceRelation,
     _model_error,
     _text,
 )
@@ -119,40 +119,20 @@ def _recovery_limitations(value: object, path: str, state: _FinalizationRecovery
     return tuple(t for idx, item in enumerate(items) if (t := _recovery_text(item, f"{path}[{idx}]", state)) is not None)
 
 
-def _recovery_model_sources(value: object, path: str, state: _FinalizationRecoveryState) -> tuple[tuple[tuple[str, SourceRelation], ...], bool]:
+def _recovery_sources[T](
+    value: object, path: str, state: _FinalizationRecoveryState, parse: Callable[[object, str], T]
+) -> tuple[tuple[T, ...], bool]:
     items = _recovery_list(value, path, MAX_SOURCES_PER_EVIDENCE, state, truncate=False)
     if items is None:
         return (), True
-    sources: list[tuple[str, SourceRelation]] = []
-    had_invalid = False
+    sources: list[T] = []
     for idx, raw_src in enumerate(items):
         spath = f"{path}[{idx}]"
         try:
-            sources.append(_parse_model_source(raw_src, spath))
+            sources.append(parse(raw_src, spath))
         except AnswerFinalizationError:
-            had_invalid = True
             state.drop_field(spath)
-    return tuple(sources), had_invalid
-
-
-def _recovery_full_sources(value: object, path: str, state: _FinalizationRecoveryState) -> tuple[tuple[EvidenceSource, ...], bool]:
-    items = _recovery_list(value, path, MAX_SOURCES_PER_EVIDENCE, state, truncate=False)
-    if items is None:
-        return (), True
-    sources: list[EvidenceSource] = []
-    had_invalid = False
-    for idx, raw_src in enumerate(items):
-        spath = f"{path}[{idx}]"
-        if not isinstance(raw_src, Mapping):
-            had_invalid = True
-            state.drop_field(spath)
-            continue
-        try:
-            sources.append(EvidenceSource(raw_src["relation"], _parse_source(raw_src["source"], f"{spath}.source")))
-        except (KeyError, AnswerFinalizationError, AnswerContractError):
-            had_invalid = True
-            state.drop_field(spath)
-    return tuple(sources), had_invalid
+    return tuple(sources), len(sources) != len(items)
 
 
 def _recovery_sufficiency(value: object, path: str, state: _FinalizationRecoveryState) -> EvidenceSufficiency | None:
@@ -211,7 +191,7 @@ def _recovery_candidate_artifact(
         block_id = f"claim-{len(blocks) + 1}"
         blocks.append(AnswerContentBlock(block_id, text))
         claim_lims = _recovery_limitations(raw_claim.get("limitations", []), f"{path}.limitations", state)
-        model_sources, had_invalid = _recovery_model_sources(raw_claim.get("sources", []), f"{path}.sources", state)
+        model_sources, had_invalid = _recovery_sources(raw_claim.get("sources", []), f"{path}.sources", state, _parse_model_source)
         if has_tool_results:
             merged_sources = merge_inline_claim_sources(model_sources, text)
             if len(merged_sources) > MAX_SOURCES_PER_EVIDENCE:
@@ -258,9 +238,8 @@ def _recovery_candidate_artifact(
 
 
 def _recovery_full_artifact(
-    payload: Mapping[str, Any], *, has_tool_results: bool, state: _FinalizationRecoveryState
+    payload: Mapping[str, Any], *, state: _FinalizationRecoveryState
 ) -> tuple[AnswerArtifact, tuple[tuple[str, str], ...]]:
-    del has_tool_results
     blocks = _recovery_blocks(payload, state)
     if not blocks:
         raise _model_error("INVALID_ANSWER_ARTIFACT", "final answer contains no readable content")
@@ -277,7 +256,7 @@ def _recovery_full_artifact(
         sufficiency = _recovery_sufficiency(raw_item.get("sufficiency"), f"{path}.sufficiency", state)
         if evidence_id is None or finding is None or criterion is None or sufficiency is None:
             continue
-        sources, had_invalid = _recovery_full_sources(raw_item.get("sources", []), f"{path}.sources", state)
+        sources, had_invalid = _recovery_sources(raw_item.get("sources", []), f"{path}.sources", state, _parse_evidence_source)
         limitations = _recovery_limitations(raw_item.get("limitations", []), f"{path}.limitations", state)
         try:
             evidence.append(EvidenceItem(evidence_id, finding, criterion, sufficiency, sources, limitations))
@@ -399,12 +378,12 @@ def finalize_answer_gracefully(
                 recovered, binding_targets = _recovery_markdown_artifact(
                     decoded, has_tool_results=bool(tool_results), state=state
                 )
-            elif decoded.get("kind") == NO_RESULT_KIND:
+            elif decoded.get("kind") in EMPTY_ANSWER_KINDS:
                 return _recovery_error_result(strict_error)
             elif "claims" in decoded:
                 recovered, binding_targets = _recovery_candidate_artifact(decoded, has_tool_results=bool(tool_results), state=state)
             else:
-                recovered, binding_targets = _recovery_full_artifact(decoded, has_tool_results=bool(tool_results), state=state)
+                recovered, binding_targets = _recovery_full_artifact(decoded, state=state)
             hydrated = _hydrate_recovered_evidence(
                 recovered.evidence_items, run_id=run_id, tool_results=tool_results,
                 scope=scope, accepted_run_ids=accepted_run_ids, state=state,

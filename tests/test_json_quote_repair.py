@@ -90,6 +90,47 @@ def test_repair_handles_case03_64k08_comma_and_embedded_json_shapes() -> None:
 
 
 @pytest.mark.parametrize(
+    ("malformed", "expected"),
+    [('27" 显示器', '27" 显示器'), (r'使用 \"低耗" 档位', '使用 "低耗" 档位'), (r'使用 "低耗\" 档位', '使用 "低耗" 档位')],
+)
+def test_repair_accepts_a_single_missing_escape(malformed: str, expected: str) -> None:
+    raw = '{"text":"' + malformed + '","sources":["m1-1"]}'
+    repaired = repair_unescaped_json_quotes(raw)
+    assert repaired is not None
+    assert repaired[1] == 1
+    assert json.loads(repaired[0]) == {"text": expected, "sources": ["m1-1"]}
+
+
+def test_repair_keeps_other_array_elements_intact() -> None:
+    repaired = repair_unescaped_json_quotes('{"limitations":["first","next "foo" after","last"]}')
+    assert repaired is not None
+    assert json.loads(repaired[0]) == {"limitations": ["first", 'next "foo" after', "last"]}
+
+
+def test_repair_keeps_independent_measurements_separate() -> None:
+    repaired = repair_unescaped_json_quotes('{"limitations":["27" display","28" monitor"]}')
+    assert repaired is not None
+    assert json.loads(repaired[0]) == {"limitations": ['27" display', '28" monitor']}
+
+
+def test_repair_does_not_split_quoted_examples_into_fields_or_array_items() -> None:
+    text = '配置包括 "model": "deepseek-flash", "推理档位": "low"。'
+    limitation = '可选 "one", "two", "three"。'
+    raw = '{"text":"' + text + '","limitations":["' + limitation + '"],"sources":["m1-1"]}'
+    repaired = repair_unescaped_json_quotes(raw)
+    assert repaired is not None
+    assert json.loads(repaired[0]) == {"text": text, "limitations": [limitation], "sources": ["m1-1"]}
+
+
+@pytest.mark.parametrize("continuation", ["then retry", "for example", "not the whole query"])
+def test_repair_preserves_english_after_embedded_json(continuation: str) -> None:
+    value = 'Use {"kind":"relative"}, ' + continuation
+    repaired = repair_unescaped_json_quotes('{"text":"' + value + '","sources":["m1-1"]}')
+    assert repaired is not None
+    assert json.loads(repaired[0]) == {"text": value, "sources": ["m1-1"]}
+
+
+@pytest.mark.parametrize(
     "payload",
     [
         '{"claims": []}',
@@ -97,6 +138,10 @@ def test_repair_handles_case03_64k08_comma_and_embedded_json_shapes() -> None:
         '{"claims": [{"text": "unclosed',
         r'{"claims": [{"text": "坏\x尾部"}]}',
         '[1, 2, 3]',
+        '{"text":"a" "other":"b"}',
+        '{"text":"a""other":"b"}',
+        '{"sources":["m1-1" "m1-2"]}',
+        '{"text":"a", "other":"b",}',
         'plain text answer',
         '{"claims": []} trailing',
         '{"claims": [{"text": "line1\nline2"}]}',

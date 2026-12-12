@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Mapping, cast
 
 from trivae.config.limits import (
+    DEFAULT_COMPLETION_MAX_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_TOOL_ROUNDS,
+    DEFAULT_MAX_TURNS,
     DEFAULT_PER_CALL_TOOL_RESULT_CAP,
     DEFAULT_PER_CALL_TOOL_RESULT_PERCENT,
     DEFAULT_RUN_TOOL_EVIDENCE_CAP,
@@ -21,9 +24,6 @@ DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 CHATGPT_PLAN_BASE_URL = "https://api.openai.com/v1"
 _DEFAULT_PROVIDER = "deepseek"
 _SUPPORTED_PROVIDERS = frozenset({"deepseek", "chatgpt-plan"})
-_DEFAULT_MAX_TURNS = 8
-_DEFAULT_MAX_OUTPUT_TOKENS = 16384
-_DEFAULT_COMPLETION_MAX_TOKENS = 2048
 
 
 class SettingsError(ValueError):
@@ -40,8 +40,8 @@ class ModelSettings:
     model_name: str
     max_turns: int
     max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
-    max_output_tokens: int = _DEFAULT_MAX_OUTPUT_TOKENS
-    completion_max_tokens: int = _DEFAULT_COMPLETION_MAX_TOKENS
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    completion_max_tokens: int = DEFAULT_COMPLETION_MAX_TOKENS
     tool_result_budget_mode: ToolResultBudgetMode = "dynamic"
     model_context_window_tokens: int | None = None
     per_call_tool_result_percent: int = DEFAULT_PER_CALL_TOOL_RESULT_PERCENT
@@ -237,13 +237,13 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
         default=DEFAULT_DEEPSEEK_BASE_URL if legacy_only_deepseek else None,
     )
 
-    max_turns = _positive_integer(values, "TRIVAE_MAX_TURNS", _DEFAULT_MAX_TURNS)
+    max_turns = _positive_integer(values, "TRIVAE_MAX_TURNS", DEFAULT_MAX_TURNS)
     max_tool_rounds = _positive_integer(values, "TRIVAE_MAX_TOOL_ROUNDS", DEFAULT_MAX_TOOL_ROUNDS)
-    max_output_tokens = _positive_integer(values, "TRIVAE_MAX_OUTPUT_TOKENS", _DEFAULT_MAX_OUTPUT_TOKENS)
+    max_output_tokens = _positive_integer(values, "TRIVAE_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS)
     completion_max_tokens = _positive_integer(
         values,
         "TRIVAE_COMPLETION_MAX_TOKENS",
-        _DEFAULT_COMPLETION_MAX_TOKENS,
+        DEFAULT_COMPLETION_MAX_TOKENS,
     )
     tool_result_budget_mode = _budget_mode(values)
     model_context_window_tokens = _optional_positive_integer(values, "TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS")

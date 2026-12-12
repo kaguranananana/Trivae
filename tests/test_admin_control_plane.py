@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from trivae.bootstrap.application import create_application
 from trivae.config.runtime_control import (
+    RuntimeControlConfig,
     RuntimeControlError,
     resolve_effective_model_settings,
 )
@@ -103,6 +104,16 @@ class AdminControlPlaneTests(unittest.TestCase):
                     store_writer.update_config({"onebot": {"groups": {"not-a-number": {"reply_mode": "everyone"}}}})
                 with self.assertRaises(RuntimeControlError):
                     store_writer.update_config({"onebot": {"groups": {"88888": {"reply_mode": "invalid_mode"}}}})
+
+                self.assertEqual(store_reader.read_config(), saved)
+                reset = store_reader.save_config(RuntimeControlConfig())
+                self.assertEqual(reset.version, 2)
+                self.assertEqual(store_writer.read_config(), reset)
+                self.assertEqual(reset.onebot.groups, {})
+                self.assertIsNone(reset.models.web_model_id)
+                paused = store_writer.update_config({"onebot": {"reply_paused": True}})
+                self.assertEqual(paused.version, 3)
+                self.assertEqual(store_reader.read_config(), paused)
 
                 # 每日配额原子校验
                 ok1, r1 = store_writer.check_and_record_daily_reply(

@@ -18,6 +18,7 @@ from trivae.query.evidence.markdown_answer import (
     decode_answer_output,
 )
 from trivae.query.evidence.models import (
+    EMPTY_ANSWER_KINDS,
     INSUFFICIENT_EVIDENCE_KIND,
     NO_RESULT_KIND,
     AnswerArtifact,
@@ -122,6 +123,17 @@ def _parse_source(raw: object, path: str) -> SourceReference:
     raise _model_error("INVALID_SOURCE", "source type must be message or structured", f"{path}.type")
 
 
+def _parse_evidence_source(raw_src: object, spath: str) -> EvidenceSource:
+    if not isinstance(raw_src, Mapping):
+        raise _model_error("INVALID_SOURCE", "evidence source must be an object", spath)
+    try:
+        return EvidenceSource(raw_src["relation"], _parse_source(raw_src["source"], f"{spath}.source"))
+    except KeyError as exc:
+        raise _model_error("INVALID_SOURCE", "evidence source is missing a required field", spath) from exc
+    except AnswerContractError as exc:
+        raise _model_error("INVALID_SOURCE", str(exc), spath) from exc
+
+
 def _parse_candidate(payload: Mapping[str, Any]) -> AnswerArtifact:
     raw_blocks = payload.get("content_blocks")
     if raw_blocks is None:
@@ -150,14 +162,7 @@ def _parse_candidate(payload: Mapping[str, Any]) -> AnswerArtifact:
         sources: list[EvidenceSource] = []
         for s_idx, raw_src in enumerate(_payload_list(raw_item, "sources", code="INVALID_EVIDENCE", path=f"{path}.sources")):
             spath = f"{path}.sources[{s_idx}]"
-            if not isinstance(raw_src, Mapping):
-                raise _model_error("INVALID_SOURCE", "evidence source must be an object", spath)
-            try:
-                sources.append(EvidenceSource(raw_src["relation"], _parse_source(raw_src["source"], f"{spath}.source")))
-            except KeyError as exc:
-                raise _model_error("INVALID_SOURCE", "evidence source is missing a required field", spath) from exc
-            except AnswerContractError as exc:
-                raise _model_error("INVALID_SOURCE", str(exc), spath) from exc
+            sources.append(_parse_evidence_source(raw_src, spath))
         raw_lims = _payload_list(raw_item, "limitations", code="INVALID_EVIDENCE", path=path)
         try:
             evidence.append(EvidenceItem(
@@ -561,7 +566,7 @@ def _finalize_decoded_answer(
             if outcome is not None:
                 return _finalize_empty_answer(outcome, ModelAnswerNoResult(decoded), tool_results)
         candidate = compile_markdown_answer(decoded, has_tool_results=bool(tool_results))
-    elif decoded.get("kind") in (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND):
+    elif decoded.get("kind") in EMPTY_ANSWER_KINDS:
         kind = decoded["kind"]
         empty = _parse_empty_outcome(decoded, kind)
         if classify_empty_result(tool_results) != kind:

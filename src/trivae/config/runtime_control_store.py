@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -59,6 +60,40 @@ def _now_iso() -> str:
     return datetime.now(TIMEZONE).isoformat(timespec="seconds")
 
 
+def _decode_config(row: sqlite3.Row | None) -> RuntimeControlConfig:
+    if row is None:
+        return RuntimeControlConfig()
+    return RuntimeControlConfig.from_dict(
+        json.loads(row["config_json"]), version=int(row["version"]), updated_at=str(row["updated_at"])
+    )
+
+
+def _merge_config(current: RuntimeControlConfig, patch: Mapping[str, Any]) -> RuntimeControlConfig:
+    models = patch.get("models", {})
+    onebot = patch.get("onebot", {})
+    if not isinstance(models, Mapping):
+        raise RuntimeControlError("models patch must be an object")
+    if not isinstance(onebot, Mapping):
+        raise RuntimeControlError("onebot patch must be an object")
+    changes = onebot.get("groups", {})
+    if not isinstance(changes, Mapping):
+        raise RuntimeControlError("onebot.groups patch must be an object")
+    current_onebot = current.onebot.to_dict()
+    groups = cast(dict[str, Any], current_onebot["groups"])
+    for raw_gid, rule in changes.items():
+        gid = str(raw_gid).strip()
+        if rule is None:
+            groups.pop(gid, None)
+        elif isinstance(rule, Mapping):
+            groups[gid] = {**groups.get(gid, {}), **rule}
+        else:
+            raise RuntimeControlError(f"groups[{gid}] patch must be an object or null")
+    return RuntimeControlConfig.from_dict({
+        "models": {**current.models.to_dict(), **models},
+        "onebot": {**current_onebot, **onebot, "groups": groups},
+    })
+
+
 class RuntimeControlStore:
     """伴生控制面 SQLite 存储：动态配置、每日回复配额与系统运行事件。"""
 
@@ -87,18 +122,7 @@ class RuntimeControlStore:
             data_version = int(self._connection.execute("PRAGMA data_version").fetchone()[0])
             if self._cached_config is not None and self._cached_data_version == data_version:
                 return self._cached_config
-            row = self._connection.execute(
-                "SELECT version, config_json, updated_at FROM runtime_config WHERE id = 1"
-            ).fetchone()
-            if row is None:
-                config = RuntimeControlConfig()
-            else:
-                raw = json.loads(str(row["config_json"]))
-                config = RuntimeControlConfig.from_dict(
-                    raw,
-                    version=int(row["version"]),
-                    updated_at=str(row["updated_at"]),
-                )
+            config = _decode_config(self._config_row())
             self._cached_data_version = data_version
             self._cached_config = config
             return config
@@ -112,45 +136,7 @@ class RuntimeControlStore:
     ) -> RuntimeControlConfig:
         """原子保存控制面配置并递增版本号。"""
 
-        if validate_models:
-            validate_model_references(config, environ=environ)
-        payload = json.dumps(
-            {"models": config.models.to_dict(), "onebot": config.onebot.to_dict()},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        now = _now_iso()
-        with self._lock:
-            self._ensure_open()
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._connection.execute("SELECT version FROM runtime_config WHERE id = 1").fetchone()
-                next_version = 1 if row is None else int(row["version"]) + 1
-                self._connection.execute(
-                    """
-                    INSERT INTO runtime_config(id, version, config_json, updated_at)
-                    VALUES (1, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        version = excluded.version,
-                        config_json = excluded.config_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (next_version, payload, now),
-                )
-                self._connection.commit()
-            except Exception:
-                self._connection.rollback()
-                raise
-            saved = RuntimeControlConfig(
-                models=config.models,
-                onebot=config.onebot,
-                version=next_version,
-                updated_at=now,
-            )
-            # 提交后失效缓存而非采样提交后的 data_version，避免并发提交窗口缓存旧快照。
-            self._cached_data_version = None
-            self._cached_config = None
-            return saved
+        return self._write_config(config, validate_models=validate_models, environ=environ)
 
     def update_config(
         self,
@@ -163,65 +149,34 @@ class RuntimeControlStore:
 
         if not isinstance(patch, Mapping):
             raise RuntimeControlError("config patch must be an object")
+        return self._write_config(patch, validate_models=validate_models, environ=environ)
+
+    def _config_row(self) -> sqlite3.Row | None:
+        return self._connection.execute(
+            "SELECT version, config_json, updated_at FROM runtime_config WHERE id = 1"
+        ).fetchone()
+
+    def _write_config(
+        self,
+        change: RuntimeControlConfig | Mapping[str, Any],
+        *,
+        validate_models: bool,
+        environ: Mapping[str, str] | None,
+    ) -> RuntimeControlConfig:
         with self._lock:
             self._ensure_open()
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._connection.execute(
-                    "SELECT version, config_json, updated_at FROM runtime_config WHERE id = 1"
-                ).fetchone()
-                if row is None:
-                    current = RuntimeControlConfig()
-                    next_version = 1
-                else:
-                    raw = json.loads(str(row["config_json"]))
-                    current = RuntimeControlConfig.from_dict(
-                        raw,
-                        version=int(row["version"]),
-                        updated_at=str(row["updated_at"]),
-                    )
-                    next_version = int(row["version"]) + 1
-
-                models_dict: dict[str, Any] = dict(current.models.to_dict())
-                if "models" in patch:
-                    raw_models = patch["models"]
-                    if not isinstance(raw_models, Mapping):
-                        raise RuntimeControlError("models patch must be an object")
-                    models_dict.update(raw_models)
-
-                onebot_dict: dict[str, Any] = dict(current.onebot.to_dict())
-                existing_groups: dict[str, Any] = dict(cast(Mapping[str, Any], onebot_dict.get("groups") or {}))
-                if "onebot" in patch:
-                    raw_onebot = patch["onebot"]
-                    if not isinstance(raw_onebot, Mapping):
-                        raise RuntimeControlError("onebot patch must be an object")
-                    for key, value in raw_onebot.items():
-                        if key == "groups":
-                            if not isinstance(value, Mapping):
-                                raise RuntimeControlError("onebot.groups patch must be an object")
-                            for raw_gid, raw_rule in value.items():
-                                gid = str(raw_gid).strip()
-                                if raw_rule is None:
-                                    existing_groups.pop(gid, None)
-                                elif isinstance(raw_rule, Mapping):
-                                    merged_rule = dict(existing_groups.get(gid) or {})
-                                    merged_rule.update(raw_rule)
-                                    existing_groups[gid] = merged_rule
-                                else:
-                                    raise RuntimeControlError(f"groups[{gid}] patch must be an object or null")
-                        else:
-                            onebot_dict[key] = value
-                onebot_dict["groups"] = existing_groups
-
-                next_config = RuntimeControlConfig.from_dict({"models": models_dict, "onebot": onebot_dict})
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                row = self._config_row()
+                config = change if isinstance(change, RuntimeControlConfig) else _merge_config(_decode_config(row), change)
                 if validate_models:
-                    validate_model_references(next_config, environ=environ)
-
+                    validate_model_references(config, environ=environ)
                 payload = json.dumps(
-                    {"models": next_config.models.to_dict(), "onebot": next_config.onebot.to_dict()},
+                    {"models": config.models.to_dict(), "onebot": config.onebot.to_dict()},
                     ensure_ascii=False,
                     sort_keys=True,
                 )
+                version = 1 if row is None else int(row["version"]) + 1
                 now = _now_iso()
                 self._connection.execute(
                     """
@@ -232,21 +187,12 @@ class RuntimeControlStore:
                         config_json = excluded.config_json,
                         updated_at = excluded.updated_at
                     """,
-                    (next_version, payload, now),
+                    (version, payload, now),
                 )
-                self._connection.commit()
-            except Exception:
-                self._connection.rollback()
-                raise
-            saved = RuntimeControlConfig(
-                models=next_config.models,
-                onebot=next_config.onebot,
-                version=next_version,
-                updated_at=now,
-            )
+            # 其他连接可能已再次提交，下一次读取时再采样 data_version。
             self._cached_data_version = None
             self._cached_config = None
-            return saved
+            return replace(config, version=version, updated_at=now)
 
     def check_and_record_daily_reply(
         self,
