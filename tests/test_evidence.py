@@ -356,11 +356,17 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertNotIn("run-expanded/tool-call/1", serialized)
         self.assertNotIn("message_sources", projected["provenance"])
 
+        full: set[str] = set()
+        visible: set[str] = set()
         trimmed = project_tool_result_for_model(
             ToolEnvelope("ok", retrieval, {}, None),
             record,
             token_budget=300,
+            projected_message_handles=visible,
+            full_message_handles=full,
         )
+        self.assertIn("m1-1", visible)
+        self.assertNotIn("m1-1", full)
         trimmed_transcript = trimmed["data"]["transcript"]
         self.assertIn("[m1-1*]", trimmed_transcript)
         self.assertIn("len=", trimmed_transcript)
@@ -1149,7 +1155,9 @@ class ProvenanceValidationTests(unittest.TestCase):
 
         # Second call returns both msg_a and msg_b: msg_a collapses to same_as, msg_b renders in full!
         env2, rec2 = _make_structured((msg_a, msg_b), 2)
-        proj2 = project_tool_result_for_model(env2, rec2, token_budget=16_000, seen_messages=seen)
+        full: set[str] = set()
+        proj2 = project_tool_result_for_model(env2, rec2, token_budget=16_000, seen_messages=seen, full_message_handles=full)
+        self.assertEqual(full, {"m2-2"})
         self.assertIn("same_as=m1-1", proj2["data"]["transcript"])
         self.assertNotIn("甲" * 600, proj2["data"]["transcript"])
         self.assertIn("乙" * 600, proj2["data"]["transcript"])

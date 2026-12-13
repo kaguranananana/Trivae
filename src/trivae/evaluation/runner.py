@@ -167,6 +167,7 @@ class EvaluationRunner:
         started_at = utc_now()
         prior_context: tuple[ModelContextMessage, ...] = ()
         time_snapshot: dict[str, object] = {}
+        parsed: datetime | None = None
         if case.time_context is not None:
             as_of = case.time_context.get("as_of")
             if not isinstance(as_of, str):
@@ -188,6 +189,7 @@ class EvaluationRunner:
             request_id=request_id,
             locale=case.locale,
             prior_context=prior_context,
+            evaluation_time=parsed,
             data_snapshot={
                 "snapshot_id": case.dataset_snapshot.snapshot_id,
                 "schema_version": case.dataset_snapshot.schema_version,

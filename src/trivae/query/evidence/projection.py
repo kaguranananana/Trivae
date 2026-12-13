@@ -166,6 +166,7 @@ def project_tool_result_for_model(
     seen_messages: SeenMessages | None = None,
     reply_counts: Mapping[str, int] | None = None,
     projected_message_handles: set[str] | None = None,
+    full_message_handles: set[str] | None = None,
 ) -> dict[str, object]:
     """保留 canonical host record，同时向模型返回独立、有界且可审计的 slim projection。"""
 
@@ -305,6 +306,13 @@ def project_tool_result_for_model(
 
     if projected_message_handles is not None:
         projected_message_handles.update(visible)
+    if full_message_handles is not None:
+        full_message_handles.update(
+            handle for handle, line in visible.items()
+            if not line.same_as and not line.item.content_truncated and not line.item.content_offset
+            and line.shown == len(line.item.message.normalized_content)
+            and line.item.content_total_chars in (None, line.shown)
+        )
     if seen_messages is not None:
         full = detail == "full"
         for line in lines:

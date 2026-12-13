@@ -480,7 +480,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         unknown = set(request.available_capabilities) - registered
         if unknown:
             raise ValueError(f"requested capability is not registered: {sorted(unknown)!r}")
-        return RuntimeContext(
+        context = RuntimeContext(
             run_id=run_id or f"run-{uuid.uuid4().hex}",
             tool_identity_prefix=request.request_id,
             question=request.query,
@@ -492,6 +492,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             tool_result_budget_policy=self._tool_result_budget_config.new_policy(),
             context_window_limit=request.context_window_limit,
         )
+        if request.evaluation_time is not None:
+            context.query_time = request.evaluation_time
+        return context
 
     def _build_agent(self, request: AgentRunRequest, context: RuntimeContext, state: _RunState) -> Any:
         """按 request 白名单注册工具，并动态追加 soft plan/final synthesis instructions。"""

@@ -63,6 +63,7 @@ class AgentRunRequest:
     trace_context: object | None = None
     # Evaluation-only trusted context window 上限；None 表示完全保持生产默认行为。
     context_window_limit: int | None = None
+    evaluation_time: datetime | None = None
 
     def __post_init__(self) -> None:
         """在 Runtime 边界一次性校验用户 query 与 capability 名称。"""
@@ -70,6 +71,10 @@ class AgentRunRequest:
         if not isinstance(self.query, str) or not self.query.strip():
             raise AgentRuntimeContractError("query must be a non-empty string")
         object.__setattr__(self, "query", self.query.strip())
+        if self.evaluation_time is not None and (
+            not isinstance(self.evaluation_time, datetime) or self.evaluation_time.utcoffset() is None
+        ):
+            raise AgentRuntimeContractError("evaluation_time must include a timezone")
         if not isinstance(self.scope, ExecutionScope):
             raise AgentRuntimeContractError("scope must be an ExecutionScope")
         if self.context_window_limit is not None and (

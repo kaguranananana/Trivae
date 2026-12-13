@@ -115,6 +115,8 @@ class ToolResultRecord:
     limitations: tuple[str, ...] = ()
     # SDK 完成预算裁剪后冻结可见集合。非模型调用没有投影，直接使用原有结果。
     projected_message_handles: frozenset[str] | None = None
+    # Only handles displaying the entire body in one projection, excluding dedup pointers.
+    full_message_handles: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         _set_texts(self, ("run_id", "tool_call_id", "tool_result_id", "tool_name"), max_chars=512)

@@ -330,6 +330,7 @@ def _append_runtime_tool_result(
         scope=runtime_context.scope,
     )
     projected_handles: set[str] = set()
+    full_handles: set[str] = set()
     try:
         result_payload = project_tool_result_for_model(
             envelope,
@@ -338,7 +339,7 @@ def _append_runtime_tool_result(
             detail=detail,
             seen_messages=runtime_context.seen_projected_messages,
             reply_counts=_lookup_reply_counts(runtime_context, tool_name, record, detail),
-            projected_message_handles=projected_handles,
+            projected_message_handles=projected_handles, full_message_handles=full_handles,
         )
     except ToolResultProjectionError:
         runtime_context.tool_result_budget_policy.cancel_call(budget_call)
@@ -371,7 +372,9 @@ def _append_runtime_tool_result(
         omitted_context_messages=omitted_context,
         omitted_hit_messages=omitted_hits,
     )
-    runtime_context.tool_results.append(replace(record, projected_message_handles=frozenset(projected_handles)))
+    runtime_context.tool_results.append(replace(
+        record, projected_message_handles=frozenset(projected_handles), full_message_handles=frozenset(full_handles),
+    ))
     runtime_context.tool_calls.append(
         RuntimeToolCall(
             tool_name,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal, Mapping
 
 from trivae.capabilities.contracts import ExecutionScope
@@ -103,6 +104,7 @@ class QueryRequest:
     trace_profile: TraceProfile = "normal"
     execution_override: ExecutionOverride = field(default_factory=ExecutionOverride)
     exploration_hint: str | None = None
+    evaluation_time: datetime | None = None
 
     def __post_init__(self) -> None:
         """在应用入口校验并规范化查询字段，减少下游分支。"""
@@ -163,6 +165,7 @@ class QueryRequest:
             request_id=self.request_id,
             trace_context=trace_context,
             context_window_limit=self.execution_override.context_window_limit,
+            evaluation_time=self.evaluation_time,
         )
 
 

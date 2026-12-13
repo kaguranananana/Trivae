@@ -384,6 +384,11 @@ class EvaluationRunnerTests(unittest.TestCase):
             self.assertEqual(request.query, case.query)
             self.assertEqual(request.to_context().data_snapshot["time_context"], case.time_context)
             self.assertIn("2026-10-28T12:00:00+08:00", request.to_context().prior_context[0].content)
+            from trivae.capabilities.registry import CapabilityRegistry
+
+            adapter = OpenAIAgentsRuntimeAdapter(CapabilityRegistry(), model=object())
+            context = adapter._build_context(replace(request.to_runtime_request(), available_capabilities=()))
+            self.assertEqual(context.time_bounds("today", None, None), (1793116800000, 1793160000001))
             items = OpenAIAgentsRuntimeAdapter._build_input(request.to_runtime_request())
             self.assertIn("2026-10-28T12:00:00+08:00", items[0]["content"])
             self.assertEqual(items[-1]["content"], case.query)

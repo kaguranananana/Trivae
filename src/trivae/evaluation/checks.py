@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from itertools import batched
 from typing import Mapping, TypeGuard
 
 from trivae.observability.contracts import TraceProjection
@@ -150,6 +151,44 @@ def _evidence_sources_projection(artifact: AnswerArtifact | None) -> dict[str, o
     return {"sources": sources, "total": len(sources) + omitted_sources, "omitted": omitted_sources}
 
 
+def _message_inventory(result: QueryResult, artifact: AnswerArtifact | None) -> dict[str, object]:
+    """保留整次查询的去重 ID。模型可见性只认预算裁剪后的实际投影，引用只认已绑定来源。"""
+    returned: set[str] = set()
+    direct: set[str] = set()
+    visible: set[str] = set()
+    full: set[str] = set()
+    unknown: set[str] = set()
+    cited: set[str] = set()
+    for record in result.runtime_result.tool_results:
+        for item in record.message_items:
+            mid = item.message.internal_message_id
+            returned.add(mid)
+            if item.is_hit:
+                direct.add(mid)
+            if record.projected_message_handles is None:
+                unknown.add(mid)
+        if record.projected_message_handles is not None:
+            for handle, item in record.model_messages():
+                visible.add(item.message.internal_message_id)
+                if handle in record.full_message_handles:
+                    full.add(item.message.internal_message_id)
+    if artifact is not None:
+        bound = {eid for binding in artifact.citation_bindings for eid in binding.evidence_ids}
+        cited = {
+            source.reference.internal_message_id
+            for evidence in artifact.evidence_items if evidence.evidence_id in bound
+            for source in evidence.sources if isinstance(source.reference, MessageSource)
+        }
+    stages = {"direct": direct, "returned": returned, "visible": visible, "full": full,
+              "unknown_visibility": unknown - visible, "cited": cited}
+    # Run metadata has bounded arrays. Never pass a truncated list off as complete.
+    return {
+        key: [list(page) for page in batched(sorted(ids), MAX_EVALUATION_ITEMS)]
+        if len(ids) <= MAX_EVALUATION_ITEMS ** 2 else None
+        for key, ids in stages.items()
+    }
+
+
 def query_result_snapshot(result: QueryResult | None) -> dict[str, object] | None:
     """只保存 QueryResult 的 bounded identity/状态，不把完整 Answer/Trace 复制进 Evaluation DB。"""
 
@@ -187,6 +226,11 @@ def query_result_snapshot(result: QueryResult | None) -> dict[str, object] | Non
         "trace_id": result.trace_id,
         "diagnostic_codes": [diagnostic.code for diagnostic in result.diagnostics],
         "retrieval_calls": _retrieval_calls_projection(result),
+        "message_inventory": _message_inventory(result, artifact),
+        "answer_continuation": [] if artifact is None else [
+            artifact.answer_text[i:i + MAX_EVALUATION_TEXT_CHARS]
+            for i in range(MAX_EVALUATION_TEXT_CHARS, len(artifact.answer_text), MAX_EVALUATION_TEXT_CHARS)
+        ],
         "evidence_sources": _evidence_sources_projection(artifact),
         "content_blocks": [] if artifact is None else [
             {"block_id": b.block_id, "text": b.text[:_MAX_BLOCK_TEXT_CHARS]} for b in artifact.content_blocks[:_MAX_RECORDED_BLOCKS]
