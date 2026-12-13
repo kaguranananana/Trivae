@@ -105,3 +105,28 @@ Case 格式与历史评测工具入口见 [evaluation/README.md](../../evaluatio
 ## CJK 字面检索对照的解释边界
 
 2026-10-20 的独立 CJK 实验（原始报告归档于 Git 提交 `f40839c5`）将字面完整性、top10 排序和真实 Agent 分开。LIKE 会在原文 NUL 处截断，完整正文 Oracle 改用 `instr(lower(text), lower(term))`；mixed-script 分隔符等价、ASCII exact token 和单字限制均独立说明。实验中的 99.993% 是 44 个固定中文/混排 Query 的全深度字面 micro 覆盖，不能称为 Agent 准确率。
+
+## 用真实提问定位遗漏
+
+给私有 Case 填写 `time_context.as_of`（含时区），用 `data_access_scope.end_timestamp` 单独限制可查询的最后时刻。自然日检索使用提问时钟，滚动窗口仍按范围内的归档末条消息计算。给每条 `reference_findings` 填 `expected_semantics` 和 `reference_evidence`。诊断读取来源的 `locator.message_id`（本次快照的内部 ID）、可选的 `content_sha256`（库内正文 UTF-8 摘要）和可选的 `group`（字符串）。同组任一来源可以作证，不同组分别核对。未分组的来源各自成组。原文无法绑定时保留条目并设 `message_id` 为 null。参考事实只供评测使用。
+
+按上面的方式跑一次 `eval run`，可指定 `--judge-version evidence-v1` 标记录制条件。新 Run 的 `query_result.message_inventory` 按页存储去重 ID，记录工具返回、直接命中、投影可见、单次展示完整正文及实际绑定引用。无法确认投影时另记 `unknown_visibility`，单集合超过 40,000 条时保留 null。旧摘要的前 50 条不能用来证明漏检。
+
+```bash
+# 只核对已记录的消息路径，零模型调用。
+uv run trivae eval diagnose --record-dir data/evaluation/my-experiment \
+  --freeze-manifest data/evaluation/frozen-my-data/freeze.json \
+  --output data/evaluation/paths.json
+
+# 明确允许对未缓存的完整回答计费。按实际模型和时段填写每百万 token 价格。
+uv run trivae eval diagnose --record-dir data/evaluation/my-experiment \
+  --freeze-manifest data/evaluation/frozen-my-data/freeze.json \
+  --judge-model deepseek-flash --cache-dir data/evaluation/answer-cache --live \
+  --rates-cny 0.02 1 4 --output data/evaluation/findings.json
+```
+
+第二条命令去掉 `--live` 并指定新输出文件即可只读缓存复查，缺少缓存时报错。缓存键包含模型设置、裁判提示、问题、时点、参考语义、回答行。供应商后台更换同名模型后请更换缓存目录。裁判只看问题、时点、参考语义和分行回答。每题至多一次新请求，未交付的题单列。行号回填原文，只验证引文位置，判断是否忠实仍需抽查。报告、缓存、Case 与实验目录含隐私，限本地保管。
+
+`--rates-cny` 仅用于同一模型、同一费率，依次为缓存命中输入、未命中输入、输出。报告区分原查询加裁判的估算与本次新增请求费用。缺少计费数据时保留 null。未启用裁判时估算只覆盖记录中的查询。账单以供应商为准。
+
+读报告时，先看 `verdict` 对完整、部分、遗漏、错误及无法判断的区分，再查每组的 `status`。未返回、投影隐藏、预览不全、已完整展示但回答欠缺对应不同的排查方向。SQL 行可能没有消息 ID，相关缺口留待复核。快照缺失、旧记录缺字段、多个阶段同时有缺口也单列。消息被展示不代表模型理解，某条参考消息没被引用也不能证明回答有遗漏。该方法只能检查已标注的事实，无法穷尽所有有用内容或额外错误。

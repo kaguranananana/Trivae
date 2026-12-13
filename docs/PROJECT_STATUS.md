@@ -12,7 +12,7 @@
 - **群聊讨论**支持按北京时间直接检索今天、昨天、本周和上周。讨论模式补读同群、同一时间范围内的前后文和双向回复，支持跨人问答。提问里名称与版本号相邻时，讨论检索可在原范围内补搜。默认索引收起部分较远的插话，优先读完命中长文、明确回复和附网址的消息。正文会在长度允许时补上已引用讨论消息中的原网址。详见[检索边界](architecture/overview.md#让检索方式服从问题)。
 - **云端向量索引**：[systemd 定时器](../deploy/systemd/trivae-semantic-update.timer) 每小时第 00、15、30、45 分钟调度增量更新，保留停机补跑。日常[按变更检查向量](architecture/semantic-incremental-index.md#自动导入与运维)，北京时间 03:00 后首轮、首次启用、异常恢复或重建时全检。新消息要等包含它的那轮更新完成后才能被向量检索命中。
 - **本机自动化**：支持[定时导入](guides/qce-auto-import.md)与[邮件晚报](guides/daily-digest.md)。最近有记录的恢复验证为 [2026-11-05 补采与重发](DEVLOG.md#2026-11-05--补全-11-04-群聊数据与晚报)：核对了 QCE 可查消息的入库覆盖，两个索引更新完成，SMTP 接受重发。该记录不代表当前调度在线或收件箱已收到。
-- **正式评测**：Runner 复用应用查询；Suite 在独立 APFS 工作库中运行，结果与 Trace 持久化后自动清理工作库。当前 864k 冻结快照上保留现行 `eval@v2`（24 题）正式题集，配套离线三正交维度 Judge [`eval-rubric-v3`](evaluation/rubric-v3.md)、换位盲比 `eval-pairwise-v1` 及离线 HTML 审阅视图生成器。命令与生命周期见[评测指南](evaluation/overview.md#本地验证入口)。
+- **正式评测**：Runner 复用应用查询；Suite 在独立 APFS 工作库中运行，结果与 Trace 持久化后自动清理工作库。当前 864k 冻结快照上保留现行 `eval@v2`（24 题）正式题集，配套离线三正交维度 Judge [`eval-rubric-v3`](evaluation/rubric-v3.md)、换位盲比 `eval-pairwise-v1` 及离线 HTML 审阅视图生成器。新增 [真实提问诊断](evaluation/overview.md#用真实提问定位遗漏)，可用 `eval diagnose` 复查消息投影、引用与答案覆盖。命令与生命周期见[评测指南](evaluation/overview.md#本地验证入口)。
 
 ## 最近验证与限制
 

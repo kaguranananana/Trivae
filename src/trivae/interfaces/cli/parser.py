@@ -59,6 +59,17 @@ def _configure_eval_parser(subparsers: Any) -> None:
     eval_run.add_argument("--allow-prompt-variant", action="store_true", help="Allow a named prompt candidate while keeping other eval@v1 conditions fixed")
     eval_run.add_argument("--keep-workspace", action="store_true", help="Retain the temporary database clone for debugging until workspace expiry")
 
+    diagnose = sub.add_parser("diagnose", help="Audit message evidence in a recorded experiment")
+    diagnose.add_argument("--record-dir", type=Path, required=True)
+    diagnose.add_argument("--freeze-manifest", type=Path, required=True)
+    diagnose.add_argument("--output", type=Path, required=True, help="New private JSON report")
+    diagnose.add_argument("--judge-model", help="Optional profile for line-based answer checks")
+    diagnose.add_argument("--models-config", type=Path)
+    diagnose.add_argument("--cache-dir", type=Path, help="Private judge responses, required with --judge-model")
+    diagnose.add_argument("--rates-cny", nargs=3, type=float, metavar=("HIT", "MISS", "OUTPUT"),
+                          help="Optional single-model CNY prices per million cached, uncached and output tokens")
+    diagnose.add_argument("--live", action="store_true", help="Allow paid calls for uncached answers")
+
     freeze = sub.add_parser("freeze-data", help="Freeze private canonical and index databases")
     freeze.add_argument("--database", type=Path, required=True)
     freeze.add_argument("--semantic-index", type=Path, default=None)

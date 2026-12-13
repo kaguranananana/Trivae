@@ -279,6 +279,28 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
         cmd = args.evaluation_command
         if cmd == "cases":
             return _run_cases_subcommand(args)
+        if cmd == "diagnose":
+            from trivae.evaluation.finding_judge import diagnose
+
+            if args.output.exists():
+                raise EvaluationContractError("Diagnosis output already exists")
+            settings = None if args.judge_model is None else _cli.load_settings(
+                model_id=args.judge_model, role="judge", config_path=args.models_config,
+            )
+            try:
+                report = asyncio.run(diagnose(
+                    args.record_dir, args.freeze_manifest, judge=settings, cache=args.cache_dir, live=args.live,
+                    prices=args.rates_cny,
+                ))
+            except EvaluationContractError:
+                raise
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                raise EvaluationContractError("Invalid evaluation records, workspace or judge cache") from exc
+            _write_exclusive_json(args.output, report, "Cannot create diagnosis output")
+            failed = sum(row["judge"]["status"] != "completed" for row in report["runs"] if "judge" in row)
+            summary = {k: v for k, v in report.items() if k != "runs"}
+            _print_json({**summary, "runs": len(report["runs"]), "judge_failures": failed, "output": str(args.output)})
+            return 1 if failed else 0
         if cmd == "freeze-data":
             from trivae.evaluation.frozen_data import freeze_data
             frozen = freeze_data(args.database, args.semantic_index, args.output_dir)
