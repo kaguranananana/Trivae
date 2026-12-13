@@ -337,6 +337,7 @@ def _append_runtime_tool_result(
             token_budget=budget_call.effective_per_call_budget,
             detail=detail,
             seen_messages=runtime_context.seen_projected_messages,
+            previous_hits=runtime_context.visible_search_hits() if record.query_scope_snapshot.get("discussion") else None,
             reply_counts=_lookup_reply_counts(runtime_context, tool_name, record, detail),
             projected_message_handles=projected_handles,
         )

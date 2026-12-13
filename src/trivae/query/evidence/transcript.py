@@ -31,6 +31,8 @@ _KEEP_META_DETAIL_KEYS = frozenset({
     "lexical_total_hits",
     "lexical_candidates",
     "semantic_candidates",
+    "semantic_degraded",
+    "semantic_error_code",
 })
 
 

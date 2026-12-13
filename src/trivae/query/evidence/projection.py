@@ -164,6 +164,7 @@ def project_tool_result_for_model(
     token_budget: int = DEFAULT_TOOL_RESULT_TOKEN_BUDGET,
     detail: DetailLevel = "full",
     seen_messages: SeenMessages | None = None,
+    previous_hits: set[str] | None = None,
     reply_counts: Mapping[str, int] | None = None,
     projected_message_handles: set[str] | None = None,
 ) -> dict[str, object]:
@@ -206,6 +207,10 @@ def project_tool_result_for_model(
         visible = {line.handle: line for line in lines}
         compact = dict(header)
         compact["shown_messages"] = len(visible)
+        if previous_hits is not None:
+            compact["new_direct_hits"] = sum(
+                line.item.is_hit and line.key[0] not in previous_hits for line in lines
+            )
         if anchor in visible:
             compact["anchor_source_id"] = anchor
         compact["transcript"] = render_compact_transcript(ordered, visible)

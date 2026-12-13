@@ -715,3 +715,52 @@ def test_attached_links_preserve_markdown_punctuation(indexed_chat):
     _, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
     final = finalize_answer_gracefully("演示 [m1-1]。", run_id=ctx.run_id, tool_results=tuple(ctx.tool_results), scope=ctx.scope)
     assert f"<{url}>" in final.artifact.answer_text
+
+
+def test_discussion_progress_compares_visible_search_hits_and_keeps_new_context(indexed_chat):
+    rows = [
+        make_message("early", 1, 1000, "Orchid 之前的安排"),
+        make_message("extra", 2, 2000, "集合改到北门"),
+        make_message("cue", 3, 3000, "带上补胎包"),
+        make_message("ask", 4, 4000, "Orchid 怎么安排"),
+        make_message("late", 5, 5000, "补胎包 越界"),
+    ]
+    registry = indexed_chat(rows, other=[make_message("other", 1, 3000, "Orchid 补胎包 他群")])
+    scope = ExecutionScope(("qq:100",), 2000, 5000)
+    search = {"keyword": "Orchid", "discussion": True}
+    model = ScriptedModel([
+        ModelStep(output=[
+            function_call("lexical_search", {**search, "context_before": 1}, call_id="a"),
+            function_call("hybrid_search", {**search, "query": "怎么安排", "context_before": 2}, call_id="b"),
+        ]),
+        ModelStep(output=[function_call("get_message_context", {"source_id": "m2-2"}, call_id="c")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "补胎包", "discussion": True}, call_id="d")]),
+        ModelStep(output=[assistant_message("改到北门 [m2-2]。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    with patch("trivae.retrieval.semantic.retrieval.SemanticRetrieval.search", side_effect=SemanticIndexUnavailable("offline")):
+        result = asyncio.run(runtime.run(AgentRunRequest(
+            "Orchid 怎么安排？", scope, available_capabilities=("lexical_search", "hybrid_search", "get_message_context")
+        )))
+    assert result.termination == "completed"
+    outputs = [json.loads(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output"]
+    first, second, context, last = outputs
+    assert "北门" not in first["transcript"] and "北门" in second["transcript"]
+    assert all(word not in str(outputs) for word in ("之前的安排", "越界", "他群", "offline"))
+    assert second["semantic_degraded"] and second["semantic_error_code"] == SemanticIndexUnavailable.error_code
+    assert [entry["new_direct_hits"] for entry in (first, second, last)] == [1, 0, 1]
+    assert "new_direct_hits" not in context
+    final = finalize_answer_gracefully(
+        result.final_answer, run_id=result.run_id, tool_results=result.tool_results, scope=scope
+    )
+    assert final.diagnostics.status == "valid" and "北门" in str(final.artifact.evidence_items)
+
+
+def test_discussion_progress_excludes_hits_cut_by_projection(indexed_chat):
+    rows = [make_message(str(i), i, MIDNIGHT + i, "Orchid " + "长" * 100) for i in range(900)]
+    payload, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
+    record, = ctx.tool_results
+    visible = {item.message.internal_message_id for _, item in record.model_messages()}
+    assert 0 < len(visible) < len(record.message_items)
+    assert payload["data"]["new_direct_hits"] == len(visible)
+    assert ctx.visible_search_hits() == visible

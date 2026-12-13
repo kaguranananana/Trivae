@@ -171,6 +171,14 @@ class RuntimeContext:
     # 同轮同范围内按模型声明的独立搜索分配补搜词，键为 SDK call id。
     supplemental_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
+    def visible_search_hits(self) -> set[str]:
+        """只比较本次运行已展示的直接搜索命中。上下文回读也会标星，不能算搜索。"""
+        return {
+            item.message.internal_message_id
+            for result in self.tool_results if result.tool_name in SEARCH_TOOL_NAMES
+            for _, item in result.model_messages() if item.is_hit
+        }
+
     def discussion_options(self, call_id: str | None, before: int, after: int) -> DiscussionSearch:
         extras = self.supplemental_keywords.get(call_id, ()) if call_id else ()
         return DiscussionSearch(extras, compact_neighbors=not (before or after))
