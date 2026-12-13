@@ -4,6 +4,12 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-13 · 讨论线索跟进与补读隔离实验
+
+- [实验结果与复现](evaluation/discussion-probe.md)。只在实验分支测新增直接命中、语义降级反馈、自主换词和续读。合成库固定同词检索得到 15、0 条新增直接命中，保留 6 条新增前文。17 次 `deepseek-flash` 成功查询中，最后一版短问改搜三个历史词仍漏清单，固定第一步后基线已能读全，未证实收益。未合入、未部署。
+- `uv run --no-sync ruff check src tests scripts/discussion_probe.py`、`uv run --no-sync mypy`、`NO_PROXY='*' no_proxy='*' uv run --no-sync pytest -q --tb=short -rs` 通过，1,055 项通过、跳过可选 launchd。`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash` 搜索后回读并绑定目标回复。冒烟 `trace-fa0b5782941e4ff8b0d5b36f704df2ad`。回滚只需弃用实验分支，起点 `ccc5a7bc`，无迁移。
+- Medium 独立审查 `run-review.sh -m gpt-6.2-sol`，0 Important、1 Nit、0 Pre-existing。补存工作库清理后无法回查的 Trace 投影，再跑 `uv run --no-sync python -m scripts.discussion_probe tracecheck replay exact`，复核导出 34 条事件、ID 一致、状态 completed。脚本 Ruff 和项目 mypy 复验通过。
+
 ## 2026-12-13 · 检索扫描与向量索引增量写入
 
 - 合成单群内取 4 条邻居，SQLite 进度回调每 100 条指令采样。3,000 条历史从约 30,300 步降到 300 步，12,000 条历史也是约 300 步。转发缺口按同一版本及群和时间范围共享一次解析。[混合检索计时](architecture/overview.md#trace-与质量诊断)进入内部 Trace。
