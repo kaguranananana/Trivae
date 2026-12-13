@@ -5,8 +5,10 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Iterator
 from unittest.mock import patch
 
@@ -243,6 +245,59 @@ def test_derived_text_is_not_used_as_evidence_and_locator_survives_drop(forward_
     assert fixture.reader.read_message_context("qq:100", child_id, 0, 0) == (canonical,)
     fixture.index.rebuild()
     assert fixture.reader.canonical_revision() == revision
+
+
+def test_parallel_forward_scans_share_only_same_revision_and_scope(forward_fixture: ForwardFixture) -> None:
+    reader = forward_fixture.reader
+    scope = ScopeFilters(session_ids=("qq:100",), start_timestamp=10_000, end_timestamp=20_000)
+    with patch.object(reader, "_iter_forward_trees", wraps=reader._iter_forward_trees) as scan:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left, right = pool.map(reader.forward_content_gaps, (scope, scope))
+        assert scan.call_count == 1 and left == right and len(left) == 1
+        assert left[0].startswith("qq:100:outer-a:")
+        with forward_fixture.store.connection as db:
+            db.execute(
+                "UPDATE messages SET content_json=(SELECT content_json FROM messages "
+                "WHERE internal_message_id='qq:100:ordinary-before') WHERE internal_message_id='qq:100:outer-a'"
+            )
+        assert reader.forward_content_gaps(scope) == ()
+        assert len(reader.forward_content_gaps(ScopeFilters(session_ids=("qq:100",)))) == 2
+        assert len(reader.forward_content_gaps(ScopeFilters(session_ids=("qq:200",)))) == 1
+        assert len(reader.forward_content_gaps(ScopeFilters())) == 3
+        assert scan.call_count == 5
+
+
+def test_overlapping_forward_scans_keep_the_latest_completed_scope(forward_fixture: ForwardFixture) -> None:
+    reader = forward_fixture.reader
+    group = ScopeFilters(session_ids=("qq:100",))
+    other = ScopeFilters(session_ids=("qq:200",))
+    started, proceed = Event(), Event()
+    read_trees = reader._iter_forward_trees
+
+    def pause_first(batch_size, scope):
+        if scope == group:
+            started.set()
+            assert proceed.wait(5)
+        return read_trees(batch_size, scope)
+
+    with patch.object(reader, "_iter_forward_trees", side_effect=pause_first) as scan, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(reader.forward_content_gaps, group)
+        try:
+            assert started.wait(5)
+            assert len(pool.submit(reader.forward_content_gaps, other).result(timeout=5)) == 1
+        finally:
+            proceed.set()
+        assert first.result() == reader.forward_content_gaps(group)
+        assert scan.call_count == 2
+
+
+def test_failed_forward_scan_is_not_cached(forward_fixture: ForwardFixture) -> None:
+    reader = forward_fixture.reader
+    scope = ScopeFilters(session_ids=("qq:100",))
+    with patch.object(reader, "_iter_forward_trees", side_effect=RetrievalError("interrupted")):
+        with pytest.raises(RetrievalError, match="interrupted"):
+            reader.forward_content_gaps(scope)
+    assert len(reader.forward_content_gaps(scope)) == 3
 
 
 def test_same_count_canonical_edit_invalidates_index_and_coverage_inventory(forward_fixture: ForwardFixture) -> None:

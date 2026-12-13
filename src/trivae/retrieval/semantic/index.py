@@ -28,7 +28,17 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexStorageError,
     SemanticIndexUnavailable,
 )
+from trivae.retrieval.semantic.dense import ranked_vector_rows
 from trivae.retrieval.semantic.validation import ScheduledValidation, VectorChanges
+
+_CHUNK_FIELDS = (
+    "chunk_id", "parent_id", "session_id", "parent_start_message_id", "parent_end_message_id",
+    "start_message_id", "end_message_id", "start_timestamp", "end_timestamp", "message_count", "effective_chars",
+    "embedding_input",
+)
+_INSERT_CHUNK = (
+    f"INSERT INTO semantic_chunks({', '.join(_CHUNK_FIELDS)}) VALUES ({', '.join('?' for _ in _CHUNK_FIELDS)})"
+)
 
 
 class SQLiteSemanticIndex:
@@ -270,9 +280,9 @@ class SQLiteSemanticIndex:
                 or completed.indexed_forwarded_message_count != forwarded_message_count
             ):
                 raise SemanticIndexStorageError("semantic incremental transaction did not complete its source coverage")
+            table = self._vector_table(identity.embedding.dimension)
+            self._changes.verify(self._connection, table, completed, self._unpack_vector)
             if self._scheduled is not None:
-                table = self._vector_table(identity.embedding.dimension)
-                self._changes.verify(self._connection, table, completed, self._unpack_vector)
                 self._scheduled.check_before_commit(completed, self.has_replay_inputs)
             self._connection.execute("DROP TABLE semantic_incremental_reuse")
             self._connection.commit()
@@ -298,7 +308,7 @@ class SQLiteSemanticIndex:
     def prepare_incremental_ranges(
         self, ranges: Sequence[tuple[str, int | None, int | None]],
     ) -> int:
-        """先保存受影响旧块的精确输入与向量，再删除对应 metadata/vector。"""
+        """暂存旧块，重放期间只替换变化块，完成时删除未再出现的块。"""
 
         if self._changes is None:
             raise SemanticIndexStorageError("semantic incremental ranges require an active transaction")
@@ -306,7 +316,7 @@ class SQLiteSemanticIndex:
         assert state is not None
         table = self._vector_table(state.identity.embedding.dimension)
         with self._storage_errors("failed to prepare semantic incremental ranges"):
-            return self._changes.remove_ranges(self._connection, table, ranges)
+            return self._changes.prepare_ranges(self._connection, table, ranges)
 
     def reusable_vectors(self, chunks: Sequence[SemanticChunk]) -> dict[str, tuple[float, ...]]:
         """按输入全文等值查询本次旧向量池；chunk ID 不参与向量正确性判定。"""
@@ -379,29 +389,9 @@ class SQLiteSemanticIndex:
             self._create_vector_table(dimension)
             for chunk, vector_values in chunks:
                 vector = self._validate_vector(vector_values, dimension)
-                row = self._connection.execute(
-                    """
-                    INSERT INTO semantic_chunks(
-                        chunk_id, parent_id, session_id, parent_start_message_id,
-                        parent_end_message_id, start_message_id, end_message_id,
-                        start_timestamp, end_timestamp, message_count, effective_chars, embedding_input
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        chunk.chunk_id,
-                        chunk.parent_id,
-                        chunk.session_id,
-                        chunk.parent_start_message_id,
-                        chunk.parent_end_message_id,
-                        chunk.start_message_id,
-                        chunk.end_message_id,
-                        chunk.start_timestamp,
-                        chunk.end_timestamp,
-                        chunk.message_count,
-                        chunk.effective_chars,
-                        chunk.embedding_input,
-                    ),
-                )
+                if self._changes is not None and chunk.chunk_id in self._changes.pending:
+                    self._changes.remove(self._connection, table, chunk.chunk_id)
+                row = self._connection.execute(_INSERT_CHUNK, tuple(getattr(chunk, field) for field in _CHUNK_FIELDS))
                 if row.lastrowid is None:
                     raise SemanticIndexStorageError("semantic chunk insert returned no vector id")
                 vector_id = int(row.lastrowid)
@@ -468,42 +458,44 @@ class SQLiteSemanticIndex:
             return frozenset()
         state = self.state()
         if state is None or state.status != "building":
-            raise SemanticIndexStorageError("semantic chunks can only be reused during a resumed build")
+            raise SemanticIndexStorageError("semantic chunks can only be reused during a build")
         placeholders = ", ".join("?" for _ in chunks)
-        fields = (
-            "chunk_id", "parent_id", "session_id", "parent_start_message_id", "parent_end_message_id",
-            "start_message_id", "end_message_id", "start_timestamp", "end_timestamp", "message_count", "effective_chars",
-            "embedding_input",
-        )
-        with self._storage_errors("semantic resume chunk lookup failed"):
+        with self._storage_errors("semantic chunk lookup failed"):
             rows = self._connection.execute(
-                f"SELECT vector_id, {', '.join(fields)} FROM semantic_chunks WHERE chunk_id IN ({placeholders})",
+                f"SELECT vector_id, {', '.join(_CHUNK_FIELDS)} FROM semantic_chunks WHERE chunk_id IN ({placeholders})",
                 tuple(chunk.chunk_id for chunk in chunks),
             ).fetchall()
-            # 首批尚未产生 vec 表时没有旧块，因此可以直接计算本批。
-            if not rows:
-                return frozenset()
-            table = self._vector_table(state.identity.embedding.dimension)
-            vector_ids = {
-                int(row[0])
-                for row in self._connection.execute(
-                    f"SELECT vector_id FROM {table} WHERE vector_id IN ({', '.join('?' for _ in rows)})",
-                    tuple(int(row["vector_id"]) for row in rows),
-                )
-            }
+            vector_ids = set()
+            if rows and self._changes is None:
+                table = self._vector_table(state.identity.embedding.dimension)
+                vector_ids = {
+                    int(row[0]) for row in self._connection.execute(
+                        f"SELECT vector_id FROM {table} WHERE vector_id IN ({', '.join('?' for _ in rows)})",
+                        tuple(int(row["vector_id"]) for row in rows),
+                    )
+                }
 
         replayed = {chunk.chunk_id: chunk for chunk in chunks}
+        retained = set()
         for row in rows:
-            chunk = replayed[str(row["chunk_id"])]
-            # 重放同时比较精确输入，避免同边界但正文改变的旧向量被复用。
-            for field in fields:
-                if row[field] != getattr(chunk, field):
-                    raise SemanticIndexStorageError(
-                        f"semantic resume chunk metadata mismatch: {chunk.chunk_id}, field={field}"
-                    )
-            if int(row["vector_id"]) not in vector_ids:
+            chunk = replayed[row["chunk_id"]]
+            key = int(row["vector_id"])
+            mismatch = next((f for f in _CHUNK_FIELDS if row[f] != getattr(chunk, f)), None)
+            if self._changes is not None:
+                # 增量允许变化，保留原行则必须完全一致。向量按主键在发布前复核。
+                if self._changes.pending.get(chunk.chunk_id) != key:
+                    raise SemanticIndexStorageError(f"unexpected semantic incremental chunk: {chunk.chunk_id}")
+                if mismatch is not None:
+                    continue
+                self._changes.retained.append(self._changes.pending.pop(chunk.chunk_id))
+            elif mismatch is not None:
+                raise SemanticIndexStorageError(
+                    f"semantic resume chunk metadata mismatch: {chunk.chunk_id}, field={mismatch}"
+                )
+            elif key not in vector_ids:
                 raise SemanticIndexStorageError(f"semantic resume chunk is missing its vector: {chunk.chunk_id}")
-        return frozenset(str(row["chunk_id"]) for row in rows)
+            retained.add(chunk.chunk_id)
+        return frozenset(retained)
 
     def _chunk_count(self) -> int:
         if self._changes is not None:
@@ -533,6 +525,12 @@ class SQLiteSemanticIndex:
         if status == "building":
             raise ValueError("finish status must be a terminal status")
         with self._storage_errors("failed to finish semantic rebuild", include_detail=False), self._write_transaction():
+            if self._changes is not None and self._changes.pending:
+                state = self.state()
+                assert state is not None
+                table = self._vector_table(state.identity.embedding.dimension)
+                for chunk_id in tuple(self._changes.pending):
+                    self._changes.remove(self._connection, table, chunk_id)
             cursor = self._connection.execute(
                 """
                 UPDATE semantic_index_state
@@ -626,8 +624,8 @@ class SQLiteSemanticIndex:
         for row in vector_rows:
             vector = self._unpack_vector(row["embedding"], dimension)
             norm = math.hypot(*vector)
-            if not math.isfinite(norm):
-                raise SemanticIndexStorageError("semantic sample contains a non-finite vector")
+            if not math.isfinite(norm) or not norm:
+                raise SemanticIndexStorageError("semantic sample contains an invalid cosine vector")
             max_norm_deviation = max(max_norm_deviation, abs(norm - 1.0))
         normalized_invalid = identity.embedding.normalized and max_norm_deviation > 1e-4
         invalid = any(
@@ -718,45 +716,16 @@ class SQLiteSemanticIndex:
         dimension = identity.embedding.dimension
         vector = self._validate_vector(query_vector, dimension)
         table = self._vector_table(dimension)
-        clauses = ["v.embedding MATCH ?", "v.k = ?"]
-        parameters: list[object] = [self._pack_vector(vector), limit]
-        # vec0 必须先限制合法 vector_id 再取 Top-K，否则其他群会挤掉目标群的候选。
-        scope_clauses: list[str] = []
-        if session_ids is not None:
-            if not session_ids:
-                return ()
-            placeholders = ", ".join("?" for _ in session_ids)
-            scope_clauses.append(f"session_id IN ({placeholders})")
-            parameters.extend(session_ids)
-        if start_timestamp is not None:
-            scope_clauses.append("end_timestamp >= ?")
-            parameters.append(start_timestamp)
-        if end_timestamp is not None:
-            scope_clauses.append("start_timestamp < ?")
-            parameters.append(end_timestamp)
-        if scope_clauses:
-            clauses.append(
-                "v.vector_id IN (SELECT vector_id FROM semantic_chunks WHERE " + " AND ".join(scope_clauses) + ")"
-            )
         with self._storage_errors("semantic dense search failed"):
-            rows = self._read_connection().execute(
-                f"""
-                SELECT c.chunk_id, c.parent_id, c.session_id,
-                       c.parent_start_message_id, c.parent_end_message_id,
-                       c.start_message_id, c.end_message_id,
-                       c.start_timestamp, c.end_timestamp,
-                       c.message_count, c.effective_chars,
-                       v.distance
-                FROM {table} AS v
-                INNER JOIN semantic_chunks AS c ON c.vector_id = v.vector_id
-                WHERE {' AND '.join(clauses)}
-                ORDER BY v.distance ASC, c.chunk_id ASC
-                """,
-                parameters,
-            ).fetchall()
-        # 所有返回候选已在当前群与外层时间范围内参与 KNN，再执行确定性并列排序。
+            rows = ranked_vector_rows(
+                self._read_connection(), table, self._pack_vector(vector), limit,
+                session_ids=session_ids, start_timestamp=start_timestamp, end_timestamp=end_timestamp,
+            )
         candidates = []
-        for rank, row in enumerate(rows[:limit], start=1):
+        for rank, row in enumerate(rows, start=1):
+            # 旧索引可能有零向量。两种排序都把未定义距离放在末尾，进入结果时显式报告索引错误。
+            if row["distance"] is None or not math.isfinite(row["distance"]):
+                raise SemanticIndexStorageError("semantic candidate has an undefined cosine distance")
             candidates.append(
                 SemanticIndexCandidate(
                     chunk_id=str(row["chunk_id"]),
@@ -870,6 +839,8 @@ class SQLiteSemanticIndex:
             )
         if any(not math.isfinite(item) for item in vector):
             raise SemanticIndexStorageError("semantic vector contains a non-finite value")
+        if not any(vector):
+            raise SemanticIndexStorageError("semantic cosine distance requires a non-zero vector")
         return vector
 
     def session_max_end_timestamps(self, session_ids: Sequence[str]) -> dict[str, int]:

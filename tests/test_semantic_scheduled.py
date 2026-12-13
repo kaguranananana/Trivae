@@ -39,12 +39,17 @@ def test_scheduled_checks_only_changed_ids_across_restarts(tmp_path: Path) -> No
             _, idle = app.scheduled_semantic_update()
         finally:
             c.set_trace_callback(None)
-        assert 0 < stats.removed_chunk_count < stats.affected_chunk_count < stats.chunk_count
+        assert 0 < stats.retained_chunk_count < stats.affected_chunk_count < stats.chunk_count
+        assert stats.removed_chunk_count == 0
+        assert stats.retained_chunk_count == 8
         assert report == {
             "scope": "incremental", "status": "valid", "checked_removed": stats.removed_chunk_count,
-            "checked_inserted": stats.affected_chunk_count,
+            "checked_inserted": stats.affected_chunk_count - stats.retained_chunk_count,
+            "checked_retained": stats.retained_chunk_count,
         }
-        assert idle == {"scope": "unchanged", "status": "valid", "checked_removed": 0, "checked_inserted": 0}
+        assert idle == {
+            "scope": "unchanged", "status": "valid", "checked_removed": 0, "checked_inserted": 0, "checked_retained": 0,
+        }
         assert "semantic_vectors_" not in " ".join(idle_sql).lower()
         deletes = [q.lower() for q in statements if q.lower().startswith("delete from semantic_vectors_")]
         assert len(deletes) == stats.removed_chunk_count
@@ -56,6 +61,33 @@ def test_scheduled_checks_only_changed_ids_across_restarts(tmp_path: Path) -> No
             "from semantic_chunks where embedding_input is null", "order by chunk_id, chunk_offset",
         ):
             assert forbidden not in sql
+        assert_full_equivalent(app, tmp_path, current)
+
+
+def test_append_keeps_unchanged_pairs_across_batches(tmp_path: Path) -> None:
+    with create_application(tmp_path / "app.sqlite3", semantic_provider=_ResumeProvider()) as app:
+        import_messages(app, tmp_path, messages(0, 103))
+        current = builder(app)
+        app.scheduled_semantic_update()
+        db = current.store._connection
+        before = set(db.execute("SELECT * FROM semantic_chunks"))
+        import_messages(app, tmp_path, messages(103, 3), "more.json")
+        statements: list[str] = []
+        db.set_trace_callback(statements.append)
+        try:
+            stats, report = app.scheduled_semantic_update()
+        finally:
+            db.set_trace_callback(None)
+        after = set(db.execute("SELECT * FROM semantic_chunks"))
+        assert len(before & after) == 80
+        assert stats.retained_chunk_count == report["checked_retained"] == 80
+        assert stats.removed_chunk_count == report["checked_removed"] == len(before - after) == 2
+        assert stats.affected_chunk_count == 85
+        assert report["checked_inserted"] == len(after - before) == 5
+        sql = [q.lstrip().lower() for q in statements]
+        for table in ("semantic_vectors_3", "semantic_chunks"):
+            assert sum(q.startswith(f"delete from {table} ") for q in sql) == 2
+            assert sum(q.startswith(f"insert into {table}(") for q in sql) == 5
         assert_full_equivalent(app, tmp_path, current)
 
 
@@ -100,7 +132,7 @@ def test_untouched_damage_not_certified_and_daily_rejects_before_commit(tmp_path
             app.scheduled_semantic_update()
 
 
-@pytest.mark.parametrize("damage", ["old", "new", "deleted", "input"])
+@pytest.mark.parametrize("damage", ["old", "new", "deleted", "input", "retained_norm"])
 def test_reject_changed_pair_damage(tmp_path: Path, damage: str) -> None:
     with create_application(tmp_path / "app.sqlite3", semantic_provider=_ResumeProvider()) as app:
         import_messages(app, tmp_path, messages(0, 10))
@@ -115,6 +147,10 @@ def test_reject_changed_pair_damage(tmp_path: Path, damage: str) -> None:
         before = rows(current.store)
         revision = current.store.state().canonical_revision
         import_messages(app, tmp_path, messages(10, 1), "new.json")
+        removed_id = c.execute("SELECT MAX(vector_id) FROM semantic_chunks").fetchone()[0]
+        if damage == "deleted":
+            with app.store.connection as db:
+                db.execute("UPDATE messages SET content_text='改变旧块输入' WHERE source_message_id='m9'")
         finish = current.store.finish
 
         def corrupt(status):
@@ -122,10 +158,12 @@ def test_reject_changed_pair_damage(tmp_path: Path, damage: str) -> None:
             if damage == "new":
                 c.execute("DELETE FROM semantic_vectors_3 WHERE vector_id=(SELECT MAX(vector_id) FROM semantic_chunks)")
             if damage == "deleted":
-                c.execute("INSERT INTO semantic_vectors_3 VALUES (1, '[1,0,0]')")
+                c.execute("INSERT INTO semantic_vectors_3 VALUES (?, '[1,0,0]')", (removed_id,))
+            if damage == "retained_norm":
+                c.execute("UPDATE semantic_vectors_3 SET embedding='[2,0,0]' WHERE vector_id=1")
 
         with patch.object(current.store, "finish", side_effect=corrupt):
-            with pytest.raises(SemanticIndexStorageError, match="semantic incremental (missing|deletion)"):
+            with pytest.raises(SemanticIndexStorageError, match="semantic incremental (missing|deletion|invalid vector)"):
                 app.scheduled_semantic_update()
         assert current.store.state().canonical_revision == revision
         assert rows(current.store) == before

@@ -139,11 +139,13 @@ def read_search_neighbors(
     selected = sorted(ranks, key=lambda mid: (ranks[mid], mid))[:limit]
     if not selected:
         return ()
+    # 单群过滤时 SQLite 可能为 IN 选择整群扫描。以去重后的候选为外层，逐 ID 回读并复核 scope。
     rows = connection.execute(
         f"""SELECT {PROJECTION_COLUMNS}
-            FROM messages m JOIN chat_sessions s ON s.session_id = m.session_id
-            WHERE m.internal_message_id IN ({",".join("?" for _ in selected)}) AND {scope_sql}""",
-        [*selected, *params],
+            FROM json_each(?) AS chosen CROSS JOIN messages m ON m.internal_message_id = chosen.value
+            JOIN chat_sessions s ON s.session_id = m.session_id
+            WHERE {scope_sql}""",
+        [json.dumps(selected), *params],
     )
     return tuple(
         sorted(map(_row_to_projection, rows), key=lambda m: (ranks[m.internal_message_id], m.internal_message_id))

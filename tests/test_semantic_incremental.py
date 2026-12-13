@@ -77,12 +77,15 @@ def assert_full_equivalent(application, tmp_path: Path, incremental: SemanticInd
         full.rebuild()
         assert rows(incremental.store) == rows(clean)
         assert incremental.store.integrity_report(incremental.identity).status == 'valid'
-        # 取全部候选再比较，避免有限 K 在相同分数上的内部 rowid tie-break 干扰。
+        # 同时覆盖全部候选及截断同分组的 Top-K，内部 rowid 不得影响业务排序。
         limit = clean.state().chunk_count
         if limit:
             actual = incremental.store.dense_search(incremental.identity, (0., 0., 1.), limit)
             expected = clean.dense_search(full.identity, (0., 0., 1.), limit)
             assert actual == expected
+            for k in (1, min(4, limit)):
+                assert incremental.store.dense_search(incremental.identity, (0., 0., 1.), k) == expected[:k]
+                assert clean.dense_search(full.identity, (0., 0., 1.), k) == expected[:k]
             actual_retrieval = SemanticRetrieval(
                 application.read_repository, incremental.store, incremental.provider,
                 database_identity=incremental.database_identity, chunker=incremental.chunker,

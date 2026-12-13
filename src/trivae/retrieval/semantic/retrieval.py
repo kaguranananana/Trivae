@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from time import perf_counter
 
 from trivae.retrieval.context import (
     ContextExpander,
@@ -37,6 +36,7 @@ from trivae.retrieval.structured import (
     RetrievalError,
     RetrievalMetadata,
 )
+from trivae.retrieval.timing import RetrievalTimer
 
 
 @dataclass(frozen=True)
@@ -87,7 +87,7 @@ class SemanticRetrieval:
     def search(self, query: SemanticQuery) -> SemanticRetrievalResult:
         """执行 dense candidate → canonical filters → range/context recovery 主链路。"""
 
-        started = perf_counter()
+        timer = RetrievalTimer()
         identity = self.identity
         state = self.store.state()
         if state is None:
@@ -131,8 +131,10 @@ class SemanticRetrieval:
         limit = query.limit
         if limit is None:
             raise ValueError("semantic query limit must be present after validation")
+        timer.mark("freshness")
         query_vector = self.provider.embed_query(query.query)
         # ANN k 是 bounded candidate pool，不将它误称为全局精确 total hits。
+        timer.mark("embedding")
         candidate_pool = min(max(query.dense_top_k, limit * 4), 1000)
         candidates = self.store.dense_search(
             identity,
@@ -143,6 +145,7 @@ class SemanticRetrieval:
             end_timestamp=query.end_timestamp,
         )
 
+        timer.mark("dense_search")
         recovered_candidates: list[_RecoveredCandidate] = []
         # 完整查询串只在真实正文里匹配；不使用预览、群名、昵称或 embedding header。
         literal_query = query.query.casefold()
@@ -163,6 +166,7 @@ class SemanticRetrieval:
             )
 
         # 先完成现有有界池的硬过滤，再排序和取 limit，避免池内真实短语证据被提前截掉。
+        timer.mark("recovery")
         ranked_candidates = sorted(
             recovered_candidates,
             key=lambda item: (not bool(item.literal_message_ids), item.candidate.dense_rank),
@@ -221,6 +225,7 @@ class SemanticRetrieval:
 
         ranges = tuple(recovered_ranges)
         priority = tuple(dict.fromkeys((*representatives, *preferred_message_ids, *ranked_message_ids)))
+        timer.mark("ranking")
         expansion = self.context_expander.expand_ranges(
             ranges,
             before=query.context_before,
@@ -242,7 +247,9 @@ class SemanticRetrieval:
         literal_message_ids = tuple(message_id for message_id in preferred_message_ids if message_id in expanded_ids)
         retained_core_ids = set(expansion.primary_message_ids) & expanded_ids
         # 空 messages 是源文件的信息缺口，不能因本次没有命中就宣称检索覆盖完整。
+        timer.mark("context")
         missing_forward_nodes = self.repository.forward_content_gaps(query)
+        timer.mark("forward_gaps")
         pool_exhausted = len(candidates) >= candidate_pool
         partial = (
             state.status == "partial"
@@ -256,7 +263,7 @@ class SemanticRetrieval:
             *(("semantic_index_lagging_tail",) if lagging_tail else ()),
             *(("unexpanded_forward_content",) if missing_forward_nodes else ()),
         )
-        latency_ms = (perf_counter() - started) * 1000
+        latency_ms = timer.elapsed_ms()
         return SemanticRetrievalResult(
             query=query,
             filters=query.to_dict(),
@@ -281,6 +288,7 @@ class SemanticRetrieval:
                 filters=query.to_dict(),
                 ordering="literal query match DESC, dense rank ASC; expanded messages: " + ORDERING_DESCRIPTION,
                 latency_ms=latency_ms,
+                stage_timings_ms=timer.stages,
                 details={
                     "index_identity": identity.to_dict(),
                     "index_status": state.status,

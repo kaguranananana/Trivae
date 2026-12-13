@@ -521,6 +521,7 @@ class RetrievalMetadata:
     details: Mapping[str, object] = field(default_factory=dict)
     # 仅供 Host 在模型预算内取舍邻居，不在工具结果中暴露内部 ID。
     context_priority: tuple[str, ...] = ()
+    stage_timings_ms: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

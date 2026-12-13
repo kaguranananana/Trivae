@@ -125,7 +125,7 @@ class SemanticIndexBuilder:
                 self._incremental_model_loaded = False
                 self._incremental_model_load_ms = 0.0
                 processed = processed_forwarded = eligible = void = eligible_forwarded = void_forwarded = 0
-                parent_count = affected_chunks = skipped = embeddings = batches = 0
+                parent_count = affected_chunks = skipped = embeddings = batches = retained = 0
                 embedding_ms = write_ms = 0.0
                 pending_chunks: list[SemanticChunk] = []
                 pending_parents: deque[_PendingParent] = deque()
@@ -135,7 +135,7 @@ class SemanticIndexBuilder:
                     canonical_revision=revision, forwarded_message_count=forwarded_count,
                 ):
                     write_started = perf_counter()
-                    removed = self.store.prepare_incremental_ranges(ranges)
+                    previous_chunks = self.store.prepare_incremental_ranges(ranges)
                     write_ms += (perf_counter() - write_started) * 1000
                     for session_id, first, last in ranges:
                         # 范围端点由时间连通段定义且 inclusive；公共 scope 保持半开时间语义。
@@ -173,6 +173,7 @@ class SemanticIndexBuilder:
                                 processed += flushed.processed_message_count
                                 processed_forwarded += flushed.processed_forwarded_message_count
                                 embeddings += flushed.embedding_count
+                                retained += flushed.reused_chunk_count
                                 batches += flushed.embedding_batch_count
                                 embedding_ms += flushed.embedding_elapsed_ms
                                 write_ms += flushed.index_write_elapsed_ms
@@ -194,6 +195,7 @@ class SemanticIndexBuilder:
                         processed += flushed.processed_message_count
                         processed_forwarded += flushed.processed_forwarded_message_count
                         embeddings += flushed.embedding_count
+                        retained += flushed.reused_chunk_count
                         batches += flushed.embedding_batch_count
                         embedding_ms += flushed.embedding_elapsed_ms
                         write_ms += flushed.index_write_elapsed_ms
@@ -203,6 +205,7 @@ class SemanticIndexBuilder:
                     processed += flushed.processed_message_count
                     processed_forwarded += flushed.processed_forwarded_message_count
                     embeddings += flushed.embedding_count
+                    retained += flushed.reused_chunk_count
                     batches += flushed.embedding_batch_count
                     embedding_ms += flushed.embedding_elapsed_ms
                     write_ms += flushed.index_write_elapsed_ms
@@ -230,7 +233,7 @@ class SemanticIndexBuilder:
                     semantic_void_forwarded_message_count=void_forwarded,
                     reused_chunk_count=published.chunk_count - embeddings, build_mode="incremental",
                     affected_message_count=processed + processed_forwarded, affected_chunk_count=affected_chunks,
-                    removed_chunk_count=removed,
+                    removed_chunk_count=previous_chunks - retained, retained_chunk_count=retained,
                 )
         assert fallback_resume is not None
         return self.rebuild(resume=fallback_resume)
@@ -466,12 +469,13 @@ class SemanticIndexBuilder:
                 current_size = min(batch_size, len(chunks))
             batch = tuple(chunks[:current_size])
             # 相同消息流重放出原有 Parent/Child 边界，不依赖可能滞后的 processed 水位。
-            reused_ids = self.store.reusable_chunk_ids(batch) if resume else frozenset()
-            # 逐字段验证后的旧块不再次调用模型，也不重复写入 metadata/vector。
-            reused_vectors = self.store.reusable_vectors(batch) if incremental else {}
-            missing = tuple(
-                chunk for chunk in batch if chunk.chunk_id not in reused_ids and chunk.chunk_id not in reused_vectors
-            )
+            lookup_started = perf_counter()
+            reused_ids = self.store.reusable_chunk_ids(batch) if resume or incremental else frozenset()
+            changed = tuple(chunk for chunk in batch if chunk.chunk_id not in reused_ids)
+            reused_vectors = self.store.reusable_vectors(changed) if incremental and changed else {}
+            if incremental:
+                index_write_elapsed_ms += (perf_counter() - lookup_started) * 1000
+            missing = tuple(chunk for chunk in changed if chunk.chunk_id not in reused_vectors)
             vectors: tuple[tuple[float, ...], ...] = ()
             if missing:
                 if incremental and not self._incremental_model_loaded:
@@ -489,17 +493,17 @@ class SemanticIndexBuilder:
                     raise SemanticEmbeddingError(
                         f"embedding output count mismatch: expected {len(missing)}, got {len(vectors)}"
                     )
-            # 增量重切后的 metadata 必须写入；输入不变时搬用旧 float32 vector，不调用模型。
+            # 元数据变化但输入不变时，写入新身份并搬用旧 float32 向量。
             computed = {chunk.chunk_id: vector for chunk, vector in zip(missing, vectors, strict=True)}
             writable = tuple(
                 (chunk, reused_vectors[chunk.chunk_id] if chunk.chunk_id in reused_vectors else computed[chunk.chunk_id])
-                for chunk in batch if chunk.chunk_id not in reused_ids
+                for chunk in changed
             )
             if writable:
                 write_started = perf_counter()
                 self.store.insert_chunks(writable)
                 index_write_elapsed_ms += (perf_counter() - write_started) * 1000
-            reused_chunk_count += len(reused_ids) + len(reused_vectors)
+            reused_chunk_count += len(reused_ids)
             # 只有向量和 metadata 同事务成功后，才从 pending 队列消费对应范围。
             del chunks[:current_size]
             remaining = current_size

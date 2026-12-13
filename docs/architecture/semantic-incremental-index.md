@@ -35,12 +35,14 @@ Canonical 库新增 `canonical_message_changes(revision, old_session_id, old_tim
 增量在一个 `BEGIN IMMEDIATE` 事务中执行：
 
 1. 获得写锁后重新检查 base revision 和 identity。手动更新先核对全部 metadata/vector 配对，定时更新核对本轮起始快照并在提交前按下文的范围检查。两侧的 vector_id 都是唯一主键，按编号交集计算缺失和孤立向量的数量。用时间索引读取 metadata 编号，避免逐条回查 vec0。更新后的完整性校验和续建使用同一规则。
-2. 把受影响旧块的输入及 float32 向量保存到 SQLite TEMP 表，成对删除该范围 vec0 和 metadata。
-3. 用原 Chunker 生成新块；按输入全文相等从 TEMP 池取回旧向量。Parent 或 Child ID 变了但模型输入不变时，同样可以复用。
-4. 只有缺失的输入调用 provider；输入全部可复用或纯 void 变化时不 preload 模型。新 metadata 与对应向量仍成对写入。
-5. 再检查 Canonical revision，写入全部覆盖计数和 completed，删除 TEMP 表并提交。
+2. 记录受影响旧块的 ID 与向量编号，先把输入及 float32 向量放进 SQLite TEMP 表，按全文去重复用。原行留到重切结果确定后再处理。
+3. 用原 Chunker 重切。逐批按块 ID 比较父段、会话、端点、时间、消息数、有效字符数和实际嵌入输入。全部一致就保留原行及内部编号。身份或范围变化但输入相同的块仍可搬用旧向量。
+4. 只有缺失的输入调用 provider。写入新块和变化块，同 ID 替换前删除旧配对。重放结束后删除不再出现的旧块，避免提前删掉跨批次复用的候选。
+5. 检查 Canonical revision，更新覆盖和块数，核验本轮保留、删除和插入的配对，再提交。失败时回滚。
 
-未受影响范围的 vector_id、metadata、向量字节均保持原样；受影响范围重写 metadata，可重新分配内部 vector_id，因此对照实验按业务 Chunk ID 比较，不按自增 ID 比较。
+`affected_chunk_count` 是重切产出的块数，`retained_chunk_count` 是其中原样保留的数量，两者之差为实际新增或重新写入数。`removed_chunk_count` 是实际删除数。`reused_chunk_count` 包含未受影响的块和搬用旧向量的块。增量的写入计时包含比对与事务提交。
+
+按业务块 ID 比较增量和全量，不依赖内部自增编号。向量查询在指定群与时间范围内多取最多 8 个候选，以距离和块 ID 排序。如果已满的候选池末尾仍与第 K 名同分，在同一快照内按相同范围用 SQLite 的余弦距离函数重排后再限量。这种大规模并列有额外扫描成本。余弦距离要求非零向量。旧索引中的未定义距离排在有效距离之后，若仍进入返回范围则报告存储错误。
 
 存储写方法在增量事务内不再嵌套 connection context，防止隐式提前提交。真实 sqlite-vec 验证了 DELETE/INSERT 可与普通表一同回滚。Embedding 异常、KeyboardInterrupt、SystemExit 或进程直接退出均不会提交部分新索引；下次从旧发布 revision 重做受影响段。普通异常在旧状态保存 `last_error`，强停没有运行异常处理的机会。上次 completed 始终指向旧 revision，既有查询 freshness 校验会拒绝过期版本。
 
@@ -52,7 +54,7 @@ Canonical 与 semantic 是两个数据库，最终检查和提交不是跨库全
 
 同目录的[校验配置](../../deploy/systemd/trivae-semantic-update.service.d/validation.conf)启用 `trivae semantic update --scheduled`。移走此文件并重新加载即可恢复每轮全检。手动 `semantic update`、`semantic rebuild` 仍执行原有完整性校验。
 
-- 日常轮次在增量事务中按主键核对旧输入和向量，删除后确认两侧均已移除，再读回本轮所有写入的向量及对应元数据，检查维度、有限值和归一化要求。按实际增删推算块数。输出 `integrity.scope=incremental` 及检查的增删数，含重新写入的复用块。无变化时 `scope=unchanged`，只核对状态和水位。
+- 日常轮次在增量事务中按主键核对旧输入和向量，删除后确认两侧均已移除，再读回本轮保留和写入的向量及对应元数据，检查维度、有限值和归一化要求。按实际增删推算块数。输出 `integrity.scope=incremental` 及检查的增删和保留数（`checked_inserted`、`checked_removed`、`checked_retained`）。无变化时 `scope=unchanged`，只核对状态和水位。
 - 北京时间 03:00 起首轮执行全检，停机后补检。首次启用、重建、续建、状态不符或上轮未正常结束也要求全检。即使未新增消息也执行。全检核对所有编号配对、总数和输入是否齐全，向量范数与原消息范围沿用抽样检查。输出 `scope=full` 和触发原因。未涉及的历史损坏可能到全检才发现。零块且两侧为空、覆盖完整的索引可通过检查，检索仍要求至少一个块。定时重建和续建须在发布 completed 前通过全检。
 - 派生库单行表 `semantic_validation` 保存检查日及索引状态，不含聊天内容或向量。每轮开始独立提交凭据失效，成功且状态未再变化才恢复。增量检查失败回滚，原索引保留，下轮先核查异常基线。失败不会自动付费重嵌入全库。旧版程序忽略该表，无需回滚库。
 

@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 
 from trivae.retrieval.semantic.contracts import (
     SemanticBuildStats,
@@ -92,15 +93,18 @@ class ScheduledValidation:
         )
         return self.report or {
             "scope": stats.build_mode, "status": "valid",
-            "checked_inserted": stats.affected_chunk_count, "checked_removed": stats.removed_chunk_count,
+            "checked_inserted": stats.affected_chunk_count - stats.retained_chunk_count,
+            "checked_removed": stats.removed_chunk_count, "checked_retained": stats.retained_chunk_count,
         }
 
 
 @dataclass
 class VectorChanges:
-    """只保留本事务触及的自增主键，向量留在 SQLite。"""
+    """只跟踪受影响块的身份和主键，向量留在 SQLite。"""
 
     original_count: int
+    pending: dict[str, int] = field(default_factory=dict)
+    retained: list[int] = field(default_factory=list)
     removed: list[int] = field(default_factory=list)
     inserted: list[int] = field(default_factory=list)
 
@@ -108,10 +112,10 @@ class VectorChanges:
     def count(self) -> int:
         return self.original_count + len(self.inserted) - len(self.removed)
 
-    def remove_ranges(
+    def prepare_ranges(
         self, connection: sqlite3.Connection, table: str, ranges: Sequence[tuple[str, int | None, int | None]],
     ) -> int:
-        before = len(self.removed)
+        before = len(self.pending)
         for session_id, start, end in ranges:
             clauses = ["session_id = ?"]
             parameters: list[object] = [session_id]
@@ -123,25 +127,31 @@ class VectorChanges:
                 parameters.append(end)
             predicate = " AND ".join(clauses)
             affected = connection.execute(
-                f"SELECT vector_id, embedding_input FROM semantic_chunks WHERE {predicate} ORDER BY vector_id",
+                f"SELECT chunk_id, vector_id, embedding_input FROM semantic_chunks WHERE {predicate} ORDER BY vector_id",
                 parameters,
             )
             # vec0 对 IN (子查询) 会遍历所有编号。等值点查还可逐一拒绝缺失或无输入的旧块。
-            for key, text in affected:
+            for chunk_id, key, text in affected:
+                if chunk_id in self.pending:
+                    continue
                 row = connection.execute(f"SELECT embedding FROM {table} WHERE vector_id=?", (key,)).fetchone()
                 if row is None or text is None:
                     raise SemanticIndexStorageError(f"semantic incremental missing vector or input: {key}")
                 connection.execute("INSERT OR IGNORE INTO semantic_incremental_reuse VALUES (?, ?)", (text, row[0]))
-                connection.execute(f"DELETE FROM {table} WHERE vector_id=?", (key,))
-                self.removed.append(key)
-            connection.execute(f"DELETE FROM semantic_chunks WHERE {predicate}", parameters)
-        return len(self.removed) - before
+                self.pending[chunk_id] = key
+        return len(self.pending) - before
+
+    def remove(self, connection: sqlite3.Connection, table: str, chunk_id: str) -> None:
+        key = self.pending.pop(chunk_id)
+        connection.execute(f"DELETE FROM {table} WHERE vector_id=?", (key,))
+        connection.execute("DELETE FROM semantic_chunks WHERE vector_id=?", (key,))
+        self.removed.append(key)
 
     def verify(
         self, connection: sqlite3.Connection, table: str, state: SemanticIndexState,
         unpack: Callable[[object, int], tuple[float, ...]],
     ) -> None:
-        if state.chunk_count != self.count:
+        if self.pending or state.chunk_count != self.count:
             raise SemanticIndexStorageError("semantic incremental chunk count mismatch")
         for key in self.removed:
             if connection.execute(
@@ -150,13 +160,13 @@ class VectorChanges:
             ).fetchone():
                 raise SemanticIndexStorageError(f"semantic incremental deletion failed: {key}")
         model = state.identity.embedding
-        for key in self.inserted:
+        for key in chain(self.inserted, self.retained):
             row = connection.execute(
                 f"SELECT v.embedding FROM semantic_chunks c CROSS JOIN {table} v "
                 "WHERE c.vector_id=? AND v.vector_id=? AND c.embedding_input IS NOT NULL", (key, key),
             ).fetchone()
             if row is None:
-                raise SemanticIndexStorageError(f"semantic incremental missing new pair: {key}")
+                raise SemanticIndexStorageError(f"semantic incremental missing vector pair: {key}")
             norm = math.hypot(*unpack(row[0], model.dimension))
-            if not math.isfinite(norm) or (model.normalized and abs(norm - 1) > 1e-4):
+            if not math.isfinite(norm) or not norm or (model.normalized and abs(norm - 1) > 1e-4):
                 raise SemanticIndexStorageError(f"semantic incremental invalid vector: {key}")

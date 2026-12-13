@@ -550,10 +550,12 @@ class SemanticRetrievalTests(unittest.TestCase):
                 from trivae.capabilities.contracts import HybridSearchInput
                 from trivae.retrieval.hybrid import HybridRetrievalResult
 
-                hybrid = application.invoke_tool(
+                collector = TraceCollector(application._trace_store, trace_id="hybrid-timing", request_id="hybrid")
+                hybrid = application.capability_registry.invoke(
                     "hybrid_search",
-                    HybridSearchInput(query="budget", keyword="hot tail", session_ids=("qq:100",), limit=5),
+                    HybridSearchInput(query="budget", keyword="hot tail", session_ids=("qq:100",), limit=5, context_after=1),
                     ExecutionScope(allowed_session_ids=("qq:100",), max_results=5),
+                    trace_context=collector.operation_context("query").child("tool:hybrid"),
                 )
                 self.assertEqual(hybrid.status, "partial")
                 self.assertIsNone(hybrid.error)
@@ -561,6 +563,20 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertIn("semantic_index_lagging_tail", hybrid.data.coverage.known_gaps)
                 self.assertTrue(hybrid.data.metadata.details["semantic_index_lagging"])
                 self.assertIn("qq:100:m3", hybrid.data.primary_message_ids)
+
+                trace = project_trace(application._trace_store.read_trace("hybrid-timing"))
+                payload = next(e.payload for e in trace.timeline if e.operation == "retrieval.search.completed")
+                timings = payload["stage_timings_ms"]
+                assert timings == hybrid.data.metadata.stage_timings_ms
+                assert {"parallel", "fusion", "context", "coverage"} <= timings.keys()
+                assert {"count", "rank_and_read", "context", "forward_gaps", "total"} == timings["lexical"].keys()
+                assert {
+                    "freshness", "embedding", "dense_search", "recovery", "ranking", "context", "forward_gaps", "total"
+                } == timings["semantic"].keys()
+                for branch in ("lexical", "semantic"):
+                    durations = timings[branch]
+                    assert all(ms >= 0 for ms in durations.values())
+                    assert durations["total"] <= timings["parallel"] <= hybrid.data.metadata.latency_ms
 
                 # 增量更新后恢复完全同步；但原地篡改或删行回退依然必须显式报 SEMANTIC_INDEX_STALE。
                 application.update_semantic_index()
@@ -661,6 +677,10 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(degraded_hybrid.status, "partial")
                 self.assertIsNone(degraded_hybrid.error)
                 assert isinstance(degraded_hybrid.data, HybridRetrievalResult)
+                degraded_timings = degraded_hybrid.data.metadata.stage_timings_ms
+                assert degraded_timings["semantic"].keys() == {"total"}
+                assert 0 <= degraded_timings["semantic"]["total"] <= degraded_timings["parallel"]
+                assert "context" not in degraded_timings
                 self.assertEqual(degraded_hybrid.data.semantic_hit_count, 0)
                 self.assertGreaterEqual(degraded_hybrid.data.lexical_hit_count, 1)
                 self.assertIn("qq:100:m1", degraded_hybrid.data.primary_message_ids)

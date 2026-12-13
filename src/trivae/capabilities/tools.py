@@ -382,6 +382,8 @@ class _CapabilityTool:
                 },
                 "latency_ms": result.metadata.latency_ms,
             }
+            if isinstance(result, HybridRetrievalResult):
+                payload["stage_timings_ms"] = dict(result.metadata.stage_timings_ms)
             if isinstance(result, (RetrievalResult, HybridRetrievalResult)):
                 payload["candidate_ids"] = [hit.message.internal_message_id for hit in result.hits]
             else:

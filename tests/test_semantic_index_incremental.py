@@ -127,6 +127,49 @@ def test_incremental_reuses_exact_input_and_preserves_unaffected_row(tmp_path: P
         index.close()
 
 
+@pytest.mark.parametrize("count", [9, 20])
+def test_dense_ties_respect_scope_and_chunk_order_before_limit(tmp_path: Path, count: int) -> None:
+    index = SQLiteSemanticIndex(tmp_path / "ties.sqlite3")
+    try:
+        chunks = [chunk(f"c-{i:02}", i, "同分") for i in reversed(range(count))]
+        chunks.append(replace(chunk("a", 3, "别群"), session_id="other"))
+        index.start_rebuild(IDENTITY, len(chunks))
+        index.insert_chunks(tuple((c, (1., 0., 0.)) for c in chunks))
+        index.update_progress(len(chunks))
+        index.finish("completed")
+        result = index.dense_search(
+            IDENTITY, (1., 0., 0.), 2, session_ids=("session",), start_timestamp=2, end_timestamp=count - 1,
+        )
+        assert [(r.chunk_id, r.distance) for r in result] == [("c-02", 0.), ("c-03", 0.)]
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("valid_count", [40, 49])
+def test_legacy_zero_vector_cannot_displace_finite_top_k(tmp_path: Path, valid_count: int) -> None:
+    index = SQLiteSemanticIndex(tmp_path / "legacy.sqlite3")
+    identity = replace(IDENTITY, embedding=replace(IDENTITY.embedding, normalized=False))
+    try:
+        index.start_rebuild(identity, valid_count + 1)
+        index.insert_chunks(tuple(
+            (chunk(f"c{i:02}", i, "legacy"), (2., 0., 0.)) for i in range(valid_count + 1)
+        ))
+        index.update_progress(valid_count + 1)
+        index.finish("completed")
+        with index._connection as db:
+            db.execute("UPDATE semantic_vectors_3 SET embedding='[0,0,0]' WHERE vector_id=?", (valid_count + 1,))
+        result = index.dense_search(identity, (1., 0., 0.), 40, session_ids=("session",))
+        assert [hit.chunk_id for hit in result] == [f"c{i:02}" for i in range(40)]
+        with pytest.raises(SemanticIndexStorageError, match="cosine"):
+            index.dense_search(identity, (1., 0., 0.), valid_count + 1)
+        with pytest.raises(SemanticIndexStorageError, match="cosine"):
+            index.dense_search(identity, (0., 0., 0.), 1)
+        with pytest.raises(SemanticIndexStorageError, match="cosine"):
+            index.integrity_report(identity, sample_size=valid_count + 1)
+    finally:
+        index.close()
+
+
 def test_stale_builder_cannot_publish_a_plan_for_an_old_base(tmp_path: Path) -> None:
     """两个连接从相同基线规划，较晚获得锁的 builder 必须拒绝旧计划。"""
 

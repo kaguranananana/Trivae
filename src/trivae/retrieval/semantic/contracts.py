@@ -397,6 +397,7 @@ class SemanticBuildStats:
     affected_message_count: int = 0
     affected_chunk_count: int = 0
     removed_chunk_count: int = 0
+    retained_chunk_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         seconds = self.elapsed_ms / 1000
@@ -588,7 +589,7 @@ class SemanticIndexStore(Protocol):
     def prepare_incremental_ranges(
         self, ranges: Sequence[tuple[str, int | None, int | None]],
     ) -> int:
-        """暂存旧输入及向量，并删除安全范围内旧块，返回删除数。"""
+        """暂存安全范围内的旧输入及向量，返回去重后的旧块数。"""
 
     def reusable_vectors(self, chunks: Sequence[SemanticChunk]) -> dict[str, tuple[float, ...]]:
         """精确比较相同 identity 的输入全文，返回受影响范围内可复用向量。"""

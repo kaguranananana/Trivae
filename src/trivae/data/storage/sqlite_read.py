@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
+from concurrent.futures import Future
 from contextlib import AbstractContextManager
 from pathlib import Path
 from time import perf_counter
@@ -70,6 +71,9 @@ from trivae.retrieval.structured import (
     message_sort_key,
 )
 
+_ForwardInventory = tuple[int, tuple[str, ...]]
+_InventoryKey = tuple[int, ScopeFilters]
+
 
 class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     """只读读取 adapter，集中承载 Structured、Lexical 和 Context SQL。"""
@@ -80,7 +84,8 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         self._pool = ThreadLocalReadConnectionPool(self._open_readonly_connection)
         self._pool.get()
         self._forward_lock = threading.Lock()
-        self._forward_inventory: tuple[int, int, tuple[tuple[str, int, str], ...]] | None = None
+        self._forward_inventories: dict[bool, tuple[_InventoryKey, _ForwardInventory]] = {}
+        self._forward_scans: dict[_InventoryKey, Future[_ForwardInventory]] = {}
         self._lexical_shared_lock = threading.Lock()
         self._lexical_shared_fingerprint: list[tuple[object, ...] | None] = [None]
 
@@ -350,53 +355,54 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def count_forwarded_messages(self) -> int:
         """统计转发 occurrence；不把它混入普通消息数量与成员事实。"""
 
-        return self._read_forward_inventory()[1]
+        return self._read_forward_inventory(ScopeFilters())[0]
 
-    def _read_forward_inventory(self) -> tuple[int, int, tuple[tuple[str, int, str], ...]]:
-        """一次遍历建立轻量覆盖清单，避免每次检索重新解析全库 JSON。"""
+    def _read_forward_inventory(self, scope: ScopeFilters) -> tuple[int, tuple[str, ...]]:
+        """全库和最近一个受限范围各留一份。只有同版本、同范围的读者才等待同一次解析。"""
 
         with _read_snapshot(self._connection):
             revision = self.canonical_revision()
+            scoped = scope != ScopeFilters()
+            key = (revision, scope)
             with self._forward_lock:
-                if self._forward_inventory is not None and self._forward_inventory[0] == revision:
-                    return self._forward_inventory
-            count = 0
-            gaps: list[tuple[str, int, str]] = []
-            for tree in self._iter_forward_trees(256):
-                count += len(tree.messages)
-                gaps.extend(
-                    (tree.root.session_id, tree.root.timestamp, f"{tree.root.internal_message_id}:{path}")
-                    for path in tree.root.unexpanded_forward_paths
-                )
-            # 版本跨遍历变化意味着无法给出一致覆盖事实，必须让调用方看到失败。
-            if self.canonical_revision() != revision:
-                raise RetrievalError("Canonical messages changed while reading forward coverage")
-        inventory = (revision, count, tuple(gaps))
-        with self._forward_lock:
-            self._forward_inventory = inventory
-        return inventory
+                cached = self._forward_inventories.get(scoped)
+                if cached is not None and cached[0] == key:
+                    return cached[1]
+                scan = self._forward_scans.get(key)
+                owner = scan is None
+                if scan is None:
+                    scan = self._forward_scans[key] = Future()
+            if not owner:
+                return scan.result()
+            try:
+                count = 0
+                gaps: list[str] = []
+                for tree in self._iter_forward_trees(256, scope if scoped else None):
+                    count += len(tree.messages)
+                    gaps.extend(f"{tree.root.internal_message_id}:{path}" for path in tree.root.unexpanded_forward_paths)
+                if self.canonical_revision() != revision:
+                    raise RetrievalError("Canonical messages changed while reading forward coverage")
+                result = (count, tuple(gaps))
+                with self._forward_lock:
+                    self._forward_inventories[scoped] = (key, result)
+                scan.set_result(result)
+                return result
+            except BaseException as exc:
+                scan.set_exception(exc)
+                raise
+            finally:
+                with self._forward_lock:
+                    del self._forward_scans[key]
 
     def forward_content_gaps(self, scope: ScopeFilters) -> tuple[str, ...]:
-        """按当前群和转发时间表达导出缺失，即使查询零命中也不宣称完整覆盖。"""
+        """缺失正文无法证明发送者或类型，覆盖事实只受外层群聊和时间约束。"""
 
-        # 缺失正文无法证明发送者或类型，覆盖事实只受已知的外层群聊/时间范围约束。
-        if (
-            scope.session_ids is not None
-            or scope.start_timestamp is not None
-            or scope.end_timestamp is not None
-        ):
-            gap_scope = ScopeFilters(
-                session_ids=scope.session_ids,
-                start_timestamp=scope.start_timestamp,
-                end_timestamp=scope.end_timestamp,
-            )
-            with _read_snapshot(self._connection):
-                return tuple(
-                    f"{tree.root.internal_message_id}:{path}"
-                    for tree in self._iter_forward_trees(256, gap_scope)
-                    for path in tree.root.unexpanded_forward_paths
-                )
-        return tuple(locator for _session_id, _timestamp, locator in self._read_forward_inventory()[2])
+        gap_scope = ScopeFilters(
+            session_ids=scope.session_ids,
+            start_timestamp=scope.start_timestamp,
+            end_timestamp=scope.end_timestamp,
+        )
+        return self._read_forward_inventory(gap_scope)[1]
 
     def iter_semantic_messages(
         self, batch_size: int, *, scope: ScopeFilters | None = None

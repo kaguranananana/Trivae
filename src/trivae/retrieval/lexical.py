@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from time import perf_counter
-
 from trivae.retrieval.context import ContextExpander, context_scope
 from trivae.retrieval.structured import (
     ORDERING_DESCRIPTION,
@@ -13,6 +11,7 @@ from trivae.retrieval.structured import (
     RetrievalMetadata,
     RetrievalResult,
 )
+from trivae.retrieval.timing import RetrievalTimer
 
 
 class LexicalRetrieval:
@@ -25,9 +24,11 @@ class LexicalRetrieval:
     def search(self, query: LexicalQuery) -> RetrievalResult:
         """返回 lexical hits 和合并后的 bounded messages。"""
 
-        started = perf_counter()
+        timer = RetrievalTimer()
         total_hits = self.repository.count_lexical_hits(query)
+        timer.mark("count")
         hits = self.repository.read_lexical_hits(query)
+        timer.mark("rank_and_read")
         expansion = self.context_expander.expand(
             hits=hits,
             before=query.context_before,
@@ -36,8 +37,10 @@ class LexicalRetrieval:
             scope=context_scope(query),
             search=True,
         )
+        timer.mark("context")
         gaps = self.repository.forward_content_gaps(query)
-        latency_ms = (perf_counter() - started) * 1000
+        timer.mark("forward_gaps")
+        latency_ms = timer.elapsed_ms()
 
         # total_hits 超过本次 bounded hit fetch 时，不能声称所有真实 hit 都已返回。
         partial = total_hits > len(hits) or expansion.partial
@@ -62,6 +65,7 @@ class LexicalRetrieval:
                 ordering=("round-robin per keyword, " if query.discussion and query.discussion.extra_keywords else "")
                 + "FTS5 score ASC, " + ORDERING_DESCRIPTION,
                 latency_ms=latency_ms,
+                stage_timings_ms=timer.stages,
                 context_priority=expansion.context_priority,
                 details={
                     "returned_hits": len(hits),

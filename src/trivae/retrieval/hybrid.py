@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from time import perf_counter
 from typing import Literal
 
 from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT, MAX_LEXICAL_RESULT_LIMIT, MAX_SEMANTIC_RESULT_LIMIT
@@ -16,6 +15,7 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexStale,
     SemanticIndexUnavailable,
     SemanticQuery,
+    SemanticRetrievalResult,
 )
 from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 from trivae.retrieval.structured import (
@@ -28,6 +28,7 @@ from trivae.retrieval.structured import (
     SearchScope,
     message_sort_key,
 )
+from trivae.retrieval.timing import RetrievalTimer
 
 RRF_K = 60
 
@@ -116,7 +117,7 @@ class HybridRetrieval:
         self.context_expander = context_expander or ContextExpander(self.repository)
 
     def search(self, query: HybridQuery) -> HybridRetrievalResult:
-        started = perf_counter()
+        timer = RetrievalTimer()
         scope_kwargs = {
             "session_ids": query.session_ids,
             "start_timestamp": query.start_timestamp,
@@ -148,9 +149,22 @@ class HybridRetrieval:
         )
         # 利用线程隔离只读连接池，真正并行执行 FTS5 词法与 Dense 语义召回。
         semantic_error: SemanticIndexStale | SemanticIndexUnavailable | None = None
+        semantic_timing: dict[str, object] = {}
+
+        def search_semantic() -> SemanticRetrievalResult:
+            # 即使降级，也记录工作线程实际耗时，不把等待词法分支的时间算进来。
+            branch = RetrievalTimer()
+            try:
+                result = self.semantic_retrieval.search(sem_query)
+                semantic_timing.update(result.metadata.stage_timings_ms)
+                return result
+            finally:
+                semantic_timing["total"] = branch.elapsed_ms()
+
+        timer.mark("prepare")
         with ThreadPoolExecutor(max_workers=2) as executor:
             lex_future = executor.submit(self.lexical_retrieval.search, lex_query)
-            sem_future = executor.submit(self.semantic_retrieval.search, sem_query)
+            sem_future = executor.submit(search_semantic)
             lex_result = lex_future.result()
             try:
                 sem_result = sem_future.result()
@@ -158,6 +172,7 @@ class HybridRetrieval:
                 sem_result = None
                 semantic_error = exc
 
+        timer.mark("parallel")
         messages_by_id: dict[str, MessageProjection] = {}
         lex_hits_by_id: dict[str, MessageHit] = {}
         lex_ranks: dict[str, int] = {}
@@ -199,6 +214,7 @@ class HybridRetrieval:
         )
         primary_ids = tuple(hit.message.internal_message_id for hit in hits)
 
+        timer.mark("fusion")
         expansion = None
         if (query.context_before > 0 or query.context_after > 0) and hits:
             expansion = self.context_expander.expand(
@@ -211,6 +227,7 @@ class HybridRetrieval:
             )
             expanded_messages = expansion.messages
             exp_partial, exp_truncated = expansion.partial, expansion.truncated
+            timer.mark("context")
         else:
             expanded_messages = tuple(hit.message for hit in hits)
             exp_partial, exp_truncated = False, False
@@ -257,6 +274,7 @@ class HybridRetrieval:
         if query.resolved_time_range is not None:
             details["resolved_time_range"] = dict(query.resolved_time_range)
 
+        timer.mark("coverage")
         return HybridRetrievalResult(
             query=query,
             filters=query.to_dict(),
@@ -282,7 +300,12 @@ class HybridRetrieval:
                     if semantic_error is not None
                     else "rrf(fts5_bm25, cosine_similarity) DESC"
                 ),
-                latency_ms=(perf_counter() - started) * 1000,
+                latency_ms=timer.elapsed_ms(),
+                stage_timings_ms={
+                    **timer.stages,
+                    "lexical": {**lex_result.metadata.stage_timings_ms, "total": lex_result.metadata.latency_ms},
+                    "semantic": semantic_timing,
+                },
                 context_priority=expansion.context_priority if expansion else (),
                 details=details,
             ),

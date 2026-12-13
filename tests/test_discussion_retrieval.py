@@ -14,6 +14,7 @@ from tests.test_ingestion import make_message, write_export
 from tests.test_tool_result_budget import _dynamic_settings
 from trivae.bootstrap.application import create_application
 from trivae.capabilities.contracts import BEIJING_TIMEZONE, ExecutionScope
+from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.query.evidence.recovery import finalize_answer_gracefully
 from trivae.query.runtime.contracts import AgentRunRequest, RuntimeContext
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
@@ -25,6 +26,7 @@ from trivae.query.runtime.openai_tools import (
 from trivae.query.streaming import project_tool_result_structure
 from trivae.retrieval.discussion import discussion_keywords
 from trivae.retrieval.semantic.contracts import SemanticIndexUnavailable
+from trivae.retrieval.structured import MessageQuery, ScopeFilters
 
 MIDNIGHT = 1_797_004_800_000
 NOW = datetime(2026, 12, 12, 16, 7, tzinfo=BEIJING_TIMEZONE)
@@ -174,6 +176,27 @@ def test_discussion_is_opt_in_for_exact_lookup_and_keeps_explicit_neighbors(disc
         "reply",
         "late",
     ]
+
+
+def test_scoped_neighbor_hydration_does_not_walk_group_history(indexed_chat, tmp_path):
+    indexed_chat([make_message(str(i), i, MIDNIGHT + i, "turn") for i in range(3000)])
+    repo = SQLiteCanonicalReadRepository(tmp_path / "discussion.sqlite3")
+    steps = 0
+
+    def count_steps():
+        nonlocal steps
+        steps += 100
+        return 0
+
+    try:
+        anchors = repo.read_messages(MessageQuery(session_ids=("qq:100",), start_timestamp=MIDNIGHT + 1500, limit=1))
+        repo._connection.set_progress_handler(count_steps, 100)
+        neighbors = repo.read_search_neighbors(anchors, ScopeFilters(session_ids=("qq:100",)), 2, 2, 4)
+        assert [m.source_message_id for m in neighbors] == ["1499", "1501", "1498", "1502"]
+        # 给点查和两次短范围查留出余量，一次整群扫描就会超过预算。
+        assert steps < 10000
+    finally:
+        repo.close()
 
 
 def test_same_second_overlapping_hits_and_batch_boundary(indexed_chat):
