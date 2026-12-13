@@ -715,3 +715,15 @@ def test_attached_links_preserve_markdown_punctuation(indexed_chat):
     _, ctx = invoke(indexed_chat(rows), "lexical_search", {"keyword": "Orchid", "discussion": True})
     final = finalize_answer_gracefully("演示 [m1-1]。", run_id=ctx.run_id, tool_results=tuple(ctx.tool_results), scope=ctx.scope)
     assert f"<{url}>" in final.artifact.answer_text
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "get_recent_messages"])
+def test_calendar_window_intersects_scope_without_loosening_explicit_filters(discussion, name):
+    scope = ExecutionScope(start_timestamp=MIDNIGHT + 29000, end_timestamp=MIDNIGHT + 31000)
+    args = {"keyword": "Alpha"} if name == "lexical_search" else {}
+    payload, ctx = invoke(discussion, name, {**args, "calendar": "today"}, scope=scope)
+    assert payload["status"] == "ok"
+    assert {item.message.source_message_id for item in ctx.tool_results[0].message_items} == {"hit-29", "anchor"}
+    for outside in ({"calendar": "yesterday"}, {"start_timestamp": MIDNIGHT}, {"end_timestamp": MIDNIGHT + 31001}):
+        error, _ = invoke(discussion, name, {**args, **outside}, scope=scope)
+        assert error["error"]["code"] == "SCOPE_VIOLATION"

@@ -178,6 +178,12 @@ class EvaluationRunner:
                 raise EvaluationContractError("case time_context.as_of must be an ISO datetime with timezone") from exc
             if parsed.utcoffset() is None:
                 raise EvaluationContractError("case time_context.as_of must have a timezone")
+            latest = resolved_snapshot.relevant_time_range[1]
+            cutoff = case.data_access_scope.end_timestamp
+            # 名义时钟只影响日历。无日期搜索、上下文与 SQL 都必须由同一可信范围挡住未来消息。
+            exclusive = int(parsed.timestamp() * 1000) + 1
+            if latest is not None and latest >= exclusive and (cutoff is None or cutoff > exclusive):
+                raise EvaluationContractError("historical case requires end_timestamp at or before as_of + 1 ms")
             time_snapshot["time_context"] = {"as_of": as_of}
             prior_context = (ModelContextMessage(
                 role="user",

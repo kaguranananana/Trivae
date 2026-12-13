@@ -388,3 +388,34 @@ def test_single_han_recovers_forward_occurrences_without_preview(forward_fixture
     assert all(hit.message.forward is not None and hit.message.timestamp == 10_000 for hit in result.hits)
     preview = forward_fixture.lexical.search(LexicalQuery(keyword="密", context_before=0, context_after=0))
     assert preview.total_hits == 0
+
+
+def test_eval_binds_forward_occurrence_by_forward_time_and_keeps_independent_groups(forward_fixture):
+    import hashlib
+    from dataclasses import replace
+
+    from tests.test_evaluation import _case
+    from trivae.capabilities.contracts import ExecutionScope
+    from trivae.evaluation.contracts import EvaluationContractError
+    from trivae.evaluation.diagnosis import _inventory, finding_record
+
+    seed = _case()
+    scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=10_000, end_timestamp=11_000)
+    case = replace(seed, data_access_scope=scope, reference_findings=())
+    mid = "qq:100:outer-a#forward:0.0"
+    inv = _inventory({"message_inventory": {k: [[mid]] for k in ("returned", "visible", "full", "cited")}})
+    fact = seed.reference_findings[0]
+    ref = fact.reference_evidence[0]
+    digest = hashlib.sha256("可以通过远程连接排查问题".encode()).hexdigest()
+    first = replace(ref, locator={"message_id": mid, "group": "other", "content_sha256": digest})
+    second = replace(ref, evidence_id="other", locator={"message_id": "qq:100:outer-a#forward:0.4"})
+    finding = replace(fact, reference_evidence=(first, second))
+    groups = finding_record(forward_fixture.reader, case, finding, inv)["groups"]
+    assert [g["status"] for g in groups] == ["full", "not_returned"]
+    assert groups[0]["sources"][0]["cited"]
+    wrong = replace(first, locator={**first.locator, "content_sha256": "invalid"})
+    with pytest.raises(EvaluationContractError, match="content changed"):
+        finding_record(forward_fixture.reader, case, replace(fact, reference_evidence=(wrong,)), inv)
+    with pytest.raises(EvaluationContractError, match="outside query scope"):
+        finding_record(forward_fixture.reader, replace(case, data_access_scope=ExecutionScope(end_timestamp=10_000)),
+                       finding, inv)

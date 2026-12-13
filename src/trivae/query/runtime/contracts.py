@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, Mapping, Protocol
 
-from trivae.capabilities.contracts import BEIJING_TIMEZONE, CapabilityContractError, ExecutionScope
+from trivae.capabilities.contracts import (
+    BEIJING_TIMEZONE,
+    CapabilityContractError,
+    CapabilityScopeError,
+    ExecutionScope,
+)
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.query.evidence import ToolResultRecord
 from trivae.query.evidence.transcript import SeenMessages
@@ -192,13 +197,23 @@ class RuntimeContext:
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         monday = today - timedelta(days=today.weekday())
         if calendar == "yesterday":
-            return int((today - timedelta(days=1)).timestamp()) * 1000, int(today.timestamp()) * 1000
-        if calendar == "last_week":
-            return int((monday - timedelta(weeks=1)).timestamp()) * 1000, int(monday.timestamp()) * 1000
-        if calendar not in ("today", "this_week"):
+            begin, stop = today - timedelta(days=1), today
+        elif calendar == "last_week":
+            begin, stop = monday - timedelta(weeks=1), monday
+        elif calendar in ("today", "this_week"):
+            begin = today if calendar == "today" else monday
+            stop = now + timedelta(milliseconds=1)
+        else:
             raise CapabilityContractError("unknown calendar period")
-        begin = today if calendar == "today" else monday
-        return int(begin.timestamp()) * 1000, int(now.timestamp() * 1000) + 1
+        # 日历由 Host 展开，只查询与权限相交的部分。显式时间戳仍由 Capability 原样校验。
+        lower, upper = int(begin.timestamp() * 1000), int(stop.timestamp() * 1000)
+        if self.scope.start_timestamp is not None:
+            lower = max(lower, self.scope.start_timestamp)
+        if self.scope.end_timestamp is not None:
+            upper = min(upper, self.scope.end_timestamp)
+        if lower >= upper:
+            raise CapabilityScopeError("calendar period is outside trusted scope")
+        return lower, upper
 
     def resolve_tool_call_id(self, provider_tool_call_id: str | None) -> str:
         """为一次 SDK tool call 分配稳定的 Trivae-owned identity。"""

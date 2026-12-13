@@ -29,9 +29,9 @@ def test_inventory_keeps_ids_beyond_summary_caps_and_distinguishes_unknown_proje
     assert "qq:100:m401" not in set(chain.from_iterable(inv["direct"]))
 
 
-def test_evidence_groups_separate_alternatives_preview_and_unavailable(tmp_path):
-    import sqlite3
-    from contextlib import closing
+def test_evidence_groups_separate_alternatives_preview_and_unavailable():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
     import pytest
 
@@ -51,17 +51,17 @@ def test_evidence_groups_separate_alternatives_preview_and_unavailable(tmp_path)
         "returned": [["shown", "preview", "clipped", "unknown"]], "visible": [["shown", "preview"]],
         "full": [["shown"]], "unknown_visibility": [["unknown"]], "cited": [],
     }})
-    with closing(sqlite3.connect(tmp_path / "test.db")) as db:
-        db.execute("CREATE TABLE messages(internal_message_id, session_id, timestamp, content_text)")
-        db.executemany("INSERT INTO messages VALUES (?, 'session:test', 1, 'text')", [(r.evidence_id,) for r in refs[1:-1]])
-        row = finding_record(db, case, f, inv)
-        assert [g["status"] for g in row["groups"]] == [
-            "full", "preview_only", "not_projected", "not_returned", "unknown", "unavailable"
-        ]
-        assert finding_record(db, case, f, _inventory({}))["groups"][1]["status"] == "unknown"
-        db.execute("UPDATE messages SET session_id='outside'")
-        with pytest.raises(EvaluationContractError, match="outside query scope"):
-            finding_record(db, case, f, inv)
+    db = Mock()
+    message = SimpleNamespace(session_id="session:test", timestamp=1, normalized_content="text")
+    db.read_message_by_id.side_effect = lambda mid: None if mid in {"missing", "gone"} else message
+    row = finding_record(db, case, f, inv)
+    assert [g["status"] for g in row["groups"]] == [
+        "full", "preview_only", "not_projected", "not_returned", "unknown", "unavailable"
+    ]
+    assert finding_record(db, case, f, _inventory({}))["groups"][1]["status"] == "unknown"
+    message.session_id = "outside"
+    with pytest.raises(EvaluationContractError, match="outside query scope"):
+        finding_record(db, case, f, inv)
     with pytest.raises(EvaluationContractError, match="exceeds"):
         _inventory({"message_inventory": {"returned": [], "visible": [["not-returned"]]}})
 
@@ -157,3 +157,119 @@ def test_cli_replays_a_failed_run_without_calling_the_judge(tmp_path):
     assert report["estimated_run_cny"] is None and report["estimated_new_calls_cny"] == 0
     assert main(args) == 1
     assert main([*args, "--output", str(tmp_path / "new.json"), "--live"]) == 1
+
+
+def test_run_and_result_must_match_before_diagnosis(tmp_path):
+    import json
+
+    import pytest
+
+    from tests.test_evaluation import _case
+    from tests.test_evaluation_platform import _local_run, _make_data
+    from trivae.evaluation.contracts import DatasetSnapshot, EvaluationContractError
+    from trivae.evaluation.diagnosis import evidence_records
+    from trivae.evaluation.frozen_data import freeze_data
+
+    canonical, _ = _make_data(tmp_path)
+    frozen = freeze_data(canonical, None, tmp_path / "freeze")
+    case = replace(_case(snapshot=DatasetSnapshot.from_dict(frozen["snapshot"])), reference_findings=())
+    run = _local_run(tmp_path, case=case)
+    manifest = {"snapshot": frozen["snapshot"], "freeze_id": frozen["freeze_id"], "cases": [case.to_dict()],
+                "runs": [{"run_id": run.run_id, "case": case.identity, "trace_id": run.trace_id}]}
+    (tmp_path / "experiment.json").write_text(json.dumps(manifest))
+    for section, field, value in (("query_result", "trace_id", "another"),
+                                  ("query_request", "scope", {}), ("query_request", "request_id", "another")):
+        record = run.to_dict()
+        record[section][field] = value
+        (tmp_path / "runs.json").write_text(json.dumps([record]))
+        with pytest.raises(EvaluationContractError, match="does not match"):
+            evidence_records(tmp_path, tmp_path / "freeze/freeze.json")
+
+
+def _judge_input(question="Q"):
+    return {"question": question, "time_context": None, "answer": "a。",
+            "findings": [{"id": "A", "fact": "first", "groups": []}], "tool_behavior": {},
+            "provider": "deepseek", "model": "deepseek-flash", "delivered": True,
+            "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1}}
+
+
+def test_live_judges_share_one_receipt_and_never_publish_partial_json(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    import pytest
+
+    from trivae.config.settings import load_settings
+    from trivae.evaluation import finding_judge
+    from trivae.query.runtime.model_completion import ModelCompletion
+
+    settings = load_settings({"DEEPSEEK_API_KEY": "fixture"}, model_id="deepseek-flash")
+    calls = []
+
+    async def model(*args, **kwargs):
+        calls.append(1)
+        await asyncio.sleep(0.01)
+        return ModelCompletion('{"checks":[{"id":"A","state":"完整","reason":"ok","lines":[1]}]}',
+                               settings.provider, settings.model_name, {}, "stop", _judge_input()["usage"], 10)
+
+    monkeypatch.setattr(finding_judge, "complete_json", model)
+    rows = [_judge_input(), _judge_input()]
+
+    async def concurrent():
+        await asyncio.gather(*(finding_judge._judge(r, settings, tmp_path, True) for r in rows))
+
+    asyncio.run(concurrent())
+    assert len(calls) == 1
+    assert sorted(r["judge"]["cached"] for r in rows) == [False, True]
+    monkeypatch.setattr(finding_judge, "evidence_records", lambda *_: [_judge_input(), _judge_input()])
+    report = asyncio.run(finding_judge.diagnose(tmp_path, tmp_path, judge=settings, cache=tmp_path,
+                                               live=False, prices=[0.02, 1, 4]))
+    assert report["estimated_run_cny"] == 0.000042  # two queries, one judge receipt
+    assert report["estimated_new_calls_cny"] == 0
+
+    def interrupt(entry, stream, **kwargs):
+        stream.write("{")
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dump", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            asyncio.run(finding_judge._judge(_judge_input("new"), settings, tmp_path, True))
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    asyncio.run(finding_judge._judge(_judge_input("new"), settings, tmp_path, True))
+
+
+def test_terminal_provider_error_preserves_diagnosis_and_prevents_further_calls(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock
+
+    from trivae.config.settings import load_settings
+    from trivae.evaluation import finding_judge
+    from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesError
+
+    settings = load_settings({}, model_id="gpt-plus")
+    error = ChatGPTResponsesError("quota_exceeded", "private body", {"status_code": 429})
+    model = AsyncMock(side_effect=error)
+    monkeypatch.setattr(finding_judge, "complete_json", model)
+    monkeypatch.setattr(finding_judge, "evidence_records", lambda *_: [_judge_input(), _judge_input("next")])
+    report = asyncio.run(finding_judge.diagnose(tmp_path, tmp_path, judge=settings, cache=tmp_path, live=True))
+    assert model.await_count == 1
+    assert [r["judge"]["status"] for r in report["runs"]] == ["failed", "skipped"]
+    assert report["counts"] == {"not_judged": 2}
+    assert "private body" not in json.dumps(report)
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_historical_case_requires_a_cutoff_if_snapshot_includes_future_rows(tmp_path):
+    import pytest
+
+    from tests.test_evaluation import _case
+    from tests.test_evaluation_platform import _local_run
+    from trivae.evaluation.contracts import EvaluationContractError
+
+    case = replace(_case(), reference_findings=(), time_context={"as_of": "1970-01-01T00:00:00.200+00:00"})
+    with pytest.raises(EvaluationContractError, match="end_timestamp"):
+        _local_run(tmp_path, case)
+    limited = replace(case, data_access_scope=replace(case.data_access_scope, end_timestamp=201))
+    assert _local_run(tmp_path, limited).query_request["scope"]["end_timestamp"] == 201

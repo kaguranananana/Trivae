@@ -1,17 +1,22 @@
 """Optional one-call-per-answer semantic checks. No tools, raw chats or retrieval labels in judge input."""
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import hashlib
 import json
 import math
+import os
 import re
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from trivae.config.settings import ModelSettings
-from trivae.query.runtime.model_completion import ModelCompletionError, complete_json
+from trivae.query.completion import CompletionProviderError
+from trivae.query.runtime.model_completion import complete_json
 
 from .contracts import EvaluationContractError
 from .diagnosis import diagnosis, evidence_records
@@ -48,7 +53,28 @@ def parse_checks(content: str, ids: list[str], lines: list[str]) -> list[dict[st
     return validated
 
 
-async def _judge(row: dict[str, Any], settings: ModelSettings, cache: Path, live: bool) -> None:
+async def _fill_cache(path: Path, settings: ModelSettings, user: str) -> bool:
+    """Serialize live calls per key. Publish complete JSON only, without overwriting another receipt."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+        if path.exists():
+            return False
+        response = await complete_json(settings, system_prompt=PROMPT, user_prompt=user)
+        with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8") as stream:
+            json.dump({"key": path.stem, **asdict(response)}, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.link(stream.name, path)
+        return True
+
+
+async def _judge(row: dict[str, Any], settings: ModelSettings, cache: Path, live: bool,
+                 *, stopped: bool = False) -> None:
     lines = answer_lines(row["answer"])
     criteria = {f["id"]: f["fact"] for f in row["findings"]}
     payload = {"question": row["question"], "time_context": row["time_context"], "criteria": criteria,
@@ -57,23 +83,17 @@ async def _judge(row: dict[str, Any], settings: ModelSettings, cache: Path, live
     identity = json.dumps([settings.to_safe_dict(), PROMPT, user], sort_keys=True, ensure_ascii=False)
     key = hashlib.sha256(identity.encode()).hexdigest()
     path = cache / f"{key}.json"
-    cached = path.exists()
-    if cached:
-        entry = json.loads(path.read_text(encoding="utf-8"))
-        if entry["key"] != key:
-            raise EvaluationContractError("Judge cache identity mismatch")
-    else:
+    cached = True
+    if not path.exists():
+        if stopped:
+            row["judge"] = {"status": "skipped", "error": "provider stopped inference"}
+            return
         if not live:
             raise EvaluationContractError("Judge result not cached. Use --live for new requests")
-        cache.mkdir(parents=True, exist_ok=True)
-        try:
-            response = await complete_json(settings, system_prompt=PROMPT, user_prompt=user)
-        except ModelCompletionError as exc:
-            row["judge"] = {"status": "failed", "error": str(exc), "usage": None, "cached": False}
-            return
-        entry = {"key": key, **asdict(response)}
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump(entry, stream, ensure_ascii=False, indent=2)
+        cached = not await _fill_cache(path, settings, user)
+    entry = json.loads(path.read_text(encoding="utf-8"))
+    if entry["key"] != key:
+        raise EvaluationContractError("Judge cache identity mismatch")
     row["judge"] = {k: entry[k] for k in ("key", "usage", "provider", "model", "finish_reason", "latency_ms")}
     row["judge"]["cached"] = cached
     try:
@@ -115,15 +135,26 @@ async def diagnose(record_dir: Path, freeze_manifest: Path, *, judge: ModelSetti
             raise EvaluationContractError("Use non-negative prices for one provider and model only")
     costs: list[float | None] = []
     new_costs: list[float | None] = []
+    counted: set[str] = set()
+    stopped = False
     for row in rows:
         if judge and cache and row["answer"] and row["delivered"] and row["findings"]:
-            await _judge(row, judge, cache, live)
+            try:
+                await _judge(row, judge, cache, live, stopped=stopped)
+            except CompletionProviderError as exc:
+                stopped = exc.stops_inference
+                row["judge"] = {"status": "failed", "error": type(exc).__name__, "stops_inference": stopped,
+                                "usage": None, "cached": False}
         if prices is not None:
             costs.append(estimate_cny(row["usage"], prices))
             row["estimated_agent_cny"] = costs[-1]
-            if "judge" in row:
-                receipt = row["judge"]
-                costs.append(estimate_cny(receipt["usage"], prices))
+            receipt = row.get("judge")
+            if receipt and receipt["status"] != "skipped":
+                # Repetitions can reuse one receipt. Count it once even on offline replay.
+                key = receipt.get("key")
+                costs.append(0.0 if key in counted else estimate_cny(receipt["usage"], prices))
+                if key is not None:
+                    counted.add(key)
                 row["estimated_judge_cny"] = costs[-1]
                 if not receipt["cached"]:
                     new_costs.append(costs[-1])

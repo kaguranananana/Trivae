@@ -12,17 +12,18 @@ from openai import AsyncOpenAI, OpenAIError
 from trivae.auth import ChatGPTAuthManager
 from trivae.config.model_capabilities import resolve_reasoning_effort
 from trivae.config.settings import ModelSettings
+from trivae.query.completion import CompletionProviderError
 from trivae.query.runtime.chatgpt_responses import (
     ChatGPTResponsesModel,
     project_response_usage,
 )
 
 
-class ModelCompletionError(RuntimeError):
+class ModelCompletionError(CompletionProviderError):
     """A sanitized one-shot completion failure with provider diagnostics."""
 
     def __init__(self, message: str, observation: dict[str, object]) -> None:
-        super().__init__(message)
+        super().__init__(message, stops_inference=observation.get("status_code") in (401, 402, 403, 429))
         self.observation = observation
 
 

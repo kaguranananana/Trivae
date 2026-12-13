@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+
+from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
+from trivae.retrieval.structured import CanonicalReadRepository
 
 from .contracts import (
     EvaluationCaseBundle,
@@ -24,7 +26,7 @@ Inventory = dict[str, set[str] | None]
 
 
 def _inventory(result: dict[str, Any]) -> Inventory:
-    raw = result.get("message_inventory") or {}
+    raw = result.get("message_inventory", {})
     if not isinstance(raw, dict):
         raise EvaluationContractError("Invalid message inventory")
     stages: Inventory = {}
@@ -50,17 +52,15 @@ def _inventory(result: dict[str, Any]) -> Inventory:
     return stages
 
 
-def _source(db: sqlite3.Connection, case: EvaluationCaseBundle, ref: ReferenceEvidence, inv: Inventory) -> dict[str, Any]:
+def _source(db: CanonicalReadRepository, case: EvaluationCaseBundle, ref: ReferenceEvidence, inv: Inventory) -> dict[str, Any]:
     mid = ref.locator.get("message_id")
     item: dict[str, Any] = {"evidence_id": ref.evidence_id, "message_id": mid, "available": False}
     if ref.source_type != "message" or not isinstance(mid, str) or not mid:
         return item
-    row = db.execute(
-        "SELECT session_id, timestamp, content_text FROM messages WHERE internal_message_id=?", (mid,)
-    ).fetchone()
-    if row is None:
+    message = db.read_message_by_id(mid)
+    if message is None:
         return item
-    session, timestamp, body = row
+    session, timestamp, body = message.session_id, message.timestamp, message.normalized_content
     scope = case.data_access_scope
     if ((scope.allowed_session_ids is not None and session not in scope.allowed_session_ids)
             or (scope.start_timestamp is not None and timestamp < scope.start_timestamp)
@@ -93,15 +93,15 @@ def _group_status(items: list[dict[str, Any]]) -> str:
     raise EvaluationContractError("Unexpected evidence state")
 
 
-def finding_record(db: sqlite3.Connection, case: EvaluationCaseBundle, finding: ReferenceFinding,
+def finding_record(db: CanonicalReadRepository, case: EvaluationCaseBundle, finding: ReferenceFinding,
                    inventory: Inventory) -> dict[str, Any]:
-    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    groups: dict[tuple[bool, str], list[dict[str, Any]]] = defaultdict(list)
     for ref in finding.reference_evidence:
         group = ref.locator.get("group", ref.evidence_id)
         if not isinstance(group, str) or not group.strip():
             raise EvaluationContractError("Evidence group must be a non-empty string")
-        groups[group].append(_source(db, case, ref, inventory))
-    paths = [{"group": group, "status": _group_status(items), "sources": items} for group, items in groups.items()]
+        groups[("group" in ref.locator, group)].append(_source(db, case, ref, inventory))
+    paths = [{"group": group, "status": _group_status(items), "sources": items} for (_, group), items in groups.items()]
     return {"id": finding.finding_id, "fact": finding.expected_semantics, "critical": finding.critical, "groups": paths}
 
 
@@ -143,19 +143,24 @@ def evidence_records(record_dir: Path, freeze_manifest: Path) -> list[dict[str, 
         frozen = json.loads(workspace.freeze_path.read_text(encoding="utf-8"))
         if frozen["freeze_id"] != manifest["freeze_id"] or frozen["snapshot"] != manifest["snapshot"]:
             raise EvaluationContractError("Experiment snapshot differs from frozen data")
-        with closing(sqlite3.connect(workspace.database_path.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(SQLiteCanonicalReadRepository(workspace.database_path)) as db:
             for run in runs:
                 identity = f"{run.case_id}@v{run.case_version}"
                 case = cases.get(identity)
                 request: dict[str, Any] = dict(run.query_request)
+                result: dict[str, Any] = dict(run.query_result or {})
+                snapshot = request["data_snapshot"]
                 if (case is None or expected.get(run.run_id) != (identity, run.trace_id)
                         or case.dataset_snapshot.deterministic_fingerprint != frozen["snapshot"]["deterministic_fingerprint"]
-                        or case.dataset_snapshot.snapshot_id != run.snapshot_id
+                        or case.dataset_snapshot.snapshot_id != run.snapshot_id or run.snapshot_id != frozen["snapshot"]["snapshot_id"]
                         or scope_identity(case.data_access_scope) != run.scope_identity
+                        or request["scope"] != json.loads(run.scope_identity)
+                        or request["request_id"] != run.query_request_id
+                        or snapshot["snapshot_id"] != run.snapshot_id or snapshot["evaluation_case"] != identity
+                        or (run.query_result is not None and result["trace_id"] != run.trace_id)
                         or case.query != request["query"]
-                        or (case.time_context or {}).get("as_of") != request["data_snapshot"].get("time_context", {}).get("as_of")):
+                        or (case.time_context or {}).get("as_of") != snapshot.get("time_context", {}).get("as_of")):
                     raise EvaluationContractError("Run does not match experiment case")
-                result: dict[str, Any] = dict(run.query_result or {})
                 inv = _inventory(result)
                 answer = result.get("answer_text")
                 delivered = bool(result.get("is_successful") and answer)
