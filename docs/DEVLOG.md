@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-14 · Mac 反向桥接 ChatGPT 订阅、对话框内联选模与后台配置显式化
+
+- 为解决云端无法直连 OpenAI 端点的问题，新增本机回环桥接：Mac 侧 [chatgpt_bridge.py](../scripts/macos/chatgpt_bridge.py) 预绑定 `0600` 私有 Unix Socket、复用单一 `ChatGPTAuthManager` 固定账号并用 `aiter_bytes()` 透明解压上游 SSE；[cloud.mjs](../scripts/macos/cloud.mjs) 启动独立 SSH `-R` 通道映射至云端 `127.0.0.1:18715`（与网页 `-L` 隧道隔离）。云端配置 `TRIVAE_CHATGPT_BRIDGE_URL`（严格校验显式回环 HTTP 原点）后强制走无凭证桥接、不触碰云端本地 OAuth 凭证库，断连统一返回 `CHATGPT_BRIDGE_OFFLINE`，不影响 DeepSeek 与 QQ 机器人。详见[云端入口与桥接](guides/cloud-access.md#mac-反向桥接-chatgpt-订阅模型)。
+- 新增 `GET /api/models` 与 `QueryStreamRequest` 单次对话 `model_profile_id` / `reasoning_effort` 覆盖（严格校验 `selectable` 与支持档位，独立于 QQ 通道）。对话界面新增 [ModelPicker.vue](../web/src/components/composer/ModelPicker.vue) 内联浮层，点击模型即选模型与推理强度，不再直接跳后台，同时兼容旧环境变量模型的真实显示。
+- 改版 [AdminModelsTab.vue](../web/src/components/admin/AdminModelsTab.vue)：顶部展示当前生效的网页模型、QQ 机器人模型与引用复核状态，移除「使用模型默认值 / 使用服务默认值」黑盒文案改为显式真实档位与开/关，且仅在用户显式修改时写入覆盖值、不误把环境继承值冻结进 `models.yaml`。
+- High 独立审查 `~/.agents/skills/codex-review/run-review.sh --deep -m gpt-6.2-sol` 第 1 轮指出 10 项 Important 与 2 项 Nit，第 2 轮复检指出 2 项终轮回归（`/health` 须同步检查已绑定账号状态、未改推理强度时不得将环境继承值写入 `models.yaml`），全部根因修复并补齐回归测试与验证。
+- 验证通过：`uv run --no-sync ruff check src tests scripts/macos/chatgpt_bridge.py`、`uv run --no-sync mypy`（176 文件）、`NO_PROXY='*' no_proxy='*' uv run --no-sync pytest -q --tb=short -rs`（1,083 通过，跳过 1 项可选 launchd）、`node --test scripts/macos/cloud.test.mjs`、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（101 通过）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，含桌面/移动端模型浮层共 15 张截图目检通过）及 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，4,384ms）。无数据库迁移；回滚需同步恢复云端 `src/trivae`、`web/dist`、`config/models.yaml` 与桥接环境变量 drop-in，以及 Mac 侧 `cloud.mjs` 和 LaunchAgent plist 备份。
+
 ## 2026-12-14 · 检索反馈、无损时间戳压缩与 API 推理档位配置
 
 - 在既有 6 题固定证据快照上做控制变量实验（不改线上库、主冻结库或正式评测结果）：`deepseek-flash` 的 `low`/`high` × 原格式/无损紧凑格式 2×2 对照显示，紧凑时间戳可在零丢引用前提下减少约 18.1% 实际输入 Token，`high` 在中小上下文题目补齐可见细节并消除数字冲突；但在大上下文题目上，同模型的分块证据筛选（P1）虽将召回率拉到 92%–100%，端到端覆盖仍受限于单次综合能力；而本机 `gpt-6.3-astra`（`medium`）在未做分块脚手架的原格式长上下文上一次即可保留具体实践对比、跨小时单人观点演变与 116 条有效引用（0 丢弃、0 数量冲突）。据此放弃在主链路引入多阶段 Map-Reduce 或分块胶水层，仅落地模型无关的检索反馈、无损压缩与模型/推理档位灵活度四项底座改动。

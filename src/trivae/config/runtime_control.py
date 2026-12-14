@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from trivae.config.model_capabilities import (
     API_REASONING_EFFORTS,
+    ordered_reasoning_efforts,
+    resolve_reasoning_effort,
     supported_api_reasoning_efforts,
     supported_chatgpt_reasoning_efforts,
     supported_reasoning_efforts,
@@ -375,8 +377,10 @@ def resolve_effective_model_settings(
     group_id: str | None = None,
     environ: Mapping[str, str] | None = None,
     catalog: ModelCatalog | None = None,
+    model_id_override: str | None = None,
+    reasoning_effort_override: str | None = None,
 ) -> ModelSettings:
-    """解析给定通道的实际生效 ModelSettings，并应用动态运行参数覆盖。"""
+    """解析给定通道的实际生效 ModelSettings，并应用动态运行参数或单次对话覆盖。"""
 
     try:
         catalog = catalog or load_model_catalog(models_config_path(environ))
@@ -384,7 +388,12 @@ def resolve_effective_model_settings(
         raise SettingsError(str(exc)) from exc
     models = catalog.channels or config.models
     selected_id: str | None = None
-    if channel == "onebot":
+    if model_id_override is not None:
+        override_profile = catalog.profiles.get(model_id_override)
+        if override_profile is None or not override_profile.selectable:
+            raise SettingsError(f"所选模型不在可选目录中：{model_id_override}")
+        selected_id = model_id_override
+    elif channel == "onebot":
         group_rule = config.onebot.groups.get(group_id) if group_id else None
         selected_id = (
             (group_rule.model_id if group_rule is not None else None)
@@ -403,15 +412,21 @@ def resolve_effective_model_settings(
             updates["max_turns"] = models.max_tool_rounds + 2
     if models.answer_calibration_enabled is not None:
         updates["answer_calibration_enabled"] = models.answer_calibration_enabled
-    if base.provider == "chatgpt-plan":
-        if models.reasoning_effort is not None and models.reasoning_effort in supported_chatgpt_reasoning_efforts(
-            base.provider, base.model_name
-        ):
-            updates["chatgpt_reasoning_effort"] = models.reasoning_effort
-    elif models.api_reasoning_effort is not None and models.api_reasoning_effort in supported_api_reasoning_efforts(
-        base.provider, base.model_name
-    ):
-        updates["reasoning_effort"] = models.api_reasoning_effort
+    is_chatgpt = base.provider == "chatgpt-plan"
+    supported_efforts = (
+        supported_chatgpt_reasoning_efforts(base.provider, base.model_name)
+        if is_chatgpt
+        else supported_api_reasoning_efforts(base.provider, base.model_name)
+    )
+    effort_field = "chatgpt_reasoning_effort" if is_chatgpt else "reasoning_effort"
+    if reasoning_effort_override is not None:
+        if reasoning_effort_override not in supported_efforts:
+            raise SettingsError(f"模型 {base.model_name} 不支持推理强度 {reasoning_effort_override}")
+        updates[effort_field] = reasoning_effort_override
+    else:
+        channel_effort = models.reasoning_effort if is_chatgpt else models.api_reasoning_effort
+        if channel_effort is not None and channel_effort in supported_efforts:
+            updates[effort_field] = channel_effort
     return replace(base, **updates) if updates else base
 
 
@@ -425,29 +440,21 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
         if not profile.selectable:
             continue
         try:
-            settings = load_settings(model_id=profile_id, catalog=catalog)
-            readiness = ProviderReadiness.from_settings(settings)
-            ready = readiness.status == "ready"
-            error_code = readiness.error_code
-            message = readiness.message
+            readiness = ProviderReadiness.from_settings(load_settings(model_id=profile_id, catalog=catalog))
+            ready, error_code, message = readiness.status == "ready", readiness.error_code, readiness.message
         except SettingsError as exc:
-            ready = False
-            error_code = type(exc).__name__
-            message = str(exc)
-        supported_efforts = sorted(supported_reasoning_efforts(profile.provider, profile.model))
+            ready, error_code, message = False, type(exc).__name__, str(exc)
         items.append({
-            "id": profile_id,
-            "base_url": profile.base_url,
-            "provider": profile.provider,
-            "model": profile.model,
-            "auth_type": profile.auth_type,
-            "auth_env": profile.auth_env,
-            "default_reasoning_effort": profile.reasoning_effort,
-            "supported_reasoning_efforts": supported_efforts,
+            "id": profile_id, "base_url": profile.base_url, "provider": profile.provider, "model": profile.model,
+            "auth_type": profile.auth_type, "auth_env": profile.auth_env,
+            "default_reasoning_effort": profile.reasoning_effort or resolve_reasoning_effort(
+                provider=profile.provider, model_name=profile.model
+            ),
+            "supported_reasoning_efforts": ordered_reasoning_efforts(
+                supported_reasoning_efforts(profile.provider, profile.model)
+            ),
             "is_catalog_default": profile_id == catalog.web_default,
-            "ready": ready,
-            "error_code": error_code,
-            "message": message,
+            "ready": ready, "error_code": error_code, "message": message,
         })
     return items
 
@@ -479,22 +486,9 @@ def effective_ingest_group_ids(
 
 
 __all__ = [
-    "DEFAULT_ONEBOT_MONITOR_STATE_PATH",
-    "ENV_ONEBOT_GROUP_IDS",
-    "ENV_ONEBOT_REPLY_GROUP_IDS",
-    "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS",
-    "ENV_ONEBOT_TOKEN",
-    "GroupControlRule",
-    "GroupReplyMode",
-    "ModelControlConfig",
-    "OneBotControlConfig",
-    "RuntimeControlConfig",
-    "RuntimeControlError",
-    "default_control_database_path",
-    "effective_ingest_group_ids",
-    "is_group_ingest_enabled",
-    "list_model_profiles_status",
-    "resolve_effective_model_settings",
-    "today_date_key",
-    "validate_model_references",
+    "DEFAULT_ONEBOT_MONITOR_STATE_PATH", "ENV_ONEBOT_GROUP_IDS", "ENV_ONEBOT_REPLY_GROUP_IDS",
+    "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS", "ENV_ONEBOT_TOKEN", "GroupControlRule", "GroupReplyMode",
+    "ModelControlConfig", "OneBotControlConfig", "RuntimeControlConfig", "RuntimeControlError",
+    "default_control_database_path", "effective_ingest_group_ids", "is_group_ingest_enabled",
+    "list_model_profiles_status", "resolve_effective_model_settings", "today_date_key", "validate_model_references",
 ]

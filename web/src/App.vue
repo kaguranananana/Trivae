@@ -9,12 +9,13 @@ import AssistantTurn from '@/components/chat/AssistantTurn.vue'
 import AdminConsole from '@/components/admin/AdminConsole.vue'
 import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import ChatComposer from '@/components/composer/ChatComposer.vue'
+import ModelPicker from '@/components/composer/ModelPicker.vue'
 import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
 import ScopeSwitcher from '@/components/sidebar/ScopeSwitcher.vue'
 import SystemStatusBar from '@/components/sidebar/SystemStatusBar.vue'
 import { useFollowTail } from '@/composables/useFollowTail'
 import type { AdminTabId } from '@/types/admin'
-import type { FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget, SystemStatusDTO } from '@/types/contracts'
+import type { ChatModelSelection, FollowUpQuote, FollowUpQuoteRequestDTO, SourceInspectionTarget, SystemStatusDTO } from '@/types/contracts'
 import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
 import {
@@ -79,6 +80,8 @@ const navigation = ref<HTMLElement | null>(null)
 const sidebarClose = ref<HTMLButtonElement | null>(null)
 const sidebarToggle = ref<HTMLButtonElement | null>(null)
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
+const modelPicker = ref<InstanceType<typeof ModelPicker> | null>(null)
+const selectedChatModel = ref<ChatModelSelection | null>(null)
 const systemStatusBar = ref<InstanceType<typeof SystemStatusBar> | null>(null)
 const systemStatus = ref<SystemStatusDTO | null>(null)
 const isAdminMode = ref(isAdminUrl())
@@ -113,7 +116,10 @@ async function returnToChat() {
   const wasMounted = chatMounted.value
   chatMounted.value = true
   isAdminMode.value = false
-  if (wasMounted) void systemStatusBar.value?.refreshStatus({ silent: true })
+  if (wasMounted) {
+    void systemStatusBar.value?.refreshStatus({ silent: true })
+    void modelPicker.value?.refresh()
+  }
   await scopeStore.load()
   if (isAdminMode.value) return
   if (scopeStore.catalogError) readinessText.value = `聊天范围加载失败：${scopeStore.catalogError}`
@@ -374,6 +380,7 @@ async function handleSend(query: string, accepted: () => void, quote?: FollowUpQ
     },
     accepted,
     quote,
+    selectedChatModel.value,
   )
 }
 
@@ -640,16 +647,14 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
         @send="handleSend"
         @stop="chat.stopCurrent()"
       >
-        <button
-          type="button" class="composer-model" data-testid="chat-model-settings" title="设置网页对话模型"
-          @click="openAdminConsole('models')"
-        >
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-            <path d="M10 2 2 6l8 4 8-4-8-4ZM2 10l8 4 8-4M2 14l8 4 8-4" stroke-linejoin="round" />
-          </svg>
-          <span class="truncate">{{ systemStatus?.provider.status === 'ready' ? systemStatus.provider.model : '配置模型' }}</span>
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 4 4 4-4 4" /></svg>
-        </button>
+        <ModelPicker
+          ref="modelPicker"
+          :fallback-model="systemStatus?.provider.model"
+          :fallback-status="systemStatus?.provider.status"
+          :disabled="chat.busy || chat.activeStreamRequestId !== null"
+          @update:selection="selectedChatModel = $event"
+          @open-admin="openAdminConsole('models')"
+        />
       </ChatComposer>
 
       <div v-if="isCenteredEmpty && scopeStore.sessions.length" class="empty-suggestions-wrap">

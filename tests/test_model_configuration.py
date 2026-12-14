@@ -263,7 +263,8 @@ def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tm
 
     catalog = load_model_catalog()
     profiles = {item["id"]: item for item in list_model_profiles_status(catalog)}
-    assert profiles["deepseek-flash"]["supported_reasoning_efforts"] == ["high", "low", "max"]
+    assert profiles["deepseek-flash"]["supported_reasoning_efforts"] == ["low", "high", "max"]
+    assert profiles["deepseek-flash"]["default_reasoning_effort"] == "low"
 
     store = RuntimeControlStore.for_canonical_database(tmp_path / "trivae.sqlite3")
     try:
@@ -314,5 +315,353 @@ def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tm
         assert second is not first
         assert isinstance(second, OpenAIAgentsRuntimeAdapter)
         assert second._resolved_reasoning_effort() == "high"
+
+        # 3. 单次对话覆盖（Web 内联模型选择器）独立于通道默认配置与 OneBot 通道。
+        third = manager.get_runtime(model_profile_id="deepseek-flash", reasoning_effort="max")
+        assert third is not second
+        assert isinstance(third, OpenAIAgentsRuntimeAdapter)
+        assert third._resolved_reasoning_effort() == "max"
+        with pytest.raises(SettingsError, match="不在可选目录中"):
+            resolve_effective_model_settings(
+                store.read_config(),
+                channel="web",
+                environ=env,
+                catalog=catalog,
+                model_id_override="gpt-6.3-astra",
+            )
+        with pytest.raises(SettingsError, match="不支持推理强度"):
+            resolve_effective_model_settings(
+                store.read_config(),
+                channel="web",
+                environ=env,
+                catalog=catalog,
+                model_id_override="deepseek-flash",
+                reasoning_effort_override="medium",
+            )
     finally:
         store.close()
+
+
+def test_chatgpt_loopback_bridge_validation_readiness_and_responses(monkeypatch):
+    import httpx
+
+    from trivae.auth import ChatGPTAuthError, chatgpt_bridge_url, probe_bridge_status, resolve_chatgpt_runtime_auth
+    from trivae.bootstrap.status import ProviderReadiness
+    from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesModel
+
+    assert chatgpt_bridge_url({"TRIVAE_CHATGPT_BRIDGE_URL": "http://127.0.0.1:18715/"}) == "http://127.0.0.1:18715"
+    assert chatgpt_bridge_url({}) is None
+    for bad in (
+        "https://127.0.0.1:18715",
+        "http://example.com:18715",
+        "http://127.0.0.1:18715/v1",
+        "http://user@127.0.0.1:18715",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:99999",
+        "http://[::1",
+        "http://127.0.0.1:18715?",
+        "http://127.0.0.1:18715#",
+    ):
+        with pytest.raises(ChatGPTAuthError):
+            chatgpt_bridge_url({"TRIVAE_CHATGPT_BRIDGE_URL": bad})
+
+    # 配置回环桥接后，即使本地存在旧 OAuth 登录态，就绪检查与运行时也一律走桥接、不触碰本地凭证库。
+    monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
+    settings = load_settings({}, model_id="gpt-6.3-astra")
+    with (
+        patch("trivae.auth.ChatGPTAuthStore.status", return_value={"authenticated": True, "plan_usage_enabled": True}),
+        patch("trivae.auth.probe_bridge_status", return_value={"online": True, "authenticated": True, "plan_usage_enabled": True, "error": None}),
+    ):
+        readiness = ProviderReadiness.from_settings(settings)
+        assert readiness.status == "ready"
+        auth, bridge = resolve_chatgpt_runtime_auth()
+        assert bridge == "http://127.0.0.1:18715"
+        assert asyncio.run(auth.access_token()) == ""
+
+    with (
+        patch("trivae.auth.ChatGPTAuthStore.status", return_value={"authenticated": True, "plan_usage_enabled": True}),
+        patch("trivae.auth.probe_bridge_status", return_value={"online": False, "authenticated": False, "plan_usage_enabled": False, "error": "refused"}),
+    ):
+        offline = ProviderReadiness.from_settings(settings)
+        assert offline.status == "not_configured"
+        assert offline.error_code == "CHATGPT_BRIDGE_OFFLINE"
+
+    seen_headers: list[dict[str, str]] = []
+    seen_urls: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"models": [{"slug": "gpt-6.3-astra"}]})
+        if request.url.path == "/v1/responses":
+            body = (
+                'data: {"type":"response.completed","sequence_number":1,"response":'
+                '{"id":"resp_b1","object":"response","created_at":1000,"status":"completed",'
+                '"model":"gpt-6.3-astra","output":[{"id":"msg_1","type":"message","status":"completed",'
+                '"role":"assistant","content":[{"type":"output_text","text":"OK","annotations":[]}]}],'
+                '"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"usage":'
+                '{"input_tokens":5,"output_tokens":2,"total_tokens":7,'
+                '"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},'
+                '"output_tokens_details":{"reasoning_tokens":0}}}}\n\n'
+            )
+            return httpx.Response(200, text=body, headers={"content-type": "text/event-stream", "x-request-id": "req-bridge"})
+        return httpx.Response(404)
+
+    async def run_bridge_call() -> None:
+        from trivae.auth import BridgedChatGPTAuth
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        bridged_auth = BridgedChatGPTAuth("http://127.0.0.1:18715", client=client)
+        model = ChatGPTResponsesModel(
+            model="gpt-6.3-astra",
+            auth=bridged_auth,
+            client=client,
+            reasoning_effort="medium",
+            bridge_url="http://127.0.0.1:18715",
+        )
+        try:
+            response, transport = await model.collect_response(
+                {"model": "gpt-6.3-astra", "input": [{"role": "user", "content": "hi"}], "store": False, "stream": True}
+            )
+            assert response.output_text == "OK"
+            assert transport["request_id"] == "req-bridge"
+        finally:
+            await client.aclose()
+
+    asyncio.run(run_bridge_call())
+    assert seen_urls == ["http://127.0.0.1:18715/v1/models", "http://127.0.0.1:18715/v1/responses"]
+    assert all("authorization" not in {k.lower() for k in hdr} for hdr in seen_headers)
+    assert probe_bridge_status("http://127.0.0.1:1")["online"] is False
+
+    # 查询期间桥接断连（无论在目录校验还是 Responses 阶段）统一返回 CHATGPT_BRIDGE_OFFLINE。
+    async def run_mid_query_disconnect(fail_on_models: bool) -> str:
+        from trivae.auth import BridgedChatGPTAuth
+        from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesError
+
+        def disconnect_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/models":
+                if fail_on_models:
+                    raise httpx.ConnectError("bridge down")
+                return httpx.Response(200, json={"models": [{"slug": "gpt-6.3-astra"}]})
+            raise httpx.ConnectError("bridge down mid-query")
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(disconnect_handler))
+        bridged_auth = BridgedChatGPTAuth("http://127.0.0.1:18715", client=client)
+        model = ChatGPTResponsesModel(
+            model="gpt-6.3-astra", auth=bridged_auth, client=client,
+            reasoning_effort="medium", bridge_url="http://127.0.0.1:18715",
+        )
+        try:
+            with pytest.raises(ChatGPTResponsesError) as exc_info:
+                await model.collect_response({"model": "gpt-6.3-astra", "input": [], "store": False, "stream": True})
+            return exc_info.value.code
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(run_mid_query_disconnect(True)) == "CHATGPT_BRIDGE_OFFLINE"
+    assert asyncio.run(run_mid_query_disconnect(False)) == "CHATGPT_BRIDGE_OFFLINE"
+
+
+def test_macos_chatgpt_bridge_app_pins_account_and_decompresses_gzip_sse():
+    import gzip
+    import importlib.util
+
+    import httpx
+
+    bridge_path = Path(__file__).resolve().parents[1] / "scripts" / "macos" / "chatgpt_bridge.py"
+    spec = importlib.util.spec_from_file_location("chatgpt_bridge_mod", bridge_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    created_managers = 0
+    current_token = ["token-account-A"]
+    account_a_signed_in = [True]
+
+    class FakeStore:
+        def status(self) -> dict[str, object]:
+            return {
+                "authenticated": True,
+                "plan_usage_enabled": True,
+                "accounts": [
+                    {"account_id": "acct-A", "signed_in": account_a_signed_in[0], "plan_usage_enabled": account_a_signed_in[0]},
+                    {"account_id": "acct-B", "signed_in": True, "plan_usage_enabled": True},
+                ],
+            }
+
+    class FakeManager:
+        def __init__(self) -> None:
+            nonlocal created_managers
+            created_managers += 1
+            self.store = FakeStore()
+            self.account_id: str | None = None
+            self._pinned: str | None = None
+
+        async def list_models(self) -> list[dict[str, object]]:
+            if self._pinned is None:
+                self._pinned = current_token[0]
+                self.account_id = "acct-A"
+            return [{"slug": "gpt-6.3-astra"}]
+
+        async def access_token(self) -> str:
+            if self._pinned is None:
+                self._pinned = current_token[0]
+                self.account_id = "acct-A"
+            return self._pinned
+
+        def redact(self, msg: str) -> str:
+            return msg
+
+        async def aclose(self) -> None:
+            pass
+
+    seen_auth: list[str] = []
+    sse_plain = b'data: {"type":"response.completed","sequence_number":1}\n\n'
+    sse_gzipped = gzip.compress(sse_plain)
+
+    def upstream_handler(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization", ""))
+        return httpx.Response(
+            200,
+            content=sse_gzipped,
+            headers={"content-type": "text/event-stream", "content-encoding": "gzip", "x-request-id": "req-gz"},
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    async def exercise() -> None:
+        with (
+            patch.object(mod, "ChatGPTAuthManager", FakeManager),
+            patch.object(
+                mod.httpx,
+                "AsyncClient",
+                side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(upstream_handler), **kw),
+            ),
+        ):
+            app = mod.create_bridge_app()
+            async with (
+                app.router.lifespan_context(app),
+                real_async_client(transport=httpx.ASGITransport(app=app), base_url="http://bridge") as client,
+            ):
+                models_resp = await client.get("/v1/models")
+                assert models_resp.status_code == 200
+                health_ok = await client.get("/health")
+                assert health_ok.json()["authenticated"] is True
+                current_token[0] = "token-account-B"
+                account_a_signed_in[0] = False
+                # 已绑定账号 A 退出登录，即使账号 B 已选中，/health 仍如实报告绑定账号不可用。
+                health_logged_out = await client.get("/health")
+                assert health_logged_out.json()["authenticated"] is False
+                assert health_logged_out.json()["plan_usage_enabled"] is False
+                stream_resp = await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})
+                assert stream_resp.status_code == 200
+                assert stream_resp.headers.get("x-request-id") == "req-gz"
+                assert stream_resp.content == sse_plain
+
+    asyncio.run(exercise())
+    assert created_managers == 1
+    assert seen_auth == ["Bearer token-account-A"]
+
+
+def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from trivae.bootstrap.application import create_application
+    from trivae.interfaces.web.server import create_web_app
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        "models:\n"
+        "  deepseek-flash:\n"
+        "    provider: deepseek\n"
+        "    model: deepseek-flash\n"
+        "    base_url: https://api.deepseek.com\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: DEEPSEEK_API_KEY\n"
+        "  gpt-6.3-astra:\n"
+        "    selectable: true\n"
+        "    provider: chatgpt-plan\n"
+        "    model: gpt-6.3-astra\n"
+        "    parameters:\n"
+        "      reasoning_effort: medium\n"
+        "    auth:\n"
+        "      type: chatgpt_oauth\n"
+        "  hidden-model:\n"
+        "    selectable: false\n"
+        "    provider: deepseek\n"
+        "    model: deepseek-flash\n"
+        "    base_url: https://api.deepseek.com\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: DEEPSEEK_API_KEY\n"
+        "defaults:\n  web: deepseek-flash\n  query: deepseek-flash\n"
+        "evaluation:\n  agent: deepseek-flash\n  judge: deepseek-flash\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(cfg_path))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-fixture")
+    monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
+
+    app_core = create_application(tmp_path / "trivae.sqlite3")
+    try:
+        client = TestClient(create_web_app(app_core))
+        with (
+            patch("trivae.auth.ChatGPTAuthStore.status", return_value={"authenticated": False, "plan_usage_enabled": False}),
+            patch("trivae.auth.probe_bridge_status", return_value={"online": False, "authenticated": False, "plan_usage_enabled": False, "error": "refused"}),
+        ):
+            res = client.get("/api/models")
+            assert res.status_code == 200
+            body = res.json()
+            assert body["active_profile_id"] == "deepseek-flash"
+            assert body["active_reasoning_effort"] == "low"
+            by_id = {p["id"]: p for p in body["profiles"]}
+            assert "hidden-model" not in by_id
+            assert by_id["deepseek-flash"]["ready"] is True
+            assert by_id["deepseek-flash"]["supported_reasoning_efforts"] == ["low", "high", "max"]
+            assert by_id["gpt-6.3-astra"]["ready"] is False
+            assert by_id["gpt-6.3-astra"]["error_code"] == "CHATGPT_BRIDGE_OFFLINE"
+
+            bad_profile = client.post(
+                "/api/query/stream",
+                json={"query": "hello", "scope": {"mode": "all"}, "model_profile_id": "hidden-model"},
+            )
+            assert bad_profile.status_code == 422
+
+            bad_effort = client.post(
+                "/api/query/stream",
+                json={"query": "hello", "scope": {"mode": "all"}, "model_profile_id": "deepseek-flash", "reasoning_effort": "medium"},
+            )
+            assert bad_effort.status_code == 422
+
+            offline_astra = client.post(
+                "/api/query/stream",
+                json={"query": "hello", "scope": {"mode": "all"}, "model_profile_id": "gpt-6.3-astra", "reasoning_effort": "medium"},
+            )
+            assert offline_astra.status_code == 503
+            assert offline_astra.json()["detail"]["error_code"] == "CHATGPT_BRIDGE_OFFLINE"
+
+        # 非法桥接 URL 不得导致 GET /api/models 整页 500，DeepSeek 仍应正常返回。
+        monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:badport")
+        res_bad_url = client.get("/api/models")
+        assert res_bad_url.status_code == 200
+        by_id_bad = {p["id"]: p for p in res_bad_url.json()["profiles"]}
+        assert by_id_bad["deepseek-flash"]["ready"] is True
+        assert by_id_bad["gpt-6.3-astra"]["ready"] is False
+        assert by_id_bad["gpt-6.3-astra"]["error_code"] == "BRIDGE_URL_INVALID"
+
+        # 显式保存 api_reasoning_effort=low 必须覆盖环境中的 TRIVAE_REASONING_EFFORT=high。
+        from trivae.config.runtime_control import (
+            ModelControlConfig,
+            RuntimeControlConfig,
+            resolve_effective_model_settings,
+        )
+        resolved_low = resolve_effective_model_settings(
+            RuntimeControlConfig(models=ModelControlConfig(web_model_id="deepseek-flash", api_reasoning_effort="low")),
+            channel="web",
+            environ={"DEEPSEEK_API_KEY": "sk-test-fixture", "TRIVAE_REASONING_EFFORT": "high"},
+        )
+        assert resolved_low.reasoning_effort == "low"
+    finally:
+        app_core.close()

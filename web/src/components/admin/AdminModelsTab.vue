@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { adminApi } from '@/api/admin'
 import type { AdminConfigResponseDTO, ModelProfileInput, ModelProfileStatusDTO } from '@/types/admin'
 
@@ -13,17 +13,58 @@ const qq = ref('')
 const rounds = ref<number | ''>('')
 const chatgptEffort = ref('')
 const apiEffort = ref('')
-const calibration = ref<boolean | null>(null)
+const calibration = ref<boolean>(false)
+const chatgptEffortTouched = ref(false)
+const apiEffortTouched = ref(false)
+const calibrationTouched = ref(false)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
 const available = computed(() => data.value?.model_profiles.filter(p => p.ready) ?? [])
 const selectedProfiles = computed(() => available.value.filter(p => p.id === web.value || p.id === qq.value))
-const chatgptEfforts = computed(() => [...new Set(selectedProfiles.value
-  .filter(p => p.provider === 'chatgpt-plan')
-  .flatMap(p => p.supported_reasoning_efforts))])
-const apiEfforts = computed(() => [...new Set(selectedProfiles.value
-  .filter(p => p.provider !== 'chatgpt-plan')
-  .flatMap(p => p.supported_reasoning_efforts))])
+const chatgptProfiles = computed(() => selectedProfiles.value.filter(p => p.provider === 'chatgpt-plan'))
+const apiProfiles = computed(() => selectedProfiles.value.filter(p => p.provider !== 'chatgpt-plan'))
+const chatgptEfforts = computed(() => [...new Set(chatgptProfiles.value.flatMap(p => p.supported_reasoning_efforts))])
+const apiEfforts = computed(() => [...new Set(apiProfiles.value.flatMap(p => p.supported_reasoning_efforts))])
+const defaultChatgptEffort = computed(() =>
+  chatgptProfiles.value.find(p => p.default_reasoning_effort)?.default_reasoning_effort ?? chatgptEfforts.value[0] ?? null,
+)
+const defaultApiEffort = computed(() =>
+  apiProfiles.value.find(p => p.default_reasoning_effort)?.default_reasoning_effort ?? apiEfforts.value[0] ?? null,
+)
+const defaultToolRounds = computed(() => data.value?.service_defaults?.max_tool_rounds ?? 6)
+const defaultCalibration = computed(() => data.value?.service_defaults?.answer_calibration_enabled ?? false)
+const webDisplayName = computed(() => {
+  const matched = available.value.find(p => p.id === web.value)
+  if (matched) return matched.id !== matched.model ? `${matched.id} · ${matched.model}` : matched.model
+  const eff = data.value?.effective_models.web
+  if (eff?.profile_id && eff.model && eff.profile_id !== eff.model) return `${eff.profile_id} · ${eff.model}`
+  return eff?.model ?? eff?.profile_id ?? '未选择'
+})
+
+function effectiveSummary(channel: 'web' | 'onebot'): string {
+  const eff = data.value?.effective_models[channel]
+  if (!eff || eff.status !== 'ready') return eff?.error ? `不可用（${eff.error}）` : '未配置'
+  const baseName = eff.profile_id && eff.model && eff.profile_id !== eff.model
+    ? `${eff.profile_id} (${eff.model})`
+    : (eff.model ?? eff.profile_id ?? '未配置')
+  return eff.reasoning_effort ? `${baseName} · ${eff.reasoning_effort}` : baseName
+}
+
+watch(apiEfforts, list => {
+  if (!list.length) {
+    apiEffort.value = ''
+  } else if (!list.includes(apiEffort.value)) {
+    apiEffort.value = defaultApiEffort.value ?? list[0] ?? ''
+  }
+})
+
+watch(chatgptEfforts, list => {
+  if (!list.length) {
+    chatgptEffort.value = ''
+  } else if (!list.includes(chatgptEffort.value)) {
+    chatgptEffort.value = defaultChatgptEffort.value ?? list[0] ?? ''
+  }
+})
 
 function hydrate(res: AdminConfigResponseDTO) {
   data.value = res
@@ -32,9 +73,23 @@ function hydrate(res: AdminConfigResponseDTO) {
   web.value = available.value.find(p => p.id === current)?.id ?? ''
   qq.value = m.onebot_model_id ?? ''
   rounds.value = m.max_tool_rounds ?? ''
-  chatgptEffort.value = m.reasoning_effort ?? ''
-  apiEffort.value = m.api_reasoning_effort ?? ''
+  const effWeb = res.effective_models.web
+  const effOb = res.effective_models.onebot
+  const liveChatgptEffort = effWeb.provider === 'chatgpt-plan'
+    ? effWeb.reasoning_effort
+    : (effOb.provider === 'chatgpt-plan' ? effOb.reasoning_effort : null)
+  const liveApiEffort = effWeb.provider !== 'chatgpt-plan'
+    ? effWeb.reasoning_effort
+    : (effOb.provider !== 'chatgpt-plan' ? effOb.reasoning_effort : null)
+  chatgptEffort.value = m.reasoning_effort ?? liveChatgptEffort ?? defaultChatgptEffort.value ?? ''
+  apiEffort.value = m.api_reasoning_effort ?? liveApiEffort ?? defaultApiEffort.value ?? ''
   calibration.value = m.answer_calibration_enabled
+    ?? res.effective_models.web.answer_calibration_enabled
+    ?? res.service_defaults?.answer_calibration_enabled
+    ?? false
+  chatgptEffortTouched.value = false
+  apiEffortTouched.value = false
+  calibrationTouched.value = false
   if (!res.catalog_revision) error.value = res.effective_models.web.error ?? '无法读取模型配置文件'
 }
 
@@ -59,15 +114,27 @@ function save() {
   const revision = data.value?.catalog_revision
   if (!revision || !web.value) return
   void run(async () => {
+    const existing = data.value?.config.models
+    const resolvedChatgptEffort = chatgptEfforts.value.includes(chatgptEffort.value)
+      ? (chatgptEffortTouched.value || existing?.reasoning_effort != null ? chatgptEffort.value : null)
+      : null
+    const resolvedApiEffort = apiEfforts.value.includes(apiEffort.value)
+      ? (apiEffortTouched.value || existing?.api_reasoning_effort != null ? apiEffort.value : null)
+      : null
+    const resolvedCalibration = (
+      calibrationTouched.value || existing?.answer_calibration_enabled != null
+        ? calibration.value
+        : null
+    )
     hydrate(await adminApi.patchConfig({
       revision,
       models: {
         web_model_id: web.value,
         onebot_model_id: qq.value || null,
         max_tool_rounds: rounds.value === '' ? null : rounds.value,
-        reasoning_effort: chatgptEfforts.value.includes(chatgptEffort.value) ? chatgptEffort.value : null,
-        api_reasoning_effort: apiEfforts.value.includes(apiEffort.value) ? apiEffort.value : null,
-        answer_calibration_enabled: calibration.value,
+        reasoning_effort: resolvedChatgptEffort,
+        api_reasoning_effort: resolvedApiEffort,
+        answer_calibration_enabled: resolvedCalibration,
       },
     }))
     if (data.value) emit('selected', data.value)
@@ -125,6 +192,20 @@ onMounted(load)
           <h3>对话使用的模型</h3>
           <span class="admin-pill">models.yaml</span>
         </div>
+        <dl class="admin-effective-summary" data-testid="admin-effective-summary">
+          <div>
+            <dt>当前网页对话</dt>
+            <dd>{{ effectiveSummary('web') }}</dd>
+          </div>
+          <div>
+            <dt>当前 QQ 机器人</dt>
+            <dd>{{ effectiveSummary('onebot') }}</dd>
+          </div>
+          <div>
+            <dt>引用复核</dt>
+            <dd>{{ data.effective_models.web.answer_calibration_enabled ? '已开启' : '已关闭' }}</dd>
+          </div>
+        </dl>
         <form @submit.prevent="save">
           <fieldset class="admin-form" :disabled="busy || !!editor || !data.catalog_revision">
             <label class="admin-field">
@@ -137,7 +218,7 @@ onMounted(load)
             <label class="admin-field">
               <span>QQ 机器人</span>
               <select v-model="qq" data-testid="admin-onebot-model-select">
-                <option value="">与网页相同</option>
+                <option value="">跟随网页（当前：{{ webDisplayName }}）</option>
                 <option v-if="qq && !available.some(p => p.id === qq)" disabled :value="qq">原模型不可用，请重新选择</option>
                 <option v-for="p in available" :key="p.id" :value="p.id">{{ p.id }}{{ p.id !== p.model ? ' · ' + p.model : '' }}</option>
               </select>
@@ -150,28 +231,29 @@ onMounted(load)
             <p v-else-if="!web" class="admin-hint is-danger">原配置不在可选目录，请重新选择网页模型。</p>
             <label class="admin-field">
               <span>每次提问最多调用工具的轮数</span>
-              <input v-model="rounds" type="number" min="1" max="12" placeholder="默认 6 轮" data-testid="admin-max-tool-rounds" />
+              <input v-model="rounds" type="number" min="1" max="12" :placeholder="`当前默认 ${defaultToolRounds} 轮`" data-testid="admin-max-tool-rounds" />
             </label>
             <label v-if="apiEfforts.length" class="admin-field">
               <span>{{ chatgptEfforts.length ? 'API 模型推理强度' : '推理强度' }}</span>
-              <select v-model="apiEffort" data-testid="admin-api-reasoning-effort">
-                <option value="">使用模型默认值</option>
-                <option v-for="option in apiEfforts" :key="option">{{ option }}</option>
+              <select v-model="apiEffort" data-testid="admin-api-reasoning-effort" @change="apiEffortTouched = true">
+                <option v-for="option in apiEfforts" :key="option" :value="option">
+                  {{ option }}{{ defaultApiEffort === option ? '（默认）' : '' }}
+                </option>
               </select>
             </label>
             <label v-if="chatgptEfforts.length" class="admin-field">
               <span>{{ apiEfforts.length ? 'ChatGPT 订阅推理强度' : '推理强度' }}</span>
-              <select v-model="chatgptEffort" data-testid="admin-chatgpt-reasoning-effort">
-                <option value="">使用模型默认值</option>
-                <option v-for="option in chatgptEfforts" :key="option">{{ option }}</option>
+              <select v-model="chatgptEffort" data-testid="admin-chatgpt-reasoning-effort" @change="chatgptEffortTouched = true">
+                <option v-for="option in chatgptEfforts" :key="option" :value="option">
+                  {{ option }}{{ defaultChatgptEffort === option ? '（默认）' : '' }}
+                </option>
               </select>
             </label>
             <label class="admin-field">
               <span>回答后再次核验引用</span>
-              <select v-model="calibration">
-                <option :value="null">使用服务默认值</option>
-                <option :value="true">开启，会增加等待时间和用量</option>
-                <option :value="false">关闭</option>
+              <select v-model="calibration" data-testid="admin-calibration-select" @change="calibrationTouched = true">
+                <option :value="false">关闭{{ !defaultCalibration ? '（默认）' : '' }}</option>
+                <option :value="true">开启，会增加等待时间和用量{{ defaultCalibration ? '（默认）' : '' }}</option>
               </select>
             </label>
             <div class="admin-actions-row">
@@ -245,11 +327,17 @@ onMounted(load)
             </div>
             <div class="admin-profile-meta">{{ p.provider }} · {{ p.model }}</div>
             <div class="admin-actions-row">
-              <span class="admin-pill" :class="p.ready ? 'accent' : 'danger'">{{ p.ready ? '凭据已配置' : '缺少有效凭据' }}</span>
+              <span class="admin-pill" :class="p.ready ? 'accent' : 'danger'">
+                {{ p.ready ? '可用' : (p.error_code === 'CHATGPT_BRIDGE_OFFLINE' ? '桥接离线' : '缺少有效凭据') }}
+              </span>
               <span v-if="data.effective_models.web.profile_id === p.id" class="admin-pill">网页</span>
               <span v-if="data.effective_models.onebot.profile_id === p.id" class="admin-pill">QQ</span>
             </div>
-            <p v-if="!p.ready" class="admin-profile-err">{{ p.auth_type === 'api_key' ? '请编辑模型，填写 API Key。' : '请重新登录 ChatGPT 并授权。' }}</p>
+            <p v-if="!p.ready" class="admin-profile-err">
+              {{ p.error_code === 'CHATGPT_BRIDGE_OFFLINE'
+                ? (p.message || '本机 ChatGPT 桥接离线，请唤醒 Mac 或切换其他模型。')
+                : (p.auth_type === 'api_key' ? '请编辑模型，填写 API Key。' : '请重新登录 ChatGPT 并授权。') }}
+            </p>
           </div>
           <p class="admin-hint">仅已配置凭据的模型可供选择。实际可用性取决于服务商授权和额度。</p>
         </template>

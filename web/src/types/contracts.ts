@@ -23,6 +23,32 @@ export interface ReadinessDTO {
   provider: { status: string; provider?: string | null; model?: string | null }
 }
 
+export interface ChatModelProfileDTO {
+  id: string
+  provider: string
+  model: string
+  ready: boolean
+  error_code: string | null
+  message: string | null
+  default_reasoning_effort: string | null
+  supported_reasoning_efforts: string[]
+}
+
+export interface ChatModelsResponseDTO {
+  status: string
+  error: string | null
+  active_profile_id: string | null
+  active_provider: string | null
+  active_model: string | null
+  active_reasoning_effort: string | null
+  profiles: ChatModelProfileDTO[]
+}
+
+export interface ChatModelSelection {
+  profileId: string | null
+  reasoningEffort: string | null
+}
+
 export interface SystemStatusDTO {
   checked_at_ms: number
   today_start_ms: number

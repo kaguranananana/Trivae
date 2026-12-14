@@ -700,7 +700,7 @@ class TrivaeApplication:
                     "prior_context_count": len(effective_request.prior_context),
                 },
             )
-            runtime, orchestrator = self._runtime_manager.get_runtime_and_orchestrator(group_id=model_group_id)
+            runtime, orchestrator = self._runtime_manager.get_runtime_and_orchestrator(group_id=model_group_id, model_profile_id=traced_request.model_profile_id, reasoning_effort=traced_request.reasoning_effort)
             safe_configuration = getattr(runtime, "safe_configuration", None)
             if callable(safe_configuration):
                 trace.emit(

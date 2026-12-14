@@ -133,6 +133,40 @@ def _validate_request(application: TrivaeApplication, payload: QueryStreamReques
     return scope
 
 
+def _validate_model_selection(application: TrivaeApplication, payload: QueryStreamRequest) -> None:
+    """单次对话覆盖模型或推理档位时，先校验目录权限与凭证就绪态。"""
+
+    if payload.model_profile_id is None and payload.reasoning_effort is None:
+        return
+    if application._agent_runtime is not None:
+        return
+    from trivae.bootstrap.status import ProviderReadiness
+    from trivae.config.runtime_control import resolve_effective_model_settings
+    from trivae.config.settings import SettingsError
+
+    try:
+        settings = resolve_effective_model_settings(
+            application.control_store.read_config(),
+            channel="web",
+            model_id_override=payload.model_profile_id,
+            reasoning_effort_override=payload.reasoning_effort,
+        )
+    except SettingsError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_code": "MODEL_SELECTION_INVALID", "message": str(exc)},
+        ) from exc
+    readiness = ProviderReadiness.from_settings(settings)
+    if readiness.status != "ready":
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_code": readiness.error_code or "PROVIDER_NOT_READY",
+                "message": readiness.message or "所选模型当前不可用",
+            },
+        )
+
+
 async def stream_query(
     application: TrivaeApplication,
     http_request: Request,
@@ -143,6 +177,7 @@ async def stream_query(
     """校验契约后启动 NDJSON streaming 响应。"""
 
     scope = _validate_request(application, payload)
+    await asyncio.to_thread(_validate_model_selection, application, payload)
     request_id = payload.request_id or f"web-request-{uuid4().hex}"
     return StreamingResponse(
         _event_generator(application, http_request, payload, scope, request_id, registry),
@@ -202,6 +237,8 @@ async def _event_generator(
                 conversation_id=payload.conversation_id,
                 request_id=None,
                 exploration_hint=exploration_hint,
+                model_profile_id=getattr(payload, "model_profile_id", None),
+                reasoning_effort=getattr(payload, "reasoning_effort", None),
             ),
             on_event=on_event,
             abort_event=abort_event,

@@ -15,6 +15,7 @@ from trivae.observability.contracts import TraceProjection
 from trivae.observability.sqlite import TraceStoreError
 
 from . import conversation as conversation_routes
+from .admin_models import project_chat_models
 from .admin_routes import create_admin_router
 from .contracts import (
     ConversationCreateRequest,
@@ -54,6 +55,10 @@ def create_api_router(
     @router.get("/readiness")
     def readiness() -> dict[str, object]:
         return project_readiness(application.readiness())
+
+    @router.get("/models")
+    async def chat_models() -> dict[str, object]:
+        return await asyncio.to_thread(project_chat_models, application.control_store.read_config())
 
     @router.get("/system/status")
     async def system_status() -> dict[str, object]:

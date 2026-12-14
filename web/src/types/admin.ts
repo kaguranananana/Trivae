@@ -69,6 +69,7 @@ export interface EffectiveModelDTO {
   max_tool_rounds?: number
   reasoning_effort?: string | null
   answer_calibration_enabled?: boolean
+  error_code?: string | null
   error?: string
 }
 
@@ -98,6 +99,10 @@ export interface ModelProfileStatusDTO {
 export interface AdminConfigResponseDTO {
   catalog_revision: string | null
   config: RuntimeControlConfigDTO
+  service_defaults?: {
+    answer_calibration_enabled: boolean
+    max_tool_rounds: number
+  }
   model_profiles: ModelProfileStatusDTO[]
   effective_models: {
     web: EffectiveModelDTO

@@ -112,6 +112,8 @@ class QueryStreamRequest(BaseModel):
     conversation_id: str | None = Field(default=None, min_length=1)
     request_id: str | None = Field(default=None, min_length=1)
     quote: FollowUpQuoteRequest | None = None
+    model_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reasoning_effort: Literal["low", "medium", "high", "max"] | None = None
 
     @field_validator("query")
     @classmethod

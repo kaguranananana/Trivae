@@ -10,6 +10,15 @@
 
 云端 Web 监听回环 8000 端口，工作目录为 `/opt/trivae`。云端进程读取现有 `.env.admin`，通过本机登录接口为管理请求换取 Cookie，经 SSH 传给本机代理。密码留在服务器，浏览器把本机会话保存在当前标签页的 sessionStorage 内，只向同一来源的请求附加，其他端口不会收到。入口不重放已提交的写请求。若停用，在终端执行 `launchctl bootout gui/$(id -u)/local.trivae.cloud`，移走 `~/Library/LaunchAgents/local.trivae.cloud.plist` 和应用。撤销服务器上的 SSH 授权可阻止再次连接。
 
+## Mac 反向桥接 ChatGPT 订阅模型
+
+当云端主机无法直连 OpenAI 官方端点时，可在 Mac 侧启用 [chatgpt_bridge.py](../../scripts/macos/chatgpt_bridge.py)，由 `cloud.mjs` 监听用户私有目录的 `0600` Unix Socket，并通过独立 SSH `-R` 通道反向映射至云端回环端口（`127.0.0.1:18715`，与网页 `-L` 隧道隔离）。云端配置 `TRIVAE_CHATGPT_BRIDGE_URL=http://127.0.0.1:18715`（只接受显式回环 HTTP 原点）后，在后台 `/admin?tab=models` 点击「＋ 添加模型 → ChatGPT 订阅」添加如 `gpt-6.3-astra`（或在云端 `config/models.yaml` 将对应 profile 设为 `selectable: true`），即可在对话框模型选择器中选用。仓库内置 `config/models.yaml` 默认仍保留 `selectable: false` 供独立配置与评测使用。
+
+- ChatGPT OAuth 凭证与刷新令牌始终留在 Mac 本机，云端配置桥接后不会读取或发送本地 OAuth 凭证。
+- 桥接进程首次使用后会固定当前授权账号，`/health` 同步检查该绑定账号状态；在 Mac 切换 ChatGPT 账号后执行 `launchctl kickstart -k gui/$(id -u)/local.trivae.cloud` 重启桥接以绑定新账号。
+- Mac 休眠或断网时，云端立即报告 `CHATGPT_BRIDGE_OFFLINE`，不影响 DeepSeek 网页对话或固定使用 `deepseek-flash` 的 QQ 机器人。
+- 回滚 Mac 侧改动时，恢复 `~/.config/trivae/cloud/cloud.mjs` 与 `~/Library/LaunchAgents/local.trivae.cloud.plist` 备份并重新加载 LaunchAgent 即可。
+
 ## 查询失败巡检
 
 [扫描器](../../scripts/trace_failures.py)在服务器内读取 `data/traces/trace-*.log`。按调用身份合并工具和运行时的同一错误，只输出 Trace 编号、终态、事件序号、工具名和错误码。检查有终态或停止写入至少 15 分钟的日志。只返回部分结果或触及分页上限不单独计作错误。损坏的文件会单独列出并重试，不阻塞其他文件。未写入文本日志的故障可能漏报。默认导出使用单独的 `<trace_id>.transcript.log` 或 `<trace_id>.raw.log`，显式指定输出时请避开事件原件。

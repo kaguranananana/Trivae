@@ -70,11 +70,17 @@ async def complete_json(
 
 
 async def _complete_chatgpt(settings: ModelSettings, *, system_prompt: str, user_prompt: str) -> ModelCompletion:
-    auth = ChatGPTAuthManager()
-    model = ChatGPTResponsesModel(
-        model=settings.model_name,
-        auth=auth,
-        reasoning_effort=settings.chatgpt_reasoning_effort,
+    from trivae.auth import resolve_chatgpt_runtime_auth
+
+    auth, bridge_url = resolve_chatgpt_runtime_auth(manager_factory=ChatGPTAuthManager)
+    model = (
+        ChatGPTResponsesModel(
+            model=settings.model_name, auth=auth, reasoning_effort=settings.chatgpt_reasoning_effort, bridge_url=bridge_url
+        )
+        if bridge_url
+        else ChatGPTResponsesModel(
+            model=settings.model_name, auth=auth, reasoning_effort=settings.chatgpt_reasoning_effort
+        )
     )
     request = model.request_projection()
     payload = model._payload(

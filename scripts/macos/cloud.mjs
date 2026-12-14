@@ -1,13 +1,14 @@
 // Private Mac launcher. Only the local user's Unix socket can issue browser tickets.
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { createInterface } from 'node:readline'
 
 const dir = homedir() + '/.config/trivae/cloud'
 const socketPath = dir + '/web.sock'
+const bridgeSocketPath = dir + '/chatgpt-bridge.sock'
 const origin = 'http://trivae.localhost:18710'
 const random = () => randomBytes(32).toString('hex')
 
@@ -160,18 +161,79 @@ export function gateway(upstream) {
   return { server, issue }
 }
 
+function startBridge(target) {
+  const py = process.env.TRIVAE_CHATGPT_BRIDGE_PYTHON
+  const script = process.env.TRIVAE_CHATGPT_BRIDGE_SCRIPT || (dir + '/scripts/macos/chatgpt_bridge.py')
+  const portRaw = process.env.TRIVAE_CHATGPT_BRIDGE_PORT || '18715'
+  if (!py || !existsSync(py) || !existsSync(script) || !target) return null
+  const port = Number(portRaw)
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null
+  let bridgeChild = null
+  let reverseSsh = null
+  let bridgeTimer = null
+  let sshTimer = null
+  let stopped = false
+
+  const launchBridge = () => {
+    if (stopped) return
+    rmSync(bridgeSocketPath, { force: true })
+    bridgeChild = spawn(py, [script, '--socket', bridgeSocketPath], { stdio: ['ignore', 'ignore', 'inherit'] })
+    bridgeChild.once('close', () => {
+      bridgeChild = null
+      if (!stopped) bridgeTimer = setTimeout(launchBridge, 3000)
+    })
+  }
+
+  // 独立于网页 -L 隧道维持 -R 反向映射：反向端口冲突或波动绝不拖垮 Mac 网页入口。
+  const launchReverseSsh = () => {
+    if (stopped) return
+    reverseSsh = spawn('/usr/bin/ssh', [
+      '-N', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=8',
+      '-oServerAliveInterval=15', '-oServerAliveCountMax=2', '-oExitOnForwardFailure=yes',
+      '-R', `127.0.0.1:${port}:${bridgeSocketPath}`, target,
+    ], { stdio: ['ignore', 'ignore', 'inherit'] })
+    reverseSsh.once('close', () => {
+      reverseSsh = null
+      if (!stopped) sshTimer = setTimeout(launchReverseSsh, 5000)
+    })
+  }
+
+  launchBridge()
+  sshTimer = setTimeout(launchReverseSsh, 1000)
+  return {
+    stop() {
+      stopped = true
+      if (bridgeTimer) clearTimeout(bridgeTimer)
+      if (sshTimer) clearTimeout(sshTimer)
+      if (reverseSsh) reverseSsh.kill()
+      if (bridgeChild) bridgeChild.kill()
+      rmSync(bridgeSocketPath, { force: true })
+    },
+  }
+}
+
 if (import.meta.main) {
   process.umask(0o077)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const target = process.argv[2]
+  const bridge = startBridge(target)
   let tunnel
-  const { server, issue } = gateway(async () => {
+  const ensureTunnel = async () => {
     if (!tunnel) {
-      tunnel = connect(process.argv[2])
+      tunnel = connect(target)
       tunnel.child.once('close', () => { tunnel = undefined })
     }
     await tunnel.ready
     return { socketPath, cookie: tunnel.cookie }
-  })
+  }
+  const shutdown = () => {
+    if (tunnel) tunnel.child.kill()
+    if (bridge) bridge.stop()
+    process.exit(0)
+  }
+  process.on('SIGTERM', shutdown)
+  process.on('SIGINT', shutdown)
+  const { server, issue } = gateway(ensureTunnel)
   server.listen(18710, '127.0.0.1', () => {
     const control = dir + '/open.sock'
     rmSync(control, { force: true })

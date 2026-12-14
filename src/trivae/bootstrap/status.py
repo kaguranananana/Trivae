@@ -30,8 +30,42 @@ class ProviderReadiness:
 
         # 普通 API key Provider 保留配置预检；订阅 Provider 必须检查本机授权事实。
         if settings.provider == "chatgpt-plan":
-            # 延迟导入避免检索-only 启动依赖 OAuth 存储；status 不发起网络请求。
-            from trivae.auth import ChatGPTAuthError, ChatGPTAuthStore
+            # 延迟导入避免检索-only 启动依赖 OAuth 存储；配置回环桥接时优先桥接、不触碰本地凭证库。
+            from trivae.auth import ChatGPTAuthError, ChatGPTAuthStore, chatgpt_bridge_url, probe_bridge_status
+
+            try:
+                bridge = chatgpt_bridge_url()
+            except ChatGPTAuthError as exc:
+                return cls(
+                    status="not_configured", provider=settings.provider, model=settings.model_name,
+                    error_code=exc.code, message=str(exc),
+                    auth_mode="chatgpt_oauth", protocol="responses",
+                )
+            if bridge is not None:
+                probed = probe_bridge_status(bridge)
+                if not probed["online"]:
+                    return cls(
+                        status="not_configured", provider=settings.provider, model=settings.model_name,
+                        error_code="CHATGPT_BRIDGE_OFFLINE",
+                        message="本机 ChatGPT 桥接离线，请唤醒 Mac 或切换其他模型",
+                        auth_mode="chatgpt_oauth", protocol="responses",
+                    )
+                authenticated = bool(probed["authenticated"])
+                plan_enabled = bool(probed["plan_usage_enabled"])
+                return cls(
+                    status="ready" if authenticated and plan_enabled else "not_configured",
+                    provider=settings.provider,
+                    model=settings.model_name,
+                    error_code=None if authenticated and plan_enabled else (
+                        "CHATGPT_PLAN_SCOPE_REQUIRED" if authenticated else "CHATGPT_LOGIN_REQUIRED"
+                    ),
+                    message=None if authenticated and plan_enabled else (
+                        "Mac 侧 ChatGPT 缺少订阅权限，请在 Mac 运行 trivae auth login --provider chatgpt"
+                        if authenticated else "Mac 侧 ChatGPT 未登录，请在 Mac 运行 trivae auth login --provider chatgpt"
+                    ),
+                    auth_mode="chatgpt_oauth",
+                    protocol="responses",
+                )
 
             try:
                 auth = ChatGPTAuthStore().status()

@@ -11,6 +11,7 @@ import { computed, reactive, ref } from 'vue'
 import { api } from '@/api/client'
 import { scopeKey, selectableScopesEqual } from '@/utils/scope'
 import type {
+  ChatModelSelection,
   ConversationSummaryDTO,
   FollowUpQuoteRequestDTO,
   ProcessProjection,
@@ -444,6 +445,7 @@ export const useChatStore = defineStore('chat', () => {
     onCreated?: (conversationId: string) => void,
     onAccepted?: () => void,
     quote?: FollowUpQuoteRequestDTO,
+    modelSelection?: ChatModelSelection | null,
   ): Promise<void> {
     const trimmed = query.trim()
     if (!trimmed || creatingConversation.value) return
@@ -526,6 +528,8 @@ export const useChatStore = defineStore('chat', () => {
           conversation_id: targetBuffer.conversationId,
           request_id: requestId,
           ...(quote ? { quote } : {}),
+          ...(modelSelection?.profileId ? { model_profile_id: modelSelection.profileId } : {}),
+          ...(modelSelection?.reasoningEffort ? { reasoning_effort: modelSelection.reasoningEffort } : {}),
         },
         {
           onEvent: (event) => {

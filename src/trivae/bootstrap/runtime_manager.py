@@ -82,6 +82,8 @@ class DynamicRuntimeManager:
         self,
         *,
         group_id: str | None = None,
+        model_profile_id: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[AgentRuntime, QueryOrchestrator]:
         with self._lock:
             if self._pinned_runtime is not None:
@@ -89,7 +91,11 @@ class DynamicRuntimeManager:
                     self._pinned_orchestrator = self._build_orchestrator(self._pinned_runtime)
                 return self._pinned_runtime, self._pinned_orchestrator
 
-            settings = self._resolve_settings(group_id=group_id)
+            settings = self._resolve_settings(
+                group_id=group_id,
+                model_profile_id=model_profile_id,
+                reasoning_effort=reasoning_effort,
+            )
             signature = _settings_signature(settings)
             cached = self._cache.get(signature)
             if cached is not None:
@@ -102,23 +108,45 @@ class DynamicRuntimeManager:
                 settings=settings,
             )
             orchestrator = self._build_orchestrator(runtime)
-            # 最多保留 4 个近期热切组合，避免频繁切换造成过多 HTTP client 残留。
-            if len(self._cache) >= 4:
+            # 最多保留 8 个近期热切组合，覆盖多模型 × 推理档位切换且限制 HTTP client 数量。
+            if len(self._cache) >= 8:
                 oldest_key = next(iter(self._cache))
                 self._cache.pop(oldest_key, None)
             self._cache[signature] = (runtime, orchestrator)
             return runtime, orchestrator
 
-    def get_runtime(self, *, group_id: str | None = None) -> AgentRuntime:
-        runtime, _ = self.get_runtime_and_orchestrator(group_id=group_id)
+    def get_runtime(
+        self,
+        *,
+        group_id: str | None = None,
+        model_profile_id: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> AgentRuntime:
+        runtime, _ = self.get_runtime_and_orchestrator(
+            group_id=group_id,
+            model_profile_id=model_profile_id,
+            reasoning_effort=reasoning_effort,
+        )
         return runtime
 
-    def _resolve_settings(self, *, group_id: str | None = None) -> ModelSettings:
+    def _resolve_settings(
+        self,
+        *,
+        group_id: str | None = None,
+        model_profile_id: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> ModelSettings:
         store = self._control_store
         if store is None and self._control_store_getter is not None:
             store = self._control_store_getter()
         config = store.read_config() if store else RuntimeControlConfig()
-        return resolve_effective_model_settings(config, channel=self._channel, group_id=group_id)
+        return resolve_effective_model_settings(
+            config,
+            channel=self._channel,
+            group_id=group_id,
+            model_id_override=model_profile_id,
+            reasoning_effort_override=reasoning_effort,
+        )
 
     def _build_orchestrator(self, runtime: AgentRuntime) -> QueryOrchestrator:
         calibration_completion = (

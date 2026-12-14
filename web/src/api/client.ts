@@ -1,6 +1,7 @@
 /** Backend HTTP/NDJSON client；所有数据都来自正式 Web API，不直接触碰 SQLite。 */
 
 import type {
+  ChatModelsResponseDTO,
   ConversationDTO,
   ConversationSummaryDTO,
   FollowUpQuoteRequestDTO,
@@ -47,6 +48,8 @@ async function request<T>(input: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   readiness: () => request<ReadinessDTO>('/api/readiness'),
+
+  models: () => request<ChatModelsResponseDTO>('/api/models'),
 
   systemStatus: () => request<SystemStatusDTO>('/api/system/status'),
 
@@ -116,6 +119,8 @@ export const api = {
       conversation_id?: string | null
       request_id: string
       quote?: FollowUpQuoteRequestDTO
+      model_profile_id?: string | null
+      reasoning_effort?: string | null
     },
     handlers: StreamHandlers,
     signal: AbortSignal,

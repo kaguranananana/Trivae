@@ -158,10 +158,11 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         # M4 没有 Trivae Trace backend；显式关闭 hosted tracing，避免产生额外外部依赖。
         set_tracing_disabled(True)
         if settings.provider == "chatgpt-plan":
-            # OAuth 只存在独立认证管理器，不放进 Settings、Agent 或 hosted tracing。
+            # OAuth 只存在独立认证管理器或回环桥接，不放进 Settings、Agent 或 hosted tracing。
+            bridge_url: str | None = None
             if self._chatgpt_auth is None:
-                from trivae.auth import ChatGPTAuthManager
-                self._chatgpt_auth = ChatGPTAuthManager()
+                from trivae.auth import resolve_chatgpt_runtime_auth
+                self._chatgpt_auth, bridge_url = resolve_chatgpt_runtime_auth()
             def observe(observation: Mapping[str, object]) -> None:
                 # 每次读取当前任务的 ContextVar，避免复用 Runtime 时串联 Query。
                 observer = _PROVIDER_RESPONSE_OBSERVER.get()
@@ -170,7 +171,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
             chatgpt_model = ChatGPTResponsesModel(
                 model=settings.model_name, auth=self._chatgpt_auth, observer=observe,
-                reasoning_effort=settings.chatgpt_reasoning_effort,
+                reasoning_effort=settings.chatgpt_reasoning_effort, bridge_url=bridge_url,
             )
             return chatgpt_model, None
         client = AsyncOpenAI(

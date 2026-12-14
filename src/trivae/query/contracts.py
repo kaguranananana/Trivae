@@ -105,6 +105,8 @@ class QueryRequest:
     execution_override: ExecutionOverride = field(default_factory=ExecutionOverride)
     exploration_hint: str | None = None
     evaluation_time: datetime | None = None
+    model_profile_id: str | None = None
+    reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         """在应用入口校验并规范化查询字段，减少下游分支。"""

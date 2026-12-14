@@ -154,6 +154,7 @@ class ChatGPTResponsesModel(Model):
         client: httpx.AsyncClient | None = None,
         observer: Callable[[Mapping[str, object]], None] | None = None,
         reasoning_effort: str | None = None,
+        bridge_url: str | None = None,
     ) -> None:
         # Model 也可直接注入 SDK；同一能力表保证该入口不会绕过配置校验。
         if reasoning_effort is not None and reasoning_effort not in CHATGPT_REASONING_EFFORTS.get(
@@ -163,8 +164,14 @@ class ChatGPTResponsesModel(Model):
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.auth = auth
+        self._is_bridged = bool(bridge_url)
+        self._endpoint = f"{bridge_url.rstrip('/')}/v1/responses" if bridge_url else RESPONSES_ENDPOINT
         # HTTP client 无隐式重试；取消、超时和额度不足都显式交给上层。
-        self._client = client or httpx.AsyncClient(timeout=60.0)
+        self._client = client or (
+            httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0), trust_env=False)
+            if bridge_url
+            else httpx.AsyncClient(timeout=60.0)
+        )
         self._observer = observer
         self._validated = False
         self._validation_lock = asyncio.Lock()
@@ -295,11 +302,14 @@ class ChatGPTResponsesModel(Model):
             await self._validate_model()
             # access token 在真正发送前读取，轮换后的 token 不缓存进 runtime settings。
             access_token = await self.auth.access_token()
+            headers = {"Accept": "text/event-stream"}
+            if access_token:
+                headers["Authorization"] = f"Bearer {access_token}"
             async with self._client.stream(
                 "POST",
-                RESPONSES_ENDPOINT,
+                self._endpoint,
                 json=payload,
-                headers={"Authorization": f"Bearer {access_token}", "Accept": "text/event-stream"},
+                headers=headers,
             ) as response:
                 observation["status_code"] = response.status_code
                 observation["request_id"] = response.headers.get("x-request-id")
@@ -481,7 +491,10 @@ class ChatGPTResponsesModel(Model):
                     # AnyIO 用 from None 隐藏 SSLEOF；无显式 cause 时仍读取其真实 context。
                     current = current.__cause__ if current.__cause__ is not None else current.__context__
                 observation["transport_exception_chain"] = chain
-            code = "REQUEST_TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "PROVIDER_ERROR"
+            if self._is_bridged and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError)):
+                code = "CHATGPT_BRIDGE_OFFLINE"
+            else:
+                code = "REQUEST_TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "PROVIDER_ERROR"
             raise self._error(code, f"{type(exc).__name__}: {exc}", observation) from None
         finally:
             # 完成已在 yield 前上报；失败/取消也必须保留实际观察到的 transport facts。

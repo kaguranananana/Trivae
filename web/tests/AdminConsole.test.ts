@@ -84,8 +84,8 @@ const mockOverview = {
     },
   },
   effective_models: {
-    web: { status: 'ready' as const, profile_id: 'gpt-6.2-sol', provider: 'chatgpt-plan', model: 'gpt-6.2-sol', max_tool_rounds: 6, answer_calibration_enabled: true },
-    onebot: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, answer_calibration_enabled: true },
+    web: { status: 'ready' as const, profile_id: 'gpt-6.2-sol', provider: 'chatgpt-plan', model: 'gpt-6.2-sol', max_tool_rounds: 6, reasoning_effort: 'medium' as string | null, answer_calibration_enabled: true },
+    onebot: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null, answer_calibration_enabled: true },
   },
   semantic_job: { running: false, last_started_at_ms: null, last_finished_at_ms: null, last_result: null, last_error: null },
   notifications: { mail_configured: true, mail_env_source: '.env.alert', recipient: 'admin@example.com', smtp_host: 'smtp.qq.com', mail_error: null, monitor_state: {} },
@@ -436,26 +436,53 @@ describe('AdminConsole', () => {
     window.history.replaceState(null, '', '/admin?tab=models')
     vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
     const res = structuredClone(mockConfig)
-    res.model_profiles[1]!.supported_reasoning_efforts = ['high', 'low', 'max']
+    res.model_profiles[1]!.default_reasoning_effort = 'low'
+    res.model_profiles[1]!.supported_reasoning_efforts = ['low', 'high', 'max']
     res.config.models.reasoning_effort = 'medium'
     res.config.models.api_reasoning_effort = null
     vi.mocked(adminApi.getConfig).mockResolvedValueOnce(res)
 
     const wrapper = mount(AdminConsole)
     await flushPromises()
+    expect(wrapper.text()).not.toContain('使用模型默认值')
+    expect(wrapper.text()).not.toContain('使用服务默认值')
+    expect(wrapper.get('[data-testid="admin-effective-summary"]').text()).toContain('gpt-6.2-sol')
+    expect(wrapper.get('[data-testid="admin-effective-summary"]').text()).toContain('deepseek-flash')
     const apiSelect = wrapper.get('[data-testid="admin-api-reasoning-effort"]')
     const chatgptSelect = wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]')
+    expect(apiSelect.text()).toContain('low（默认）')
     expect(apiSelect.text()).toContain('max')
     expect(chatgptSelect.text()).not.toContain('max')
+    expect(wrapper.get('[data-testid="admin-calibration-select"]').text()).toContain('关闭（默认）')
 
-    await apiSelect.setValue('high')
+    // 未触碰推理强度而仅改工具轮数时，不得将环境继承的 high 冻结写入 models.yaml。
+    res.effective_models.onebot.reasoning_effort = 'high'
+    vi.mocked(adminApi.getConfig).mockResolvedValueOnce(res)
+    const untouched = mount(AdminConsole)
+    await flushPromises()
+    await untouched.find('[data-testid="admin-max-tool-rounds"]').setValue(4)
+    await untouched.find('form').trigger('submit')
+    await flushPromises()
+    expect(adminApi.patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        models: expect.objectContaining({
+          max_tool_rounds: 4,
+          api_reasoning_effort: null,
+        }),
+      }),
+    )
+    untouched.unmount()
+
+    // 显式选择 low 时才写入覆盖，以覆盖环境中的 TRIVAE_REASONING_EFFORT=high。
+    vi.mocked(adminApi.patchConfig).mockClear()
+    await apiSelect.setValue('low')
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(adminApi.patchConfig).toHaveBeenCalledWith(
       expect.objectContaining({
         models: expect.objectContaining({
           reasoning_effort: 'medium',
-          api_reasoning_effort: 'high',
+          api_reasoning_effort: 'low',
         }),
       }),
     )

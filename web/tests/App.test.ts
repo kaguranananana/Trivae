@@ -13,6 +13,37 @@ const catalog = [
   { session_id: 's2', platform: 'wechat', name: '研发群', chat_type: 'group' },
 ]
 
+const chatModelsPayload = {
+  status: 'ready',
+  error: null,
+  active_profile_id: 'deepseek-flash',
+  active_provider: 'deepseek',
+  active_model: 'deepseek-flash',
+  active_reasoning_effort: 'low',
+  profiles: [
+    {
+      id: 'deepseek-flash',
+      provider: 'deepseek',
+      model: 'deepseek-flash',
+      ready: true,
+      error_code: null,
+      message: null,
+      default_reasoning_effort: 'low',
+      supported_reasoning_efforts: ['low', 'high', 'max'],
+    },
+    {
+      id: 'gpt-6.3-astra',
+      provider: 'chatgpt-plan',
+      model: 'gpt-6.3-astra',
+      ready: true,
+      error_code: null,
+      message: null,
+      default_reasoning_effort: 'medium',
+      supported_reasoning_efforts: ['medium', 'high'],
+    },
+  ],
+}
+
 function summary(
   conversationId: string,
   scope: ConversationSummaryDTO['scope'],
@@ -47,6 +78,7 @@ describe('App source scope navigation', () => {
     window.history.replaceState(null, '', '/')
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url === '/api/models') return new Response(JSON.stringify(chatModelsPayload))
       if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
       if (url === '/api/conversations?scope_mode=all&limit=100') {
         return new Response(JSON.stringify([allSummary]))
@@ -125,6 +157,7 @@ describe('App source scope navigation', () => {
     await flushPromises()
     await wrapper.get('textarea').setValue('未发送')
     await wrapper.get('.conversation-link').trigger('click')
+    await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
     await wrapper.get('[data-testid="chat-model-settings"]').trigger('click')
     resolve(new Response(detail(allSummary)))
     await flushPromises()
@@ -134,6 +167,61 @@ describe('App source scope navigation', () => {
     await wrapper.get('[data-testid="admin-back-to-chat"]').trigger('click')
     await flushPromises()
     expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('未发送')
+    wrapper.unmount()
+  })
+
+  it('switches model and reasoning effort inline in chat without jumping to admin', async () => {
+    const originalFetch = fetch
+    const streamPayloads: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/conversations' && init?.method === 'POST') {
+        return new Response(detail(allSummary), { status: 201 })
+      }
+      if (url === '/api/query/stream' && init?.method === 'POST') {
+        streamPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        return new Response('', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      return originalFetch(input, init)
+    }))
+    const wrapper = mount(App, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
+    await flushPromises()
+    expect(window.location.pathname).toBe('/')
+    expect(wrapper.find('[data-testid="chat-model-popover"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="chat-model-option-gpt-6.3-astra"]').trigger('click')
+    await wrapper.get('[data-testid="chat-effort-option-high"]').trigger('click')
+    expect(wrapper.get('[data-testid="chat-model-picker"]').text()).toContain('gpt-6.3-astra')
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('high')
+
+    await wrapper.get('textarea').setValue('今天群里聊了什么？')
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(streamPayloads).toHaveLength(1)
+    expect(streamPayloads[0]?.model_profile_id).toBe('gpt-6.3-astra')
+    expect(streamPayloads[0]?.reasoning_effort).toBe('high')
+    wrapper.unmount()
+  })
+
+  it('displays legacy env-configured model name truthfully when active_profile_id is null', async () => {
+    const originalFetch = fetch
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/models') {
+        return new Response(JSON.stringify({
+          ...chatModelsPayload,
+          active_profile_id: null,
+          active_model: 'deepseek-v4-pro',
+          active_reasoning_effort: null,
+        }))
+      }
+      return originalFetch(input, init)
+    }))
+    const wrapper = mount(App, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="chat-model-picker"]').text()).toContain('deepseek-v4-pro')
+    expect(wrapper.get('[data-testid="chat-model-picker"]').text()).not.toContain('deepseek-flash')
     wrapper.unmount()
   })
 
@@ -261,6 +349,7 @@ describe('App source scope navigation', () => {
   it('keeps legacy null-scope history read-only without mapping it to navigation', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
+      if (url === '/api/models') return new Response(JSON.stringify(chatModelsPayload))
       if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
       if (url === '/api/conversations/conv-legacy') {
         return new Response(detail(summary('conv-legacy', null)))
@@ -307,6 +396,7 @@ describe('App source scope navigation', () => {
     const patchCalls: Array<{ url: string; body: unknown }> = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url === '/api/models') return new Response(JSON.stringify(chatModelsPayload))
       if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
       if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
       if (url === '/api/conversations/conv-all' && init?.method === 'PATCH') {
@@ -348,6 +438,7 @@ describe('App source scope navigation', () => {
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url === '/api/models') return new Response(JSON.stringify(chatModelsPayload))
       if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
       if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
       if (url === '/api/conversations?scope_mode=all&limit=100&archived=true') return new Response(JSON.stringify([allSummary]))
@@ -464,6 +555,7 @@ describe('App source scope navigation', () => {
     }
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (url === '/api/models') return new Response(JSON.stringify(chatModelsPayload))
       if (url === '/api/source-sessions') return new Response(JSON.stringify(catalog))
       if (url === '/api/conversations?scope_mode=all&limit=100') return new Response(JSON.stringify([allSummary]))
       if (url === '/api/conversations/conv-all') return new Response(JSON.stringify(convWithAnswer))

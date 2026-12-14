@@ -160,8 +160,17 @@ def resolve_context_window(
     return ContextWindowResolution(None, "fallback")
 
 
+_EFFORT_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "max": 3}
+
+
 def _capability_key(provider: str, model_name: str) -> tuple[str, str]:
     return (provider.strip().casefold(), model_name.strip().casefold())
+
+
+def ordered_reasoning_efforts(efforts: frozenset[str]) -> list[str]:
+    """按 low → medium → high → max 的推理强度自然顺序排列。"""
+
+    return sorted(efforts, key=lambda item: (_EFFORT_ORDER.get(item, 99), item))
 
 
 def supported_chatgpt_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:

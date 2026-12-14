@@ -17,8 +17,10 @@ from urllib.parse import urlsplit
 import yaml  # type: ignore[import-untyped]
 from fastapi import HTTPException
 
-from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager
+from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, resolve_chatgpt_runtime_auth
 from trivae.bootstrap.status import ProviderReadiness
+from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
+from trivae.config.model_capabilities import resolve_reasoning_effort
 from trivae.config.models import (
     ModelCatalog,
     ModelConfigurationError,
@@ -57,6 +59,27 @@ async def check_web_model(config: RuntimeControlConfig) -> dict[str, str]:
     return {"model": settings.model_name}
 
 
+def _effective_reasoning_effort(settings: Any) -> str | None:
+    if settings.provider == "chatgpt-plan":
+        return settings.chatgpt_reasoning_effort
+    return settings.reasoning_effort or resolve_reasoning_effort(
+        provider=settings.provider, model_name=settings.model_name
+    )
+
+
+def _service_defaults() -> dict[str, object]:
+    raw_cal = os.environ.get("TRIVAE_ANSWER_CALIBRATION_ENABLED", "").strip().lower()
+    raw_rounds = os.environ.get("TRIVAE_MAX_TOOL_ROUNDS", "").strip()
+    try:
+        default_rounds = int(raw_rounds) if raw_rounds and int(raw_rounds) > 0 else DEFAULT_MAX_TOOL_ROUNDS
+    except ValueError:
+        default_rounds = DEFAULT_MAX_TOOL_ROUNDS
+    return {
+        "answer_calibration_enabled": raw_cal in {"1", "true", "yes", "on"},
+        "max_tool_rounds": default_rounds,
+    }
+
+
 def _effective(config: RuntimeControlConfig, channel: str, catalog: ModelCatalog) -> dict[str, object]:
     try:
         settings = resolve_effective_model_settings(
@@ -66,38 +89,80 @@ def _effective(config: RuntimeControlConfig, channel: str, catalog: ModelCatalog
         return {
             "status": status.status,
             "error": status.message,
+            "error_code": status.error_code,
             "profile_id": settings.model_profile,
             "provider": settings.provider,
             "model": settings.model_name,
             "max_tool_rounds": settings.max_tool_rounds,
-            "reasoning_effort": (
-                settings.chatgpt_reasoning_effort if settings.provider == "chatgpt-plan" else settings.reasoning_effort
-            ),
+            "reasoning_effort": _effective_reasoning_effort(settings),
             "answer_calibration_enabled": settings.answer_calibration_enabled,
         }
     except SettingsError as exc:
         return {"status": "not_configured", "error": str(exc)}
 
 
+def project_chat_models(config: RuntimeControlConfig) -> dict[str, object]:
+    """返回对话界面内联模型选择器所需的非敏感模型目录与当前生效配置。"""
+
+    try:
+        catalog = load_model_catalog(models_config_path())
+    except ModelConfigurationError as exc:
+        return {
+            "status": "not_configured",
+            "error": str(exc),
+            "active_profile_id": None,
+            "active_provider": None,
+            "active_model": None,
+            "active_reasoning_effort": None,
+            "profiles": [],
+        }
+    effective = _effective(config, "web", catalog)
+    profiles = [
+        {
+            "id": item["id"],
+            "provider": item["provider"],
+            "model": item["model"],
+            "ready": item["ready"],
+            "error_code": item["error_code"],
+            "message": item["message"],
+            "default_reasoning_effort": item["default_reasoning_effort"],
+            "supported_reasoning_efforts": item["supported_reasoning_efforts"],
+        }
+        for item in list_model_profiles_status(catalog)
+    ]
+    return {
+        "status": effective.get("status", "not_configured"),
+        "error": effective.get("error"),
+        "active_profile_id": effective.get("profile_id"),
+        "active_provider": effective.get("provider"),
+        "active_model": effective.get("model"),
+        "active_reasoning_effort": effective.get("reasoning_effort"),
+        "profiles": profiles,
+    }
+
+
 def project_config(config: RuntimeControlConfig) -> dict[str, object]:
+    defaults = _service_defaults()
     try:
         catalog = load_model_catalog(models_config_path())
     except ModelConfigurationError as exc:
         return {
             "config": config.to_dict(), "model_profiles": [], "catalog_revision": None,
+            "service_defaults": defaults,
             "effective_models": {c: {"status": "not_configured", "error": str(exc)} for c in ("web", "onebot")},
         }
     models = catalog.channels or config.models
     return {
         "config": replace(config, models=models).to_dict(),
         "catalog_revision": catalog.revision,
+        "service_defaults": defaults,
         "model_profiles": list_model_profiles_status(catalog),
         "effective_models": {c: _effective(config, c, catalog) for c in ("web", "onebot")},
     }
 
 
 async def _verify_subscription(model: str) -> None:
-    manager = ChatGPTAuthManager()
+    manager, _ = resolve_chatgpt_runtime_auth(manager_factory=ChatGPTAuthManager)
     try:
         models = await asyncio.wait_for(manager.list_models(), timeout=8)
         if not any(m["slug"] == model for m in models):
