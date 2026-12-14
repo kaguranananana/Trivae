@@ -2,6 +2,8 @@
 from dataclasses import replace
 from itertools import chain
 
+import pytest
+
 from tests.test_evidence import _artifact, _message, _message_source, _record
 from trivae.evaluation.checks import query_result_snapshot
 from trivae.query.contracts import QueryResult
@@ -32,8 +34,6 @@ def test_inventory_keeps_ids_beyond_summary_caps_and_distinguishes_unknown_proje
 def test_evidence_groups_separate_alternatives_preview_and_unavailable():
     from types import SimpleNamespace
     from unittest.mock import Mock
-
-    import pytest
 
     from tests.test_evaluation import _case
     from trivae.evaluation.contracts import EvaluationContractError
@@ -84,8 +84,6 @@ def test_gap_diagnosis_never_infers_an_omission_from_missing_citations():
 def test_judge_rejects_bad_line_numbers_and_can_replay_without_payment(tmp_path, monkeypatch):
     import asyncio
     import json
-
-    import pytest
 
     from trivae.config.settings import ModelSettings
     from trivae.evaluation import finding_judge
@@ -162,8 +160,6 @@ def test_cli_replays_a_failed_run_without_calling_the_judge(tmp_path):
 def test_run_and_result_must_match_before_diagnosis(tmp_path):
     import json
 
-    import pytest
-
     from tests.test_evaluation import _case
     from tests.test_evaluation_platform import _local_run, _make_data
     from trivae.evaluation.contracts import DatasetSnapshot, EvaluationContractError
@@ -196,8 +192,6 @@ def _judge_input(question="Q"):
 def test_live_judges_share_one_receipt_and_never_publish_partial_json(tmp_path, monkeypatch):
     import asyncio
     import json
-
-    import pytest
 
     from trivae.config.settings import load_settings
     from trivae.evaluation import finding_judge
@@ -262,8 +256,6 @@ def test_terminal_provider_error_preserves_diagnosis_and_prevents_further_calls(
 
 
 def test_historical_case_requires_a_cutoff_if_snapshot_includes_future_rows(tmp_path):
-    import pytest
-
     from tests.test_evaluation import _case
     from tests.test_evaluation_platform import _local_run
     from trivae.evaluation.contracts import EvaluationContractError
@@ -273,3 +265,66 @@ def test_historical_case_requires_a_cutoff_if_snapshot_includes_future_rows(tmp_
         _local_run(tmp_path, case)
     limited = replace(case, data_access_scope=replace(case.data_access_scope, end_timestamp=201))
     assert _local_run(tmp_path, limited).query_request["scope"]["end_timestamp"] == 201
+
+
+def test_numeric_review_requires_a_different_quantity_in_the_same_citation_group():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tests.test_evaluation import _case
+    from trivae.evaluation.contracts import EvaluationContractError
+    from trivae.evaluation.diagnosis import _quantity_review
+
+    db = Mock()
+    bodies = {"b": "排队两小时，三次重试。", "a": "换个入口后只要 3 小时。"}
+    db.read_message_by_id.side_effect = lambda mid: SimpleNamespace(
+        normalized_content=bodies[mid], timestamp=100, session_id="session:test",
+    )
+    projected = {"total": 1, "omitted": 0, "sources": [
+        {"message_ids": ["b", "a", "b"], "structured_locator_kinds": []},
+    ]}
+    cited = set(bodies)
+    answer = ("排队三小时[[cite:1]]。排队 2 小时[[cite:1]]。"
+              "排队三小时[[cite:1]][[cite:2]]。一两小时[[cite:1]]。"
+              "第二次尝试[[cite:1]]。第 2 次重试[[cite:1]]。另外 5 分钟[[cite:1]]。2.0 小时[[cite:1]]。2–3小时[[cite:1]]。2 – 3 小时[[cite:1]]。")
+    report = _quantity_review(db, _case(), answer, projected, cited)
+    assert report == [{"claim": "排队三小时", "quantity": "三小时", "source_quantities": ["两小时"],
+                       "citation_indices": [1]}]
+    assert _quantity_review(db, _case(), "- 3 小时[[cite:1]]", projected, cited)[0]["quantity"] == "3 小时"
+    assert _quantity_review(db, _case(), answer, projected, None) is None
+    assert _quantity_review(db, _case(), answer, {**projected, "omitted": 1}, cited) is None
+    assert _quantity_review(db, _case(), "耗时两小时[[cite:3]]", projected, cited) is None
+    projected["sources"][0]["structured_locator_kinds"] = ["row"]
+    assert _quantity_review(db, _case(), answer, projected, cited) is None
+    projected["sources"][0]["structured_locator_kinds"] = []
+    db.read_message_by_id.side_effect = None
+    db.read_message_by_id.return_value = SimpleNamespace(session_id="another", timestamp=100, normalized_content="三次")
+    with pytest.raises(EvaluationContractError, match="outside query scope"):
+        _quantity_review(db, _case(), answer, projected, cited)
+
+
+@pytest.mark.parametrize("quote", ["「排队三次。」", '"排队三次。"', "“排队三次！”", "**排队三次。**"])
+def test_numeric_review_follows_finalized_inline_numbers_across_tool_calls(quote):
+    from unittest.mock import Mock
+
+    from tests.test_evaluation import _case
+    from trivae.evaluation.diagnosis import _inventory, _quantity_review
+    from trivae.query.evidence.recovery import finalize_answer_gracefully
+
+    case = _case()
+    scope = case.data_access_scope
+    first = _record(scope=scope, message=_message(session_id="session:test", content="排队两次"))
+    other = _message(session_id="session:test", internal_message_id="qq:100:m2", content="排队三次")
+    second = replace(_record(scope=scope, message=other),
+                     tool_call_id="run-current/tool-call/2", tool_result_id="run-current/tool-call/2/result")
+    tools = (first, second)
+    final = finalize_answer_gracefully(f"甲排队三次[m2-1]。有人说过两次。乙说{quote}[m1-1]。", run_id=first.run_id,
+                                       tool_results=tools, scope=scope)
+    assert final.diagnostics.status == "valid"
+    rt = RuntimeResult("answer", "fake", "fake", "completed", (), tool_results=tools)
+    snapshot = query_result_snapshot(QueryResult(rt, answer_artifact=final.artifact))
+    db = Mock()
+    db.read_message_by_id.side_effect = {m.message.internal_message_id: m.message for r in tools for m in r.message_items}.get
+    review = _quantity_review(db, case, snapshot["answer_text"],
+                              snapshot["evidence_sources"], _inventory(snapshot)["cited"])
+    assert len(review) == 1 and review[0]["claim"] == f"乙说{quote}" and review[0]["source_quantities"] == ["两次"]

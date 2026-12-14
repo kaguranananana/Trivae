@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -52,20 +54,82 @@ def _inventory(result: dict[str, Any]) -> Inventory:
     return stages
 
 
-def _source(db: CanonicalReadRepository, case: EvaluationCaseBundle, ref: ReferenceEvidence, inv: Inventory) -> dict[str, Any]:
-    mid = ref.locator.get("message_id")
-    item: dict[str, Any] = {"evidence_id": ref.evidence_id, "message_id": mid, "available": False}
-    if ref.source_type != "message" or not isinstance(mid, str) or not mid:
-        return item
+def _read_body(db: CanonicalReadRepository, case: EvaluationCaseBundle, mid: str) -> str | None:
     message = db.read_message_by_id(mid)
     if message is None:
-        return item
+        return None
     session, timestamp, body = message.session_id, message.timestamp, message.normalized_content
     scope = case.data_access_scope
     if ((scope.allowed_session_ids is not None and session not in scope.allowed_session_ids)
             or (scope.start_timestamp is not None and timestamp < scope.start_timestamp)
             or (scope.end_timestamp is not None and timestamp >= scope.end_timestamp)):
         raise EvaluationContractError(f"{case.identity}: reference outside query scope")
+    return body
+
+
+# 保守提示，同单位、不同数值才提请核对。跳过序数、连写的概数和复杂中文数词。
+_QUANTITY = re.compile(
+    r"(?<![第.至到~–—～%\-\d零一二两三四五六七八九十百千万])"
+    r"(?P<number>\d+(?:\.\d+)?|[零一二两三四五六七八九])\s*"
+    r"(?P<unit>分钟|小时|秒|年|月|天|周|次|倍|%|元|人|条|份|页)"
+)
+_DIGITS = str.maketrans("零一二两三四五六七八九", "01223456789")
+_CITES = re.compile(r"(?:\[\[cite:\d+\]\])+")
+
+
+def _quantities(text: str) -> list[re.Match[str]]:
+    # 序数和范围的分隔符与数字间可能留有空格。仅对匹配用的副本去空格。
+    compact = re.sub(r"(第|(?<=[\d零一二两三四五六七八九十])[ \t]*[至到~–—～-])[ \t]+", r"\1", text)
+    return list(_QUANTITY.finditer(compact))
+
+
+def _quantity_review(db: CanonicalReadRepository, case: EvaluationCaseBundle, answer: str,
+                     evidence: dict[str, Any], cited: set[str] | None) -> list[dict[str, Any]] | None:
+    """Only reconstruct inline numbering for a complete, message-only evidence projection."""
+    sources = evidence.get("sources")
+    if (not sources or evidence.get("omitted") != 0 or evidence.get("total") != len(sources)
+            or any(s.get("structured_locator_kinds") != [] for s in sources)):
+        return None
+    # 同 answer_source_summaries 的首次出现顺序。跨工具重复引用同一原消息仍占一个编号。
+    ids = list(dict.fromkeys(mid for source in sources for mid in source["message_ids"]))
+    if not cited or set(ids) != cited or not _CITES.search(answer):
+        return None
+    reviews = []
+    offset = 0
+    for group in _CITES.finditer(answer):
+        fragment = answer[offset:group.start()].rsplit("\n", 1)[-1]
+        # 仅在后面还有正文时分句，保留句末标点、引号或 Markdown 闭合符。
+        claim = re.split(r"[。！？；](?=[^。！？；]*\w)", fragment)[-1].strip()
+        offset = group.end()
+        indices = [int(i) for i in re.findall(r"\d+", group[0])]
+        if not all(1 <= i <= len(ids) for i in indices):
+            return None
+        quantities = _quantities(claim)
+        if not quantities:
+            continue
+        matches: list[re.Match[str]] = []
+        for i in indices:
+            body = _read_body(db, case, ids[i - 1])
+            if body is None:
+                return None
+            matches.extend(_quantities(body))
+        for q in quantities:
+            same = [m for m in matches if m["unit"] == q["unit"]]
+            value = Decimal(q["number"].translate(_DIGITS))
+            if same and all(Decimal(m["number"].translate(_DIGITS)) != value for m in same):
+                reviews.append({"claim": claim, "quantity": q[0], "source_quantities": sorted({m[0] for m in same}),
+                                "citation_indices": indices})
+    return reviews
+
+
+def _source(db: CanonicalReadRepository, case: EvaluationCaseBundle, ref: ReferenceEvidence, inv: Inventory) -> dict[str, Any]:
+    mid = ref.locator.get("message_id")
+    item: dict[str, Any] = {"evidence_id": ref.evidence_id, "message_id": mid, "available": False}
+    if ref.source_type != "message" or not isinstance(mid, str) or not mid:
+        return item
+    body = _read_body(db, case, mid)
+    if body is None:
+        return item
     digest = ref.locator.get("content_sha256")
     if digest is not None and digest != hashlib.sha256(body.encode()).hexdigest():
         raise EvaluationContractError(f"{case.identity}: reference content changed")
@@ -173,6 +237,9 @@ def evidence_records(record_dir: Path, freeze_manifest: Path) -> list[dict[str, 
                     "case": identity, "run_id": run.run_id, "trace_id": run.trace_id, "question": case.query,
                     "time_context": case.time_context, "terminal_status": run.terminal_status,
                     "finalization": result.get("finalization_diagnostics"),
+                    "quantity_review": _quantity_review(
+                        db, case, answer, result.get("evidence_sources", {}), inv["cited"]
+                    ) if answer and delivered else None,
                     "provider": run.operational_measurements.get("provider"),
                     "model": run.operational_measurements.get("model"),
                     "delivered": delivered, "answer": answer, "usage": run.operational_measurements.get("usage"),
