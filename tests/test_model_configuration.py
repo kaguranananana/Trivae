@@ -10,7 +10,7 @@ import pytest
 
 from trivae.config.models import ModelConfigurationError, load_model_catalog
 from trivae.config.settings import SettingsError, load_settings
-from trivae.query.runtime.model_completion import complete_json, completion_record
+from trivae.query.runtime.model_completion import ModelCompletionError, complete_json, completion_record
 
 
 def test_repository_model_catalog_has_independent_query_agent_and_judge_defaults():
@@ -116,7 +116,8 @@ def test_api_key_judge_request_uses_selected_model_parameters_and_no_retries():
     assert "api-key-fixture" not in json.dumps(completion_record(completion))
 
 
-def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client():
+@pytest.mark.parametrize("text", ['{"axes":{}}', " "])
+def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client(text):
     settings = load_settings({"DEEPSEEK_API_KEY": "api-key-fixture"}, model_id="gpt-plus")
     auth = object()
     model = MagicMock()
@@ -132,11 +133,15 @@ def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client():
     model.collect_response = AsyncMock(
         return_value=(
             SimpleNamespace(
-                output_text='{"axes":{}}',
+                output_text=text,
                 model="gpt-6.1-sol",
                 id="response-fixture",
                 status="completed",
-                usage=None,
+                usage=SimpleNamespace(
+                    input_tokens=100, output_tokens=10, total_tokens=110,
+                    input_tokens_details=SimpleNamespace(cached_tokens=80),
+                    output_tokens_details=SimpleNamespace(reasoning_tokens=3),
+                ) if not text.strip() else None,
             ),
             {"status_code": 200, "request_id": "request-fixture", "stream_completed": True},
         )
@@ -156,6 +161,14 @@ def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client():
     assert model._payload.call_args.args[1] == [{"role": "user", "content": "case"}]
     model.close.assert_awaited_once()
     api_client.assert_not_called()
+    assert completion.content == text
+    if not text.strip():
+        assert completion.usage["total_tokens"] == 110
+        with pytest.raises(ModelCompletionError, match="no JSON content"):
+            completion.require_content()
+    else:
+        assert completion.usage is None
+        assert completion.require_content() == text
     assert completion.finish_reason == "completed"
     assert completion.request["endpoint"] == "https://api.openai.com/v1/responses"
     assert completion.request["reasoning"] == {"summary": "auto", "effort": "medium"}

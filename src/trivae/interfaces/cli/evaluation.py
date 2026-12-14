@@ -112,7 +112,7 @@ def _print_json(payload: object, *, indent: int | None = 2, sort_keys: bool = Fa
 def _write_exclusive_json(path: Path, payload: object, error_message: str, *, sort_keys: bool = False) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("x", encoding="utf-8") as stream:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
             json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=sort_keys)
             stream.write("\n")
     except OSError as exc:

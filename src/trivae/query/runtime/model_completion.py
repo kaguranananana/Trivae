@@ -29,9 +29,9 @@ class ModelCompletionError(CompletionProviderError):
 
 @dataclass(frozen=True)
 class ModelCompletion:
-    """Completed JSON text plus the observed provider response and safe request settings."""
+    """Provider receipt before JSON validation. Empty responses can still carry paid usage."""
 
-    content: str
+    content: str | None
     provider: str
     model: str
     request: dict[str, object]
@@ -41,6 +41,15 @@ class ModelCompletion:
     transport: dict[str, object] | None = None
     request_id: str | None = None
     response_id: str | None = None
+
+    def require_content(self) -> str:
+        """Reject missing JSON only after evaluators have had a chance to save the receipt."""
+        if self.content is None or not self.content.strip():
+            raise ModelCompletionError("Judge returned no JSON content", {
+                "provider": self.provider, "model": self.model, "finish_reason": self.finish_reason,
+                "request_id": self.request_id, "response_id": self.response_id,
+            })
+        return self.content
 
 
 async def complete_json(
@@ -82,20 +91,9 @@ async def _complete_chatgpt(settings: ModelSettings, *, system_prompt: str, user
     finally:
         await model.close()
     content = response.output_text
-    if not isinstance(content, str) or not content.strip():
-        raise ModelCompletionError(
-            "ChatGPT Plan Judge returned no JSON content",
-            {
-                "provider": settings.provider,
-                "model": settings.model_name,
-                "response_id": response.id,
-                "status": response.status,
-                "transport": _safe_transport(transport),
-            },
-        )
     usage = project_response_usage(response)
     return ModelCompletion(
-        content=content,
+        content=content if isinstance(content, str) else None,
         provider=settings.provider,
         model=response.model,
         request=request,
@@ -161,15 +159,6 @@ async def _complete_api_key(
     choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
     response_message = None if choice is None else getattr(choice, "message", None)
     content = None if response_message is None else getattr(response_message, "content", None)
-    if not isinstance(content, str) or not content.strip():
-        raise ModelCompletionError(
-            "API-key Judge response has no JSON content",
-            {
-                "provider": settings.provider,
-                "model": getattr(response, "model", settings.model_name),
-                "finish_reason": None if choice is None else getattr(choice, "finish_reason", None),
-            },
-        )
     usage_value = getattr(response, "usage", None)
     usage: dict[str, object] | None = None
     if usage_value is not None:
@@ -179,7 +168,7 @@ async def _complete_api_key(
             if isinstance(value, dict):
                 usage = value
     return ModelCompletion(
-        content=content,
+        content=content if isinstance(content, str) else None,
         provider=settings.provider,
         model=getattr(response, "model", settings.model_name),
         request=request,

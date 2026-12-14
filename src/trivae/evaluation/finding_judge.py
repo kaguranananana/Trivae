@@ -97,7 +97,7 @@ async def _judge(row: dict[str, Any], settings: ModelSettings, cache: Path, live
     row["judge"] = {k: entry[k] for k in ("key", "usage", "provider", "model", "finish_reason", "latency_ms")}
     row["judge"]["cached"] = cached
     try:
-        if entry["finish_reason"] not in ("stop", "completed"):
+        if entry["finish_reason"] not in ("stop", "completed") or not isinstance(entry["content"], str):
             raise EvaluationContractError("Incomplete judge response")
         checks = parse_checks(entry["content"], list(criteria), lines)
     except (ValueError, TypeError):

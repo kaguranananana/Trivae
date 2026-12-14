@@ -130,6 +130,8 @@ def test_cost_respects_cache_reasoning_and_missing_data():
 
 def test_cli_replays_a_failed_run_without_calling_the_judge(tmp_path):
     import json
+    import os
+    import stat
 
     from tests.test_evaluation import _case
     from tests.test_evaluation_platform import _local_run, _make_data
@@ -149,7 +151,12 @@ def test_cli_replays_a_failed_run_without_calling_the_judge(tmp_path):
     target = tmp_path / "audit.json"
     args = ["eval", "diagnose", "--record-dir", str(tmp_path), "--output", str(target),
             "--freeze-manifest", str(tmp_path / "freeze/freeze.json"), "--rates-cny", "0.02", "1", "4"]
-    assert main(args) == 0
+    old_mask = os.umask(0o022)
+    try:
+        assert main(args) == 0
+    finally:
+        os.umask(old_mask)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
     report = json.loads(target.read_text())
     assert report["counts"] == {"undelivered": 1}
     assert report["estimated_run_cny"] is None and report["estimated_new_calls_cny"] == 0
@@ -231,6 +238,36 @@ def test_live_judges_share_one_receipt_and_never_publish_partial_json(tmp_path, 
             asyncio.run(finding_judge._judge(_judge_input("new"), settings, tmp_path, True))
     assert len(list(tmp_path.glob("*.json"))) == 1
     asyncio.run(finding_judge._judge(_judge_input("new"), settings, tmp_path, True))
+
+
+@pytest.mark.parametrize("content", ["  \n ", None])
+def test_empty_judge_receipt_is_invalid_but_metered_and_reused(tmp_path, monkeypatch, content):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from trivae.config.settings import load_settings
+    from trivae.evaluation import finding_judge
+    from trivae.query.runtime import model_completion
+
+    settings = load_settings({"DEEPSEEK_API_KEY": "fixture"}, model_id="deepseek-flash")
+    client = MagicMock()
+    create = client.return_value.__aenter__.return_value.chat.completions.create
+    create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")],
+        usage=SimpleNamespace(model_dump=lambda **_: _judge_input()["usage"]),
+    )
+    monkeypatch.setattr(model_completion, "AsyncOpenAI", client)
+    monkeypatch.setattr(finding_judge, "evidence_records", lambda *_: [_judge_input(), _judge_input()])
+    for live, cached in ((True, False), (True, True), (False, True)):
+        report = asyncio.run(finding_judge.diagnose(tmp_path, tmp_path, judge=settings, cache=tmp_path,
+                                                   live=live, prices=[0.02, 1, 4]))
+        assert create.await_count == 1
+        assert [r["judge"]["status"] for r in report["runs"]] == ["invalid", "invalid"]
+        assert [r["judge"]["cached"] for r in report["runs"]] == [cached, True]
+        assert report["counts"] == {"not_judged": 2}
+        assert report["estimated_run_cny"] == 0.000042
+        assert report["estimated_new_calls_cny"] == (0 if cached else 0.000014)
 
 
 def test_terminal_provider_error_preserves_diagnosis_and_prevents_further_calls(tmp_path, monkeypatch):

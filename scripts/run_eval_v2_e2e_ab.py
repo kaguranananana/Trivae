@@ -586,7 +586,7 @@ async def _run_judge_async(
                     )
                     assert completion.finish_reason in {"stop", "completed"}, completion.finish_reason
                     review = parse_review(
-                        completion.content,
+                        completion.require_content(),
                         run_id=run.run_id,
                         judge_identity=f"{settings.provider}:{completion.model}:{rubric_version}",
                         rubric_version=rubric_version,
@@ -724,7 +724,7 @@ async def _run_pairwise_async(
                         )
                         assert completion.finish_reason in {"stop", "completed"}, completion.finish_reason
                         parsed = parse_pairwise_judgment(
-                            completion.content,
+                            completion.require_content(),
                             case_id=cid,
                             arm_a=arm_a,
                             arm_b=arm_b,

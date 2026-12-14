@@ -74,7 +74,7 @@ async def main_async(args: argparse.Namespace) -> None:
             if completion.finish_reason not in {"stop", "completed"}:
                 raise EvaluationContractError("capability judge response did not finish normally")
             review = parse_review(
-                completion.content,
+                completion.require_content(),
                 run_id=run.run_id,
                 judge_identity=f"{settings.provider}:{completion.model}:{rubric_version}",
                 rubric_version=rubric_version,
