@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import urllib.request
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,26 +23,78 @@ from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, ChatGPTAuthStore
 from trivae.query.runtime.chatgpt_responses import RESPONSES_ENDPOINT
 
 
+def _proxy_snapshot() -> tuple[tuple[str, str], ...]:
+    """读取当前进程可见的代理配置快照（含 macOS 系统代理）。"""
+
+    return tuple(sorted(urllib.request.getproxies().items()))
+
+
+def _new_upstream_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0),
+        follow_redirects=False,
+    )
+
+
 def create_bridge_app() -> FastAPI:
     upstream_client: httpx.AsyncClient | None = None
     auth_manager: ChatGPTAuthManager | None = None
+    proxy_snapshot: tuple[tuple[str, str], ...] | None = None
+    in_flight: dict[httpx.AsyncClient, int] = {}
+    retired_clients: set[httpx.AsyncClient] = set()
+
+    async def refresh_clients_if_proxy_changed() -> tuple[httpx.AsyncClient, ChatGPTAuthManager]:
+        nonlocal upstream_client, auth_manager, proxy_snapshot
+        assert upstream_client is not None and auth_manager is not None
+        current_proxies = _proxy_snapshot()
+        if current_proxies == proxy_snapshot:
+            return upstream_client, auth_manager
+
+        old_client = upstream_client
+        old_manager = auth_manager
+        pinned_id = getattr(old_manager, "account_id", None)
+        upstream_client = _new_upstream_client()
+        auth_manager = ChatGPTAuthManager(account_id=pinned_id) if pinned_id is not None else ChatGPTAuthManager()
+        proxy_snapshot = current_proxies
+
+        if in_flight.get(old_client, 0) > 0:
+            retired_clients.add(old_client)
+        else:
+            await old_client.aclose()
+        await old_manager.aclose()
+        return upstream_client, auth_manager
+
+    async def release_upstream_client(client: httpx.AsyncClient) -> None:
+        remaining = in_flight.get(client, 0) - 1
+        if remaining > 0:
+            in_flight[client] = remaining
+            return
+        in_flight.pop(client, None)
+        if client in retired_clients:
+            retired_clients.discard(client)
+            await client.aclose()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        nonlocal upstream_client, auth_manager
-        upstream_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0),
-            follow_redirects=False,
-        )
+        nonlocal upstream_client, auth_manager, proxy_snapshot
+        proxy_snapshot = _proxy_snapshot()
+        upstream_client = _new_upstream_client()
         # 复用同一个 AuthManager，首次使用后固定账号，避免目录校验与请求切换不同账号。
         auth_manager = ChatGPTAuthManager()
         try:
             yield
         finally:
-            await auth_manager.aclose()
-            await upstream_client.aclose()
+            if auth_manager is not None:
+                await auth_manager.aclose()
+            if upstream_client is not None:
+                await upstream_client.aclose()
+            for client in list(retired_clients):
+                retired_clients.discard(client)
+                await client.aclose()
+            in_flight.clear()
             auth_manager = None
             upstream_client = None
+            proxy_snapshot = None
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -81,14 +134,14 @@ def create_bridge_app() -> FastAPI:
 
     @app.get("/v1/models")
     async def list_models() -> JSONResponse:
-        assert auth_manager is not None
+        _, manager = await refresh_clients_if_proxy_changed()
         try:
-            models = await auth_manager.list_models()
+            models = await manager.list_models()
             return JSONResponse({"models": models})
         except ChatGPTAuthError as exc:
             return JSONResponse(
                 status_code=exc.status_code or 502,
-                content={"error": {"code": exc.code, "message": auth_manager.redact(str(exc))}},
+                content={"error": {"code": exc.code, "message": manager.redact(str(exc))}},
             )
         except (httpx.HTTPError, OSError) as exc:
             return JSONResponse(
@@ -98,14 +151,14 @@ def create_bridge_app() -> FastAPI:
 
     @app.post("/v1/responses", response_model=None)
     async def proxy_responses(request: Request) -> Response:
-        assert upstream_client is not None and auth_manager is not None
+        client, manager = await refresh_clients_if_proxy_changed()
         body = await request.body()
         try:
-            token = await auth_manager.access_token()
+            token = await manager.access_token()
         except ChatGPTAuthError as exc:
             return JSONResponse(
                 status_code=exc.status_code or 401,
-                content={"error": {"code": exc.code, "message": auth_manager.redact(str(exc))}},
+                content={"error": {"code": exc.code, "message": manager.redact(str(exc))}},
             )
         except (httpx.HTTPError, OSError) as exc:
             return JSONResponse(
@@ -113,7 +166,8 @@ def create_bridge_app() -> FastAPI:
                 content={"error": {"code": "BRIDGE_AUTH_ERROR", "message": type(exc).__name__}},
             )
 
-        upstream_req = upstream_client.build_request(
+        in_flight[client] = in_flight.get(client, 0) + 1
+        upstream_req = client.build_request(
             "POST",
             RESPONSES_ENDPOINT,
             content=body,
@@ -125,9 +179,10 @@ def create_bridge_app() -> FastAPI:
             },
         )
         try:
-            upstream_resp = await upstream_client.send(upstream_req, stream=True)
+            upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
-            message = auth_manager.redact(f"{type(exc).__name__}: {exc}")
+            await release_upstream_client(client)
+            message = manager.redact(f"{type(exc).__name__}: {exc}")
             return JSONResponse(
                 status_code=502,
                 content={"error": {"code": "BRIDGE_UPSTREAM_ERROR", "message": message}},
@@ -147,6 +202,7 @@ def create_bridge_app() -> FastAPI:
                         yield chunk
             finally:
                 await upstream_resp.aclose()
+                await release_upstream_client(client)
 
         return StreamingResponse(
             iterate(),

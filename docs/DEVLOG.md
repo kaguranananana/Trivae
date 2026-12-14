@@ -4,6 +4,12 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-14 · 修复 Mac 桥接进程不感知系统代理动态变化
+
+- 根因：Mac 侧 [chatgpt_bridge.py](../scripts/macos/chatgpt_bridge.py) 由 LaunchAgent 常驻启动，在 `lifespan` 一次性创建的 `httpx.AsyncClient` 与 `ChatGPTAuthManager` 仅在启动瞬间读取系统代理。若桥接进程早于代理软件启动（或中途开关系统代理），关闭虚拟网卡（TUN）模式后请求仍走直连导致超时。
+- 修复：在每次 `/v1/models` 与 `/v1/responses` 请求前比对 `urllib.request.getproxies()` 快照；仅在系统代理发生变化时重建 `upstream_client` 与 `ChatGPTAuthManager`（保留已固定 `account_id`，并按在途请求计数安全关闭旧客户端），并同步更新本机 `~/.config/trivae/cloud/scripts/macos/chatgpt_bridge.py` 且重启桥接进程（旧版保留为 `.bak` 供回滚）。
+- 验证通过：`uv run --no-sync ruff check scripts/macos/chatgpt_bridge.py tests/test_model_configuration.py`、`uv run --no-sync mypy`（176 文件）、`NO_PROXY='*' no_proxy='*' uv run --no-sync pytest -q tests/test_model_configuration.py`（14 通过）；在关闭虚拟网卡、仅开系统代理（`127.0.0.1:7897`）环境下，本机 Unix Socket 与云端 `http://127.0.0.1:18715/v1/models` 均实测返回 9 个模型（含 `gpt-6.3-astra`）。
+
 ## 2026-12-14 · Mac 反向桥接 ChatGPT 订阅、对话框内联选模与后台配置显式化
 
 - 为解决云端无法直连 OpenAI 端点的问题，新增本机回环桥接：Mac 侧 [chatgpt_bridge.py](../scripts/macos/chatgpt_bridge.py) 预绑定 `0600` 私有 Unix Socket、复用单一 `ChatGPTAuthManager` 固定账号并用 `aiter_bytes()` 透明解压上游 SSE；[cloud.mjs](../scripts/macos/cloud.mjs) 启动独立 SSH `-R` 通道映射至云端 `127.0.0.1:18715`（与网页 `-L` 隧道隔离）。云端配置 `TRIVAE_CHATGPT_BRIDGE_URL`（严格校验显式回环 HTTP 原点）后强制走无凭证桥接、不触碰云端本地 OAuth 凭证库，断连统一返回 `CHATGPT_BRIDGE_OFFLINE`，不影响 DeepSeek 与 QQ 机器人。详见[云端入口与桥接](guides/cloud-access.md#mac-反向桥接-chatgpt-订阅模型)。

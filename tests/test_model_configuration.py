@@ -564,6 +564,86 @@ def test_macos_chatgpt_bridge_app_pins_account_and_decompresses_gzip_sse():
     assert seen_auth == ["Bearer token-account-A"]
 
 
+def test_macos_chatgpt_bridge_rebuilds_clients_when_system_proxy_changes():
+    import importlib.util
+
+    import httpx
+
+    bridge_path = Path(__file__).resolve().parents[1] / "scripts" / "macos" / "chatgpt_bridge.py"
+    spec = importlib.util.spec_from_file_location("chatgpt_bridge_proxy_mod", bridge_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    current_proxies: dict[str, str] = {}
+    manager_init_accounts: list[str | None] = []
+    closed_managers = 0
+    created_upstream = 0
+
+    class FakeManager:
+        def __init__(self, account_id: str | None = None) -> None:
+            manager_init_accounts.append(account_id)
+            self.account_id = account_id
+
+        async def list_models(self) -> list[dict[str, object]]:
+            if self.account_id is None:
+                self.account_id = "acct-A"
+            return [{"slug": "gpt-6.3-astra"}]
+
+        async def access_token(self) -> str:
+            if self.account_id is None:
+                self.account_id = "acct-A"
+            return f"token-{self.account_id}"
+
+        def redact(self, msg: str) -> str:
+            return msg
+
+        async def aclose(self) -> None:
+            nonlocal closed_managers
+            closed_managers += 1
+
+    def upstream_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"data: {}\n\n", headers={"content-type": "text/event-stream"})
+
+    real_async_client = httpx.AsyncClient
+
+    def make_upstream_client(**kw):
+        nonlocal created_upstream
+        created_upstream += 1
+        return real_async_client(transport=httpx.MockTransport(upstream_handler), **kw)
+
+    async def exercise() -> None:
+        with (
+            patch.object(mod.urllib.request, "getproxies", side_effect=lambda: dict(current_proxies)),
+            patch.object(mod, "ChatGPTAuthManager", FakeManager),
+            patch.object(mod.httpx, "AsyncClient", side_effect=make_upstream_client),
+        ):
+            app = mod.create_bridge_app()
+            async with (
+                app.router.lifespan_context(app),
+                real_async_client(transport=httpx.ASGITransport(app=app), base_url="http://bridge") as client,
+            ):
+                # 启动时无代理，第一次请求复用初始实例并绑定 acct-A。
+                assert (await client.get("/v1/models")).status_code == 200
+                assert created_upstream == 1
+                assert manager_init_accounts == [None]
+
+                # 代理未变化时不重建。
+                assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
+                assert created_upstream == 1
+                assert manager_init_accounts == [None]
+
+                # 模拟用户后续开启系统代理：下次请求自动重建 client 与 manager，并保留已绑定账号。
+                current_proxies["https"] = "http://127.0.0.1:7897"
+                assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
+                assert created_upstream == 2
+                assert manager_init_accounts == [None, "acct-A"]
+                assert closed_managers == 1
+
+    asyncio.run(exercise())
+    assert closed_managers == 2
+
+
 def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Path, monkeypatch):
     from fastapi.testclient import TestClient
 
