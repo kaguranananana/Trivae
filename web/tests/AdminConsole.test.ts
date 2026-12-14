@@ -69,6 +69,7 @@ const mockOverview = {
       onebot_model_id: 'deepseek-flash',
       max_tool_rounds: 6,
       reasoning_effort: 'medium',
+      api_reasoning_effort: null as string | null,
       answer_calibration_enabled: true,
     },
     onebot: {
@@ -428,6 +429,36 @@ describe('AdminConsole', () => {
     await wrapper.get('[data-testid="admin-trace-channel-filter"]').setValue('web')
     await flushPromises()
     expect(wrapper.get('[data-testid="admin-trace-detail"]').text()).not.toContain('SQLite WAL')
+    wrapper.unmount()
+  })
+
+  it('isolates API and ChatGPT reasoning effort selectors in mixed-channel model settings', async () => {
+    window.history.replaceState(null, '', '/admin?tab=models')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    const res = structuredClone(mockConfig)
+    res.model_profiles[1]!.supported_reasoning_efforts = ['high', 'low', 'max']
+    res.config.models.reasoning_effort = 'medium'
+    res.config.models.api_reasoning_effort = null
+    vi.mocked(adminApi.getConfig).mockResolvedValueOnce(res)
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    const apiSelect = wrapper.get('[data-testid="admin-api-reasoning-effort"]')
+    const chatgptSelect = wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]')
+    expect(apiSelect.text()).toContain('max')
+    expect(chatgptSelect.text()).not.toContain('max')
+
+    await apiSelect.setValue('high')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(adminApi.patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        models: expect.objectContaining({
+          reasoning_effort: 'medium',
+          api_reasoning_effort: 'high',
+        }),
+      }),
+    )
     wrapper.unmount()
   })
 

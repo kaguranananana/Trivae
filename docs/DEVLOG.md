@@ -4,6 +4,13 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-14 · 检索反馈、无损时间戳压缩与 API 推理档位配置
+
+- 在既有 6 题固定证据快照上做控制变量实验（不改线上库、主冻结库或正式评测结果）：`deepseek-flash` 的 `low`/`high` × 原格式/无损紧凑格式 2×2 对照显示，紧凑时间戳可在零丢引用前提下减少约 18.1% 实际输入 Token，`high` 在中小上下文题目补齐可见细节并消除数字冲突；但在大上下文题目上，同模型的分块证据筛选（P1）虽将召回率拉到 92%–100%，端到端覆盖仍受限于单次综合能力；而本机 `gpt-6.3-astra`（`medium`）在未做分块脚手架的原格式长上下文上一次即可保留具体实践对比、跨小时单人观点演变与 116 条有效引用（0 丢弃、0 数量冲突）。据此放弃在主链路引入多阶段 Map-Reduce 或分块胶水层，仅落地模型无关的检索反馈、无损压缩与模型/推理档位灵活度四项底座改动。
+- 落地四项改动：1）多词词法/混合搜索零命中时返回最多 6 个词的独立命中计数 `zero_hit_term_counts`；2）跨次检索重叠消息按消息身份（`seen_messages`）输出 `new_messages` 与 `reused_messages`；3）时间线在同 `session/date` 同分钟行将时间戳无损缩写为 `:SS`（保留完整作者与编号）；4）API 模型新增可配置 `reasoning_effort`（`deepseek-flash` 支持 `low`/`high`/`max`，经 `models.yaml`、`TRIVAE_REASONING_EFFORT` 及 `/admin` 生效），`ModelControlConfig` 与 `/admin` 模型配置页拆分 `api_reasoning_effort` 与既有 ChatGPT `reasoning_effort` 防止升级串扰，同时在 `config/models.yaml` 登记 `selectable: false` 的 `gpt-6.3-astra`。同步[系统架构](architecture/overview.md)与[配置指南](guides/configuration.md)。
+- High 独立审查 `~/.agents/skills/codex-review/run-review.sh --deep -m gpt-6.2-sol` 第 1 轮指出 5 项 Important 与 1 项 Nit（热切缓存键漏 `settings.reasoning_effort`、混合通道与旧 ChatGPT 档位串扰、`TRIVAE_REASONING_EFFORT` 阻断同进程未登记模型/传统入口、长消息扩读重叠计数、`models.yaml` 回滚兼容与型号大小写校验不一致），全部复现修复并补回归测试；第 2 轮 `--round 2 --focus` 复检 `No issues found.`。
+- 验证通过：`uv run --no-sync ruff check src tests`、`uv run --no-sync mypy`（175 文件）、`NO_PROXY='*' no_proxy='*' uv run --no-sync pytest -q --tb=short -rs`（1,080 通过，跳过 1 项可选 launchd）、`pnpm -C web lint && pnpm -C web test && pnpm -C web build`（99 通过）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，13 张桌面/移动端截图逐张目检通过）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，2,806ms）与 `--model gpt-6.3-astra`（`valid`，17,580ms）。无数据库迁移；回滚需同步恢复应用代码（`src/trivae`、`web/dist`）与发版前备份的 `config/models.yaml`，重启 Web/OneBot 并复核就绪状态。
+
 ## 2026-12-14 · 诊断报告权限与空白回执
 
 - 发布集成审查中复现了默认文件权限使同机其他用户可读诊断报告，以及已计费的空白响应未入缓存、两条相同输入重复请求。排他创建的评测 JSON 文件权限限制为所有者读写。裁判先保存回执，再校验正文。无效响应仍报失败，同键只计一次费用。

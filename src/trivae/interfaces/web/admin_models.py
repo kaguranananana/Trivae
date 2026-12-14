@@ -70,7 +70,9 @@ def _effective(config: RuntimeControlConfig, channel: str, catalog: ModelCatalog
             "provider": settings.provider,
             "model": settings.model_name,
             "max_tool_rounds": settings.max_tool_rounds,
-            "reasoning_effort": settings.chatgpt_reasoning_effort,
+            "reasoning_effort": (
+                settings.chatgpt_reasoning_effort if settings.provider == "chatgpt-plan" else settings.reasoning_effort
+            ),
             "answer_calibration_enabled": settings.answer_calibration_enabled,
         }
     except SettingsError as exc:
@@ -135,6 +137,8 @@ def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, str] 
         return None
     if provider not in {"deepseek", "openai-compatible"}:
         raise ModelConfigurationError("不支持的服务类型")
+    if old and old["model"] != model:
+        entry.pop("parameters", None)
     url = urlsplit(base)
     if not url.hostname or (url.scheme != "https" and not (
         url.scheme == "http" and url.hostname in {"localhost", "::1", "127.0.0.1"}
@@ -208,7 +212,10 @@ def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profil
                 changes = payload.get("models")
                 if not isinstance(changes, dict) or set(payload) - {"models", "revision"}:
                     raise ModelConfigurationError("请分别保存模型和群聊设置")
-                raw["channels"] = {**(catalog.channels or config.models).to_dict(), **changes}
+                merged_channels = {**(catalog.channels or config.models).to_dict(), **changes}
+                if merged_channels.get("api_reasoning_effort") is None:
+                    merged_channels.pop("api_reasoning_effort", None)
+                raw["channels"] = merged_channels
             updated = parse_catalog(raw, revision="")
             if not profile and updated.channels:
                 for pid in (updated.channels.web_model_id, updated.channels.onebot_model_id):

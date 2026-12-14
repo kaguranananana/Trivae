@@ -29,6 +29,7 @@ export interface ModelControlConfigDTO {
   onebot_model_id: string | null
   max_tool_rounds: number | null
   reasoning_effort: string | null
+  api_reasoning_effort?: string | null
   answer_calibration_enabled: boolean | null
 }
 

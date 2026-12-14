@@ -25,6 +25,15 @@ models:
     auth:
       type: chatgpt_oauth
 
+  gpt-6.3-astra:
+    selectable: false
+    provider: chatgpt-plan
+    model: gpt-6.3-astra
+    parameters:
+      reasoning_effort: medium
+    auth:
+      type: chatgpt_oauth
+
 defaults:
   web: deepseek-flash
   query: gpt-6.2-sol

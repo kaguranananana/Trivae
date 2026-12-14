@@ -816,12 +816,11 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return self._resolved_reasoning_effort()
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:
-        """复用同一精确能力 registry，保证 Agent 与辅助 completion 请求一致。"""
+        """复用同一精确能力 registry，允许显式配置覆盖默认 reasoning 档位。"""
 
-        return resolve_reasoning_effort(
-            provider=self._provider_name,
-            model_name=self._model_name,
-        )
+        if self._runtime_settings is not None and self._runtime_settings.reasoning_effort is not None:
+            return self._runtime_settings.reasoning_effort
+        return resolve_reasoning_effort(provider=self._provider_name, model_name=self._model_name)
 
     @property
     def _supports_provider_completion(self) -> bool:

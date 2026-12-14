@@ -200,9 +200,9 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         raise ModelConfigurationError(f"unsupported model parameters in profile: {profile_id}")
     effort = parameters.get("reasoning_effort")
     if effort is not None:
-        from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
+        from trivae.config.model_capabilities import supported_reasoning_efforts
 
-        if not isinstance(effort, str) or effort not in CHATGPT_REASONING_EFFORTS.get((provider, model), frozenset()):
+        if not isinstance(effort, str) or effort not in supported_reasoning_efforts(provider, model):
             raise ModelConfigurationError(f"unsupported reasoning_effort in model profile: {profile_id}")
     max_output_tokens = _positive_optional(parameters, "max_output_tokens", profile_id)
     completion_max_tokens = _positive_optional(parameters, "completion_max_tokens", profile_id)

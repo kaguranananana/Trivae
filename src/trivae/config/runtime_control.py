@@ -9,7 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
+from trivae.config.model_capabilities import (
+    API_REASONING_EFFORTS,
+    supported_api_reasoning_efforts,
+    supported_chatgpt_reasoning_efforts,
+    supported_reasoning_efforts,
+)
 from trivae.config.models import ModelCatalog, ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.settings import ModelSettings, SettingsError, load_settings
 from trivae.digest.contracts import TIMEZONE
@@ -118,6 +123,7 @@ class ModelControlConfig:
     onebot_model_id: str | None = None
     max_tool_rounds: int | None = None
     reasoning_effort: str | None = None
+    api_reasoning_effort: str | None = None
     answer_calibration_enabled: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
@@ -126,6 +132,7 @@ class ModelControlConfig:
             "onebot_model_id": self.onebot_model_id,
             "max_tool_rounds": self.max_tool_rounds,
             "reasoning_effort": self.reasoning_effort,
+            "api_reasoning_effort": self.api_reasoning_effort,
             "answer_calibration_enabled": self.answer_calibration_enabled,
         }
 
@@ -137,6 +144,12 @@ class ModelControlConfig:
         effort = _validate_optional_str(data.get("reasoning_effort"), field_name="models.reasoning_effort")
         if effort is not None and effort not in {"low", "medium", "high"}:
             raise RuntimeControlError("models.reasoning_effort must be low, medium, high, or null")
+        api_effort = _validate_optional_str(
+            data.get("api_reasoning_effort"), field_name="models.api_reasoning_effort"
+        )
+        valid_api_efforts = frozenset().union(*API_REASONING_EFFORTS.values())
+        if api_effort is not None and api_effort not in valid_api_efforts:
+            raise RuntimeControlError("models.api_reasoning_effort must be low, high, max, or null")
         return cls(
             web_model_id=_validate_optional_str(data.get("web_model_id"), field_name="models.web_model_id"),
             onebot_model_id=_validate_optional_str(data.get("onebot_model_id"), field_name="models.onebot_model_id"),
@@ -147,6 +160,7 @@ class ModelControlConfig:
                 maximum=_MAX_TOOL_ROUNDS,
             ),
             reasoning_effort=effort,
+            api_reasoning_effort=api_effort,
             answer_calibration_enabled=_validate_optional_bool(
                 data.get("answer_calibration_enabled"),
                 field_name="models.answer_calibration_enabled",
@@ -389,10 +403,15 @@ def resolve_effective_model_settings(
             updates["max_turns"] = models.max_tool_rounds + 2
     if models.answer_calibration_enabled is not None:
         updates["answer_calibration_enabled"] = models.answer_calibration_enabled
-    if models.reasoning_effort is not None:
-        supported = CHATGPT_REASONING_EFFORTS.get((base.provider, base.model_name), frozenset())
-        if models.reasoning_effort in supported:
+    if base.provider == "chatgpt-plan":
+        if models.reasoning_effort is not None and models.reasoning_effort in supported_chatgpt_reasoning_efforts(
+            base.provider, base.model_name
+        ):
             updates["chatgpt_reasoning_effort"] = models.reasoning_effort
+    elif models.api_reasoning_effort is not None and models.api_reasoning_effort in supported_api_reasoning_efforts(
+        base.provider, base.model_name
+    ):
+        updates["reasoning_effort"] = models.api_reasoning_effort
     return replace(base, **updates) if updates else base
 
 
@@ -415,7 +434,7 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
             ready = False
             error_code = type(exc).__name__
             message = str(exc)
-        supported_efforts = sorted(CHATGPT_REASONING_EFFORTS.get((profile.provider, profile.model), frozenset()))
+        supported_efforts = sorted(supported_reasoning_efforts(profile.provider, profile.model))
         items.append({
             "id": profile_id,
             "base_url": profile.base_url,

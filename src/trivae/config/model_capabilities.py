@@ -16,6 +16,10 @@ ReasoningEffort = Literal["low", "high", "max"]
 CHATGPT_REASONING_EFFORTS = {
     ("chatgpt-plan", "gpt-6.1-sol"): frozenset({"medium", "high"}),
     ("chatgpt-plan", "gpt-6.2-sol"): frozenset({"medium", "high"}),
+    ("chatgpt-plan", "gpt-6.3-astra"): frozenset({"medium", "high"}),
+}
+API_REASONING_EFFORTS = {
+    ("deepseek", "deepseek-flash"): frozenset({"low", "high", "max"}),
 }
 
 
@@ -154,6 +158,30 @@ def resolve_context_window(
     if metadata is not None:
         return ContextWindowResolution(metadata.context_window_tokens, "verified_model_registry")
     return ContextWindowResolution(None, "fallback")
+
+
+def _capability_key(provider: str, model_name: str) -> tuple[str, str]:
+    return (provider.strip().casefold(), model_name.strip().casefold())
+
+
+def supported_chatgpt_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:
+    """返回已登记 ChatGPT 订阅模型允许配置的 reasoning_effort 集合。"""
+
+    return CHATGPT_REASONING_EFFORTS.get(_capability_key(provider, model_name), frozenset())
+
+
+def supported_api_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:
+    """返回已登记 API-key 模型允许配置的 reasoning_effort 集合。"""
+
+    return API_REASONING_EFFORTS.get(_capability_key(provider, model_name), frozenset())
+
+
+def supported_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:
+    """返回已登记的 provider/model 允许配置的 reasoning_effort 集合；未知组合返回空集。"""
+
+    return supported_chatgpt_reasoning_efforts(provider, model_name) or supported_api_reasoning_efforts(
+        provider, model_name
+    )
 
 
 def resolve_reasoning_effort(

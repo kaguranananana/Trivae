@@ -727,3 +727,83 @@ def test_calendar_window_intersects_scope_without_loosening_explicit_filters(dis
     for outside in ({"calendar": "yesterday"}, {"start_timestamp": MIDNIGHT}, {"end_timestamp": MIDNIGHT + 31001}):
         error, _ = invoke(discussion, name, {**args, **outside}, scope=scope)
         assert error["error"]["code"] == "SCOPE_VIOLATION"
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_multi_term_zero_hit_reports_bounded_per_term_counts_within_scope(indexed_chat, name):
+    rows = [
+        make_message("a", 1, MIDNIGHT + 1000, "贪心算法很常考"),
+        make_message("b", 2, MIDNIGHT + 2000, "动态规划要记转移方程"),
+        make_message("c", 3, MIDNIGHT + 3000, "动态规划也考图像压缩"),
+        make_message("old", 4, MIDNIGHT - 1000, "最短路在昨天聊过"),
+    ]
+    registry = indexed_chat(rows, other=[make_message("other", 1, MIDNIGHT + 1500, "最短路在别的群")])
+    scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=MIDNIGHT)
+    args = {"keyword": "贪心 动态规划 最短路 最小生成树 分治 排序 线性选择", "discussion": True}
+    if name == "hybrid_search":
+        args["query"] = "考试重点"
+    with patch(
+        "trivae.retrieval.semantic.retrieval.SemanticRetrieval.search", side_effect=SemanticIndexUnavailable("offline")
+    ):
+        payload, _ = invoke(registry, name, args, scope=scope)
+    assert payload["data"]["total_hits"] == 0
+    counts = payload["data"]["zero_hit_term_counts"]
+    assert counts == {"贪心": 1, "动态规划": 2, "最短路": 0, "最小生成树": 0, "分治": 0, "排序": 0}
+    assert "线性选择" not in counts
+
+    single, _ = invoke(registry, "lexical_search", {"keyword": "不存在词"}, scope=scope)
+    assert "zero_hit_term_counts" not in single["data"]
+    matched, _ = invoke(registry, "lexical_search", {"keyword": "动态规划 图像压缩"}, scope=scope)
+    assert matched["data"]["total_hits"] == 1
+    assert "zero_hit_term_counts" not in matched["data"]
+
+
+def test_compact_transcript_elides_same_minute_and_reports_cross_call_reuse(indexed_chat):
+    rows = [
+        make_message("a", 1, MIDNIGHT + 10_000, "Alpha 第一条消息"),
+        make_message("b", 2, MIDNIGHT + 25_000, "Alpha 第二条消息"),
+        make_message("c", 3, MIDNIGHT + 70_000, "Alpha 跨分钟消息"),
+        make_message("d", 4, MIDNIGHT + 75_000, "Beta 独有消息"),
+    ]
+    registry = indexed_chat(rows)
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha"}, call_id="c1")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha"}, call_id="c2")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Beta", "context_before": 1}, call_id="c3")]),
+        ModelStep(output=[assistant_message("已查到 [m1-1]。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    result = asyncio.run(
+        runtime.run(AgentRunRequest("查 Alpha 和 Beta", ExecutionScope(), available_capabilities=("lexical_search",)))
+    )
+    assert result.termination == "completed"
+    outputs = [json.loads(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output"]
+    first_tx = outputs[0]["transcript"]
+    assert "[m1-1*] 00:00:10 " in first_tx
+    assert "[m1-2*] :25 " in first_tx
+    assert "[m1-3*] 00:01:10 " in first_tx
+    assert "reused_messages" not in outputs[0]
+    assert outputs[1]["new_messages"] == 0 and outputs[1]["reused_messages"] == 3
+    assert outputs[2]["new_messages"] == 1 and outputs[2]["reused_messages"] == 1
+
+
+def test_cross_call_reuse_counts_expanded_long_message_while_rendering_full_body(indexed_chat):
+    long_tail = "关键结尾结论：仅 medium 强度即可稳定通过。"
+    long_body = "Alpha 长评开头 " + ("详述细节 " * 60) + long_tail
+    rows = [make_message("long1", 1, MIDNIGHT + 10_000, long_body)]
+    registry = indexed_chat(rows)
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha", "detail": "index"}, call_id="c1")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha", "detail": "full"}, call_id="c2")]),
+        ModelStep(output=[assistant_message("已查到 [m2-1]。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    result = asyncio.run(
+        runtime.run(AgentRunRequest("展开长评", ExecutionScope(), available_capabilities=("lexical_search",)))
+    )
+    assert result.termination == "completed"
+    outputs = [json.loads(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output"]
+    assert long_tail not in outputs[0]["transcript"]
+    assert outputs[1]["new_messages"] == 0 and outputs[1]["reused_messages"] == 1
+    assert long_tail in outputs[1]["transcript"]
+    assert "same_as=" not in outputs[1]["transcript"]

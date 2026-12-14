@@ -11,13 +11,18 @@ const notice = ref('')
 const web = ref('')
 const qq = ref('')
 const rounds = ref<number | ''>('')
-const effort = ref('')
+const chatgptEffort = ref('')
+const apiEffort = ref('')
 const calibration = ref<boolean | null>(null)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
 const available = computed(() => data.value?.model_profiles.filter(p => p.ready) ?? [])
-const efforts = computed(() => [...new Set(available.value
-  .filter(p => p.id === web.value || p.id === qq.value)
+const selectedProfiles = computed(() => available.value.filter(p => p.id === web.value || p.id === qq.value))
+const chatgptEfforts = computed(() => [...new Set(selectedProfiles.value
+  .filter(p => p.provider === 'chatgpt-plan')
+  .flatMap(p => p.supported_reasoning_efforts))])
+const apiEfforts = computed(() => [...new Set(selectedProfiles.value
+  .filter(p => p.provider !== 'chatgpt-plan')
   .flatMap(p => p.supported_reasoning_efforts))])
 
 function hydrate(res: AdminConfigResponseDTO) {
@@ -27,7 +32,8 @@ function hydrate(res: AdminConfigResponseDTO) {
   web.value = available.value.find(p => p.id === current)?.id ?? ''
   qq.value = m.onebot_model_id ?? ''
   rounds.value = m.max_tool_rounds ?? ''
-  effort.value = m.reasoning_effort ?? ''
+  chatgptEffort.value = m.reasoning_effort ?? ''
+  apiEffort.value = m.api_reasoning_effort ?? ''
   calibration.value = m.answer_calibration_enabled
   if (!res.catalog_revision) error.value = res.effective_models.web.error ?? '无法读取模型配置文件'
 }
@@ -59,7 +65,8 @@ function save() {
         web_model_id: web.value,
         onebot_model_id: qq.value || null,
         max_tool_rounds: rounds.value === '' ? null : rounds.value,
-        reasoning_effort: efforts.value.includes(effort.value) ? effort.value : null,
+        reasoning_effort: chatgptEfforts.value.includes(chatgptEffort.value) ? chatgptEffort.value : null,
+        api_reasoning_effort: apiEfforts.value.includes(apiEffort.value) ? apiEffort.value : null,
         answer_calibration_enabled: calibration.value,
       },
     }))
@@ -145,11 +152,18 @@ onMounted(load)
               <span>每次提问最多调用工具的轮数</span>
               <input v-model="rounds" type="number" min="1" max="12" placeholder="默认 6 轮" data-testid="admin-max-tool-rounds" />
             </label>
-            <label v-if="efforts.length" class="admin-field">
-              <span>推理强度</span>
-              <select v-model="effort">
+            <label v-if="apiEfforts.length" class="admin-field">
+              <span>{{ chatgptEfforts.length ? 'API 模型推理强度' : '推理强度' }}</span>
+              <select v-model="apiEffort" data-testid="admin-api-reasoning-effort">
                 <option value="">使用模型默认值</option>
-                <option v-for="option in efforts" :key="option">{{ option }}</option>
+                <option v-for="option in apiEfforts" :key="option">{{ option }}</option>
+              </select>
+            </label>
+            <label v-if="chatgptEfforts.length" class="admin-field">
+              <span>{{ apiEfforts.length ? 'ChatGPT 订阅推理强度' : '推理强度' }}</span>
+              <select v-model="chatgptEffort" data-testid="admin-chatgpt-reasoning-effort">
+                <option value="">使用模型默认值</option>
+                <option v-for="option in chatgptEfforts" :key="option">{{ option }}</option>
               </select>
             </label>
             <label class="admin-field">

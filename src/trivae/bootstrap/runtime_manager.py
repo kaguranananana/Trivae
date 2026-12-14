@@ -30,6 +30,7 @@ def _settings_signature(settings: ModelSettings) -> tuple[object, ...]:
         settings.max_output_tokens,
         settings.completion_max_tokens,
         settings.chatgpt_reasoning_effort,
+        settings.reasoning_effort,
         settings.answer_calibration_enabled,
         settings.tool_result_budget_mode,
         settings.model_context_window_tokens,

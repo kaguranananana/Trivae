@@ -20,7 +20,7 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 - 在 `/admin?tab=models` 编辑或添加模型。「保存模型」写入 `models`，「保存对话设置」写入 `channels`。Web 和 OneBot 进程应使用同一个可写文件，默认位置可通过 `TRIVAE_MODELS_CONFIG` 更换。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
 - 选择顺序为单群指定模型、QQ 默认模型、网页模型、`defaults.web`。网页只使用后两项。没有 `channels` 时沿用控制库中已明确保存的模型与预算。旧文件缺少 `defaults.web` 时使用 `defaults.query`。下次请求读取新配置，无需重启。升级前若通过 `TRIVAE_MODEL_ID` 或 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 明确指定模型，首次保存通道前仍沿用该选择。首次保存后，这些变量不再影响 Web 或 QQ 的模型选择。
 - DeepSeek 和 OpenAI 兼容服务使用 API Key。内置 DeepSeek 可读 `DEEPSEEK_API_KEY`。后台录入的密钥存放在模型文件同级的 `.trivae-keys/`，新文件权限为 `0600`，YAML 只存 `auth.key_id`。修改端点必须重新输入密钥，远程地址要求 HTTPS，本机回环可用 HTTP。密钥轮换会保留旧文件供回滚，确认不再使用后可自行清理。不要提交或分享密钥目录。
-- 「凭据已配置」只说明本机可读取凭据。ChatGPT 订阅新增或换型号时还会检查当前账号模型目录。预置 `gpt-plus` 和 `gpt-6.2-sol` 标为 `selectable: false`，保留供独立配置与评测使用。后台选择不改变 `evaluation.agent`、`evaluation.judge` 或 `defaults.query`。评测可指定 `--models-config`、`--agent-model` 和 `--judge-model`。
+- 「凭据已配置」只说明本机可读取凭据。ChatGPT 订阅新增或换型号时还会检查当前账号模型目录。预置 `gpt-plus`、`gpt-6.2-sol` 和 `gpt-6.3-astra` 标为 `selectable: false`，保留供独立配置与评测使用。后台选择不改变 `evaluation.agent`、`evaluation.judge` 或 `defaults.query`。评测可指定 `--models-config`、`--agent-model` 和 `--judge-model`。
 
 ### QQ 群和权限
 
@@ -50,6 +50,7 @@ Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两�
 | `TRIVAE_RUN_TOOL_EVIDENCE_CAP` | `256000` | 单次 Run 证据池预算上限 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_BUDGET` | 未配置 | 显式覆盖单次 Run 的证据池预算 |
 | `TRIVAE_ANSWER_CALIBRATION_ENABLED` | `false` | 可选开启独立二次证据核验校准阶段（设为 `true` 开启；DeepSeek 纯空白终态恢复默认独立生效） |
+| `TRIVAE_REASONING_EFFORT` | 未配置（沿用模型能力表默认） | 覆盖已登记 API key 模型的 `reasoning_effort`（如 `deepseek-flash` 支持 `low`/`high`/`max`；对未登记推理档位的模型或订阅模式自动忽略，对已登记模型的非法档位显式失败） |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。
 
@@ -77,7 +78,7 @@ uv run trivae auth models --provider chatgpt
 
 身份凭证的 `iat` / `nbf` / `exp` 校验固定允许 10 秒时钟偏差；这是针对已实测约 3.5 秒的服务端/本机时间差，签名、issuer、audience、nonce 和时间校验仍保留。若仍提示 `not yet valid (iat)`，应检查系统自动校时；超过容差的凭证仍会被拒绝。浏览器的 “Authorization received” 只表示收到授权回调，最终是否登录成功以终端结果为准。
 
-仓库已登记的 ChatGPT OAuth profile 为 `gpt-plus` 与 `gpt-6.2-sol`。登录后可用 `auth models` 查看该账号可用的服务端模型，在网页中用「添加模型」填写可用的型号。独立加载时可通过 `.env` 选择已登记的 profile：
+仓库已登记的 ChatGPT OAuth profile 为 `gpt-plus`、`gpt-6.2-sol` 与 `gpt-6.3-astra`。登录后可用 `auth models` 查看该账号可用的服务端模型，在网页中用「添加模型」填写可用的型号。独立加载时可通过 `.env` 选择已登记的 profile：
 
 ```dotenv
 # 选择已配置的 ChatGPT OAuth profile；OAuth token 保留在本机 Auth Store。

@@ -173,3 +173,146 @@ def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client(te
     assert completion.request["endpoint"] == "https://api.openai.com/v1/responses"
     assert completion.request["reasoning"] == {"summary": "auto", "effort": "medium"}
     assert completion.request_id == "request-fixture"
+
+
+def test_model_catalog_supports_gpt_63_astra_and_configurable_deepseek_reasoning_effort(tmp_path: Path):
+    repo_catalog = load_model_catalog()
+    astra = repo_catalog.select("query", "gpt-6.3-astra")
+    assert (astra.provider, astra.model, astra.auth_type, astra.reasoning_effort, astra.selectable) == (
+        "chatgpt-plan",
+        "gpt-6.3-astra",
+        "chatgpt_oauth",
+        "medium",
+        False,
+    )
+
+    config = tmp_path / "models.yaml"
+    config.write_text(
+        "models:\n"
+        "  ds-high:\n"
+        "    provider: deepseek\n"
+        "    model: DeepSeek-Flash\n"
+        "    base_url: https://api.deepseek.com\n"
+        "    parameters:\n"
+        "      reasoning_effort: high\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: DEEPSEEK_API_KEY\n"
+        "  office:\n"
+        "    provider: openai-compatible\n"
+        "    model: local-chat\n"
+        "    base_url: http://127.0.0.1:11434/v1\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: OFFICE_API_KEY\n"
+        "defaults:\n  query: ds-high\nevaluation:\n  agent: ds-high\n  judge: ds-high\n",
+        encoding="utf-8",
+    )
+    settings = load_settings({"DEEPSEEK_API_KEY": "api-key-fixture"}, model_id="ds-high", config_path=config)
+    assert settings.reasoning_effort == "high"
+    assert settings.chatgpt_reasoning_effort is None
+    assert settings.to_safe_dict()["reasoning_effort"] == "high"
+
+    overridden = load_settings(
+        {"DEEPSEEK_API_KEY": "api-key-fixture", "TRIVAE_REASONING_EFFORT": "low"},
+        model_id="ds-high",
+        config_path=config,
+    )
+    assert overridden.reasoning_effort == "low"
+
+    # TRIVAE_REASONING_EFFORT=max 在同进程存在时，不得阻断其他未登记 API 档位的模型或传统 ChatGPT 环境入口。
+    office = load_settings(
+        {"OFFICE_API_KEY": "api-key-fixture", "TRIVAE_REASONING_EFFORT": "max"},
+        model_id="office",
+        config_path=config,
+    )
+    assert office.model_name == "local-chat"
+    assert office.reasoning_effort is None
+
+    legacy_chatgpt = load_settings(
+        {
+            "TRIVAE_MODEL_PROVIDER": "chatgpt-plan",
+            "TRIVAE_MODEL_NAME": "gpt-6.2-sol",
+            "TRIVAE_REASONING_EFFORT": "max",
+        }
+    )
+    assert legacy_chatgpt.provider == "chatgpt-plan"
+    assert legacy_chatgpt.reasoning_effort is None
+
+    bad_config = tmp_path / "bad.yaml"
+    bad_config.write_text(config.read_text(encoding="utf-8").replace("reasoning_effort: high", "reasoning_effort: medium"), encoding="utf-8")
+    with pytest.raises(ModelConfigurationError, match="reasoning_effort"):
+        load_model_catalog(bad_config)
+
+    with pytest.raises(SettingsError, match="reasoning effort"):
+        load_settings(
+            {"DEEPSEEK_API_KEY": "api-key-fixture", "TRIVAE_REASONING_EFFORT": "medium"},
+            model_id="deepseek-flash",
+        )
+
+
+def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tmp_path: Path, monkeypatch):
+    from trivae.bootstrap.runtime_manager import DynamicRuntimeManager
+    from trivae.capabilities.registry import CapabilityRegistry
+    from trivae.config.runtime_control import (
+        list_model_profiles_status,
+        resolve_effective_model_settings,
+    )
+    from trivae.config.runtime_control_store import RuntimeControlStore
+    from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+    catalog = load_model_catalog()
+    profiles = {item["id"]: item for item in list_model_profiles_status(catalog)}
+    assert profiles["deepseek-flash"]["supported_reasoning_efforts"] == ["high", "low", "max"]
+
+    store = RuntimeControlStore.for_canonical_database(tmp_path / "trivae.sqlite3")
+    try:
+        # 1. 混合通道与升级兼容：已有 ChatGPT reasoning_effort=high 不改变 DeepSeek，api_reasoning_effort 不改变 ChatGPT。
+        mixed = store.update_config(
+            {
+                "models": {
+                    "web_model_id": "deepseek-flash",
+                    "onebot_model_id": "gpt-6.2-sol",
+                    "reasoning_effort": "high",
+                    "api_reasoning_effort": None,
+                }
+            }
+        )
+        env = {"DEEPSEEK_API_KEY": "api-key-fixture"}
+        ds_before = resolve_effective_model_settings(mixed, channel="web", environ=env, catalog=catalog)
+        gpt_high = resolve_effective_model_settings(mixed, channel="onebot", environ=env, catalog=catalog)
+        assert ds_before.reasoning_effort is None
+        assert gpt_high.chatgpt_reasoning_effort == "high"
+
+        isolated_api = store.update_config(
+            {
+                "models": {
+                    "web_model_id": "deepseek-flash",
+                    "onebot_model_id": "gpt-6.2-sol",
+                    "reasoning_effort": None,
+                    "api_reasoning_effort": "high",
+                }
+            }
+        )
+        ds_high = resolve_effective_model_settings(isolated_api, channel="web", environ=env, catalog=catalog)
+        gpt_default = resolve_effective_model_settings(isolated_api, channel="onebot", environ=env, catalog=catalog)
+        assert ds_high.reasoning_effort == "high"
+        assert ds_high.chatgpt_reasoning_effort is None
+        assert gpt_default.chatgpt_reasoning_effort == "medium"
+
+        # 2. 同进程热更新：DynamicRuntimeManager 缓存键必须包含 settings.reasoning_effort。
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "api-key-fixture")
+        monkeypatch.delenv("TRIVAE_REASONING_EFFORT", raising=False)
+        store.update_config({"models": {"web_model_id": "deepseek-flash", "api_reasoning_effort": "low"}})
+        manager = DynamicRuntimeManager(capability_registry=CapabilityRegistry(), control_store=store, channel="web")
+        first = manager.get_runtime()
+        assert isinstance(first, OpenAIAgentsRuntimeAdapter)
+        assert first._resolved_reasoning_effort() == "low"
+
+        store.update_config({"models": {"web_model_id": "deepseek-flash", "api_reasoning_effort": "high"}})
+        second = manager.get_runtime()
+        assert second is not first
+        assert isinstance(second, OpenAIAgentsRuntimeAdapter)
+        assert second._resolved_reasoning_effort() == "high"
+    finally:
+        store.close()

@@ -263,6 +263,8 @@ class HybridRetrieval:
             "rrf_k": RRF_K,
             "fused_unique_candidates": total_fused,
         }
+        if lex_result.total_hits == 0 and (term_counts := lex_result.metadata.details.get("zero_hit_term_counts")) is not None:
+            details["zero_hit_term_counts"] = term_counts
         if semantic_error is not None:
             details["semantic_degraded"] = True
             details["semantic_error_code"] = semantic_error.error_code

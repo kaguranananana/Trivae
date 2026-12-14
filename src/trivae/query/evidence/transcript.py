@@ -31,6 +31,7 @@ _KEEP_META_DETAIL_KEYS = frozenset({
     "lexical_total_hits",
     "lexical_candidates",
     "semantic_candidates",
+    "zero_hit_term_counts",
 })
 
 
@@ -85,7 +86,8 @@ class TranscriptLine:
     parent: str | None
     display: str
     date: str
-    prefix: str
+    tag: str
+    time: str
     detail: DetailLevel
     replies: int
     author: str
@@ -110,7 +112,7 @@ class TranscriptLine:
             previous = None
         line = cls(
             handle, item, parent, _sanitize_inline(msg.session_display or msg.session_id),
-            beijing[:10], f"[{handle}{marker}] {beijing[11:19]}", detail, replies,
+            beijing[:10], f"[{handle}{marker}]", beijing[11:19], detail, replies,
             _sanitize_inline(msg.sender_name or msg.sender_user_id or "unknown") or "unknown", previous,
         )
         line.preview(maximum)
@@ -165,6 +167,7 @@ def render_compact_transcript(ordered: Sequence[TranscriptLine], visible: Mappin
             displays.setdefault(line.display, set()).add(line.item.message.session_id)
     lines: list[str] = []
     current_group = None
+    current_minute: str | None = None
     for line in ordered:
         if line.handle not in visible:
             continue
@@ -176,6 +179,14 @@ def render_compact_transcript(ordered: Sequence[TranscriptLine], visible: Mappin
                 display += f" ({_sanitize_inline(msg.session_id)})"
             lines.append(f"=== {display} | {line.date} 北京时间 ===")
             current_group = group
+            current_minute = None
+        hhmm = line.time[:5]
+        if hhmm != current_minute:
+            timestamp = line.time
+            current_minute = hhmm
+        else:
+            timestamp = line.time[5:]
+        prefix = f"{line.tag} {timestamp}"
         reply = f" ->{line.parent}" if line.parent in visible else ""
         alias = line.same_as
         if alias and line.detail == "full" and line.parent is not None and line.parent in visible:
@@ -187,9 +198,9 @@ def render_compact_transcript(ordered: Sequence[TranscriptLine], visible: Mappin
             quoted = f'({parent.author}:"{snippet}"){alias}'
             alias = quoted if len(quoted.encode()) < len(line.body.encode()) else None
         if alias:
-            lines.append(f"{line.prefix}{reply}{alias}")
+            lines.append(f"{prefix}{reply}{alias}")
         else:
-            lines.append(f"{line.prefix} {line.author}{reply}{line.body}")
+            lines.append(f"{prefix} {line.author}{reply}{line.body}")
     return "\n".join(lines)
 
 

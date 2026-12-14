@@ -156,7 +156,9 @@ def test_semantic_literal_source_survives_model_budget_after_late_timestamp(toke
     transcript = projected["data"]["transcript"]
     assert child.normalized_content in transcript
     assert "情感锚点" in transcript
-    assert format_timestamp_beijing(child.timestamp)[11:19] in transcript
+    child_time = format_timestamp_beijing(child.timestamp)[11:19]
+    assert child_time[:5] in transcript
+    assert f"[m1-1*] {child_time[5:]} " in transcript or f"[m1-1*] {child_time} " in transcript
     assert f"fwd orig={format_timestamp_beijing(child.forward.original_timestamp)}" in transcript
 
 

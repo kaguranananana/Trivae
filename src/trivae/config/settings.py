@@ -18,7 +18,11 @@ from trivae.config.limits import (
     DEFAULT_RUN_TOOL_EVIDENCE_PERCENT,
     ToolResultBudgetMode,
 )
-from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
+from trivae.config.model_capabilities import (
+    ReasoningEffort,
+    supported_api_reasoning_efforts,
+    supported_chatgpt_reasoning_efforts,
+)
 from trivae.config.models import (
     MODEL_PROVIDERS,
     ModelCatalog,
@@ -56,6 +60,7 @@ class ModelSettings:
     run_tool_evidence_cap: int = DEFAULT_RUN_TOOL_EVIDENCE_CAP
     run_tool_evidence_budget: int | None = None
     chatgpt_reasoning_effort: str | None = None
+    reasoning_effort: ReasoningEffort | None = None
     answer_calibration_enabled: bool = False
     model_profile: str | None = None
     auth_mode: str | None = None
@@ -66,9 +71,13 @@ class ModelSettings:
 
         # 环境加载与直接构造共用精确能力边界；不支持时显式失败，禁止静默改档。
         if self.chatgpt_reasoning_effort is not None:
-            supported = CHATGPT_REASONING_EFFORTS.get((self.provider, self.model_name), frozenset())
+            supported = supported_chatgpt_reasoning_efforts(self.provider, self.model_name)
             if self.chatgpt_reasoning_effort not in supported:
                 raise SettingsError("unsupported chatgpt reasoning effort for the configured provider/model")
+        if self.reasoning_effort is not None:
+            supported = supported_api_reasoning_efforts(self.provider, self.model_name)
+            if self.reasoning_effort not in supported:
+                raise SettingsError("unsupported reasoning effort for the configured provider/model")
         # Runtime 和测试可直接构造 settings，不能只在环境变量入口约束凭证边界。
         if self.provider == "chatgpt-plan":
             # OAuth token 仅能由独立 Auth Store 读取；普通 API key 不参与订阅调用。
@@ -90,6 +99,7 @@ class ModelSettings:
             f"max_output_tokens={self.max_output_tokens!r}, "
             f"completion_max_tokens={self.completion_max_tokens!r}, "
             f"chatgpt_reasoning_effort={self.chatgpt_reasoning_effort!r}, "
+            f"reasoning_effort={self.reasoning_effort!r}, "
             f"tool_result_budget_mode={self.tool_result_budget_mode!r}, "
             f"model_context_window_tokens={self.model_context_window_tokens!r}, "
             f"per_call_tool_result_percent={self.per_call_tool_result_percent!r}, "
@@ -128,6 +138,8 @@ class ModelSettings:
                 server_max_tokens_allowed=False,
                 reasoning_effort=self.chatgpt_reasoning_effort,
             )
+        elif self.reasoning_effort is not None:
+            result["reasoning_effort"] = self.reasoning_effort
         if self.model_profile is not None:
             result["model_profile"] = self.model_profile
             result["auth_mode"] = self.auth_mode
@@ -202,8 +214,12 @@ def load_settings(
             configured_values[env_name] = str(value)
     if profile.provider != "chatgpt-plan":
         configured_values.pop("TRIVAE_CHATGPT_REASONING_EFFORT", None)
-    elif profile.reasoning_effort is not None and "TRIVAE_CHATGPT_REASONING_EFFORT" not in values:
-        configured_values["TRIVAE_CHATGPT_REASONING_EFFORT"] = profile.reasoning_effort
+        if profile.reasoning_effort is not None and not values.get("TRIVAE_REASONING_EFFORT", "").strip():
+            configured_values["TRIVAE_REASONING_EFFORT"] = profile.reasoning_effort
+    else:
+        configured_values.pop("TRIVAE_REASONING_EFFORT", None)
+        if profile.reasoning_effort is not None and "TRIVAE_CHATGPT_REASONING_EFFORT" not in values:
+            configured_values["TRIVAE_CHATGPT_REASONING_EFFORT"] = profile.reasoning_effort
 
     settings = _load_environment_settings(configured_values)
     return replace(
@@ -278,6 +294,15 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
     run_tool_evidence_budget = _optional_positive_integer(values, "TRIVAE_RUN_TOOL_EVIDENCE_BUDGET")
     answer_calibration_enabled = _boolean_flag(values, "TRIVAE_ANSWER_CALIBRATION_ENABLED", default=False)
 
+    supported_api_efforts = supported_api_reasoning_efforts(provider, model_name)
+    raw_reasoning_effort = values.get("TRIVAE_REASONING_EFFORT")
+    reasoning_effort: ReasoningEffort | None = None
+    if raw_reasoning_effort is not None and supported_api_efforts:
+        cleaned_effort = raw_reasoning_effort.strip()
+        if cleaned_effort:
+            if cleaned_effort not in supported_api_efforts:
+                raise SettingsError("unsupported reasoning effort for the configured provider/model")
+            reasoning_effort = cast(ReasoningEffort, cleaned_effort)
     return ModelSettings(
         api_key=api_key,
         base_url=base_url,
@@ -296,6 +321,7 @@ def _load_environment_settings(values: Mapping[str, str]) -> ModelSettings:
         run_tool_evidence_budget=run_tool_evidence_budget,
         # Preserve the existing provider default when the environment controls identity.
         chatgpt_reasoning_effort=values.get("TRIVAE_CHATGPT_REASONING_EFFORT"),
+        reasoning_effort=reasoning_effort,
         answer_calibration_enabled=answer_calibration_enabled,
     )
 

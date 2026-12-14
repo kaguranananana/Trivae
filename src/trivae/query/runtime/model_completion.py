@@ -112,7 +112,9 @@ async def _complete_api_key(
     system_prompt: str,
     user_prompt: str,
 ) -> ModelCompletion:
-    reasoning_effort = resolve_reasoning_effort(provider=settings.provider, model_name=settings.model_name)
+    reasoning_effort = settings.reasoning_effort or resolve_reasoning_effort(
+        provider=settings.provider, model_name=settings.model_name
+    )
     request: dict[str, object] = {
         "provider": settings.provider,
         "model": settings.model_name,

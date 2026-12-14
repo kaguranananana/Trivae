@@ -207,6 +207,14 @@ def project_tool_result_for_model(
         visible = {line.handle: line for line in lines}
         compact = dict(header)
         compact["shown_messages"] = len(visible)
+        if seen_messages:
+            reused = sum(
+                1 for line in visible.values()
+                if (prev := seen_messages.get(line.key)) is not None and prev.matches(line.item)
+            )
+            if reused:
+                compact["new_messages"] = len(visible) - reused
+                compact["reused_messages"] = reused
         if anchor in visible:
             compact["anchor_source_id"] = anchor
         compact["transcript"] = render_compact_transcript(ordered, visible)
