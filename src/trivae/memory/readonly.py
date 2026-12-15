@@ -16,6 +16,7 @@ from trivae.memory.contracts import (
     DiscussionSummary,
     MemoryEntry,
     MemoryKind,
+    MemoryRevision,
     MemoryStatus,
 )
 
@@ -89,28 +90,111 @@ def hydrate_entry(connection: sqlite3.Connection, row: sqlite3.Row) -> MemoryEnt
     )
 
 
-def list_entries_readonly(
-    path: Path, *, session_id: str | None = None, status: MemoryStatus | None = None, limit: int = 50
-) -> tuple[MemoryEntry, ...]:
-    """严格只读列出记忆卡片，绝不建表或写入。"""
+def _filter_clauses(
+    *, session_id: str | None, status: MemoryStatus | None, kind: MemoryKind | None, query: str | None
+) -> tuple[str, list[object]]:
+    conds: list[str] = []
+    params: list[object] = []
+    if session_id is not None:
+        conds.append("e.session_id = ?")
+        params.append(session_id)
+    if status is not None:
+        conds.append("e.status = ?")
+        params.append(status)
+    if kind is not None:
+        conds.append("e.kind = ?")
+        params.append(kind)
+    cleaned_query = query.strip() if isinstance(query, str) else ""
+    if cleaned_query:
+        like = f"%{cleaned_query}%"
+        conds.append("(e.title LIKE ? OR e.conclusion LIKE ? OR e.points_json LIKE ?)")
+        params.extend((like, like, like))
+    return (f"WHERE {' AND '.join(conds)}" if conds else ""), params
 
+
+def list_entries_readonly(
+    path: Path,
+    *,
+    session_id: str | None = None,
+    status: MemoryStatus | None = None,
+    kind: MemoryKind | None = None,
+    query: str | None = None,
+    limit: int = 50,
+) -> tuple[MemoryEntry, ...]:
+    """严格只读列出或关键词筛选记忆卡片，绝不建表或写入。"""
+
+    if not path.is_file():
+        return ()
+    where, params = _filter_clauses(session_id=session_id, status=status, kind=kind, query=query)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            f"SELECT e.* FROM memory_entries AS e {where} ORDER BY e.as_of DESC, e.updated_at DESC LIMIT ?",
+            [*params, limit],
+        ).fetchall()
+        return tuple(hydrate_entry(conn, row) for row in rows)
+
+
+def count_entries_readonly(
+    path: Path,
+    *,
+    session_id: str | None = None,
+    status: MemoryStatus | None = None,
+    kind: MemoryKind | None = None,
+    query: str | None = None,
+) -> int:
+    """只读返回符合筛选条件的真实总数，供管理后台区分截断条数与总数。"""
+
+    if not path.is_file():
+        return 0
+    where, params = _filter_clauses(session_id=session_id, status=status, kind=kind, query=query)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        row = conn.execute(f"SELECT COUNT(*) FROM memory_entries AS e {where}", params).fetchone()
+        return 0 if row is None else int(row[0])
+
+
+def get_entry_readonly(path: Path, entry_id: str) -> MemoryEntry | None:
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM memory_entries WHERE entry_id = ?", (entry_id,)).fetchone()
+        return None if row is None else hydrate_entry(conn, row)
+
+
+def list_revisions_readonly(path: Path, *, entry_id: str | None = None, limit: int = 30) -> tuple[MemoryRevision, ...]:
     if not path.is_file():
         return ()
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        conds: list[str] = []
-        params: list[object] = []
-        if session_id is not None:
-            conds.append("session_id = ?")
-            params.append(session_id)
-        if status is not None:
-            conds.append("status = ?")
-            params.append(status)
-        where = f"WHERE {' AND '.join(conds)}" if conds else ""
+        where, params = ("", [limit]) if entry_id is None else ("WHERE entry_id = ?", [entry_id, limit])
         rows = conn.execute(
-            f"SELECT * FROM memory_entries {where} ORDER BY as_of DESC, updated_at DESC LIMIT ?", [*params, limit]
+            f"SELECT * FROM memory_revisions {where} ORDER BY revision_id DESC LIMIT ?", params
         ).fetchall()
-        return tuple(hydrate_entry(conn, row) for row in rows)
+        return tuple(
+            MemoryRevision(
+                revision_id=int(r["revision_id"]),
+                entry_id=str(r["entry_id"]),
+                session_id=str(r["session_id"]),
+                action=str(r["action"]),
+                summary=str(r["summary"]),
+                before_json=None if r["before_json"] is None else str(r["before_json"]),
+                after_json=None if r["after_json"] is None else str(r["after_json"]),
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        )
+
+
+def list_runs_readonly(path: Path, *, limit: int = 10) -> tuple[dict[str, object], ...]:
+    if not path.is_file():
+        return ()
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM memory_distill_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return tuple(dict(row) for row in rows)
 
 
 def search_active_readonly(

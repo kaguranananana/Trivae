@@ -8,7 +8,7 @@ import type { AdminTabId } from '@/types/admin'
  */
 
 const CONVERSATION_QUERY_PARAM = 'conversation_id'
-const VALID_ADMIN_TABS = new Set<AdminTabId>(['overview', 'setup', 'models', 'groups', 'traces', 'logs'])
+const VALID_ADMIN_TABS = new Set<AdminTabId>(['overview', 'setup', 'models', 'groups', 'memory', 'traces', 'logs'])
 
 export function isAdminUrl(): boolean {
   const pathname = window.location.pathname

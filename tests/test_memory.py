@@ -733,3 +733,231 @@ def test_search_memory_tool_integration_scope_isolation_and_citation_finalizatio
         assert "Gemini" in result.answer_artifact.answer_text
         assert len(result.answer_artifact.citation_bindings) == 1
 
+
+def test_admin_memory_routes_readonly_lifecycle_and_auth(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.test_ingestion import make_message, write_export
+    from trivae.interfaces.web.server import create_web_app
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_export(
+        raw,
+        "group(100).json",
+        [make_message("m1", 1, 1_796_900_000_000, "测试原消息")],
+        chat_name="研发测试群",
+        peer_uid=None,
+        version="5.5.64",
+    )
+    db_path = tmp_path / "messages.sqlite3"
+    mem_path = default_memory_database_path(db_path)
+    headers = {"Authorization": "Bearer secret-admin"}
+
+    with create_application(db_path) as app, TestClient(create_web_app(app, admin_password="secret-admin")) as client:
+        app.import_directory(raw)
+
+        # 未鉴权必须返回 401
+        assert client.get("/api/admin/memory/entries").status_code == 401
+
+        # 未初始化时只读返回 initialized=False，且绝不创建记忆库文件
+        uninit = client.get("/api/admin/memory/entries", headers=headers)
+        assert uninit.status_code == 200
+        assert uninit.json()["initialized"] is False
+        assert not mem_path.exists()
+        assert client.post("/api/admin/memory/expire", headers=headers).json() == {"initialized": False, "expired": 0}
+        assert not mem_path.exists()
+
+        # 初始化两条卡片（一条过期 dynamic、一条 draft）
+        with SQLiteMemoryStore(mem_path) as store:
+            stale_id, draft_id = store.apply_operations(
+                (
+                    MemoryOperation(
+                        action="create",
+                        session_id="qq:100",
+                        kind="dynamic",
+                        title="旧版本模型实测",
+                        conclusion="较早前的实测结论。",
+                        points=("要点1",),
+                        discussion=None,
+                        as_of="2026-01-01",
+                        may_expire=True,
+                        ttl_days=21,
+                        source_message_ids=("qq:100:m1",),
+                        change_summary="初始创建",
+                    ),
+                    MemoryOperation(
+                        action="create",
+                        session_id="qq:100",
+                        kind="glossary",
+                        title="草稿黑话",
+                        conclusion="待审核发布的黑话。",
+                        points=("要点1",),
+                        discussion=None,
+                        as_of="2026-12-10",
+                        may_expire=False,
+                        ttl_days=None,
+                        source_message_ids=("qq:100:m1",),
+                        change_summary="草稿创建",
+                    ),
+                ),
+                initial_status="active",
+            )
+            store.set_entry_status(draft_id, "archived")
+
+        listed = client.get("/api/admin/memory/entries?session_id=qq:100&query=模型", headers=headers).json()
+        assert listed["initialized"] is True
+        assert [i["entry_id"] for i in listed["items"]] == [stale_id]
+        assert listed["items"][0]["session_name"] == "研发测试群"
+
+        # 清理过期卡片：stale_id 应自动变为 expired
+        expired_res = client.post("/api/admin/memory/expire", headers=headers).json()
+        assert expired_res == {"initialized": True, "expired": 1}
+
+        # 查看详情并回滚 expire 变更，卡片恢复 active
+        detail = client.get(f"/api/admin/memory/entries/{stale_id}", headers=headers).json()
+        assert detail["entry"]["status"] == "expired"
+        expire_rev = next(r["revision_id"] for r in detail["revisions"] if r["action"] == "expire")
+        rb = client.post(f"/api/admin/memory/revisions/{expire_rev}/rollback", headers=headers)
+        assert rb.status_code == 200
+        assert rb.json()["entry"]["status"] == "active"
+
+        # 后台发布重新启用 archived 卡片
+        pub = client.post(f"/api/admin/memory/entries/{draft_id}/status", headers=headers, json={"status": "active"})
+        assert pub.status_code == 200
+        assert pub.json()["entry"]["status"] == "active"
+
+        # 真实 total 计数不因 limit 截断而失真
+        limited = client.get("/api/admin/memory/entries?limit=1", headers=headers).json()
+        assert len(limited["items"]) == 1
+        assert limited["total"] == 2
+
+        # 真正的 create 草稿允许直接发布；draft_update / draft_supersede 草稿与已被替代卡片严禁直接切换状态
+        with SQLiteMemoryStore(mem_path) as store:
+            true_draft_id = store.apply_operations(
+                (
+                    MemoryOperation(
+                        action="create", session_id="qq:100", kind="glossary", title="独立草稿黑话",
+                        conclusion="独立草稿可发布。", points=("要点",), discussion=None,
+                        as_of="2026-12-11", may_expire=False, ttl_days=None,
+                        source_message_ids=("qq:100:m1",), change_summary="独立草稿",
+                    ),
+                ),
+                initial_status="draft",
+            )[0]
+            draft_sup_id = store.apply_operations(
+                (
+                    MemoryOperation(
+                        action="supersede", target_entry_id=stale_id, session_id="qq:100", kind="dynamic",
+                        title="草稿替代新版本", conclusion="不能作为独立新卡直接发布。", points=("要点",),
+                        discussion=None, as_of="2026-12-12", may_expire=True, ttl_days=21,
+                        source_message_ids=("qq:100:m1",), change_summary="草稿替代",
+                    ),
+                ),
+                initial_status="draft",
+            )[0]
+            # 正式替代 stale_id，验证替代后的旧卡不能先归档再发布绕过保护
+            store.apply_operations(
+                (
+                    MemoryOperation(
+                        action="supersede", target_entry_id=stale_id, session_id="qq:100", kind="dynamic",
+                        title="正式替代版本", conclusion="新版覆盖旧版。", points=("要点",),
+                        discussion=None, as_of="2026-12-13", may_expire=True, ttl_days=21,
+                        source_message_ids=("qq:100:m1",), change_summary="正式替代",
+                    ),
+                ),
+                initial_status="active",
+            )
+
+        assert client.post(f"/api/admin/memory/entries/{true_draft_id}/status", headers=headers, json={"status": "active"}).status_code == 200
+        assert client.post(f"/api/admin/memory/entries/{draft_sup_id}/status", headers=headers, json={"status": "active"}).status_code == 400
+        # 即使先把带目标的草稿归档，再次发布也必须被拒绝（防止归档再发布绕过）
+        assert client.post(f"/api/admin/memory/entries/{draft_sup_id}/status", headers=headers, json={"status": "archived"}).status_code == 200
+        assert client.post(f"/api/admin/memory/entries/{draft_sup_id}/status", headers=headers, json={"status": "active"}).status_code == 400
+        assert client.post(f"/api/admin/memory/entries/{stale_id}/status", headers=headers, json={"status": "archived"}).status_code == 400
+        assert client.post(f"/api/admin/memory/entries/{stale_id}/status", headers=headers, json={"status": "active"}).status_code == 400
+
+
+def test_distill_all_group_policy_private_exclusion_lock_and_dual_connection(tmp_path: Path, monkeypatch: object) -> None:
+    import pytest
+
+    from tests.test_ingestion import make_message, write_export
+    from trivae.config.runtime_control import default_control_database_path
+    from trivae.config.runtime_control_store import RuntimeControlStore
+    from trivae.interfaces.memory_cli import _discover_active_sessions, _memory_lock
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    now_ts = 1_796_900_000_000
+    write_export(raw, "g1(100).json", [make_message("m1", 1, now_ts, "群100消息")], chat_name="群100", peer_uid=None, version="5.5.64")
+    write_export(raw, "g2(200).json", [make_message("m2", 1, now_ts, "群200消息")], chat_name="群200", peer_uid=None, version="5.5.64")
+    write_export(raw, "dm(300).json", [make_message("m3", 1, now_ts, "私聊消息")], chat_name="私聊", peer_uid=None, version="5.5.64")
+
+    db_path = tmp_path / "messages.sqlite3"
+    with create_application(db_path) as app:
+        app.import_directory(raw)
+        app.store.connection.execute("UPDATE chat_sessions SET chat_type = 'private' WHERE session_id = 'qq:300'")
+        app.store.connection.commit()
+
+    # 1. 无显式控制策略时：只返回 group 会话，排除 private 私聊
+    monkeypatch.delenv("TRIVAE_ONEBOT_GROUP_IDS", raising=False)  # type: ignore[attr-defined]
+    sessions = _discover_active_sessions(db_path, start_ts=now_ts - 1000, end_ts=now_ts + 1000)
+    assert set(sessions) == {"qq:100", "qq:200"}
+
+    # 2. 后台明确关闭全部群采集后，必须返回空元组，绝不回退扫全部群
+    control = RuntimeControlStore(default_control_database_path(db_path))
+    try:
+        control.update_config({"onebot": {"groups": {"100": {"ingest_enabled": False}, "200": {"ingest_enabled": False}}}}, validate_models=False)
+    finally:
+        control.close()
+    assert _discover_active_sessions(db_path, start_ts=now_ts - 1000, end_ts=now_ts + 1000) == ()
+
+    # 3. 启动名单 + 后台覆盖：启动含 100,200，后台关闭 100 → 只蒸馏 200
+    monkeypatch.setenv("TRIVAE_ONEBOT_GROUP_IDS", "100,200")  # type: ignore[attr-defined]
+    control2 = RuntimeControlStore(default_control_database_path(db_path))
+    try:
+        control2.update_config({"onebot": {"groups": {"100": {"ingest_enabled": False}, "200": {"ingest_enabled": None}}}}, validate_models=False)
+    finally:
+        control2.close()
+    assert _discover_active_sessions(db_path, start_ts=now_ts - 1000, end_ts=now_ts + 1000) == ("qq:200",)
+
+    # 4. 并发文件锁互斥与双连接 BEGIN IMMEDIATE 一致性
+    mem_path = tmp_path / "messages.memory.sqlite3"
+    with _memory_lock(mem_path):
+        with pytest.raises(RuntimeError, match="正在运行"):
+            with _memory_lock(mem_path):
+                pass
+
+    with SQLiteMemoryStore(mem_path) as store_a, SQLiteMemoryStore(mem_path) as store_b:
+        import sqlite3
+
+        a_id = store_a.apply_operations(
+            (
+                MemoryOperation(
+                    action="create", session_id="qq:100", kind="dynamic", title="并发卡片",
+                    conclusion="初版", points=("p1",), discussion=None, as_of="2026-12-10",
+                    may_expire=True, ttl_days=21, source_message_ids=("qq:100:m1",), change_summary="初版",
+                ),
+            )
+        )[0]
+        # 验证真正重叠写事务互斥：连接 A 持有 BEGIN IMMEDIATE 写锁期间，连接 B 无法抢先写入
+        store_b.connection.execute("PRAGMA busy_timeout = 50")
+        with store_a._write_tx():
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                store_b.set_entry_status(a_id, "archived")
+        store_b.connection.execute("PRAGMA busy_timeout = 5000")
+
+        # 连接 A 替代卡片后，连接 B 的写事务内立即观测到 superseded 状态并拒绝归档覆盖
+        store_a.apply_operations(
+            (
+                MemoryOperation(
+                    action="supersede", target_entry_id=a_id, session_id="qq:100", kind="dynamic", title="并发替代版",
+                    conclusion="新版", points=("p2",), discussion=None, as_of="2026-12-11",
+                    may_expire=True, ttl_days=21, source_message_ids=("qq:100:m1",), change_summary="替代",
+                ),
+            )
+        )
+        with pytest.raises(ValueError, match="superseded"):
+            store_b.set_entry_status(a_id, "archived")
+
+

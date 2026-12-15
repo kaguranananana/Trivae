@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 
 from trivae.data.storage.sqlite_lexical_text import normalize_lexical_index_text
 from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
@@ -99,11 +100,23 @@ class SQLiteMemoryStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(path)
+        self.connection = sqlite3.connect(path, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
         configure_sqlite_connection(self.connection)
         self.connection.executescript(_SCHEMA_SQL)
-        self.connection.commit()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """以 BEGIN IMMEDIATE 获取写锁后再读校验并写库，防止跨连接并发覆盖与审计失真。"""
+
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.connection.execute("COMMIT")
+        except BaseException:
+            if self.connection.in_transaction:
+                self.connection.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         self.connection.close()
@@ -209,7 +222,7 @@ class SQLiteMemoryStore:
 
         ts = now_iso or beijing_now_iso()
         touched_ids: list[str] = []
-        with self.connection:
+        with self._write_tx():
             for op in operations:
                 if op.action == "create":
                     created = self._insert_entry(op, status=initial_status, ts=ts)
@@ -301,7 +314,7 @@ class SQLiteMemoryStore:
 
     def record_run(self, summary: DistillRunSummary, *, now_iso: str | None = None) -> None:
         ts = now_iso or beijing_now_iso()
-        with self.connection:
+        with self._write_tx():
             self.connection.execute(
                 "INSERT INTO memory_distill_runs(run_id, session_id, start_timestamp, end_timestamp, "
                 "scanned_messages, candidate_episodes, processed_episodes, created_count, updated_count, "
@@ -335,43 +348,42 @@ class SQLiteMemoryStore:
         )
 
     def rollback_revision(self, revision_id: int, *, now_iso: str | None = None) -> MemoryEntry | None:
-        """原子回滚指定变更；替代回滚会同步下架替代卡并在替代卡已有后续修订时拒绝冲突回滚。"""
+        """在 BEGIN IMMEDIATE 写事务内原子校验与回滚，同步下架替代卡并拒绝冲突回滚。"""
 
         ts = now_iso or beijing_now_iso()
-        row = self.connection.execute("SELECT * FROM memory_revisions WHERE revision_id = ?", (revision_id,)).fetchone()
-        if row is None:
-            raise ValueError(f"revision not found: {revision_id}")
-        entry_id, session_id, action = str(row["entry_id"]), str(row["session_id"]), str(row["action"])
-        current = self.get_entry(entry_id)
-        if current is None:
-            raise ValueError(f"entry not found for revision {revision_id}: {entry_id}")
-        before_raw, after_raw, current_json = row["before_json"], row["after_json"], _entry_snapshot_json(current)
+        with self._write_tx():
+            row = self.connection.execute("SELECT * FROM memory_revisions WHERE revision_id = ?", (revision_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"revision not found: {revision_id}")
+            entry_id, session_id, action = str(row["entry_id"]), str(row["session_id"]), str(row["action"])
+            current = self.get_entry(entry_id)
+            if current is None:
+                raise ValueError(f"entry not found for revision {revision_id}: {entry_id}")
+            before_raw, after_raw, current_json = row["before_json"], row["after_json"], _entry_snapshot_json(current)
 
-        # 防止单独回滚替代卡的新建记录或跨越后续替代回滚旧卡历史修订导致新旧双活。
-        if action != "supersede" and current.status == "superseded":
-            raise ValueError(
-                f"cannot roll back revision #{revision_id}: entry {entry_id} is superseded by {current.superseded_by}; "
-                "roll back the supersede revision first"
-            )
-        if before_raw is None:
-            superseded_old = self.connection.execute(
-                "SELECT entry_id FROM memory_entries WHERE superseded_by = ? AND status = 'superseded'", (entry_id,)
-            ).fetchone()
-            if superseded_old is not None:
-                raise ValueError(f"cannot roll back replacement creation directly; roll back supersede on {superseded_old['entry_id']}")
+            if action != "supersede" and current.status == "superseded":
+                raise ValueError(
+                    f"cannot roll back revision #{revision_id}: entry {entry_id} is superseded by {current.superseded_by}; "
+                    "roll back the supersede revision first"
+                )
+            if before_raw is None:
+                superseded_old = self.connection.execute(
+                    "SELECT entry_id FROM memory_entries WHERE superseded_by = ? AND status = 'superseded'", (entry_id,)
+                ).fetchone()
+                if superseded_old is not None:
+                    raise ValueError(f"cannot roll back replacement creation directly; roll back supersede on {superseded_old['entry_id']}")
 
-        replacement_to_archive: MemoryEntry | None = None
-        if action == "supersede" and after_raw is not None:
-            rep_id = json.loads(str(after_raw)).get("superseded_by")
-            if isinstance(rep_id, str):
-                rev_cnt = int(self.connection.execute(
-                    "SELECT COUNT(*) FROM memory_revisions WHERE entry_id = ?", (rep_id,)
-                ).fetchone()[0])
-                if rev_cnt > 1:
-                    raise ValueError(f"cannot roll back supersede: replacement entry {rep_id} has subsequent revisions")
-                replacement_to_archive = self.get_entry(rep_id)
+            replacement_to_archive: MemoryEntry | None = None
+            if action == "supersede" and after_raw is not None:
+                rep_id = json.loads(str(after_raw)).get("superseded_by")
+                if isinstance(rep_id, str):
+                    rev_cnt = int(self.connection.execute(
+                        "SELECT COUNT(*) FROM memory_revisions WHERE entry_id = ?", (rep_id,)
+                    ).fetchone()[0])
+                    if rev_cnt > 1:
+                        raise ValueError(f"cannot roll back supersede: replacement entry {rep_id} has subsequent revisions")
+                    replacement_to_archive = self.get_entry(rep_id)
 
-        with self.connection:
             if before_raw is None:
                 self.connection.execute("UPDATE memory_entries SET status='archived', updated_at=? WHERE entry_id=?", (ts, entry_id))
                 self._sync_fts(entry_id, session_id, None)
@@ -411,7 +423,7 @@ class SQLiteMemoryStore:
 
         ts = now_iso or beijing_now_iso()
         expired_count = 0
-        with self.connection:
+        with self._write_tx():
             rows = self.connection.execute(
                 "SELECT * FROM memory_entries WHERE status = 'active' AND ttl_days IS NOT NULL ORDER BY as_of ASC"
             ).fetchall()
@@ -430,3 +442,47 @@ class SQLiteMemoryStore:
                 )
                 expired_count += 1
         return expired_count
+
+    def set_entry_status(
+        self, entry_id: str, status: Literal["active", "archived"], *, now_iso: str | None = None
+    ) -> MemoryEntry:
+        """在 BEGIN IMMEDIATE 写事务内校验状态迁移并更新 FTS 与审计快照。"""
+
+        ts = now_iso or beijing_now_iso()
+        with self._write_tx():
+            current = self.get_entry(entry_id)
+            if current is None:
+                raise ValueError(f"entry not found: {entry_id}")
+            # 严禁通过归档再发布绕过替代保护，也禁止直接发布带目标卡的 draft_update / draft_supersede 草稿。
+            if current.status == "superseded" or (status == "active" and current.superseded_by is not None):
+                raise ValueError(f"cannot change status of superseded entry {entry_id}; roll back its supersede revision")
+            if status == "active":
+                first_rev = self.connection.execute(
+                    "SELECT action FROM memory_revisions WHERE entry_id = ? ORDER BY revision_id ASC LIMIT 1",
+                    (entry_id,),
+                ).fetchone()
+                if first_rev is not None and str(first_rev["action"]) in {"draft_update", "draft_supersede"}:
+                    raise ValueError(
+                        f"cannot publish {first_rev['action']} draft {entry_id} directly as a standalone active entry"
+                    )
+            if current.status == status:
+                return current
+            before_json = _entry_snapshot_json(current)
+            self.connection.execute(
+                "UPDATE memory_entries SET status=?, updated_at=? WHERE entry_id=?", (status, ts, entry_id)
+            )
+            self._sync_fts(
+                entry_id,
+                current.session_id,
+                _build_fts_text(current.title, current.conclusion, current.points, current.discussion)
+                if status == "active"
+                else None,
+            )
+            updated = self.get_entry(entry_id)
+            assert updated is not None
+            action = "publish" if status == "active" else "archive"
+            summary = "管理后台发布生效" if status == "active" else "管理后台停用归档"
+            self._record_revision(
+                entry_id, current.session_id, action, summary, before_json, _entry_snapshot_json(updated), ts
+            )
+            return updated

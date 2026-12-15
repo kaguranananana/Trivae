@@ -24,6 +24,7 @@ from trivae.observability.sqlite import TraceStoreError
 
 from .admin_auth import AdminAuthGate
 from .admin_import import rebuild_lexical, upload_qce
+from .admin_memory import mount_admin_memory_routes
 from .admin_models import check_web_model, project_config, require_selectable, save_models
 from .admin_ops import (
     SemanticUpdateRunner,
@@ -341,6 +342,7 @@ def create_admin_router(
                 detail={"error_code": "MAIL_SEND_FAILED", "message": str(exc)},
             ) from exc
 
+    mount_admin_memory_routes(router, application, auth)
     return router
 
 

@@ -6,6 +6,7 @@ import type { AdminAuthStatusDTO, AdminTabId } from '@/types/admin'
 import { readAdminTabFromUrl, writeAdminUrl } from '@/utils/url'
 import AdminGroupsTab from './AdminGroupsTab.vue'
 import AdminLogsTab from './AdminLogsTab.vue'
+import AdminMemoryTab from './AdminMemoryTab.vue'
 import AdminSetupTab from './AdminSetupTab.vue'
 import AdminModelsTab from './AdminModelsTab.vue'
 import AdminOverviewTab from './AdminOverviewTab.vue'
@@ -34,6 +35,7 @@ const navItems: Array<{ id: AdminTabId; label: string }> = [
   { id: 'setup', label: '开始与导入' },
   { id: 'models', label: '模型配置' },
   { id: 'groups', label: '群聊与权限' },
+  { id: 'memory', label: '长期记忆' },
   { id: 'traces', label: '查询详情' },
   { id: 'logs', label: '用量日志' },
 ]
@@ -160,6 +162,7 @@ onMounted(() => {
         <AdminSetupTab v-else-if="activeTab === 'setup'" @navigate="switchTab" @ask="emit('exit', $event)" />
         <AdminModelsTab v-else-if="activeTab === 'models'" />
         <AdminGroupsTab v-else-if="activeTab === 'groups'" />
+        <AdminMemoryTab v-else-if="activeTab === 'memory'" />
         <AdminTracesTab v-else-if="activeTab === 'traces'" />
         <AdminLogsTab v-else />
       </template>

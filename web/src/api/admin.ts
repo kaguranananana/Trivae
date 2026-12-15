@@ -5,6 +5,8 @@ import type {
   AdminConfigResponseDTO,
   AdminEventDTO,
   AdminGroupsResponseDTO,
+  AdminMemoryDetailResponseDTO,
+  AdminMemoryListResponseDTO,
   AdminNotificationsDTO,
   AdminOverviewDTO,
   AdminTraceDetailDTO,
@@ -13,6 +15,7 @@ import type {
   GroupControlRuleDTO,
   GroupStatsDTO,
   ImportResultDTO,
+  MemoryEntryDTO,
   ModelProfileInput,
   SemanticJobStatusDTO,
 } from '@/types/admin'
@@ -139,4 +142,33 @@ export const adminApi = {
     adminRequest<{ status: string; recipient: string; message_id: string }>('/api/admin/notifications/test', {
       method: 'POST',
     }),
+
+  memoryEntries: (params?: { session_id?: string; status?: string; kind?: string; query?: string; limit?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.session_id) qs.set('session_id', params.session_id)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.kind) qs.set('kind', params.kind)
+    if (params?.query?.trim()) qs.set('query', params.query.trim())
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return adminRequest<AdminMemoryListResponseDTO>(`/api/admin/memory/entries${suffix}`)
+  },
+
+  memoryDetail: (entryId: string) =>
+    adminRequest<AdminMemoryDetailResponseDTO>(`/api/admin/memory/entries/${encodeURIComponent(entryId)}`),
+
+  expireMemories: () =>
+    adminRequest<{ initialized: boolean; expired: number }>('/api/admin/memory/expire', { method: 'POST' }),
+
+  setMemoryStatus: (entryId: string, status: 'active' | 'archived') =>
+    adminRequest<{ status: string; entry: MemoryEntryDTO }>(
+      `/api/admin/memory/entries/${encodeURIComponent(entryId)}/status`,
+      { method: 'POST', body: JSON.stringify({ status }) },
+    ),
+
+  rollbackMemoryRevision: (revisionId: number) =>
+    adminRequest<{ status: string; entry: MemoryEntryDTO | null }>(
+      `/api/admin/memory/revisions/${revisionId}/rollback`,
+      { method: 'POST' },
+    ),
 }
