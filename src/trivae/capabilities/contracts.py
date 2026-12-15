@@ -18,6 +18,7 @@ from trivae.config.limits import (
     MAX_TRUSTED_RESULT_LIMIT,
     RECENT_MESSAGES_DEFAULT_AMOUNT,
 )
+from trivae.memory.contracts import SearchMemoryResult
 from trivae.retrieval.context import MAX_CONTEXT_EXPANSION_MESSAGES, MessageContextResult
 from trivae.retrieval.discussion import DiscussionSearch
 from trivae.retrieval.hybrid import HybridRetrievalResult
@@ -43,6 +44,7 @@ ToolData = (
     | FindMembersResult
     | SchemaResult
     | SQLQueryResult
+    | SearchMemoryResult
 )
 
 
@@ -571,7 +573,9 @@ class ToolEnvelope:
                 "truncated": self.data.truncated,
                 "metadata": _metadata_dict(self.data.metadata),
             }
-        elif isinstance(self.data, (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult)):
+        elif isinstance(
+            self.data, (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult, SearchMemoryResult)
+        ):
             data = self.data.to_dict()
         else:
             data = {

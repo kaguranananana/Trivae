@@ -39,7 +39,7 @@ from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
 from trivae.retrieval.structured import RetrievalResult, StructuredMessageResult, message_sort_key
 
 _MessageResult = RetrievalResult | HybridRetrievalResult | SemanticRetrievalResult | StructuredMessageResult | MessageContextResult
-_STRUCTURED_LIST_FIELDS = (("candidates", "candidate"), ("tables", "table"), ("rows", "SQL row"))
+_STRUCTURED_LIST_FIELDS = (("candidates", "candidate"), ("tables", "table"), ("rows", "SQL row"), ("memories", "memory"))
 
 
 def _structured_projection(envelope: ToolEnvelope, record: ToolResultRecord, budget: int) -> dict[str, object]:

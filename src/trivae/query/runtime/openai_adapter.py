@@ -52,6 +52,7 @@ from trivae.query.runtime.contracts import (
     RuntimeResult,
     RuntimeToolCall,
 )
+from trivae.query.runtime.memory_tool import SearchMemorySDKToolAdapter
 from trivae.query.runtime.openai_tools import (
     ExecuteSQLSDKToolAdapter,
     FindMembersSDKToolAdapter,
@@ -508,6 +509,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             ("get_recent_messages", GetRecentMessagesSDKToolAdapter, True),
             ("get_message_context", GetMessageContextSDKToolAdapter, False),
             ("find_members", FindMembersSDKToolAdapter, True),
+            ("search_memory", SearchMemorySDKToolAdapter, True),
             ("get_schema", GetSchemaSDKToolAdapter, False),
             ("execute_sql", ExecuteSQLSDKToolAdapter, True),
         )

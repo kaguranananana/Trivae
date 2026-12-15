@@ -64,6 +64,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from trivae.interfaces.digest_cli import run_digest_command
 
         return run_digest_command(args)
+    if args.command == "memory":
+        from trivae.interfaces.memory_cli import run_memory_command
+
+        return run_memory_command(args)
     if args.command == "import-once":
         # 轻量 Composition Root 仍使用 SharedImporter，不初始化 Evaluation 或模型。
         from trivae.interfaces.import_once_cli import run_import_once_command

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from trivae.capabilities.contracts import (
     CapabilityContractError,
@@ -37,7 +37,12 @@ def scope_filters(scope: ExecutionScope) -> ScopeFilters:
     )
 
 
-def effective_sessions(request: CapabilitySearchInput, scope: ExecutionScope) -> tuple[str, ...] | None:
+class _HasSessionIds(Protocol):
+    @property
+    def session_ids(self) -> tuple[str, ...] | None: ...
+
+
+def effective_sessions(request: _HasSessionIds, scope: ExecutionScope) -> tuple[str, ...] | None:
     """显式 session filter 必须是 trusted scope 的子集。"""
 
     if scope.allowed_session_ids is None:
@@ -148,11 +153,4 @@ def resolve_relative_time_range(
 def effective_member_sessions(request: FindMembersInput, scope: ExecutionScope) -> tuple[str, ...] | None:
     """成员查询的 session filter 必须是 trusted access scope 的子集。"""
 
-    if scope.allowed_session_ids is None:
-        return request.session_ids
-    if request.session_ids is None:
-        return scope.allowed_session_ids
-    allowed = set(scope.allowed_session_ids)
-    if not set(request.session_ids).issubset(allowed):
-        raise CapabilityScopeError("requested member session is outside trusted data access scope")
-    return request.session_ids
+    return effective_sessions(request, scope)

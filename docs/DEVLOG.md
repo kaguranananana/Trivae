@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-15 · 长期记忆蒸馏闭环、按天激进衰减与 `search_memory` 接入（`feat/long-term-memory`）
+
+- 新增独立派生记忆子系统 [memory/](../src/trivae/memory/__init__.py)（零外挂，独立 `trivae.memory.sqlite3`，与 Canonical 只读解耦）：包含按静默间隔与成本上限切段去噪（[episodes.py](../src/trivae/memory/episodes.py)）、匿名化 LLM 四选一（`skip/create/update/supersede`）蒸馏与代码级安检门（[distiller.py](../src/trivae/memory/distiller.py)，硬校验来源消息归属、单条新闻拦截、中英文隐私/密钥脱敏与北京时间 `as_of`）、原子事务存储/回滚/按天保鲜过期（[store.py](../src/trivae/memory/store.py)、[readonly.py](../src/trivae/memory/readonly.py)，`dynamic` 21 天、`practice/discussion` 60 天、`glossary/rule` 永不过期）及 CLI（[memory_cli.py](../src/trivae/interfaces/memory_cli.py)）。
+- 在 [hybrid.py](../src/trivae/retrieval/hybrid.py) RRF 融合中增加 14 天半衰期按天时效衰减（底线权重 `0.25`，显式指定历史时间窗时自动关闭）；新增 [search_memory.py](../src/trivae/capabilities/search_memory.py) 与 [memory_tool.py](../src/trivae/query/runtime/memory_tool.py) 接入查询链路（仅记忆库已存在且无受限时间范围时自动暴露，严格按 `ExecutionScope` 群隔离并复用 `[sN-K]` 引用校验）。
+- 在隔离 scratch 记忆库上以只读方式对 `Agent开发交流群` 最近 7 天 1,975 条真实消息试跑（`deepseek-flash`）：61 段候选经成本保险丝择优处理 8 段，产出 16 张新建卡片 + 2 次自动合并更新 + 1 次跳过 + 0 拒收（总计 41,352 输入 / 18,941 输出 Token）。
+- Medium 独立审查 `~/.agents/skills/codex-review/run-review.sh` 第 1 轮指出 7 项 Important 与 2 项 Nit（受限时间窗绕过、跨群消息校验、中文紧贴隐私拦截、`--dry-run` 误建库、派生库同路径保护、替代回滚双活、草稿覆盖 active、过期扫描上限与规则复用），第 2 轮复检指出 1 项残余 Important（跨越 `supersede` 回滚旧卡历史 `update` 导致双活）与 1 项 Nit（TTL 默认值单一真源），均已根因修复并补回归测试。
+- 验证通过：`ruff check src tests`、`mypy`（185 文件）、`pytest -q`（1,090 passed, 1 skipped）与 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，3,270ms）。无 Canonical 表结构变更；回滚撤销本分支代码并删除派生 `*.memory.sqlite3` 文件即可。
+
 ## 2026-12-14 · 修复 Mac 桥接进程不感知系统代理动态变化
 
 - 根因：Mac 侧 [chatgpt_bridge.py](../scripts/macos/chatgpt_bridge.py) 由 LaunchAgent 常驻启动，在 `lifespan` 一次性创建的 `httpx.AsyncClient` 与 `ChatGPTAuthManager` 仅在启动瞬间读取系统代理。若桥接进程早于代理软件启动（或中途开关系统代理），关闭虚拟网卡（TUN）模式后请求仍走直连导致超时。

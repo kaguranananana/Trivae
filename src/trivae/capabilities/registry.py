@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, Union
 
 from trivae.capabilities.contracts import (
     CapabilityMetadata,
@@ -18,16 +18,20 @@ from trivae.capabilities.contracts import (
     ToolEnvelope,
 )
 
-ToolRequest = (
-    SearchMessagesInput
-    | SemanticSearchInput
-    | HybridSearchInput
-    | GetRecentMessagesInput
-    | GetMessageContextInput
-    | FindMembersInput
-    | GetSchemaInput
-    | ExecuteSQLInput
-)
+if TYPE_CHECKING:
+    from trivae.capabilities.search_memory import SearchMemoryInput
+
+ToolRequest: TypeAlias = Union[
+    SearchMessagesInput,
+    SemanticSearchInput,
+    HybridSearchInput,
+    GetRecentMessagesInput,
+    GetMessageContextInput,
+    FindMembersInput,
+    GetSchemaInput,
+    ExecuteSQLInput,
+    "SearchMemoryInput",
+]
 
 
 class ToolHandler(Protocol):

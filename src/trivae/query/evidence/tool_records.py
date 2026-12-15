@@ -8,6 +8,7 @@ from typing import Any, Literal, Mapping
 
 from trivae.capabilities.contracts import ExecutionScope, ToolEnvelope
 from trivae.config.limits import MAX_MESSAGE_CONTENT_PAGE_CHARS, MAX_TOOL_RESULT_MESSAGE_ITEMS
+from trivae.memory.contracts import SearchMemoryResult
 from trivae.query.evidence.models import AnswerArtifact, RecentRetrievalWindow
 from trivae.query.evidence.types import (
     MAX_SAFE_EXCERPT_CHARS,
@@ -448,6 +449,9 @@ def build_tool_result_record(
     elif isinstance(data, FindMembersResult):
         structured_items = tuple(ToolStructuredItem("row", f"candidates[{i}]", c.to_dict()) for i, c in enumerate(data.candidates))
         query_snapshot = data.query.to_dict()
+    elif isinstance(data, SearchMemoryResult):
+        structured_items = tuple(ToolStructuredItem("row", f"memories[{i}]", m.to_dict()) for i, m in enumerate(data.memories))
+        query_snapshot = data.query_snapshot()
     elif isinstance(data, StructuredAggregateResult):
         query_snapshot = data.query.to_dict()
         structured_items = _aggregate_items(data)

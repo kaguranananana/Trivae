@@ -79,6 +79,17 @@ class QueryContext:
         object.__setattr__(self, "locale", self.locale.strip())
 
 
+DEFAULT_AVAILABLE_CAPABILITIES: tuple[str, ...] = (
+    "lexical_search",
+    "hybrid_search",
+    "get_recent_messages",
+    "get_message_context",
+    "find_members",
+    "get_schema",
+    "execute_sql",
+)
+
+
 @dataclass(frozen=True)
 class QueryRequest:
     """用户查询入口；scope 是可信本地对象，不会自动序列化到 prompt。"""
@@ -91,15 +102,7 @@ class QueryRequest:
     data_snapshot: Mapping[str, object] = field(default_factory=dict)
     # 默认仅暴露正交的 lexical_search（精确字面）与 hybrid_search（FTS5 + Dense RRF），
     # 避免模型在独立 semantic_search 与 hybrid_search 之间重复试探；semantic_search 仍保留注册供显式评测/CLI 调用。
-    available_capabilities: tuple[str, ...] = (
-        "lexical_search",
-        "hybrid_search",
-        "get_recent_messages",
-        "get_message_context",
-        "find_members",
-        "get_schema",
-        "execute_sql",
-    )
+    available_capabilities: tuple[str, ...] = DEFAULT_AVAILABLE_CAPABILITIES
     conversation_id: str | None = None
     trace_profile: TraceProfile = "normal"
     execution_override: ExecutionOverride = field(default_factory=ExecutionOverride)

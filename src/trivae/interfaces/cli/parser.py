@@ -157,11 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
     from trivae.interfaces.auth_cli import configure_auth_parser
     from trivae.interfaces.digest_cli import configure_digest_parser
     from trivae.interfaces.import_once_cli import configure_import_once_parser
+    from trivae.interfaces.memory_cli import configure_memory_parser
     from trivae.interfaces.onebot_cli import configure_onebot_parser
 
     configure_auth_parser(subparsers)
     configure_import_once_parser(subparsers)
     configure_digest_parser(subparsers)
+    configure_memory_parser(subparsers)
     configure_onebot_parser(subparsers)
 
     import_parser = subparsers.add_parser("import", help="Import QQ chat exports into the Canonical Store")

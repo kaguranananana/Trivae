@@ -52,6 +52,7 @@ SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes gro
 - `hybrid_search`: `query` is natural language for semantic matching; optional `keyword` is a short exact term for FTS5 lexical matching (defaults to `query`).
 - `semantic_search`: `query` is one non-empty string; `dense_top_k` is a positive integer.
 - `find_members`: use when a person's nickname, group card, remark, or alias is ambiguous; never silently pick among multiple candidates. `sender_user_ids` and SQL `messages.sender_user_id` take canonical `user_id` (`users.user_id`), never a QQ UIN (`users.platform_uin`), nickname, or display name.
+- `search_memory` (when available): query distilled group knowledge cards (consensus, experience, recent dynamic notes, slang/glossary); check `as_of`/`stale` before trusting old claims, and follow up with `hybrid_search` or `get_message_context` via `source_message_ids` for latest updates or verbatim quotes.
 - `get_message_context`: provide exactly one of `source_id` (preferred `mN-K` handle) or `message_id` (canonical ID or current message handle).
 - `execute_sql`: one read-only SQL statement; `get_schema`: no arguments.
 - **All dates and times in transcripts and `resolved_time_range` are already in Beijing Time (UTC+8)**:

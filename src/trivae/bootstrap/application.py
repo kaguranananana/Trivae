@@ -35,6 +35,7 @@ from trivae.capabilities.hybrid_search import HybridSearchCapability
 from trivae.capabilities.recent_messages import RecentMessagesCapability
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.capabilities.scope import scope_filters
+from trivae.capabilities.search_memory import register_memory_tool, with_memory_capability
 from trivae.capabilities.search_messages import LexicalSearchCapability, SearchMessagesCapability
 from trivae.capabilities.semantic_search import SemanticSearchCapability
 from trivae.capabilities.tools import (
@@ -631,7 +632,7 @@ class TrivaeApplication:
         self._ensure_open()
         request_id = request.request_id or f"request-{uuid.uuid4().hex}"
         trace_id = f"trace-{uuid.uuid4().hex}"
-        traced_request = replace(request, request_id=request_id)
+        traced_request = with_memory_capability(replace(request, request_id=request_id), self.capability_registry)
         # 过程摘要收集与 live streaming 共用同一个 adapter 事件流；两个消费者互不影响顺序。
         process_collector = TurnProcessCollector()
         user_handler = on_event
@@ -654,9 +655,7 @@ class TrivaeApplication:
             trace_id=trace_id,
             request_id=request_id,
             profile=request.trace_profile,
-            event_observer=(
-                stream_adapter.handle_normalized_event
-            ),
+            event_observer=stream_adapter.handle_normalized_event,
         )
         trace.emit(
             stage="query",
@@ -1130,6 +1129,7 @@ def create_application(
     # Stage C 继续复用同一个 canonical read adapter；SQL Tool 不建立第二套查询管线。
     capability_registry.register(GetSchemaTool(GetSchemaCapability(read_repository)))
     capability_registry.register(ExecuteSQLTool(ExecuteSQLCapability(read_repository)))
+    register_memory_tool(capability_registry, database_path)
     resolved_agent_runtime = agent_runtime
     if agent_settings is not None:
         from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter

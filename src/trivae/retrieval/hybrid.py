@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -31,6 +32,17 @@ from trivae.retrieval.structured import (
 from trivae.retrieval.timing import RetrievalTimer
 
 RRF_K = 60
+DEFAULT_RECENCY_HALF_LIFE_DAYS = 14.0
+RECENCY_DECAY_FLOOR = 0.25
+_MS_PER_DAY = 86_400_000.0
+
+
+def recency_multiplier(age_days: float, *, half_life_days: float) -> float:
+    """按天指数衰减并保留底线权重，让近 1–2 周热讨论优先且不淹没强相关旧答案。"""
+
+    if age_days <= 0.0:
+        return 1.0
+    return RECENCY_DECAY_FLOOR + (1.0 - RECENCY_DECAY_FLOOR) * (0.5 ** (age_days / half_life_days))
 
 
 @dataclass(frozen=True)
@@ -45,6 +57,7 @@ class HybridQuery(SearchScope):
     context_after: int = 0
     dense_top_k: int = 40
     resolved_time_range: Mapping[str, object] | None = None
+    recency_half_life_days: float | None = DEFAULT_RECENCY_HALF_LIFE_DAYS
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -65,6 +78,15 @@ class HybridQuery(SearchScope):
             raise InvalidRetrievalQuery("context_after must be non-negative")
         if isinstance(self.dense_top_k, bool) or not isinstance(self.dense_top_k, int) or self.dense_top_k <= 0:
             raise InvalidRetrievalQuery("dense_top_k must be a positive integer")
+        if self.recency_half_life_days is not None:
+            if (
+                isinstance(self.recency_half_life_days, bool)
+                or not isinstance(self.recency_half_life_days, (int, float))
+                or not math.isfinite(self.recency_half_life_days)
+                or self.recency_half_life_days <= 0
+            ):
+                raise InvalidRetrievalQuery("recency_half_life_days must be a positive finite number or None")
+            object.__setattr__(self, "recency_half_life_days", float(self.recency_half_life_days))
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -190,6 +212,16 @@ class HybridRetrieval:
                     messages_by_id.setdefault(mid, sem_by_id[mid])
                     sem_ranks.setdefault(mid, rank)
 
+        # 仅在未指定历史时间范围时启用按天衰减；显式查历史时间窗时保持原始相关性排序。
+        apply_recency = (
+            query.recency_half_life_days is not None
+            and query.start_timestamp is None
+            and query.end_timestamp is None
+            and bool(messages_by_id)
+        )
+        anchor_ts = max(m.timestamp for m in messages_by_id.values()) if apply_recency else 0
+        half_life = query.recency_half_life_days or DEFAULT_RECENCY_HALF_LIFE_DAYS
+
         fused: list[tuple[float, tuple[object, ...], str]] = []
         for mid, message in messages_by_id.items():
             score = 0.0
@@ -197,6 +229,9 @@ class HybridRetrieval:
                 score += 1.0 / (RRF_K + lex_ranks[mid])
             if mid in sem_ranks:
                 score += 1.0 / (RRF_K + sem_ranks[mid])
+            if apply_recency:
+                age_days = max(0.0, (anchor_ts - message.timestamp) / _MS_PER_DAY)
+                score *= recency_multiplier(age_days, half_life_days=half_life)
             fused.append((-score, message_sort_key(message), mid))
         fused.sort(key=lambda item: (item[0], item[1]))
 
@@ -273,6 +308,8 @@ class HybridRetrieval:
             details["semantic_index_lagging"] = True
             details["semantic_indexed_revision"] = sem_result.metadata.details.get("semantic_indexed_revision")
             details["semantic_lag_message_count"] = sem_result.metadata.details.get("semantic_lag_message_count")
+        if apply_recency:
+            details["recency_half_life_days"] = half_life
         if query.resolved_time_range is not None:
             details["resolved_time_range"] = dict(query.resolved_time_range)
 
