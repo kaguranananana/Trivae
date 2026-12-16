@@ -82,11 +82,36 @@ def _count_meta_in_sync(connection: sqlite3.Connection) -> bool:
     )
 
 
+def _session_counts_in_sync(connection: sqlite3.Connection) -> bool:
+    rows = dict(
+        connection.execute(
+            """SELECT key, value FROM trivae_derived_meta
+               WHERE key IN ('canonical_revision', 'session_message_counts_revision')"""
+        ).fetchall()
+    )
+    return (
+        "canonical_revision" in rows
+        and rows.get("session_message_counts_revision") == rows.get("canonical_revision")
+    )
+
+
 def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
-    """安装单调版本追踪与 O(1) 消息计数；相同消息数量的正文或来源修改也必须使索引失效。"""
+    """安装单调版本追踪与 O(1) 全局/分群消息计数；相同消息数量的正文或来源修改也必须使索引失效。"""
 
     connection.execute(
         "CREATE TABLE IF NOT EXISTS trivae_derived_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    session_counts_table_missing = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_message_counts'"
+        ).fetchone()
+        is None
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS session_message_counts (
+            session_id TEXT PRIMARY KEY,
+            message_count INTEGER NOT NULL
+        )"""
     )
     # 只在首次初始化写 0；删除派生索引、重新打开数据库或 rebuild 都不能重置版本。
     connection.execute("INSERT OR IGNORE INTO trivae_derived_meta(key, value) VALUES ('canonical_revision', '0')")
@@ -109,14 +134,38 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
     columns = [str(row[1]) for row in connection.execute("PRAGMA table_info(messages)")]
     changed = " OR ".join(f'OLD."{column}" IS NOT NEW."{column}"' for column in columns)
     # 仅当计数水位与递增前的 canonical_revision 连续对齐时才推进，防止回滚期间旧触发器写入后被群名触发器误标为同步。
+    prev_rev_subquery = "(SELECT CAST(value AS INTEGER) - 1 FROM trivae_derived_meta WHERE key = 'canonical_revision')"
     sync_count_rev_stmt = (
         "UPDATE trivae_derived_meta "
         "SET value = (SELECT value FROM trivae_derived_meta WHERE key = 'canonical_revision') "
-        "WHERE key = 'canonical_message_count_revision' "
-        "AND CAST(value AS INTEGER) = ("
-        "SELECT CAST(value AS INTEGER) - 1 FROM trivae_derived_meta WHERE key = 'canonical_revision'"
-        ");"
+        "WHERE key IN ('canonical_message_count_revision', 'session_message_counts_revision') "
+        f"AND CAST(value AS INTEGER) = {prev_rev_subquery};"
     )
+    session_synced_guard = (
+        "EXISTS (SELECT 1 FROM trivae_derived_meta "
+        "WHERE key = 'session_message_counts_revision' "
+        f"AND CAST(value AS INTEGER) = {prev_rev_subquery})"
+    )
+    session_count_stmts = {
+        "INSERT": (
+            "INSERT OR IGNORE INTO session_message_counts(session_id, message_count) "
+            f"SELECT NEW.session_id, 0 WHERE {session_synced_guard}; "
+            "UPDATE session_message_counts SET message_count = message_count + 1 "
+            f"WHERE session_id = NEW.session_id AND {session_synced_guard};"
+        ),
+        "UPDATE": (
+            "UPDATE session_message_counts SET message_count = MAX(0, message_count - 1) "
+            f"WHERE OLD.session_id IS NOT NEW.session_id AND session_id = OLD.session_id AND {session_synced_guard}; "
+            "INSERT OR IGNORE INTO session_message_counts(session_id, message_count) "
+            f"SELECT NEW.session_id, 0 WHERE OLD.session_id IS NOT NEW.session_id AND {session_synced_guard}; "
+            "UPDATE session_message_counts SET message_count = message_count + 1 "
+            f"WHERE OLD.session_id IS NOT NEW.session_id AND session_id = NEW.session_id AND {session_synced_guard};"
+        ),
+        "DELETE": (
+            "UPDATE session_message_counts SET message_count = MAX(0, message_count - 1) "
+            f"WHERE session_id = OLD.session_id AND {session_synced_guard};"
+        ),
+    }
     locations = {
         "INSERT": ("NULL, NULL, NEW.session_id, NEW.timestamp", "+ 1"),
         "UPDATE": ("OLD.session_id, OLD.timestamp, NEW.session_id, NEW.timestamp", None),
@@ -124,7 +173,7 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
     }
     rebuilt_trigger = False
     for operation, (location, count_delta) in locations.items():
-        # 替换旧版仅计数 trigger；修订、计数、计数同步水位与位置记录始终由同一个 trigger 原子推进。
+        # 替换旧版仅计数 trigger；修订、全局/分群计数、同步水位与位置记录始终由同一个 trigger 原子推进。
         trigger = f"trivae_canonical_revision_{operation.lower()}"
         condition = f"WHEN {changed}" if operation == "UPDATE" else ""
         count_stmt = (
@@ -132,8 +181,7 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
             "WHERE key = 'canonical_message_count' "
             "AND EXISTS (SELECT 1 FROM trivae_derived_meta "
             "WHERE key = 'canonical_message_count_revision' "
-            "AND CAST(value AS INTEGER) = ("
-            "SELECT CAST(value AS INTEGER) - 1 FROM trivae_derived_meta WHERE key = 'canonical_revision'));"
+            f"AND CAST(value AS INTEGER) = {prev_rev_subquery});"
             if count_delta is not None
             else ""
         )
@@ -145,6 +193,7 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
                 UPDATE trivae_derived_meta SET value = CAST(value AS INTEGER) + 1
                 WHERE key = 'canonical_revision';
                 {count_stmt}
+                {session_count_stmts[operation]}
                 {sync_count_rev_stmt}
                 INSERT INTO canonical_message_changes
                 SELECT CAST(value AS INTEGER), {location}
@@ -171,12 +220,34 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
         )
         or rebuilt_trigger
     )
-    # 仅在首次建表、触发器变更（含回滚旧版本后重新升级）或计数水位失步时重算 O(1) 计数。
-    if rebuilt_trigger or not _count_meta_in_sync(connection):
+    need_session_backfill = (
+        session_counts_table_missing or rebuilt_trigger or not _session_counts_in_sync(connection)
+    )
+    need_global_backfill = rebuilt_trigger or not _count_meta_in_sync(connection)
+    # 仅在首次建表、触发器变更（含回滚旧版本后重新升级）或计数水位失步时重算 O(1) 计数，且只扫一次索引。
+    if need_session_backfill:
+        connection.execute("DELETE FROM session_message_counts")
+        connection.execute(
+            """INSERT INTO session_message_counts(session_id, message_count)
+               SELECT session_id, COUNT(*) FROM messages GROUP BY session_id"""
+        )
         connection.execute(
             """INSERT OR REPLACE INTO trivae_derived_meta(key, value)
-               SELECT 'canonical_message_count', CAST(COUNT(*) AS TEXT) FROM messages"""
+               SELECT 'session_message_counts_revision', value FROM trivae_derived_meta
+               WHERE key = 'canonical_revision'"""
         )
+    if need_global_backfill:
+        if need_session_backfill or _session_counts_in_sync(connection):
+            connection.execute(
+                """INSERT OR REPLACE INTO trivae_derived_meta(key, value)
+                   SELECT 'canonical_message_count', CAST(COALESCE(SUM(message_count), 0) AS TEXT)
+                   FROM session_message_counts"""
+            )
+        else:
+            connection.execute(
+                """INSERT OR REPLACE INTO trivae_derived_meta(key, value)
+                   SELECT 'canonical_message_count', CAST(COUNT(*) AS TEXT) FROM messages"""
+            )
         connection.execute(
             """INSERT OR REPLACE INTO trivae_derived_meta(key, value)
                SELECT 'canonical_message_count_revision', value FROM trivae_derived_meta

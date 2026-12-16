@@ -13,4 +13,4 @@ MemoryHigh=512M
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-ExecStart=/opt/trivae/.venv/bin/trivae memory distill-all --database data/trivae.sqlite3 --days 2 --max-episodes 6 --expire
+ExecStart=/opt/trivae/.venv/bin/trivae memory distill-all --database data/trivae.sqlite3 --days 1 --max-batches 10 --max-batch-chars 18000 --expire

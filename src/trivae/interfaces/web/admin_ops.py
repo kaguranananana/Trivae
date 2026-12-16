@@ -26,7 +26,7 @@ from trivae.config.runtime_control import (
     today_date_key,
 )
 from trivae.config.runtime_control_store import RuntimeControlStore
-from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
+from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection, read_snapshot
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailNotSubmittedError, MailSettings, send_digest_mail
 from trivae.interfaces.onebot_directory import DEFAULT_ONEBOT_HEALTH_URL, directory_signature
@@ -46,11 +46,29 @@ def _parse_env_ids(env_name: str) -> frozenset[str] | None:
     return parse_id_allowlist(None, raw, cli_flag="", env_name=env_name, label=env_name)
 
 
+def _read_synced_session_counts(conn: sqlite3.Connection) -> dict[str, int] | None:
+    """仅当分群计数表与 canonical_revision 同快照对齐时启用 O(1) 读取，否则回退实时统计。"""
+
+    try:
+        meta = dict(
+            conn.execute(
+                "SELECT key, value FROM trivae_derived_meta "
+                "WHERE key IN ('canonical_revision', 'session_message_counts_revision')"
+            ).fetchall()
+        )
+        if "canonical_revision" not in meta or meta.get("session_message_counts_revision") != meta["canonical_revision"]:
+            return None
+        rows = conn.execute("SELECT session_id, message_count FROM session_message_counts").fetchall()
+        return {str(row["session_id"]): int(row["message_count"]) for row in rows}
+    except sqlite3.OperationalError:
+        return None
+
+
 def _read_per_session_canonical_stats(
     canonical_db_path: Path,
     today_start_ms: int,
 ) -> dict[str, dict[str, int | None]]:
-    """复用 idx_messages_session_time 覆盖索引按会话聚合消息量与时间范围，避免扫 3.9G 正文表。"""
+    """优先复用 O(1) 分群计数表 + 独立 MIN/MAX B-Tree 端点定位 + 今日增量范围扫描，避免冷盘全索引 COUNT(*)。"""
 
     if not canonical_db_path.is_file():
         return {}
@@ -58,26 +76,51 @@ def _read_per_session_canonical_stats(
     conn = sqlite3.connect(uri, uri=True)
     configure_sqlite_connection(conn, readonly=True, cache_kb=4_096, mmap_bytes=0)
     try:
-        session_rows = conn.execute("SELECT session_id FROM chat_sessions").fetchall()
-        stats: dict[str, dict[str, int | None]] = {}
-        for (session_id,) in session_rows:
-            sid = str(session_id)
-            row = conn.execute(
-                "SELECT COUNT(*) AS cnt, MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts "
-                "FROM messages WHERE session_id = ?",
-                (sid,),
-            ).fetchone()
-            today_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM messages WHERE session_id = ? AND timestamp >= ?",
-                (sid, today_start_ms),
-            ).fetchone()
-            stats[sid] = {
-                "message_count": 0 if row is None else int(row["cnt"]),
-                "earliest_timestamp_ms": None if row is None or row["min_ts"] is None else int(row["min_ts"]),
-                "latest_timestamp_ms": None if row is None or row["max_ts"] is None else int(row["max_ts"]),
-                "today_message_count": 0 if today_row is None else int(today_row["cnt"]),
-            }
-        return stats
+        with read_snapshot(conn):
+            session_rows = conn.execute("SELECT session_id FROM chat_sessions").fetchall()
+            synced_counts = _read_synced_session_counts(conn)
+            stats: dict[str, dict[str, int | None]] = {}
+            for (session_id,) in session_rows:
+                sid = str(session_id)
+                if synced_counts is not None:
+                    message_count = synced_counts.get(sid, 0)
+                    if message_count == 0:
+                        stats[sid] = {
+                            "message_count": 0,
+                            "earliest_timestamp_ms": None,
+                            "latest_timestamp_ms": None,
+                            "today_message_count": 0,
+                        }
+                        continue
+                    min_row = conn.execute("SELECT MIN(timestamp) AS ts FROM messages WHERE session_id = ?", (sid,)).fetchone()
+                    max_row = conn.execute("SELECT MAX(timestamp) AS ts FROM messages WHERE session_id = ?", (sid,)).fetchone()
+                    today_row = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM messages WHERE session_id = ? AND timestamp >= ?",
+                        (sid, today_start_ms),
+                    ).fetchone()
+                    stats[sid] = {
+                        "message_count": message_count,
+                        "earliest_timestamp_ms": None if min_row is None or min_row["ts"] is None else int(min_row["ts"]),
+                        "latest_timestamp_ms": None if max_row is None or max_row["ts"] is None else int(max_row["ts"]),
+                        "today_message_count": 0 if today_row is None else int(today_row["cnt"]),
+                    }
+                    continue
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt, MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts "
+                    "FROM messages WHERE session_id = ?",
+                    (sid,),
+                ).fetchone()
+                today_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM messages WHERE session_id = ? AND timestamp >= ?",
+                    (sid, today_start_ms),
+                ).fetchone()
+                stats[sid] = {
+                    "message_count": 0 if row is None else int(row["cnt"]),
+                    "earliest_timestamp_ms": None if row is None or row["min_ts"] is None else int(row["min_ts"]),
+                    "latest_timestamp_ms": None if row is None or row["max_ts"] is None else int(row["max_ts"]),
+                    "today_message_count": 0 if today_row is None else int(today_row["cnt"]),
+                }
+            return stats
     finally:
         conn.close()
 

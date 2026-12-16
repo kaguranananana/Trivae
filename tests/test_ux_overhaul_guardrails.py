@@ -541,3 +541,136 @@ def test_calibration_repair_preserves_adjacent_limitations() -> None:
     kind, patched, ops = apply_calibration_patch(raw, {"claims": [{"text": "原文"}]})
     assert kind == "patched" and ops == 1 and patched is not None
     assert json.loads(patched)["limitations"] == ['仅测 27" 显示器', '仅测 "低耗" 档位']
+
+
+def test_admin_group_stats_uses_o1_session_counts_and_detects_rollback_drift(tmp_path: Path) -> None:
+    import sqlite3
+    from unittest.mock import patch
+
+    from trivae.data.storage.sqlite import SQLiteCanonicalStore
+    from trivae.interfaces.web.admin_ops import _read_per_session_canonical_stats
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    day1 = 1_796_800_000_000
+    today = 1_796_900_000_000
+    write_export(
+        raw,
+        "g1(100).json",
+        [
+            make_message("m1", 1, day1, "历史消息1"),
+            make_message("m2", 2, today + 1000, "今日消息1"),
+        ],
+        chat_name="群一",
+        peer_uid=None,
+        version="5.5.64",
+    )
+    write_export(
+        raw,
+        "g2(200).json",
+        [make_message("m3", 1, day1 + 500, "群二历史消息")],
+        chat_name="群二",
+        peer_uid=None,
+        version="5.5.64",
+    )
+    db_path = tmp_path / "trivae.sqlite3"
+    with create_application(db_path) as app:
+        app.import_directory(raw)
+        # 插入一个空群验证 0 条会话不产生无效时间范围
+        app.store.connection.execute(
+            "INSERT INTO chat_sessions(session_id, platform, external_chat_id, name, chat_type) "
+            "VALUES ('qq:300', 'qq', '300', '空群', 'group')"
+        )
+        app.store.connection.commit()
+
+    # 1. O(1) 路径不得执行全会话 COUNT(*)（只允许带 timestamp >= 的今日计数）
+    executed_sql: list[str] = []
+    real_connect = sqlite3.connect
+
+    def _traced_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        conn = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+        conn.set_trace_callback(executed_sql.append)
+        return conn
+
+    with patch("trivae.interfaces.web.admin_ops.sqlite3.connect", side_effect=_traced_connect):
+        stats = _read_per_session_canonical_stats(db_path, today)
+
+    assert stats["qq:100"] == {
+        "message_count": 2,
+        "earliest_timestamp_ms": day1,
+        "latest_timestamp_ms": today + 1000,
+        "today_message_count": 1,
+    }
+    assert stats["qq:200"]["message_count"] == 1
+    assert stats["qq:200"]["today_message_count"] == 0
+    assert stats["qq:300"] == {
+        "message_count": 0,
+        "earliest_timestamp_ms": None,
+        "latest_timestamp_ms": None,
+        "today_message_count": 0,
+    }
+    full_session_counts = [
+        sql for sql in executed_sql if "COUNT(*)" in sql.upper() and "TIMESTAMP >=" not in sql.upper()
+    ]
+    assert full_session_counts == [], f"expected O(1) session counts without full COUNT(*): {full_session_counts}"
+
+    # 2. DELETE 与跨会话 UPDATE 后触发器保持 O(1) 分群计数精确同步
+    with SQLiteCanonicalStore(db_path) as store:
+        store.connection.execute("UPDATE messages SET session_id = 'qq:200' WHERE internal_message_id = 'qq:100:m1'")
+        store.connection.execute("DELETE FROM message_sources WHERE internal_message_id = 'qq:100:m2'")
+        store.connection.execute("DELETE FROM messages WHERE internal_message_id = 'qq:100:m2'")
+        store.connection.commit()
+
+    after_mut = _read_per_session_canonical_stats(db_path, today)
+    assert after_mut["qq:100"]["message_count"] == 0
+    assert after_mut["qq:100"]["latest_timestamp_ms"] is None
+    assert after_mut["qq:200"]["message_count"] == 2
+
+    # 3. 模拟旧版回滚触发器导致 session_message_counts_revision 失步：只读端回退实时 COUNT(*)，重新打开写端自愈
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("UPDATE trivae_derived_meta SET value = '0' WHERE key = 'session_message_counts_revision'")
+        con.execute("UPDATE session_message_counts SET message_count = 999 WHERE session_id = 'qq:200'")
+        con.commit()
+    finally:
+        con.close()
+
+    fallback_stats = _read_per_session_canonical_stats(db_path, today)
+    assert fallback_stats["qq:200"]["message_count"] == 2
+
+    with SQLiteCanonicalStore(db_path) as healed:
+        row = healed.connection.execute(
+            "SELECT message_count FROM session_message_counts WHERE session_id = 'qq:200'"
+        ).fetchone()
+        assert row is not None and int(row[0]) == 2
+
+    # 4. 直接丢弃派生分群计数表但保留版本记录：重新打开写端必须识别表缺失并强制回填，随后新增同步 +1
+    con2 = sqlite3.connect(db_path)
+    try:
+        con2.execute("DROP TABLE session_message_counts")
+        con2.commit()
+    finally:
+        con2.close()
+
+    with SQLiteCanonicalStore(db_path) as rebuilt:
+        row_after_drop = rebuilt.connection.execute(
+            "SELECT message_count FROM session_message_counts WHERE session_id = 'qq:200'"
+        ).fetchone()
+        assert row_after_drop is not None and int(row_after_drop[0]) == 2
+
+    extra_raw = tmp_path / "extra_raw"
+    extra_raw.mkdir()
+    write_export(
+        extra_raw,
+        "g2_extra(200).json",
+        [make_message("m4", 2, today + 2000, "丢表恢复后新增消息")],
+        chat_name="群二",
+        peer_uid=None,
+        version="5.5.64",
+    )
+    with create_application(db_path) as app:
+        app.import_directory(extra_raw)
+
+    after_rebuilt_insert = _read_per_session_canonical_stats(db_path, today)
+    assert after_rebuilt_insert["qq:200"]["message_count"] == 3
+    assert after_rebuilt_insert["qq:200"]["today_message_count"] == 1

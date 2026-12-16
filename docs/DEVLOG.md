@@ -4,6 +4,16 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-16 · 分群 O(1) 统计消除后台 13 秒卡顿 & 记忆蒸馏升级水位线增量与按字数合批
+
+- **根因排查（云端 126.7 万行实测）**：后台群聊统计 `GET /api/admin/groups/stats` 总耗时 13.1 秒，拆解后今日新增仅 1.7ms、独立 `MIN/MAX` 仅 0.2ms、向量块统计 215ms，唯一瓶颈是全会话 `COUNT(*)` 在 1.7GB 内存云主机冷盘重扫 126.7 万条索引页（12.9s）。另外凌晨 `03:30` 首轮记忆蒸馏按群硬限 6 段、每段单独调模型（5 群 30 次调用消耗 143k 输入 + 30.6k 输出 Token，并在第 6 群触发 DeepSeek `HTTP 402`），且 `--days 2` 每天重复扫描前天讨论。
+- **后台群聊统计 O(1) 化**：在 [sqlite_forward.py](../src/trivae/data/storage/sqlite_forward.py) 新增派生表 `session_message_counts` 与 `session_message_counts_revision`，复用现有 `messages` / `chat_sessions` 触发器原子维护分群计数，建表前检测表缺失并在首次升级/失步/丢表时单次 `GROUP BY` 回填；[admin_ops.py](../src/trivae/interfaces/web/admin_ops.py) 在同 WAL 快照校验对齐后改用 `session_message_counts` + 独立 `MIN/MAX` B-Tree 端点定位 + 今日增量范围扫描，失步自动回退实时统计。
+- **记忆蒸馏升级（水位线增量 + 精确字数合批 + 跨群轮询预算）**：
+  - 在 [store.py](../src/trivae/memory/store.py) / [readonly.py](../src/trivae/memory/readonly.py) 新增 `memory_session_watermarks`（复合游标 `(timestamp, seq, internal_message_id)` 单调推进）与 `memory_completed_batches`（记录跨批拆分单元的已完成子批次，确保固定预算下不重复死循环、不丢弃短尾段）；
+  - 在 [episodes.py](../src/trivae/memory/episodes.py) 抽取 `render_episode_section` / `format_batch_transcript` 单一渲染真源，[pack_episode_batches](../src/trivae/memory/episodes.py) 按实际渲染长度严守 `--max-batch-chars`（默认 18,000 字）并在单段超限时按消息边界拆分；
+  - 新增 [validation.py](../src/trivae/memory/validation.py) 与 [scheduler.py](../src/trivae/memory/scheduler.py)：无水位群首次锚定扫描边界、静默窗口按 `gap_minutes` 整簇保留未结束讨论、纯水群 0 调用推进水位、跨群轮询共享 `--max-batches`（默认 10 批）总预算、全量校验拒收或 JSON 异常不推水位并中止同群后续批、供应商中断保留已完成批次的卡片/水位与运行记录；同步更新 [trivae-memory-distill.service](../deploy/systemd/trivae-memory-distill.service)。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep`（`gpt-6.3-astra`）两轮审查，第 1 轮 6 项 Important + 1 项 Nit 与第 2 轮 2 项终轮跨批续跑残余缺陷（合并转发树与超限拆分短尾段在固定预算下的子进度持久化）全部根因修复并补齐回归测试；验证通过：`ruff check src tests`、`mypy`（188 文件）、`pytest -q`（1,095 passed, 1 skipped）及 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS` + 截图目检通过）。回滚方式：撤销本批提交并恢复云端旧版应用文件与 `trivae-memory-distill.service`；`session_message_counts` 为可丢弃派生表且回滚后版本失步会自动回退实时 `COUNT(*)`，`memory_session_watermarks` / `memory_completed_batches` 仅位于独立派生记忆库，不影响 Canonical Store。
+
 ## 2026-12-15 · 长期记忆蒸馏、按天激进衰减、`search_memory` 与管理后台/定时任务
 
 - **核心与检索（M1–M2）**：新增独立派生记忆子系统 [memory/](../src/trivae/memory/__init__.py)（零外挂，独立 `trivae.memory.sqlite3`，与 Canonical 只读解耦）：包含按静默间隔与成本上限切段去噪（[episodes.py](../src/trivae/memory/episodes.py)）、匿名化 LLM 四选一（`skip/create/update/supersede`）蒸馏与代码级安检门（[distiller.py](../src/trivae/memory/distiller.py)）、`BEGIN IMMEDIATE` 原子事务存储/回滚/按天保鲜过期（[store.py](../src/trivae/memory/store.py)、[readonly.py](../src/trivae/memory/readonly.py)，`dynamic` 21 天、`practice/discussion` 60 天、`glossary/rule` 永不过期）。在 [hybrid.py](../src/trivae/retrieval/hybrid.py) RRF 融合中增加 14 天半衰期按天时效衰减（底线权重 `0.25`，显式指定历史时间窗时自动关闭）；新增 [search_memory.py](../src/trivae/capabilities/search_memory.py) 与 [memory_tool.py](../src/trivae/query/runtime/memory_tool.py) 接入查询链路（仅记忆库已存在且无受限时间范围时自动暴露，严格按 `ExecutionScope` 群隔离并复用 `[sN-K]` 引用校验）。

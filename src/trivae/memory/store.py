@@ -10,88 +10,30 @@ from datetime import date
 from pathlib import Path
 from typing import Iterator, Literal
 
-from trivae.data.storage.sqlite_lexical_text import normalize_lexical_index_text
 from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
-from trivae.memory.contracts import (
-    DiscussionSummary,
-    DistillRunSummary,
-    MemoryEntry,
-    MemoryOperation,
-    MemoryRevision,
-    MemoryStatus,
-    beijing_now_iso,
-)
-from trivae.memory.readonly import (
-    build_fts_or_query,
-    deserialize_discussion,
-    ensure_separate_memory_database,
-    hydrate_entry,
-    list_entries_readonly,
-    search_active_readonly,
-)
+from trivae.memory import contracts as _c
+from trivae.memory import readonly as _ro
+from trivae.memory.readonly import ensure_separate_memory_database, list_entries_readonly, search_active_readonly
 
-__all__ = [
-    "SQLiteMemoryStore",
-    "ensure_separate_memory_database",
-    "list_entries_readonly",
-    "search_active_readonly",
-]
+__all__ = ["SQLiteMemoryStore", "ensure_separate_memory_database", "list_entries_readonly", "search_active_readonly"]
 
-_SCHEMA_SQL = """
-PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS memory_entries (
-    entry_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
-    title TEXT NOT NULL, conclusion TEXT NOT NULL, points_json TEXT NOT NULL,
-    discussion_json TEXT, as_of TEXT NOT NULL, may_expire INTEGER NOT NULL,
-    ttl_days INTEGER, status TEXT NOT NULL, superseded_by TEXT,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-    FOREIGN KEY(superseded_by) REFERENCES memory_entries(entry_id)
-);
-CREATE INDEX IF NOT EXISTS idx_memory_entries_session_status ON memory_entries(session_id, status, as_of DESC);
-CREATE TABLE IF NOT EXISTS memory_entry_sources (
-    entry_id TEXT NOT NULL, internal_message_id TEXT NOT NULL,
-    PRIMARY KEY(entry_id, internal_message_id),
-    FOREIGN KEY(entry_id) REFERENCES memory_entries(entry_id) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS memory_revisions (
-    revision_id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL, session_id TEXT NOT NULL,
-    action TEXT NOT NULL, summary TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_memory_revisions_entry ON memory_revisions(entry_id, revision_id DESC);
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
-    entry_id UNINDEXED, session_id UNINDEXED, search_text, tokenize='unicode61'
-);
-CREATE TABLE IF NOT EXISTS memory_distill_runs (
-    run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, start_timestamp INTEGER NOT NULL,
-    end_timestamp INTEGER NOT NULL, scanned_messages INTEGER NOT NULL, candidate_episodes INTEGER NOT NULL,
-    processed_episodes INTEGER NOT NULL, created_count INTEGER NOT NULL, updated_count INTEGER NOT NULL,
-    superseded_count INTEGER NOT NULL, skipped_count INTEGER NOT NULL, rejected_count INTEGER NOT NULL,
-    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL
-);
-"""
+_SCHEMA_SQL = _ro.MEMORY_SCHEMA_SQL
 
-def _build_fts_text(
-    title: str, conclusion: str, points: tuple[str, ...], discussion: DiscussionSummary | None
-) -> str:
-    parts = [title, conclusion, *points]
-    if discussion is not None:
-        if discussion.consensus:
-            parts.append(discussion.consensus)
-        for side in discussion.sides:
-            parts.append(side.label)
-            parts.extend(side.reasons)
-    return normalize_lexical_index_text("\n".join(parts))
-
-
-def _serialize_discussion(discussion: DiscussionSummary | None) -> str | None:
-    return None if discussion is None else json.dumps(discussion.to_dict(), ensure_ascii=False)
-
-
-def _entry_snapshot_json(entry: MemoryEntry) -> str:
-    return json.dumps(
-        {k: v for k, v in entry.to_dict().items() if k != "stale"},
-        ensure_ascii=False,
-    )
+_build_fts_text = _ro.build_fts_text
+_serialize_discussion = _ro.serialize_discussion
+_entry_snapshot_json = _ro.entry_snapshot_json
+beijing_now_iso = _c.beijing_now_iso
+build_fts_or_query = _ro.build_fts_or_query
+deserialize_discussion = _ro.deserialize_discussion
+hydrate_entry = _ro.hydrate_entry
+list_watermarks_on_conn = _ro.list_watermarks_on_conn
+DistillRunSummary = _c.DistillRunSummary
+MemoryEntry = _c.MemoryEntry
+MemoryOperation = _c.MemoryOperation
+MemoryRevision = _c.MemoryRevision
+MemoryStatus = _c.MemoryStatus
+MessageCursor = _c.MessageCursor
+SessionWatermark = _c.SessionWatermark
 
 
 class SQLiteMemoryStore:
@@ -211,14 +153,73 @@ class SQLiteMemoryStore:
         assert created is not None
         return created
 
+    def list_watermarks(self) -> dict[str, SessionWatermark]:
+        return list_watermarks_on_conn(self.connection)
+
+    def get_watermark(self, session_id: str) -> SessionWatermark | None:
+        return self.list_watermarks().get(session_id)
+
+    def _advance_watermark_unlocked(self, session_id: str, cursor: MessageCursor, ts: str) -> SessionWatermark:
+        last_ts, last_seq, last_id = cursor
+        row = self.connection.execute(
+            "SELECT last_timestamp, last_seq, last_message_id, updated_at FROM memory_session_watermarks WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is not None:
+            existing: MessageCursor = (int(row["last_timestamp"]), int(row["last_seq"]), str(row["last_message_id"]))
+            if cursor <= existing:
+                return SessionWatermark(session_id, existing[0], existing[1], existing[2], str(row["updated_at"]))
+        self.connection.execute(
+            "INSERT OR REPLACE INTO memory_session_watermarks(session_id, last_timestamp, last_seq, last_message_id, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (session_id, last_ts, last_seq, last_id, ts),
+        )
+        return SessionWatermark(session_id, last_ts, last_seq, last_id, ts)
+
+    def advance_watermark(self, session_id: str, cursor: MessageCursor, *, now_iso: str | None = None) -> SessionWatermark:
+        """在 BEGIN IMMEDIATE 写事务内单调推进分群水位线，绝不回退。"""
+
+        ts = now_iso or beijing_now_iso()
+        with self._write_tx():
+            return self._advance_watermark_unlocked(session_id, cursor, ts)
+
+    def list_completed_batches(self, session_id: str) -> frozenset[str]:
+        return _ro.list_completed_batches_on_conn(self.connection, session_id)
+
+    def _apply_batch_progress_unlocked(
+        self, session_id: str, advance_cursor: MessageCursor | None, mark_completed_batch: str | None, clear_completed: bool, ts: str
+    ) -> None:
+        if advance_cursor is not None:
+            self._advance_watermark_unlocked(session_id, advance_cursor, ts)
+        if clear_completed:
+            self.connection.execute("DELETE FROM memory_completed_batches WHERE session_id = ?", (session_id,))
+        elif mark_completed_batch is not None:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO memory_completed_batches(session_id, batch_id, created_at) VALUES (?, ?, ?)",
+                (session_id, mark_completed_batch, ts),
+            )
+
+    def record_batch_progress(
+        self, session_id: str, *, advance_cursor: MessageCursor | None = None,
+        mark_completed_batch: str | None = None, clear_completed: bool = False, now_iso: str | None = None,
+    ) -> None:
+        """在 BEGIN IMMEDIATE 写事务内原子更新水位线与跨批拆分子进度。"""
+        with self._write_tx():
+            self._apply_batch_progress_unlocked(
+                session_id, advance_cursor, mark_completed_batch, clear_completed, now_iso or beijing_now_iso()
+            )
+
     def apply_operations(
         self,
         operations: tuple[MemoryOperation, ...],
         *,
         initial_status: Literal["active", "draft"] = "active",
         now_iso: str | None = None,
+        advance_watermark: tuple[str, MessageCursor] | None = None,
+        mark_completed_batch: tuple[str, str] | None = None,
+        clear_completed_session: str | None = None,
     ) -> tuple[str, ...]:
-        """单事务原子落地 create/update/supersede、溯源、FTS 与审计快照。"""
+        """单事务原子落地 create/update/supersede、溯源、FTS、审计快照与水位/子批次进度。"""
 
         ts = now_iso or beijing_now_iso()
         touched_ids: list[str] = []
@@ -310,6 +311,20 @@ class SQLiteMemoryStore:
                         before_old, _entry_snapshot_json(old_entry), ts,
                     )
                     touched_ids.append(new_entry.entry_id)
+            target_sid = (
+                advance_watermark[0] if advance_watermark is not None
+                else clear_completed_session if clear_completed_session is not None
+                else mark_completed_batch[0] if mark_completed_batch is not None
+                else None
+            )
+            if target_sid is not None:
+                self._apply_batch_progress_unlocked(
+                    target_sid,
+                    None if advance_watermark is None else advance_watermark[1],
+                    None if mark_completed_batch is None else mark_completed_batch[1],
+                    clear_completed_session is not None,
+                    ts,
+                )
         return tuple(touched_ids)
 
     def record_run(self, summary: DistillRunSummary, *, now_iso: str | None = None) -> None:
@@ -335,14 +350,9 @@ class SQLiteMemoryStore:
         ).fetchall()
         return tuple(
             MemoryRevision(
-                revision_id=int(r["revision_id"]),
-                entry_id=str(r["entry_id"]),
-                session_id=str(r["session_id"]),
-                action=str(r["action"]),
-                summary=str(r["summary"]),
-                before_json=None if r["before_json"] is None else str(r["before_json"]),
-                after_json=None if r["after_json"] is None else str(r["after_json"]),
-                created_at=str(r["created_at"]),
+                int(r["revision_id"]), str(r["entry_id"]), str(r["session_id"]), str(r["action"]),
+                str(r["summary"]), None if r["before_json"] is None else str(r["before_json"]),
+                None if r["after_json"] is None else str(r["after_json"]), str(r["created_at"]),
             )
             for r in rows
         )

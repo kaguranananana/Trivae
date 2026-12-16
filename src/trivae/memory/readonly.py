@@ -18,9 +18,51 @@ from trivae.memory.contracts import (
     MemoryKind,
     MemoryRevision,
     MemoryStatus,
+    SessionWatermark,
 )
 
 _QUERY_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]{2,}|[\u3400-\u9fff\uf900-\ufaff]{2,}")
+
+MEMORY_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS memory_entries (
+    entry_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL,
+    title TEXT NOT NULL, conclusion TEXT NOT NULL, points_json TEXT NOT NULL,
+    discussion_json TEXT, as_of TEXT NOT NULL, may_expire INTEGER NOT NULL,
+    ttl_days INTEGER, status TEXT NOT NULL, superseded_by TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    FOREIGN KEY(superseded_by) REFERENCES memory_entries(entry_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_session_status ON memory_entries(session_id, status, as_of DESC);
+CREATE TABLE IF NOT EXISTS memory_entry_sources (
+    entry_id TEXT NOT NULL, internal_message_id TEXT NOT NULL,
+    PRIMARY KEY(entry_id, internal_message_id),
+    FOREIGN KEY(entry_id) REFERENCES memory_entries(entry_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    revision_id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    action TEXT NOT NULL, summary TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_revisions_entry ON memory_revisions(entry_id, revision_id DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
+    entry_id UNINDEXED, session_id UNINDEXED, search_text, tokenize='unicode61'
+);
+CREATE TABLE IF NOT EXISTS memory_distill_runs (
+    run_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, start_timestamp INTEGER NOT NULL,
+    end_timestamp INTEGER NOT NULL, scanned_messages INTEGER NOT NULL, candidate_episodes INTEGER NOT NULL,
+    processed_episodes INTEGER NOT NULL, created_count INTEGER NOT NULL, updated_count INTEGER NOT NULL,
+    superseded_count INTEGER NOT NULL, skipped_count INTEGER NOT NULL, rejected_count INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_session_watermarks (
+    session_id TEXT PRIMARY KEY, last_timestamp INTEGER NOT NULL, last_seq INTEGER NOT NULL,
+    last_message_id TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_completed_batches (
+    session_id TEXT NOT NULL, batch_id TEXT NOT NULL, created_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, batch_id)
+);
+"""
 
 
 def ensure_separate_memory_database(canonical_database: Path, memory_database: Path) -> Path:
@@ -44,6 +86,27 @@ def deserialize_discussion(raw: str | None) -> DiscussionSummary | None:
         for item in payload["sides"]
     )
     return DiscussionSummary(sides=sides, consensus=str(payload.get("consensus", "")))
+
+
+def serialize_discussion(discussion: DiscussionSummary | None) -> str | None:
+    return None if discussion is None else json.dumps(discussion.to_dict(), ensure_ascii=False)
+
+
+def build_fts_text(
+    title: str, conclusion: str, points: tuple[str, ...], discussion: DiscussionSummary | None
+) -> str:
+    parts = [title, conclusion, *points]
+    if discussion is not None:
+        if discussion.consensus:
+            parts.append(discussion.consensus)
+        for side in discussion.sides:
+            parts.append(side.label)
+            parts.extend(side.reasons)
+    return normalize_lexical_index_text("\n".join(parts))
+
+
+def entry_snapshot_json(entry: MemoryEntry) -> str:
+    return json.dumps({k: v for k, v in entry.to_dict().items() if k != "stale"}, ensure_ascii=False)
 
 
 def build_fts_or_query(text: str, *, max_terms: int = 12) -> str | None:
@@ -195,6 +258,57 @@ def list_runs_readonly(path: Path, *, limit: int = 10) -> tuple[dict[str, object
             "SELECT * FROM memory_distill_runs ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
         return tuple(dict(row) for row in rows)
+
+
+def list_watermarks_on_conn(conn: sqlite3.Connection) -> dict[str, SessionWatermark]:
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_session_watermarks'"
+    ).fetchone()
+    if has_table is None:
+        return {}
+    rows = conn.execute("SELECT * FROM memory_session_watermarks").fetchall()
+    return {
+        str(r["session_id"]): SessionWatermark(
+            session_id=str(r["session_id"]),
+            last_timestamp=int(r["last_timestamp"]),
+            last_seq=int(r["last_seq"]),
+            last_message_id=str(r["last_message_id"]),
+            updated_at=str(r["updated_at"]),
+        )
+        for r in rows
+    }
+
+
+def list_watermarks_readonly(path: Path) -> dict[str, SessionWatermark]:
+    """只读读取各群增量水位线；记忆库或水位表尚未初始化时返回空映射，绝不建库。"""
+
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        return list_watermarks_on_conn(conn)
+
+
+def list_completed_batches_on_conn(conn: sqlite3.Connection, session_id: str) -> frozenset[str]:
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_completed_batches'"
+    ).fetchone()
+    if has_table is None:
+        return frozenset()
+    rows = conn.execute(
+        "SELECT batch_id FROM memory_completed_batches WHERE session_id = ?", (session_id,)
+    ).fetchall()
+    return frozenset(str(r["batch_id"]) for r in rows)
+
+
+def list_completed_batches_readonly(path: Path, session_id: str) -> frozenset[str]:
+    """只读读取指定群已完成但尚未跨过水位线的拆分子批次集合，绝不建库。"""
+
+    if not path.is_file():
+        return frozenset()
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        return list_completed_batches_on_conn(conn, session_id)
 
 
 def search_active_readonly(

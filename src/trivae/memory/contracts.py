@@ -130,6 +130,33 @@ class MemoryRevision:
         }
 
 
+MessageCursor = tuple[int, int, str]
+
+
+@dataclass(frozen=True)
+class SessionWatermark:
+    """单个群聊的增量蒸馏水位线，单调推进、绝不回退。"""
+
+    session_id: str
+    last_timestamp: int
+    last_seq: int
+    last_message_id: str
+    updated_at: str
+
+    @property
+    def cursor(self) -> MessageCursor:
+        return (self.last_timestamp, self.last_seq, self.last_message_id)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "session_id": self.session_id,
+            "last_timestamp": self.last_timestamp,
+            "last_seq": self.last_seq,
+            "last_message_id": self.last_message_id,
+            "updated_at": self.updated_at,
+        }
+
+
 @dataclass(frozen=True)
 class MemoryEpisode:
     """经纯代码规则切分与去噪后的单个群聊讨论片段。"""
@@ -144,10 +171,17 @@ class MemoryEpisode:
     substantive_chars: int
     reply_links: int
     url_count: int
+    end_cursor: MessageCursor | None = None
+    root_cursors: tuple[MessageCursor, ...] = ()
+    parent_episode_id: str | None = None
+
+    @property
+    def unit_id(self) -> str:
+        return self.parent_episode_id or self.episode_id
 
     @property
     def score(self) -> float:
-        """供成本保险丝截断时优先保留高互动、高信息密度讨论。"""
+        """供按信息密度排优时优先保留高互动、高信息密度讨论。"""
 
         return (
             len(self.messages) * 1.0
@@ -156,6 +190,23 @@ class MemoryEpisode:
             + min(self.url_count, 5) * 2.0
             + min(self.substantive_chars, 4000) / 400.0
         )
+
+
+@dataclass(frozen=True)
+class EpisodeBatch:
+    """同群多段讨论按字数预算合并后的单次模型调用批次（保持时间序以保证水位线单调）。"""
+
+    batch_id: str
+    session_id: str
+    session_name: str
+    episodes: tuple[MemoryEpisode, ...]
+    start_timestamp: int
+    end_timestamp: int
+    substantive_chars: int
+    score: float
+    end_cursor: MessageCursor | None = None
+    root_cursors: tuple[MessageCursor, ...] = ()
+    unit_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -179,7 +230,7 @@ class MemoryOperation:
 
 @dataclass(frozen=True)
 class DistillConfig:
-    """切段过滤与成本硬上限配置。"""
+    """切段过滤、按字数合批与成本硬上限配置。"""
 
     gap_minutes: int = 15
     min_messages: int = 5
@@ -188,6 +239,9 @@ class DistillConfig:
     max_episode_messages: int = 80
     max_episode_chars: int = 14000
     max_episodes_per_run: int = 10
+    max_batch_chars: int = 18000
+    max_episodes_per_batch: int = 12
+    max_ops_per_batch: int = 12
     initial_status: Literal["active", "draft"] = "active"
     dynamic_ttl_days: int = DEFAULT_DYNAMIC_TTL_DAYS
     practice_ttl_days: int = DEFAULT_PRACTICE_TTL_DAYS
@@ -219,6 +273,7 @@ class DistillRunSummary:
     rejected_reasons: tuple[str, ...]
     input_tokens: int
     output_tokens: int
+    processed_batches: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -229,6 +284,7 @@ class DistillRunSummary:
             "scanned_messages": self.scanned_messages,
             "candidate_episodes": self.candidate_episodes,
             "processed_episodes": self.processed_episodes,
+            "processed_batches": self.processed_batches,
             "created": self.created,
             "updated": self.updated,
             "superseded": self.superseded,

@@ -884,7 +884,8 @@ def test_distill_all_group_policy_private_exclusion_lock_and_dual_connection(tmp
     from tests.test_ingestion import make_message, write_export
     from trivae.config.runtime_control import default_control_database_path
     from trivae.config.runtime_control_store import RuntimeControlStore
-    from trivae.interfaces.memory_cli import _discover_active_sessions, _memory_lock
+    from trivae.interfaces.memory_cli import _memory_lock
+    from trivae.memory.scheduler import discover_enabled_group_sessions
 
     raw = tmp_path / "raw"
     raw.mkdir()
@@ -901,7 +902,7 @@ def test_distill_all_group_policy_private_exclusion_lock_and_dual_connection(tmp
 
     # 1. 无显式控制策略时：只返回 group 会话，排除 private 私聊
     monkeypatch.delenv("TRIVAE_ONEBOT_GROUP_IDS", raising=False)  # type: ignore[attr-defined]
-    sessions = _discover_active_sessions(db_path, start_ts=now_ts - 1000, end_ts=now_ts + 1000)
+    sessions = discover_enabled_group_sessions(db_path)
     assert set(sessions) == {"qq:100", "qq:200"}
 
     # 2. 后台明确关闭全部群采集后，必须返回空元组，绝不回退扫全部群
@@ -910,7 +911,7 @@ def test_distill_all_group_policy_private_exclusion_lock_and_dual_connection(tmp
         control.update_config({"onebot": {"groups": {"100": {"ingest_enabled": False}, "200": {"ingest_enabled": False}}}}, validate_models=False)
     finally:
         control.close()
-    assert _discover_active_sessions(db_path, start_ts=now_ts - 1000, end_ts=now_ts + 1000) == ()
+    assert discover_enabled_group_sessions(db_path) == ()
 
     # 3. 启动名单 + 后台覆盖：启动含 100,200，后台关闭 100 → 只蒸馏 200
     monkeypatch.setenv("TRIVAE_ONEBOT_GROUP_IDS", "100,200")  # type: ignore[attr-defined]
@@ -919,7 +920,7 @@ def test_distill_all_group_policy_private_exclusion_lock_and_dual_connection(tmp
         control2.update_config({"onebot": {"groups": {"100": {"ingest_enabled": False}, "200": {"ingest_enabled": None}}}}, validate_models=False)
     finally:
         control2.close()
-    assert _discover_active_sessions(db_path, start_ts=now_ts - 1000, end_ts=now_ts + 1000) == ("qq:200",)
+    assert discover_enabled_group_sessions(db_path) == ("qq:200",)
 
     # 4. 并发文件锁互斥与双连接 BEGIN IMMEDIATE 一致性
     mem_path = tmp_path / "messages.memory.sqlite3"
@@ -959,5 +960,504 @@ def test_distill_all_group_policy_private_exclusion_lock_and_dual_connection(tmp
         )
         with pytest.raises(ValueError, match="superseded"):
             store_b.set_entry_status(a_id, "archived")
+
+
+def test_pack_episode_batches_and_incremental_watermark_scheduling(tmp_path: Path, monkeypatch: object) -> None:
+    from datetime import datetime
+
+    import pytest
+
+    from tests.test_ingestion import make_message, write_export
+    from trivae.memory.contracts import BEIJING_TZ
+    from trivae.memory.episodes import pack_episode_batches
+    from trivae.memory.readonly import list_runs_readonly, list_watermarks_readonly
+    from trivae.memory.scheduler import run_distill_all_incremental
+
+    # 1. pack_episode_batches：同群按字数合批、保持时间序、跨群报错
+    base = 1_796_900_000_000
+    ep1 = segment_episodes(
+        "qq:100",
+        "大群",
+        tuple(_msg(i, f"技术讨论第一段第{i}条：关于连接池与 SQLite WAL 写入并发优化细节。", sender=f"u{i%2}", ts_ms=base + i * 20_000) for i in range(1, 7)),
+    )[0]
+    ep2 = segment_episodes(
+        "qq:100",
+        "大群",
+        tuple(_msg(i + 10, f"技术讨论第二段第{i}条：关于向量索引批量构建与分片缓存优化方案。", sender=f"u{i%2}", ts_ms=base + 3_600_000 + i * 20_000) for i in range(1, 7)),
+    )[0]
+    ep_other = segment_episodes(
+        "qq:200",
+        "小群",
+        tuple(_msg(i + 20, f"小群讨论第{i}条：模型上下文缓存命中与前缀稳定性实测记录。", session_id="qq:200", sender=f"u{i%2}", ts_ms=base + i * 20_000) for i in range(1, 7)),
+    )[0]
+    packed_one = pack_episode_batches((ep1, ep2), max_batch_chars=20_000)
+    assert len(packed_one) == 1 and len(packed_one[0].episodes) == 2
+    packed_two = pack_episode_batches((ep1, ep2), max_batch_chars=700)
+    assert len(packed_two) == 2
+    assert packed_two[0].episodes[0].episode_id == ep1.episode_id
+    assert packed_two[1].episodes[0].episode_id == ep2.episode_id
+    with pytest.raises(ValueError, match="cross-session"):
+        pack_episode_batches((ep1, ep_other))
+
+    # 2. 构造三类群：大群(2批) + 小群(1批) + 纯水群(0批)，外加 1 段未静默(settle)的刚发消息
+    monkeypatch.delenv("TRIVAE_ONEBOT_GROUP_IDS", raising=False)  # type: ignore[attr-defined]
+    now_dt = datetime(2026, 12, 16, 3, 30, tzinfo=BEIJING_TZ)
+    now_ms = int(now_dt.timestamp() * 1000)
+    t_big_1 = now_ms - 4 * 3_600_000
+    t_big_2 = now_ms - 2 * 3_600_000
+    t_unsettled = now_ms - 5 * 60_000  # 距离现在仅 5 分钟，应被 settle_minutes=15 排除
+
+    def _discussion_msgs(prefix: str, start_seq: int, start_ms: int, topic: str) -> list[dict[str, object]]:
+        return [
+            make_message(
+                f"{prefix}-{i}",
+                start_seq + i,
+                start_ms + i * 20_000,
+                f"{topic} 第{i}条：详细排查步骤、实测数据和落地注意事项说明。",
+                sender_uid=f"u{i % 2}",
+            )
+            for i in range(6)
+        ]
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    big_msgs = (
+        _discussion_msgs("b1", 1, t_big_1, "大群批次一 SGLang 配置")
+        + _discussion_msgs("b2", 20, t_big_2, "大群批次二 Redis 连接池")
+        + _discussion_msgs("b3", 40, t_unsettled, "刚刚开始尚未结束的讨论")
+    )
+    small_msgs = _discussion_msgs("s1", 1, t_big_1 + 100_000, "小群批次一 Docker 内存限制")
+    noise_msgs = [
+        make_message("n1", 1, t_big_1, "哈哈哈", sender_uid="u1"),
+        make_message("n2", 2, t_big_1 + 1000, "666", sender_uid="u2"),
+    ]
+    write_export(raw, "big(100).json", big_msgs, chat_name="大群", peer_uid=None, version="5.5.64")
+    write_export(raw, "small(200).json", small_msgs, chat_name="小群", peer_uid=None, version="5.5.64")
+    write_export(raw, "noise(300).json", noise_msgs, chat_name="水群", peer_uid=None, version="5.5.64")
+
+    db_path = tmp_path / "messages.sqlite3"
+    mem_path = tmp_path / "messages.memory.sqlite3"
+    with create_application(db_path) as app:
+        app.import_directory(raw)
+
+    calls: list[str] = []
+
+    async def ok_completion(prompt: str) -> CompletionResult:
+        calls.append(prompt)
+        title = "批次记忆" + str(len(calls))
+        payload = {
+            "results": [
+                {
+                    "action": "create",
+                    "kind": "practice",
+                    "source_ids": ["m1", "m2"],
+                    "title": title,
+                    "conclusion": f"{title} 客观结论说明。",
+                    "points": ["实操要点一"],
+                    "discussion": None,
+                    "may_expire": False,
+                    "change": "新增批次记忆",
+                }
+            ]
+        }
+        return CompletionResult(
+            content=json.dumps(payload, ensure_ascii=False),
+            observation=CompletionObservation(usage={"input_tokens": 300, "output_tokens": 80}),
+        )
+
+    cfg = DistillConfig(max_batch_chars=700)
+
+    # 3. dry-run 不创建记忆库文件
+    dry_res = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=ok_completion, config=cfg,
+            bootstrap_days=1, max_batches=2, settle_minutes=15, dry_run=True, now=now_dt,
+        )
+    )
+    assert dry_res["batches_executed"] == 2
+    assert dry_res["batches_deferred"] == 1
+    assert not mem_path.exists()
+    calls.clear()
+
+    # 4. Run 1 (max_batches=2)：水群 0 调用直接推水位；大群批0 + 小群批0 轮询各拿 1 批；大群批1 顺延
+    run1 = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=ok_completion, config=cfg,
+            bootstrap_days=1, max_batches=2, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert run1["noise_only_sessions_advanced"] == 1
+    assert run1["batches_executed"] == 2
+    assert run1["batches_deferred"] == 1
+    assert len(calls) == 2
+    assert "大群批次一" in calls[0] and "小群批次一" in calls[1]
+    assert "尚未结束的讨论" not in calls[0]
+    wms_after_1 = list_watermarks_readonly(mem_path)
+    assert set(wms_after_1) == {"qq:100", "qq:200", "qq:300"}
+    assert wms_after_1["qq:100"].last_message_id == "qq:100:b1-5"
+
+    # 5. Run 2：紧接着再跑，仅消化大群顺延的批1（小群与水群均 0 调用）；未静默段仍被排除
+    calls.clear()
+    run2 = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=ok_completion, config=cfg,
+            bootstrap_days=1, max_batches=5, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert run2["batches_executed"] == 1
+    assert run2["batches_deferred"] == 0
+    assert len(calls) == 1 and "大群批次二" in calls[0]
+    assert list_watermarks_readonly(mem_path)["qq:100"].last_message_id == "qq:100:b2-5"
+
+    # 6. Run 3：同一时间点再跑，全部 0 调用（零重复读昨天）
+    calls.clear()
+    run3 = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=ok_completion, config=cfg,
+            bootstrap_days=1, max_batches=5, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert run3["batches_executed"] == 0 and len(calls) == 0
+
+    # 7. 30 分钟后未静默讨论沉淀完成：先模拟非法 JSON 失败（水位不得推进），再恢复成功
+    later_dt = datetime(2026, 12, 16, 4, 0, tzinfo=BEIJING_TZ)
+
+    async def bad_json_completion(_prompt: str) -> CompletionResult:
+        return CompletionResult(content="{not-valid-json")
+
+    bad_run = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=bad_json_completion, config=cfg,
+            bootstrap_days=1, max_batches=5, settle_minutes=15, now=later_dt,
+        )
+    )
+    assert bad_run["batches_executed"] == 1
+    assert list_watermarks_readonly(mem_path)["qq:100"].last_message_id == "qq:100:b2-5"
+
+    calls.clear()
+    recovered = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=ok_completion, config=cfg,
+            bootstrap_days=1, max_batches=5, settle_minutes=15, now=later_dt,
+        )
+    )
+    assert recovered["batches_executed"] == 1
+    assert "尚未结束的讨论" in calls[0]
+    assert list_watermarks_readonly(mem_path)["qq:100"].last_message_id == "qq:100:b3-5"
+
+    # 8. 供应商中途异常（如 HTTP 402）：已完成批次的卡片、水位线与运行日志均须保留，失败批次水位停在原地
+    t_fail_1 = int(later_dt.timestamp() * 1000) + 1_000_000
+    t_fail_2 = t_fail_1 + 3_600_000
+    extra_raw = tmp_path / "extra_raw"
+    extra_raw.mkdir()
+    write_export(
+        extra_raw,
+        "big_extra(100).json",
+        _discussion_msgs("f1", 60, t_fail_1, "断电前成功批次")
+        + _discussion_msgs("f2", 80, t_fail_2, "触发 402 余额不足批次"),
+        chat_name="大群",
+        peer_uid=None,
+        version="5.5.64",
+    )
+    with create_application(db_path) as app:
+        app.import_directory(extra_raw)
+
+    attempt = 0
+
+    async def flaky_402_completion(prompt: str) -> CompletionResult:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 2:
+            raise RuntimeError("HTTP 402 insufficient balance")
+        return await ok_completion(prompt)
+
+    after_fail_dt = datetime(2026, 12, 16, 8, 0, tzinfo=BEIJING_TZ)
+    runs_before = len(list_runs_readonly(mem_path, limit=50))
+    with pytest.raises(RuntimeError, match="HTTP 402"):
+        asyncio.run(
+            run_distill_all_incremental(
+                database=db_path, memory_db=mem_path, completion=flaky_402_completion, config=cfg,
+                bootstrap_days=1, max_batches=5, settle_minutes=15, now=after_fail_dt,
+            )
+        )
+    assert list_watermarks_readonly(mem_path)["qq:100"].last_message_id == "qq:100:f1-5"
+    assert len(list_runs_readonly(mem_path, limit=50)) == runs_before + 1
+
+
+def test_watermark_regressions_forward_split_bootstrap_settle_reject_and_exact_batch_chars(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    from datetime import datetime, timedelta
+
+    from tests.test_ingestion import make_message, write_export
+    from trivae.memory.contracts import BEIJING_TZ
+    from trivae.memory.episodes import format_batch_transcript, pack_episode_batches
+    from trivae.memory.readonly import list_watermarks_readonly
+    from trivae.memory.scheduler import run_distill_all_incremental
+
+    monkeypatch.delenv("TRIVAE_ONEBOT_GROUP_IDS", raising=False)  # type: ignore[attr-defined]
+
+    # 1. Important #6：精确渲染字符预算，两段 74 条×80 字在 18,000 上限下必须拆批且每批实际渲染长度 <= max_batch_chars
+    base = 1_796_900_000_000
+    long_line = "这是一段用于测试精确渲染字符上限的技术排查记录，包含配置项与压测结果说明，确保长度准确八十字左右。" * 2
+    ep_a = segment_episodes(
+        "qq:10",
+        "大群",
+        tuple(_msg(i, long_line[:80], session_id="qq:10", sender=f"u{i%3}", ts_ms=base + i * 5000, reply_to=f"src_{max(1, i-1)}") for i in range(1, 75)),
+    )[0]
+    ep_b = segment_episodes(
+        "qq:10",
+        "大群",
+        tuple(_msg(i + 100, long_line[:80], session_id="qq:10", sender=f"u{i%3}", ts_ms=base + 3_600_000 + i * 5000, reply_to=f"src_{max(101, i+99)}") for i in range(1, 75)),
+    )[0]
+    exact_batches = pack_episode_batches((ep_a, ep_b), max_batch_chars=18_000)
+    assert len(exact_batches) == 2
+    for b in exact_batches:
+        rendered, _ = format_batch_transcript(b.episodes)
+        assert len(rendered) <= 18_000
+
+    # 2. Important #2 + #3 + #4：无水位首轮失败次日不丢积压、跨静默边界连续讨论不被误判灌水、全量校验拒收不推水位并中止同群后续批
+    now_dt = datetime(2026, 12, 16, 3, 30, tzinfo=BEIJING_TZ)
+    now_ms = int(now_dt.timestamp() * 1000)
+    raw = tmp_path / "raw_reg"
+    raw.mkdir()
+
+    # 群 101：跨静默边界的 6 条连续技术讨论（运行前 18 至 13 分钟：4 条在边界前、2 条在边界内）
+    crossing_msgs = [
+        make_message(f"c-{i}", i + 1, now_ms - (18 - i) * 60_000, f"跨静默边界讨论第{i}条：详细分析并发写锁与水位线机制。", sender_uid=f"u{i%2}")
+        for i in range(6)
+    ]
+    # 群 102：两条独立讨论（测试无水位首轮失败次日恢复 + 全量校验拒收中止同群后续批）
+    g102_msgs = [
+        make_message(f"g1-{i}", i + 1, now_ms - 6 * 3_600_000 + i * 20_000, f"首日批次一讨论第{i}条：关于模型参数与超时控制经验总结。", sender_uid=f"u{i%2}")
+        for i in range(6)
+    ] + [
+        make_message(f"g2-{i}", 20 + i, now_ms - 4 * 3_600_000 + i * 20_000, f"首日批次二讨论第{i}条：关于索引增量刷新与内存优化经验。", sender_uid=f"u{i%2}")
+        for i in range(6)
+    ]
+    write_export(raw, "cross(101).json", crossing_msgs, chat_name="跨边界群", peer_uid=None, version="5.5.64")
+    write_export(raw, "fail(102).json", g102_msgs, chat_name="恢复测试群", peer_uid=None, version="5.5.64")
+
+    db_path = tmp_path / "reg.sqlite3"
+    mem_path = tmp_path / "reg.memory.sqlite3"
+    with create_application(db_path) as app:
+        app.import_directory(raw)
+
+    cfg = DistillConfig(max_batch_chars=650)
+
+    # 2a. 全量提案校验失败（引用不存在的 m999）必须视为失败：不推进水位、不执行群 102 第 2 批；群 101 跨静默讨论整段保留（0 调用、未越过 c-0）
+    invalid_calls = 0
+
+    async def invalid_proposal_completion(_prompt: str) -> CompletionResult:
+        nonlocal invalid_calls
+        invalid_calls += 1
+        return CompletionResult(
+            content=json.dumps(
+                {
+                    "results": [
+                        {
+                            "action": "create",
+                            "kind": "practice",
+                            "source_ids": ["m999"],
+                            "title": "非法引用卡片",
+                            "conclusion": "不应通过安检门。",
+                            "points": ["要点"],
+                            "change": "新增",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    res_bad = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=invalid_proposal_completion, config=cfg,
+            bootstrap_days=1, max_batches=10, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert invalid_calls == 1  # 群 102 第 1 批全量拒收后立即中止第 2 批；群 101 整段在静默保护内 0 调用
+    assert res_bad["noise_only_sessions_advanced"] == 0
+    wms_day1 = list_watermarks_readonly(mem_path)
+    # 两个无水位群都已锚定在 bootstrap_start_ts - 1，未越过真实消息
+    assert wms_day1["qq:101"].last_message_id == ""
+    assert wms_day1["qq:102"].last_message_id == ""
+
+    # 2b. 24 小时后（次日 03:30，bootstrap_days=1）恢复正常模型：群 101（6 条完整）与群 102（两批）均须完整恢复，零遗漏
+    next_day_dt = now_dt + timedelta(hours=24)
+    seen_prompts: list[str] = []
+
+    async def recover_completion(prompt: str) -> CompletionResult:
+        seen_prompts.append(prompt)
+        return CompletionResult(
+            content=json.dumps(
+                {
+                    "results": [
+                        {
+                            "action": "create",
+                            "kind": "practice",
+                            "source_ids": ["m1", "m2"],
+                            "title": f"恢复卡片{len(seen_prompts)}",
+                            "conclusion": "次日恢复沉淀成功。",
+                            "points": ["要点一"],
+                            "change": "恢复新增",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    res_day2 = asyncio.run(
+        run_distill_all_incremental(
+            database=db_path, memory_db=mem_path, completion=recover_completion, config=cfg,
+            bootstrap_days=1, max_batches=10, settle_minutes=15, now=next_day_dt,
+        )
+    )
+    assert res_day2["batches_executed"] == 3
+    joined = "\n".join(seen_prompts)
+    assert "跨静默边界讨论第0条" in joined and "跨静默边界讨论第5条" in joined
+    assert "首日批次一" in joined and "首日批次二" in joined
+    assert list_watermarks_readonly(mem_path)["qq:101"].last_message_id == "qq:101:c-5"
+    assert list_watermarks_readonly(mem_path)["qq:102"].last_message_id == "qq:102:g2-5"
+
+    # 3. Important #1：同一条合并转发拆成两批时，固定 max_batches=1 连续运行必须推进并完成整棵转发树（不重复死循环）
+    fwd_db = tmp_path / "fwd.sqlite3"
+    fwd_mem = tmp_path / "fwd.memory.sqlite3"
+    fwd_raw = tmp_path / "fwd_raw"
+    fwd_raw.mkdir()
+    fwd_ts = now_ms - 3 * 3_600_000
+    fwd_children = [
+        {
+            "id": f"child-{i}",
+            "seq": str(i + 1),
+            "timestamp": fwd_ts + i * 1000,
+            "time": "2026-12-16T00:00:00.000Z",
+            "sender": {"uid": f"u{i%2}", "uin": str(10000 + i % 2), "name": f"成员{i%2}", "nickname": f"成员{i%2}", "groupCard": ""},
+            "type": "text",
+            "content": {"text": f"转发子消息第{i}条：详细架构复盘与性能压测数据说明。", "html": "", "elements": [{"type": "text", "data": {"text": f"转发子消息第{i}条：详细架构复盘与性能压测数据说明。"}}], "resources": [], "mentions": []},
+            "recalled": False,
+            "system": False,
+        }
+        for i in range(90)
+    ]
+    fwd_msg = {
+        "id": "fwd-root",
+        "seq": "1",
+        "timestamp": fwd_ts,
+        "time": "2026-12-16T00:00:00.000Z",
+        "sender": {"uid": "u0", "uin": "10000", "name": "成员0", "nickname": "成员0", "groupCard": ""},
+        "type": "forward",
+        "content": {
+            "text": "[转发消息]",
+            "html": "",
+            "elements": [{"type": "forward", "data": {"messages": fwd_children}}],
+            "resources": [],
+            "mentions": [],
+        },
+        "recalled": False,
+        "system": False,
+    }
+    write_export(fwd_raw, "fwd(103).json", [fwd_msg], chat_name="转发群", peer_uid=None, version="5.5.64")
+    with create_application(fwd_db) as app:
+        app.import_directory(fwd_raw)
+
+    fwd_cfg = DistillConfig(max_episode_messages=50, max_batch_chars=6000)
+    fwd_prompts: list[str] = []
+
+    async def fwd_completion(prompt: str) -> CompletionResult:
+        fwd_prompts.append(prompt)
+        return CompletionResult(content='{"results":[]}')
+
+    r_fwd_1 = asyncio.run(
+        run_distill_all_incremental(
+            database=fwd_db, memory_db=fwd_mem, completion=fwd_completion, config=fwd_cfg,
+            bootstrap_days=1, max_batches=1, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert r_fwd_1["batches_executed"] == 1
+    assert r_fwd_1["batches_deferred"] == 1
+    assert "转发子消息第0条" in fwd_prompts[-1] and "转发子消息第89条" not in fwd_prompts[-1]
+    assert list_watermarks_readonly(fwd_mem)["qq:103"].last_message_id != "qq:103:fwd-root"
+
+    # 保持完全相同的固定预算 max_batches=1 继续第二轮，必须跳过首批、处理剩余 40 条并跨过转发根游标
+    r_fwd_2 = asyncio.run(
+        run_distill_all_incremental(
+            database=fwd_db, memory_db=fwd_mem, completion=fwd_completion, config=fwd_cfg,
+            bootstrap_days=1, max_batches=1, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert r_fwd_2["batches_executed"] == 1
+    assert r_fwd_2["batches_deferred"] == 0
+    assert "转发子消息第89条" in fwd_prompts[-1] and "转发子消息第0条" not in fwd_prompts[-1]
+    assert list_watermarks_readonly(fwd_mem)["qq:103"].last_message_id == "qq:103:fwd-root"
+
+    # 第三轮固定预算 max_batches=1：整棵转发树已完成，0 次调用
+    r_fwd_3 = asyncio.run(
+        run_distill_all_incremental(
+            database=fwd_db, memory_db=fwd_mem, completion=fwd_completion, config=fwd_cfg,
+            bootstrap_days=1, max_batches=1, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert r_fwd_3["batches_executed"] == 0
+
+    # 4. Important #6 续跑：单段 10 条超限讨论按 max_batch_chars 拆为 7+3 两批后，固定预算=1 次日顺延不得丢弃 3 条短尾段
+    split_db = tmp_path / "split.sqlite3"
+    split_mem = tmp_path / "split.memory.sqlite3"
+    split_raw = tmp_path / "split_raw"
+    split_raw.mkdir()
+    split_ts = now_ms - 3 * 3_600_000
+    split_msgs = [
+        make_message(
+            f"sp-{i}",
+            i + 1,
+            split_ts + i * 10_000,
+            f"超限单段讨论第{i}条：用于验证拆批后剩余短尾段在次日恢复时完整送入模型。",
+            sender_uid=f"u{i % 2}",
+        )
+        for i in range(10)
+    ]
+    write_export(split_raw, "split(104).json", split_msgs, chat_name="拆批群", peer_uid=None, version="5.5.64")
+    with create_application(split_db) as app:
+        app.import_directory(split_raw)
+
+    split_cfg = DistillConfig(max_batch_chars=650)
+    split_prompts: list[str] = []
+
+    async def split_completion(prompt: str) -> CompletionResult:
+        split_prompts.append(prompt)
+        return CompletionResult(content='{"results":[]}')
+
+    r_sp_1 = asyncio.run(
+        run_distill_all_incremental(
+            database=split_db, memory_db=split_mem, completion=split_completion, config=split_cfg,
+            bootstrap_days=1, max_batches=1, settle_minutes=15, now=now_dt,
+        )
+    )
+    assert r_sp_1["batches_executed"] == 1 and r_sp_1["batches_deferred"] == 1
+
+    # 次日继续（固定预算 max_batches=1）：必须完整把最后几条短尾段送进模型，绝不被 min_messages=5 当灌水丢弃
+    r_sp_2 = asyncio.run(
+        run_distill_all_incremental(
+            database=split_db, memory_db=split_mem, completion=split_completion, config=split_cfg,
+            bootstrap_days=1, max_batches=1, settle_minutes=15, now=next_day_dt,
+        )
+    )
+    assert r_sp_2["batches_executed"] == 1 and r_sp_2["batches_deferred"] == 0
+    all_split_text = "\n".join(split_prompts)
+    for i in range(10):
+        assert f"超限单段讨论第{i}条" in all_split_text
+    assert list_watermarks_readonly(split_mem)["qq:104"].last_message_id == "qq:104:sp-9"
+
+    r_sp_3 = asyncio.run(
+        run_distill_all_incremental(
+            database=split_db, memory_db=split_mem, completion=split_completion, config=split_cfg,
+            bootstrap_days=1, max_batches=1, settle_minutes=15, now=next_day_dt,
+        )
+    )
+    assert r_sp_3["batches_executed"] == 0
+
+
+
 
 
