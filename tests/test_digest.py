@@ -20,7 +20,7 @@ from trivae.digest.generator import DigestGenerator, make_batches, make_excerpts
 from trivae.digest.mail import MailSettings, send_digest_mail
 from trivae.digest.render import render_digest
 from trivae.interfaces.cli import main
-from trivae.query.completion import CompletionObservation, CompletionProviderError
+from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
 
 
 def _import(database: Path, directory: Path, messages: list[dict], *, group: str = "12345", name: str = "技术群") -> None:
@@ -795,3 +795,47 @@ def test_explicit_mail_proxy_avoids_failed_local_dns_and_preserves_tls(
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """日报调用模型时显式传入 max_output_tokens，避免落回短 completion 上限被思考过程吃光。"""
+
+    database = tmp_path / "canonical.sqlite3"
+    stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
+    _import(database, tmp_path, [make_message("m1", 1, stamp, "实操经验：升级后需重建索引")])
+    observed_calls: list[dict[str, object]] = []
+    closed: list[bool] = []
+
+    class StubRuntime:
+        def __init__(self, *, settings: object) -> None:
+            self.settings = settings
+            self.max_output_tokens = 12_345
+
+        async def complete_text_with_observation(
+            self,
+            prompt: str,
+            *,
+            max_tokens_override: int | None = None,
+        ) -> CompletionResult:
+            observed_calls.append({"prompt_len": len(prompt), "max_tokens_override": max_tokens_override})
+            return CompletionResult(content='{"items":[]}', observation=None)
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(bootstrap, "load_settings", lambda *, model_id=None: {"model_id": model_id})
+    monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", StubRuntime)
+    report = asyncio.run(
+        bootstrap.generate_report(
+            database,
+            tmp_path / "run-1",
+            run_id="run-1",
+            start=stamp - 60_000,
+            end=stamp + 60_000,
+            model_id="deepseek-flash",
+        )
+    )
+    assert report["items"] == []
+    assert len(observed_calls) == 1
+    assert observed_calls[0]["max_tokens_override"] == 12_345
+    assert closed == [True]

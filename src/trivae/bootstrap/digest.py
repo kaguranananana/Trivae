@@ -53,7 +53,10 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         nonlocal runtime
         if runtime is None:
             runtime = OpenAIAgentsRuntimeAdapter(settings=load_settings(model_id=model_id))
-        return await runtime.complete_text_with_observation(prompt)
+        return await runtime.complete_text_with_observation(
+            prompt,
+            max_tokens_override=runtime.max_output_tokens,
+        )
 
     try:
         report = await DigestGenerator(completion).generate(snapshot, directory, run_id=run_id, resume=resume)
