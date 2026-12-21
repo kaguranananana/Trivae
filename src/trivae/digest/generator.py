@@ -10,6 +10,7 @@ from typing import Any
 
 from trivae.digest.contracts import CATEGORIES, DigestExcerpt, DigestSnapshot, local_time
 from trivae.query.completion import CompletionCallback, CompletionProviderError, invoke_completion
+from trivae.query.json_repair import repair_unescaped_json_quotes
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +97,23 @@ def make_batches(excerpts: tuple[DigestExcerpt, ...], *, batch_chars: int = 6000
     return batches
 
 
+def _load_json_object(content: str | None) -> Any:
+    """优先标准解析；仅当对字符串内未转义引号补反斜杠后可严格解码为对象时复用修复器。"""
+
+    text = content if content is not None else ""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        repaired = repair_unescaped_json_quotes(text)
+        if repaired is None:
+            raise
+        return json.loads(repaired[0])
+
+
 def parse_items(content: str | None, sources: dict[str, DigestExcerpt]) -> list[dict[str, Any]]:
     """校验输出形状与原文引用；坏JSON、未知来源及编造摘录均明确失败。"""
 
-    raw = json.loads(content if content is not None else "")
+    raw = _load_json_object(content)
     return _validate_items(raw, sources)
 
 
@@ -143,7 +157,7 @@ def parse_synthesis(content: str | None, sources: dict[str, DigestExcerpt],
                     references: dict[str, dict[str, str]]) -> list[dict[str, Any]]:
     """最终模型只选择引用编号；真实摘录由主程序绑定，不要求模型再抄一遍。"""
 
-    raw = json.loads(content if content is not None else "")
+    raw = _load_json_object(content)
     if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
         raise ValueError("日报综合必须返回含items数组的JSON对象")
     for item in raw["items"]:

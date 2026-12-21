@@ -839,3 +839,34 @@ def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypa
     assert len(observed_calls) == 1
     assert observed_calls[0]["max_tokens_override"] == 12_345
     assert closed == [True]
+
+
+def test_parse_items_and_synthesis_repair_unescaped_quotes_but_reject_truncated_json(tmp_path: Path) -> None:
+    """复现真实 batch-9 字符串值内未转义引号，复用到期修复器；截断坏 JSON 仍明确报错。"""
+
+    database = tmp_path / "canonical.sqlite3"
+    stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
+    _import(database, tmp_path, [make_message("m1", 1, stamp, "实测报告：算力对比数据参考")])
+    snapshot = read_digest_snapshot(database, start_timestamp=stamp - 60_000, end_timestamp=stamp + 60_000)
+    excerpts = make_excerpts(snapshot)
+    sources = {item.handle: item for item in excerpts}
+
+    broken_batch = (
+        '{"items":[{"category":"practice","title":"算力数据","summary":"正文说明。",'
+        '"why_it_matters":"可作为了解算力分布的数据参考"。","action":"",'
+        '"sources":[{"id":"m1","quote":"算力对比数据参考"}]}]}'
+    )
+    items = parse_items(broken_batch, sources)
+    assert len(items) == 1
+    assert items[0]["why_it_matters"] == '可作为了解算力分布的数据参考"。'
+
+    broken_synthesis = (
+        '{"items":[{"category":"practice","title":"算力数据","summary":"综合"要点"说明。",'
+        '"why_it_matters":"有参考价值","action":"","sources":["r1"]}]}'
+    )
+    synthesized = parse_synthesis(broken_synthesis, sources, {"r1": {"id": "m1", "quote": "算力对比数据参考"}})
+    assert len(synthesized) == 1
+    assert synthesized[0]["summary"] == '综合"要点"说明。'
+
+    with pytest.raises(json.JSONDecodeError):
+        parse_items('{"items":[{"category":"practice","title":"截断', sources)
