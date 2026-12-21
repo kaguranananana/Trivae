@@ -562,7 +562,8 @@ class WebDigestApiTests(unittest.TestCase):
 
                     detail = client.get(f"/api/digests/{run_id}").json()
                     self.assertEqual(detail["items"][0]["urls"], ["https://github.com/example/tool"])
-                    self.assertEqual(detail["items"][0]["sources"][0]["speaker"], "群友1")
+                    self.assertEqual(detail["items"][0]["speakers"], ["alice"])
+                    self.assertEqual(detail["items"][0]["sources"][0]["speaker"], "alice")
                     self.assertEqual(detail["items"][0]["session_ids"], ["qq:10001"])
 
                     # Traversal rejected

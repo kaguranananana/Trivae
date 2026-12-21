@@ -4,6 +4,12 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-21 · 晚报与全端对话保留真实群友昵称并做 `@昵称` 视觉标注
+
+- **真实发言人统一口径**：在 [contracts.py](../src/trivae/digest/contracts.py) 新增 `normalize_speaker_name` 与 `DigestExcerpt.speaker_display` 作为单一真源，移除 [generator.py](../src/trivae/digest/generator.py) 旧版 `群友1/群友2` 首次昵称缓存（同用户改名与缺失昵称均按单条消息自身昵称一致呈现，缺失统一显示“未知发言人”，不暴露内部 `sender_user_id`）；同步更新 [daily-digest.md](guides/daily-digest.md)。
+- **全端确定性 `@昵称` 徽章标注**：在晚报邮件 HTML/纯文本（[render.py](../src/trivae/digest/render.py)）、网页日报前台（[digest_routes.py](../src/trivae/interfaces/web/digest_routes.py)、[DigestView.vue](../web/src/components/digest/DigestView.vue)）与网页对话（[markdown.ts](../web/src/utils/markdown.ts)、[AssistantTurn.vue](../web/src/components/chat/AssistantTurn.vue)）统一仅对已核验来源中的真实发言人渲染 `@昵称` 徽章（先切分后转义防 XSS，跳过反引号代码片段并严守左右边界防邮箱与 `@Alice_dev`/`@张三丰` 前缀撞名），同时在 [prompt.py](../src/trivae/query/runtime/prompt.py) 引导网页与 QQ 机器人统一用 `@昵称` 清晰标注发言人。
+- **审查与验证**：经 Medium 级 `~/.agents/skills/codex-review/run-review.sh` 两轮审查，修复第 1 轮 3 项 Important（右边界前缀撞名、日报代码片段排除、同用户改名/缺昵称统一口径）与 1 项 Nit（文档同步）并补齐前后端回归测试；验证通过：`ruff`、`mypy`（195 文件）、`pytest`（1,104 passed, 1 skipped）、`pnpm -C web lint && test && build`（110 passed）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，2,128ms，tools=`["lexical_search", "get_message_context"]`，`trace-5f6efe98f6624196831fb042f3d7f03b`）与桌面/移动端 `/digests` 截图目检。回滚方式：`git revert` 并恢复云端备份的旧版 `src/trivae` 与 `web/dist`（无数据库变更）。
+
 ## 2026-12-21 · 接入 TinyFish + FxTwitter 联网检索、双源引用与 URL 强校验、前台日报页及云端定时晚报
 
 - **停用云端后台记忆蒸馏（可逆）**：在阿里云云主机停用并禁用 `trivae-memory-distill.timer`，将 `/opt/trivae/data/trivae.memory.sqlite3` 备份移至 `trivae.memory.sqlite3.disabled.bak`，保留代码以便按需恢复；实测云主机直连 `api.search.tinyfish.ai`、`api.fetch.tinyfish.ai` 与 `api.fxtwitter.com` 均无需代理。

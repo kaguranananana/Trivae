@@ -554,4 +554,34 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     ])
     wrapper.unmount()
   })
+
+  it('renders verified message authors as speaker-mention pills in chat answers', () => {
+    const item = assistantItem([
+      {
+        index: 1,
+        kind: 'message',
+        evidence_ids: ['e1'],
+        relations: ['supports'],
+        snapshot: {
+          session_display: '技术群',
+          author_display: 'Alice',
+          timestamp_ms: 1_725_000_000_000,
+          timezone: 'UTC',
+          excerpt: '已实测稳定',
+          excerpt_truncated: false,
+          source_message_id: 'm1',
+          urls: [],
+        },
+      },
+    ])
+    item.answer = '@Alice 反馈已实测稳定[[cite:1]]，发邮件到 hi@Alice.com 不高亮。'
+    item.answerBlocks = [{ block_id: 'b1', text: item.answer, source_indices: [1] }]
+    const wrapper = mount(AssistantTurn, {
+      props: { item, conversationId: 'conv-spk' },
+    })
+    const pills = wrapper.findAll('.answer-blocks .speaker-mention')
+    expect(pills).toHaveLength(1)
+    expect(pills[0]!.text()).toBe('@Alice')
+    wrapper.unmount()
+  })
 })

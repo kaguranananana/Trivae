@@ -4,6 +4,7 @@ import type Token from 'markdown-it/lib/token.mjs'
 
 interface MarkdownRenderEnvironment {
   trustedUrls?: readonly string[]
+  trustedSpeakers?: readonly string[]
 }
 
 /** answer/thinking 的 Markdown 渲染：禁 HTML，只渲染 canonical trusted URL，保留 LRU 缓存。 */
@@ -32,6 +33,128 @@ const cache = new Map<string, string>()
 const INVALID_PERCENT_ESCAPE = /%(?![0-9A-Fa-f]{2})/
 const ASCII_URL_CONTINUATION = /^[A-Za-z0-9/?#%&=:+~_@-]$/
 const ASCII_WORD = /^[A-Za-z0-9]$/
+const ASCII_PRE_AT = /^[A-Za-z0-9._-]$/
+const SPEAKER_CONTINUATION_CHAR = /^[A-Za-z0-9_\-\u3400-\u4dbf\u4e00-\u9fff]$/
+
+function normalizedTrustedSpeakers(input: readonly string[] | undefined): string[] {
+  const unique = new Set<string>()
+  for (const raw of input ?? []) {
+    const cleaned = raw.trim()
+    if (cleaned && cleaned !== '未知发言人') unique.add(cleaned)
+  }
+  return [...unique].sort((a, b) => b.length - a.length || a.localeCompare(b))
+}
+
+/**
+ * 确定性切分文本中的已核验 `@昵称` 提及（供对话 Markdown 与日报正文共用）。
+ * 跳过反引号代码片段并严守左右边界，避免误伤邮箱 `a@b.com`、代码、`@Alice_dev` 或 `@张三丰` 等前缀撞名。
+ */
+export function splitSpeakerMentions(
+  text: string,
+  speakers: readonly string[] | undefined,
+): Array<{ text: string; isSpeaker: boolean }> {
+  const ordered = normalizedTrustedSpeakers(speakers)
+  if (!text || ordered.length === 0 || !text.includes('@')) {
+    return text ? [{ text, isSpeaker: false }] : []
+  }
+  const segments: Array<{ text: string; isSpeaker: boolean }> = []
+  let cursor = 0
+  let plainStart = 0
+
+  while (cursor < text.length) {
+    const ch = text[cursor]
+    if (ch === '`') {
+      let tickEnd = cursor
+      while (tickEnd < text.length && text[tickEnd] === '`') tickEnd += 1
+      const delim = text.slice(cursor, tickEnd)
+      const closeIdx = text.indexOf(delim, tickEnd)
+      cursor = closeIdx >= 0 ? closeIdx + delim.length : tickEnd
+      continue
+    }
+    if (ch !== '@') {
+      cursor += 1
+      continue
+    }
+    if (cursor > 0 && ASCII_PRE_AT.test(text[cursor - 1] ?? '')) {
+      cursor += 1
+      continue
+    }
+    let matched: string | null = null
+    for (const name of ordered) {
+      if (!text.startsWith(name, cursor + 1)) continue
+      const end = cursor + 1 + name.length
+      if (end < text.length) {
+        const nextChar = text[end] ?? ''
+        if (SPEAKER_CONTINUATION_CHAR.test(nextChar)) continue
+        if (nextChar === '.' && end + 1 < text.length && ASCII_WORD.test(text[end + 1] ?? '')) continue
+      }
+      matched = name
+      break
+    }
+    if (matched === null) {
+      cursor += 1
+      continue
+    }
+    if (cursor > plainStart) {
+      segments.push({ text: text.slice(plainStart, cursor), isSpeaker: false })
+    }
+    const end = cursor + 1 + matched.length
+    segments.push({ text: text.slice(cursor, end), isSpeaker: true })
+    cursor = end
+    plainStart = end
+  }
+
+  if (plainStart < text.length) {
+    segments.push({ text: text.slice(plainStart), isSpeaker: false })
+  }
+  return segments
+}
+
+/** 先在完整文本上识别代码范围与 `@昵称`，再按空行切分为自然段（避免含空行的围栏代码被拆断）。 */
+export function splitParagraphsWithSpeakers(
+  text: string,
+  speakers: readonly string[] | undefined,
+): Array<Array<{ text: string; isSpeaker: boolean }>> {
+  if (!text) return []
+  const paragraphs: Array<Array<{ text: string; isSpeaker: boolean }>> = [[]]
+  for (const seg of splitSpeakerMentions(text, speakers)) {
+    if (seg.isSpeaker) {
+      paragraphs[paragraphs.length - 1]!.push(seg)
+      continue
+    }
+    const chunks = seg.text.split(/\n{2,}/)
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (i > 0) paragraphs.push([])
+      const chunk = chunks[i] ?? ''
+      if (chunk) paragraphs[paragraphs.length - 1]!.push({ text: chunk, isSpeaker: false })
+    }
+  }
+  return paragraphs.filter((para) => para.some((seg) => seg.isSpeaker || seg.text.trim().length > 0))
+}
+
+function createSpeakerMentionTokens(
+  text: string,
+  trustedSpeakers: readonly string[],
+  tokenConstructor: StateCore['Token'],
+): Token[] {
+  const tokens: Token[] = []
+  for (const segment of splitSpeakerMentions(text, trustedSpeakers)) {
+    if (!segment.isSpeaker) {
+      const plain = new tokenConstructor('text', '', 0)
+      plain.content = segment.text
+      tokens.push(plain)
+      continue
+    }
+    const open = new tokenConstructor('speaker_mention_open', 'span', 1)
+    open.attrSet('class', 'speaker-mention')
+    open.attrSet('title', '群成员')
+    const inner = new tokenConstructor('text', '', 0)
+    inner.content = segment.text
+    const close = new tokenConstructor('speaker_mention_close', 'span', -1)
+    tokens.push(open, inner, close)
+  }
+  return tokens
+}
 
 export function isHttpUrl(value: string): boolean {
   // 前端再次确认协议和 percent escape，避免旧 snapshot 的坏值成为导航目标。
@@ -227,11 +350,22 @@ function createInlineCitationTokens(
 function transformInlineTokens(
   children: Token[],
   trustedUrls: readonly string[],
+  trustedSpeakers: readonly string[],
   tokenConstructor: StateCore['Token'],
 ): Token[] {
   const trustedSet = new Set(trustedUrls)
   const transformed: Token[] = []
   const linkStack: boolean[] = []
+
+  const pushTextWithSpeakers = (rawText: string) => {
+    if (trustedSpeakers.length > 0 && rawText.includes('@')) {
+      transformed.push(...createSpeakerMentionTokens(rawText, trustedSpeakers, tokenConstructor))
+    } else {
+      const t = new tokenConstructor('text', '', 0)
+      t.content = rawText
+      transformed.push(t)
+    }
+  }
 
   for (const token of children) {
     if (token.type === 'link_open') {
@@ -257,16 +391,23 @@ function transformInlineTokens(
     }
 
     if (token.type !== 'text' || token.content.length === 0) {
-      // code、fence、image 和其他 token 不进入正文 URL 与行内引用自动匹配。
+      // code、fence、image 和其他 token 不进入正文 URL、发言人与行内引用自动匹配。
       transformed.push(token)
       continue
     }
 
     for (const urlToken of linkifyTrustedText(token.content, trustedUrls, tokenConstructor)) {
-      if (urlToken.type === 'text' && urlToken.content.includes('[[cite:')) {
-        transformed.push(...createInlineCitationTokens(urlToken.content, tokenConstructor))
-      } else {
+      if (urlToken.type !== 'text') {
         transformed.push(urlToken)
+        continue
+      }
+      if (urlToken.content.includes('[[cite:')) {
+        for (const citeToken of createInlineCitationTokens(urlToken.content, tokenConstructor)) {
+          if (citeToken.type === 'text') pushTextWithSpeakers(citeToken.content)
+          else transformed.push(citeToken)
+        }
+      } else {
+        pushTextWithSpeakers(urlToken.content)
       }
     }
   }
@@ -275,16 +416,17 @@ function transformInlineTokens(
 }
 
 md.core.ruler.after('inline', 'trusted-links', (state) => {
-  // trusted URL 由 AssistantTurn 从 SourceItem.snapshot.urls 传入，renderer 不读取 excerpt 或答案猜测。
+  // trusted URL 与 trustedSpeakers 由 AssistantTurn 从已核验 SourceItem 传入，renderer 不猜测外部实体。
   const environment = state.env as MarkdownRenderEnvironment | undefined
   const trustedUrls = normalizedTrustedUrls(environment?.trustedUrls)
+  const trustedSpeakers = normalizedTrustedSpeakers(environment?.trustedSpeakers)
   const matchingTrustedUrls = [...trustedUrls].sort(
     (left, right) => right.length - left.length || left.localeCompare(right),
   )
   // 只有 inline token 的 children 是可渲染的 Markdown 正文，代码块等 self-closing token 会被跳过。
   for (const token of state.tokens) {
     if (token.type === 'inline' && token.children) {
-      token.children = transformInlineTokens(token.children, matchingTrustedUrls, state.Token)
+      token.children = transformInlineTokens(token.children, matchingTrustedUrls, trustedSpeakers, state.Token)
     }
   }
 })
@@ -333,12 +475,17 @@ export function splitStableMarkdownBlocks(text: string): { stable: string[]; tai
   return { stable, tail: chunk.join('\n') }
 }
 
-export function renderMarkdown(text: string, trustedUrls: readonly string[] = []): string {
+export function renderMarkdown(
+  text: string,
+  trustedUrls: readonly string[] = [],
+  trustedSpeakers: readonly string[] = [],
+): string {
   if (!text) return ''
 
-  // cache key 必须同时包含正文和 trusted set，防止同一正文在不同来源集合间串用 HTML。
+  // cache key 必须同时包含正文、trustedUrls 和 trustedSpeakers，防止不同来源集合串用 HTML。
   const normalizedUrls = normalizedTrustedUrls(trustedUrls)
-  const cacheKey = JSON.stringify([text, normalizedUrls])
+  const normalizedSpeakers = normalizedTrustedSpeakers(trustedSpeakers)
+  const cacheKey = JSON.stringify([text, normalizedUrls, normalizedSpeakers])
   const cached = cache.get(cacheKey)
   if (cached !== undefined) {
     cache.delete(cacheKey)
@@ -346,7 +493,7 @@ export function renderMarkdown(text: string, trustedUrls: readonly string[] = []
     return cached
   }
 
-  const rendered = md.render(text, { trustedUrls: normalizedUrls })
+  const rendered = md.render(text, { trustedUrls: normalizedUrls, trustedSpeakers: normalizedSpeakers })
   cache.set(cacheKey, rendered)
   if (cache.size > MAX_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value ?? null

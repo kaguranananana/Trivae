@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isHttpUrl, renderMarkdown, splitQuotedUserMessage, splitStableMarkdownBlocks, stripStreamingHandles } from '@/utils/markdown'
+import { isHttpUrl, renderMarkdown, splitQuotedUserMessage, splitSpeakerMentions, splitStableMarkdownBlocks, stripStreamingHandles } from '@/utils/markdown'
 
 describe('renderMarkdown trusted URL contract', () => {
   it('renders only an exact trusted URL and keeps link attributes', () => {
@@ -108,5 +108,27 @@ describe('renderMarkdown trusted URL contract', () => {
     expect(isHttpUrl('https://docs.python.org/3.13/')).toBe(true)
     expect(isHttpUrl('javascript:alert(1)')).toBe(false)
     expect(isHttpUrl('data:text/html,hi')).toBe(false)
+  })
+
+  it('highlights verified @speaker mentions as pills while ignoring emails, code, prefixes, and unknown handles', () => {
+    const html = renderMarkdown(
+      '@张三 实测可行，@Alice、同意；@Alice_dev、@张三丰、@Alice.com、dev@张三.com、`@张三` 与 @陌生人 不应高亮。',
+      [],
+      ['张三', 'Alice'],
+    )
+    expect((html.match(/class="speaker-mention"/g) ?? []).length).toBe(2)
+    expect(html).toContain('<span class="speaker-mention" title="群成员">@张三</span>')
+    expect(html).toContain('<span class="speaker-mention" title="群成员">@Alice</span>')
+    expect(html).toContain('@Alice_dev')
+    expect(html).toContain('@张三丰')
+    expect(html).toContain('dev@张三.com')
+    expect(html).toContain('<code>@张三</code>')
+    expect(html).toContain('@陌生人')
+
+    const digestSegs = splitSpeakerMentions(
+      '@Alice_dev 和 @张三丰 和 `@Alice` 和 ```\n@张三\n``` 与 @Alice 分享',
+      ['Alice', '张三'],
+    )
+    expect(digestSegs.filter((s) => s.isSpeaker).map((s) => s.text)).toEqual(['@Alice'])
   })
 })

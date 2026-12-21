@@ -20,8 +20,8 @@ _EDITORIAL_POLICY = """这封邮件服务于“读完能拿走什么”，不是
 普通闲聊、情绪、薪资传闻、产品站队、抽象行业观点、仅在追问但没有有效回应的话题，直接舍弃。
 “大家讨论了某事”不构成保留理由；不能靠编辑补上一句通用建议，把没有信息增量的聊天包装成经验。
 不设条数或分类配额。某群没有上述内容就不列这个群；宁可少而有用，不为覆盖全群填充。
-正文直接讲资料、项目和可用经验，不按谁先说谁后说复述。不要出现群友昵称；用“有人”“一位使用者”“分享者”，
-确需区分不同观点才用“群友A/群友B”。群名由程序单独展示，标题不重复群名。项目名、公司名和必要技术名词保留。
+正文直接讲资料、项目和可用经验，不按谁先说谁后说复述。涉及具体推荐、实操结论或代表性观点时，保留真实群友昵称并统一用 @昵称 标注（@昵称 后留空格或接标点，例如「@张三 分享了…」），
+让读者一眼区分发言人与正文普通词汇；不要把昵称混成普通名词。群名由程序单独展示，标题不重复群名。项目名、公司名和必要技术名词保留。
 对真正有用的内容保留足够细节，多段说明用途、做法、例子、条件和结果，完整经验可写400至800字或更长；
 短资源分享按真实信息量写，不硬凑长度。不编造功能、步骤、验证结果、统一结论或百科背景。
 个人体验和机器人转述不能当成已验证事实；必要限制简明交代，不为每项附加长篇通用风险提醒。
@@ -60,32 +60,11 @@ def make_excerpts(snapshot: DigestSnapshot, *, excerpt_chars: int = 12000) -> tu
     return tuple(excerpts)
 
 
-def _speaker_labels(excerpts: tuple[DigestExcerpt, ...]) -> dict[tuple[str, str | None], str]:
-    """模型输入使用群内短标记；落盘来源仍保留原作者信息供回读。"""
-
-    labels: dict[tuple[str, str | None], str] = {}
-    counts: dict[str, int] = {}
-    for excerpt in excerpts:
-        message = excerpt.message
-        key = (message.session_id, message.sender_user_id or message.sender_name)
-        if key not in labels:
-            counts[message.session_id] = counts.get(message.session_id, 0) + 1
-            labels[key] = f"群友{counts[message.session_id]}"
-    return labels
-
-
-def _model_excerpt(excerpt: DigestExcerpt, labels: dict[tuple[str, str | None], str]) -> dict[str, object]:
-    """仅替换发给编辑模型的作者显示，不改引用身份、正文或原始来源。"""
+def _excerpt_text(excerpt: DigestExcerpt) -> str:
+    """同群共享标题，用紧凑字段保留每条消息自身的发言人、回复、转发及旧上下文身份。"""
 
     message = excerpt.message
-    return {**excerpt.to_dict(), "sender": labels[(message.session_id, message.sender_user_id or message.sender_name)]}
-
-
-def _excerpt_text(excerpt: DigestExcerpt, *, speaker: str) -> str:
-    """同群共享标题，用紧凑字段保留发言、回复、转发及旧上下文身份。"""
-
-    message = excerpt.message
-    metadata = f"[{excerpt.handle} {local_time(message.timestamp)} {speaker}"
+    metadata = f"[{excerpt.handle} {local_time(message.timestamp)} {excerpt.speaker_display}"
     if message.source_message_id:
         metadata += f" msg={message.source_message_id}"
     if message.reply_to_source_message_id:
@@ -103,10 +82,8 @@ def make_batches(excerpts: tuple[DigestExcerpt, ...], *, batch_chars: int = 6000
     batches: list[list[DigestExcerpt]] = []
     batch: list[DigestExcerpt] = []
     size = 0
-    labels = _speaker_labels(excerpts)
     for excerpt in excerpts:
-        key = (excerpt.message.session_id, excerpt.message.sender_user_id or excerpt.message.sender_name)
-        length = len(_excerpt_text(excerpt, speaker=labels[key]))
+        length = len(_excerpt_text(excerpt))
         if length > batch_chars:
             raise ValueError("单个片段超过日报分批大小，请减小 excerpt_chars 或增大 batch_chars")
         if batch and (size + length > batch_chars or batch[-1].message.session_id != excerpt.message.session_id):
@@ -216,14 +193,13 @@ class DigestGenerator:
             (directory / "inventory.json").write_text(json.dumps(inventory, ensure_ascii=False), encoding="utf-8")
         candidates: list[dict[str, Any]] = []
         source_map = {item.handle: item for item in excerpts}
-        labels = _speaker_labels(excerpts)
         for index, batch in enumerate(batches):
             logger.info("日报阅读 %s/%s：%s，%s 个正文片段", index + 1, len(batches),
                         batch[0].message.session_display, len(batch))
             prompt = (f"{_INSTRUCTIONS}\n本期数据截止：{local_time(snapshot.end_timestamp)}。\n"
                       f"当前群：{batch[0].message.session_display}，这是分批材料中的第{index + 1}批。\n"
                       "保留值得进入总晚报的内容，不要求每批凑条数。\n\n"
-                      + "\n".join(_excerpt_text(item, speaker=labels[(item.message.session_id, item.message.sender_user_id or item.message.sender_name)]) for item in batch))
+                      + "\n".join(_excerpt_text(item) for item in batch))
             candidates.extend(await self._complete(prompt, {item.handle: item for item in batch},
                                                    directory, stage=f"batch-{index + 1}"))
         items = candidates
@@ -263,8 +239,7 @@ class DigestGenerator:
         # 旧样稿只综合短摘要，讨论背景在第二次压缩时丢失；将候选对应原文一并送达。
         candidate_handles = dict.fromkeys(reference["id"] for candidate in candidates
                                          for reference in candidate["sources"])
-        labels = _speaker_labels(tuple(source_map.values()))
-        candidate_excerpts = [_model_excerpt(source_map[handle], labels) for handle in candidate_handles]
+        candidate_excerpts = [source_map[handle].to_dict() for handle in candidate_handles]
         prompt = (
             "你是用户的群聊晚报编辑。以下是完整分批阅读后保留的候选，以及这些候选对应的原文片段。"
             + _EDITORIAL_POLICY

@@ -35,6 +35,12 @@ class DigestExcerpt:
     text: str
     context_only: bool
 
+    @property
+    def speaker_display(self) -> str:
+        """每条片段统一使用自身消息的规范化真实昵称，不跨消息缓存也不暴露内部 user_id。"""
+
+        return normalize_speaker_name(self.message.sender_name)
+
     def to_dict(self) -> dict[str, object]:
         """保留回复与转发归属，避免把上下文误报为今日的新发言。"""
 
@@ -45,7 +51,7 @@ class DigestExcerpt:
             "group": self.message.session_display,
             "session_id": self.message.session_id,
             "time": local_time(self.message.timestamp),
-            "sender": self.message.sender_name,
+            "sender": self.speaker_display,
             "reply_to": self.message.reply_to_source_message_id,
             "forward": None if self.message.forward is None else {
                 "root_message_id": self.message.forward.root_message_id,
@@ -62,3 +68,12 @@ def local_time(timestamp: int) -> str:
     """邮件统一使用北京时间，不读取执行机器的默认时区。"""
 
     return datetime.fromtimestamp(timestamp / 1000, TIMEZONE).isoformat(timespec="seconds")
+
+
+def normalize_speaker_name(raw: str | None) -> str:
+    """规范化群发言人展示名：保留真实群昵称，折叠换行与多余空白，缺失时回落占位。"""
+
+    if not raw:
+        return "未知发言人"
+    cleaned = " ".join(raw.split())
+    return cleaned or "未知发言人"

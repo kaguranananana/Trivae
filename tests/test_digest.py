@@ -351,14 +351,14 @@ def test_daily_run_recovers_dns_failure_without_regenerating_report(
     connection.send_message.assert_called_once()
 
 
-def test_model_and_render_use_short_speakers_without_losing_original_identity(tmp_path: Path) -> None:
-    """昵称不进入编辑输入和显示标签，原作者仍完整保存在来源工件中。"""
+def test_model_and_render_preserve_real_speakers_with_mention_pills(tmp_path: Path) -> None:
+    """编辑输入与展示保留真实发言人昵称并高亮已核验 `@昵称`，同时不误伤普通邮箱。"""
 
     database = tmp_path / "chat.sqlite3"
     first = make_message("one", 1, 1000, "教程入口 https://example.com/guide")
     second = make_message("two", 2, 1500, "用教程完成了部署", sender_uid="another")
-    first["sender"].update(name="冗长昵称甲", nickname="冗长昵称甲")
-    second["sender"].update(name="冗长昵称乙", nickname="冗长昵称乙", uin="10002")
+    first["sender"].update(name="张三&A", nickname="张三&A")
+    second["sender"].update(name="Bob", nickname="Bob", uin="10002")
     _import(database, tmp_path, [first, second])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
     calls = []
@@ -366,18 +366,73 @@ def test_model_and_render_use_short_speakers_without_losing_original_identity(tm
     def complete(prompt: str) -> str:
         calls.append(prompt)
         return json.dumps({"items": [{**_item("m1", "https://example.com/guide"),
-                                     "summary": "有人推荐了部署教程，另一位使用者按教程完成了部署。",
+                                     "summary": "@张三&A 推荐了部署教程，@Bob 按教程完成了部署（联系 mail@Bob.com 不应高亮）。",
                                      "sources": [{"id": "m1", "quote": "https://example.com/guide"},
                                                  {"id": "m2", "quote": "用教程完成了部署"}]}]}, ensure_ascii=False)
 
     report = asyncio.run(DigestGenerator(complete).generate(snapshot, tmp_path / "report", run_id="speakers"))
-    assert "群友1" in calls[0] and "群友2" in calls[0]
-    assert "冗长昵称甲" not in calls[0] and "冗长昵称乙" not in calls[0]
-    assert report["sources"]["m1"]["sender"] == "冗长昵称甲"
-    assert report["sources"]["m2"]["sender"] == "冗长昵称乙"
+    assert "张三&A" in calls[0] and "Bob" in calls[0]
+    assert report["sources"]["m1"]["sender"] == "张三&A"
+    assert report["sources"]["m2"]["sender"] == "Bob"
     _, text, document = render_digest(report)
-    assert "冗长昵称" not in text and "冗长昵称" not in document
-    assert "群友1" in document and "群友2" in document
+    assert "@张三&A" in text and "@Bob" in text
+    assert "@张三&amp;A</span>" in document
+    assert "@Bob</span>" in document
+    assert "mail@Bob.com" in document and "mail<span" not in document
+
+
+def test_digest_speaker_boundaries_code_exclusion_rename_and_missing_name(tmp_path: Path) -> None:
+    """右边界拦截前缀撞名、跳过代码片段，且同用户改名与缺昵称在输入与渲染间保持一致。"""
+
+    from trivae.digest.render import _format_text_with_speakers, _paragraphs
+
+    formatted = _format_text_with_speakers(
+        "@Alice_dev 和 @张三丰 和 `@Alice` 和 ```\n@张三\n``` 与 @Alice.com，真实：@Alice、@张三 分享。",
+        ["Alice", "张三"],
+    )
+    assert formatted.count("<span ") == 2
+    assert "@Alice</span>、@张三" not in formatted  # both are wrapped separately
+    assert "@Alice</span>" in formatted and "@张三</span>" in formatted
+    assert "@Alice_dev" in formatted and "@张三丰" in formatted and "`@Alice`" in formatted
+
+    # Fenced code block containing blank lines (\n\n) must NOT highlight @Alice inside code
+    fenced_summary = "```python\nimport functools\n\n@Alice\ndef example(): pass\n```\n\n@Alice 分享"
+    rendered_paragraphs = _paragraphs(fenced_summary, ["Alice"])
+    assert rendered_paragraphs.count("<span ") == 1
+    assert "@Alice</span> 分享" in rendered_paragraphs
+
+    database = tmp_path / "rename.sqlite3"
+    m1 = make_message("r1", 1, 1000, "早上的话题", sender_uid="u-same")
+    m2 = make_message("r2", 2, 2000, "改名后分享 https://example.com/tool", sender_uid="u-same")
+    m3 = make_message("r3", 3, 3000, "匿名用户补充步骤", sender_uid="u-noname")
+    m1["sender"].update(name="小明", nickname="小明", uin="20001")
+    m2["sender"].update(name="明哥", nickname="明哥", uin="20001")
+    m3["sender"].update(name="", nickname="", uin="20002")
+    _import(database, tmp_path, [m1, m2, m3])
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=4000)
+    prompts: list[str] = []
+
+    def complete(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps({"items": [{
+            **_item("m2", "https://example.com/tool"),
+            "summary": "@明哥 分享了工具，并有补充步骤。",
+            "sources": [
+                {"id": "m2", "quote": "https://example.com/tool"},
+                {"id": "m3", "quote": "匿名用户补充步骤"},
+            ],
+        }]}, ensure_ascii=False)
+
+    report = asyncio.run(DigestGenerator(complete).generate(snapshot, tmp_path / "out", run_id="rename"))
+    # m2 uses renamed name "明哥" (not stale "小明"), and m3 never leaks internal sender_user_id
+    assert "明哥" in prompts[0]
+    assert "u-noname" not in prompts[0]
+    assert "未知发言人" in prompts[0]
+    assert report["sources"]["m2"]["sender"] == "明哥"
+    assert report["sources"]["m3"]["sender"] == "未知发言人"
+    _, _, html_doc = render_digest(report)
+    assert "@明哥</span>" in html_doc
+    assert "u-noname" not in html_doc
 
 
 def test_catch_up_preserves_real_cutoff_and_leaves_today_available(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

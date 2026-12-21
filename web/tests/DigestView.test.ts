@@ -62,19 +62,20 @@ describe('DigestView', () => {
           category: 'tools',
           category_label: '项目与资料',
           title: '开源代理工具',
-          summary: '解决旧版语音流超时问题。',
+          summary: '@张三丰 和 `@张三` 以及\n```python\nimport os\n\n@张三\ndef f(): pass\n```\n\n@张三 分享后实测解决旧版语音流超时问题。',
           why_it_matters: '省去全局 TUN 冲突。',
           action: '配置按进程代理。',
           urls: ['https://github.com/example/tool'],
           session_ids: ['qq:10001'],
           groups: ['Agent开发群'],
+          speakers: ['张三'],
           sources: [
             {
               id: 'm1',
               session_id: 'qq:10001',
               group: 'Agent开发群',
               time: '2026-12-21 15:00:00',
-              speaker: '群友1',
+              speaker: '张三',
               context_only: false,
               quote: '实测 https://github.com/example/tool 很稳',
             },
@@ -102,6 +103,10 @@ describe('DigestView', () => {
     expect(wrapper.findAll('.digest-card')).toHaveLength(2)
     expect(wrapper.text()).toContain('https://github.com/example/tool')
     expect(wrapper.text()).toContain('展开原始发言（1 条引用）')
+    expect(wrapper.find('.digest-speaker-tag').text()).toBe('@张三')
+    const bodyMentions = wrapper.findAll('.digest-card-body .speaker-mention')
+    expect(bodyMentions).toHaveLength(1)
+    expect(bodyMentions[0]!.text()).toBe('@张三')
 
     await wrapper.find('[data-testid="digest-ask-0"]').trigger('click')
     const emitted = wrapper.emitted('ask')

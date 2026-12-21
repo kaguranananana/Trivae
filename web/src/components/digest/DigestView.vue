@@ -8,6 +8,7 @@ import { useEventListener } from '@vueuse/core'
 import { api } from '@/api/client'
 import type { DigestDetailDTO, DigestSummaryDTO, DigestTopicItemDTO } from '@/types/contracts'
 import { isDigestUrl, readDigestIdFromUrl, writeDigestUrl } from '@/utils/url'
+import { splitParagraphsWithSpeakers, splitSpeakerMentions } from '@/utils/markdown'
 
 const emit = defineEmits<{
   exit: []
@@ -45,6 +46,7 @@ const filteredItems = computed<DigestTopicItemDTO[]>(() => {
       item.why_it_matters,
       item.action,
       ...item.groups,
+      ...(item.speakers ?? []),
       ...item.urls,
     ]
       .join(' ')
@@ -110,11 +112,14 @@ function statusLabel(status: string): string {
   )
 }
 
-function paragraphsOf(text: string): string[] {
-  return text
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter(Boolean)
+function itemSpeakersOf(item: DigestTopicItemDTO): string[] {
+  if (item.speakers && item.speakers.length > 0) return item.speakers
+  const seen = new Set<string>()
+  for (const src of item.sources) {
+    const name = src.speaker?.trim()
+    if (name && name !== '未知发言人') seen.add(name)
+  }
+  return [...seen]
 }
 
 function askFollowUp(item: DigestTopicItemDTO): void {
@@ -255,6 +260,14 @@ onMounted(() => {
               <div class="digest-card-meta">
                 <span class="digest-cat-tag">{{ item.category_label }}</span>
                 <span v-for="group in item.groups" :key="group" class="digest-group-tag">{{ group }}</span>
+                <span
+                  v-for="spk in itemSpeakersOf(item)"
+                  :key="spk"
+                  class="digest-speaker-tag"
+                  title="相关发言群友"
+                >
+                  @{{ spk }}
+                </span>
               </div>
 
               <h2 class="digest-card-title">{{ item.title }}</h2>
@@ -269,12 +282,29 @@ onMounted(() => {
               </div>
 
               <div class="digest-card-body">
-                <p v-for="(para, pIdx) in paragraphsOf(item.summary)" :key="pIdx">{{ para }}</p>
+                <p v-for="(paraSegs, pIdx) in splitParagraphsWithSpeakers(item.summary, itemSpeakersOf(item))" :key="pIdx">
+                  <template v-for="(seg, sIdx) in paraSegs" :key="sIdx">
+                    <span v-if="seg.isSpeaker" class="speaker-mention" title="群成员">{{ seg.text }}</span>
+                    <template v-else>{{ seg.text }}</template>
+                  </template>
+                </p>
               </div>
 
               <div v-if="item.why_it_matters || item.action" class="digest-takeaways">
-                <p v-if="item.why_it_matters"><strong>能获得什么：</strong>{{ item.why_it_matters }}</p>
-                <p v-if="item.action"><strong>具体用法：</strong>{{ item.action }}</p>
+                <p v-if="item.why_it_matters">
+                  <strong>能获得什么：</strong>
+                  <template v-for="(seg, sIdx) in splitSpeakerMentions(item.why_it_matters, itemSpeakersOf(item))" :key="sIdx">
+                    <span v-if="seg.isSpeaker" class="speaker-mention" title="群成员">{{ seg.text }}</span>
+                    <template v-else>{{ seg.text }}</template>
+                  </template>
+                </p>
+                <p v-if="item.action">
+                  <strong>具体用法：</strong>
+                  <template v-for="(seg, sIdx) in splitSpeakerMentions(item.action, itemSpeakersOf(item))" :key="sIdx">
+                    <span v-if="seg.isSpeaker" class="speaker-mention" title="群成员">{{ seg.text }}</span>
+                    <template v-else>{{ seg.text }}</template>
+                  </template>
+                </p>
               </div>
 
               <details v-if="item.sources.length" class="digest-sources-details">
@@ -286,7 +316,8 @@ onMounted(() => {
                       <span>·</span>
                       <span>{{ src.time }}</span>
                       <span>·</span>
-                      <span>{{ src.speaker }}{{ src.context_only ? '（前情）' : '' }}</span>
+                      <span class="digest-quote-speaker" title="群成员">@{{ src.speaker }}</span>
+                      <span v-if="src.context_only">（前情）</span>
                     </div>
                     <p>{{ src.quote }}</p>
                   </blockquote>

@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from trivae.bootstrap.application import TrivaeApplication
-from trivae.digest.contracts import CATEGORIES
+from trivae.digest.contracts import CATEGORIES, normalize_speaker_name
 from trivae.digest.render import _RESOURCE_URL
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,96}$")
@@ -159,17 +159,6 @@ def _hydrate_digest_detail(
 ) -> dict[str, object]:
     raw_sources_val = report.get("sources")
     raw_sources: dict[str, Any] = raw_sources_val if isinstance(raw_sources_val, dict) else {}
-    speakers: dict[tuple[str, str | None], str] = {}
-    counts: dict[str, int] = {}
-    for src in raw_sources.values():
-        if not isinstance(src, dict):
-            continue
-        sid = str(src.get("session_id") or "")
-        sender = None if src.get("sender") is None else str(src["sender"])
-        key = (sid, sender)
-        if key not in speakers:
-            counts[sid] = counts.get(sid, 0) + 1
-            speakers[key] = f"群友{counts[sid]}"
 
     enriched_items: list[dict[str, object]] = []
     for idx, item in enumerate(report.get("items", [])):
@@ -182,6 +171,7 @@ def _hydrate_digest_detail(
         resolved_sources: list[dict[str, object]] = []
         session_ids: list[str] = []
         group_names: list[str] = []
+        item_speakers: list[str] = []
         for ref in raw_refs:
             if not isinstance(ref, dict):
                 continue
@@ -195,18 +185,21 @@ def _hydrate_digest_detail(
             if isinstance(src, dict):
                 sid = str(src.get("session_id") or "")
                 group = str(src.get("group") or sid)
-                sender = None if src.get("sender") is None else str(src["sender"])
+                raw_sender = None if src.get("sender") is None else str(src["sender"])
+                speaker = normalize_speaker_name(raw_sender)
                 if sid and sid not in session_ids:
                     session_ids.append(sid)
                 if group and group not in group_names:
                     group_names.append(group)
+                if speaker != "未知发言人" and speaker not in item_speakers:
+                    item_speakers.append(speaker)
                 time_str = str(src.get("time") or "").replace("T", " ").removesuffix("+08:00")
                 resolved_sources.append({
                     "id": src_id,
                     "session_id": sid,
                     "group": group,
                     "time": time_str,
-                    "speaker": speakers.get((sid, sender), "群友"),
+                    "speaker": speaker,
                     "context_only": bool(src.get("context_only", False)),
                     "quote": quote,
                 })
@@ -221,6 +214,7 @@ def _hydrate_digest_detail(
             "urls": urls,
             "session_ids": session_ids,
             "groups": group_names,
+            "speakers": item_speakers,
             "sources": resolved_sources,
         })
 

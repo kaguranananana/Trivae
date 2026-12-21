@@ -115,14 +115,24 @@ const trustedUrls = computed(() => {
   return [...urls]
 })
 
+const trustedSpeakers = computed(() => {
+  const speakers = new Set<string>()
+  for (const source of props.item.sources) {
+    const author = source.snapshot?.author_display?.trim()
+    if (author) speakers.add(author)
+  }
+  return [...speakers]
+})
+
 const streamingBlocks = computed(() => {
   if (!props.item.answer) return { stableHtml: [] as string[], tailHtml: '' }
   const cleanAnswer = isStreaming.value ? stripStreamingHandles(props.item.answer) : props.item.answer
   const { stable, tail } = splitStableMarkdownBlocks(cleanAnswer)
   const urls = trustedUrls.value
+  const speakers = trustedSpeakers.value
   return {
-    stableHtml: stable.map((chunk) => renderMarkdown(chunk, urls)),
-    tailHtml: tail ? renderMarkdown(tail, urls) : '',
+    stableHtml: stable.map((chunk) => renderMarkdown(chunk, urls, speakers)),
+    tailHtml: tail ? renderMarkdown(tail, urls, speakers) : '',
   }
 })
 const showAnswer = computed(() => props.item.answer.length > 0)
@@ -139,7 +149,7 @@ const renderedBlocks = computed(
           : block.source_indices
       return {
         ...block,
-        html: renderMarkdown(block.text, trustedUrls.value),
+        html: renderMarkdown(block.text, trustedUrls.value, trustedSpeakers.value),
         trailingSourceIndices,
       }
     }) ?? [],

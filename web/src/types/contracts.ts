@@ -59,6 +59,7 @@ export interface DigestTopicItemDTO {
   urls: string[]
   session_ids: string[]
   groups: string[]
+  speakers?: string[]
   sources: DigestSourceDTO[]
 }
 
