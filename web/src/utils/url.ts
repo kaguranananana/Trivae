@@ -15,6 +15,25 @@ export function isAdminUrl(): boolean {
   return pathname === '/admin' || pathname.startsWith('/admin/')
 }
 
+export function isDigestUrl(): boolean {
+  const pathname = window.location.pathname
+  return pathname === '/digests' || pathname.startsWith('/digests/')
+}
+
+export function readDigestIdFromUrl(): string | null {
+  const value = new URLSearchParams(window.location.search).get('run_id')
+  return value && value.trim() ? value.trim() : null
+}
+
+export function writeDigestUrl(runId: string | null = null, { replace = false } = {}): void {
+  const url = new URL(window.location.href)
+  url.pathname = '/digests'
+  url.search = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
+  if (url.href === window.location.href) return
+  if (replace) window.history.replaceState(null, '', url)
+  else window.history.pushState(null, '', url)
+}
+
 export function readAdminTabFromUrl(): AdminTabId {
   const tab = new URLSearchParams(window.location.search).get('tab') as AdminTabId | null
   return tab && VALID_ADMIN_TABS.has(tab) ? tab : 'overview'
@@ -57,7 +76,7 @@ export function readScopeFromUrl(): SelectedSourceScope {
 /** 用户主动导航创建历史条目，数据加载和草稿转正使用replace。 */
 export function writeNavigationToUrl(conversationId: string | null, selection: SelectedSourceScope): void {
   const url = new URL(window.location.href)
-  if (isAdminUrl()) {
+  if (isAdminUrl() || isDigestUrl()) {
     url.pathname = '/'
     url.search = ''
   }

@@ -33,6 +33,7 @@ from trivae.retrieval.structured import (
     StructuredAggregateResult,
     StructuredMessageResult,
 )
+from trivae.web_search.client import WebFetchResult, WebSearchResult
 
 ToolData = (
     RetrievalResult
@@ -45,6 +46,8 @@ ToolData = (
     | SchemaResult
     | SQLQueryResult
     | SearchMemoryResult
+    | WebSearchResult
+    | WebFetchResult
 )
 
 
@@ -574,7 +577,8 @@ class ToolEnvelope:
                 "metadata": _metadata_dict(self.data.metadata),
             }
         elif isinstance(
-            self.data, (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult, SearchMemoryResult)
+            self.data,
+            (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult, SearchMemoryResult, WebSearchResult, WebFetchResult),
         ):
             data = self.data.to_dict()
         else:

@@ -33,7 +33,7 @@ const INVALID_PERCENT_ESCAPE = /%(?![0-9A-Fa-f]{2})/
 const ASCII_URL_CONTINUATION = /^[A-Za-z0-9/?#%&=:+~_@-]$/
 const ASCII_WORD = /^[A-Za-z0-9]$/
 
-function isHttpUrl(value: string): boolean {
+export function isHttpUrl(value: string): boolean {
   // 前端再次确认协议和 percent escape，避免旧 snapshot 的坏值成为导航目标。
   if (!value || value.trim() !== value || INVALID_PERCENT_ESCAPE.test(value)) return false
   try {
@@ -138,7 +138,7 @@ function linkifyTrustedText(
 }
 
 const INLINE_CITE_ONLY_RE = /\[\[cite:(\d+)\]\]/g
-const STREAMING_HANDLE_RE = /[ \t]*(?:\[\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*\]|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*\)|（\s*(?:(?:来源|见)\s*[:：]?\s*)?[ms]\d+-\d+(?:\s*[,，、;；]\s*[ms]\d+-\d+)*\s*）)/g
+const STREAMING_HANDLE_RE = /[ \t]*(?:\[\s*(?:(?:来源|见)\s*[:：]?\s*)?[msw]\d+-\d+(?:\s*[,，、;；]\s*[msw]\d+-\d+)*\s*\]|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?[msw]\d+-\d+(?:\s*[,，、;；]\s*[msw]\d+-\d+)*\s*\)|（\s*(?:(?:来源|见)\s*[:：]?\s*)?[msw]\d+-\d+(?:\s*[,，、;；]\s*[msw]\d+-\d+)*\s*）)/g
 
 /** 拆分带前置引用块的用户追问（`> 引用...\n\n追问正文`），供气泡优雅分层渲染。 */
 export function splitQuotedUserMessage(content: string): { quote: string | null; body: string } {

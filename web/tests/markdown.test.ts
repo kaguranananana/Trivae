@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { renderMarkdown, splitQuotedUserMessage, splitStableMarkdownBlocks } from '@/utils/markdown'
+import { isHttpUrl, renderMarkdown, splitQuotedUserMessage, splitStableMarkdownBlocks, stripStreamingHandles } from '@/utils/markdown'
 
 describe('renderMarkdown trusted URL contract', () => {
   it('renders only an exact trusted URL and keeps link attributes', () => {
@@ -101,5 +101,12 @@ describe('renderMarkdown trusted URL contract', () => {
       quote: null,
       body: '普通问题',
     })
+  })
+
+  it('strips [wN-K] handles during streaming and rejects non-http URLs', () => {
+    expect(stripStreamingHandles('官方文档见此 [w1-1]，并结合群聊 [m1-2, w2-1]。')).toBe('官方文档见此，并结合群聊。')
+    expect(isHttpUrl('https://docs.python.org/3.13/')).toBe(true)
+    expect(isHttpUrl('javascript:alert(1)')).toBe(false)
+    expect(isHttpUrl('data:text/html,hi')).toBe(false)
   })
 })

@@ -20,6 +20,7 @@ from trivae.capabilities.contracts import (
 
 if TYPE_CHECKING:
     from trivae.capabilities.search_memory import SearchMemoryInput
+    from trivae.capabilities.web_search import WebFetchInput, WebSearchInput
 
 ToolRequest: TypeAlias = Union[
     SearchMessagesInput,
@@ -31,6 +32,8 @@ ToolRequest: TypeAlias = Union[
     GetSchemaInput,
     ExecuteSQLInput,
     "SearchMemoryInput",
+    "WebSearchInput",
+    "WebFetchInput",
 ]
 
 

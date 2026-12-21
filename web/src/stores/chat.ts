@@ -446,6 +446,7 @@ export const useChatStore = defineStore('chat', () => {
     onAccepted?: () => void,
     quote?: FollowUpQuoteRequestDTO,
     modelSelection?: ChatModelSelection | null,
+    webSearchEnabled = false,
   ): Promise<void> {
     const trimmed = query.trim()
     if (!trimmed || creatingConversation.value) return
@@ -530,6 +531,7 @@ export const useChatStore = defineStore('chat', () => {
           ...(quote ? { quote } : {}),
           ...(modelSelection?.profileId ? { model_profile_id: modelSelection.profileId } : {}),
           ...(modelSelection?.reasoningEffort ? { reasoning_effort: modelSelection.reasoningEffort } : {}),
+          ...(webSearchEnabled ? { web_search_enabled: true } : {}),
         },
         {
           onEvent: (event) => {

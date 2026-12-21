@@ -53,6 +53,7 @@ from trivae.query.evidence.types import (
     extract_urls,
     scope_snapshot,
 )
+from trivae.query.evidence.web_evidence import has_web_tool_results, validate_answer_web_urls
 from trivae.query.evidence.zero_result import classify_empty_result
 from trivae.retrieval.structured import MessageProjection
 
@@ -256,7 +257,9 @@ def _parse_claims(decoded: Mapping[str, Any]) -> ModelAnswerCandidate:
         raise _model_error("INVALID_MODEL_CANDIDATE", str(exc)) from exc
 
 
-def compile_model_answer_candidate(candidate: ModelAnswerCandidate, *, has_tool_results: bool) -> AnswerArtifact:
+def compile_model_answer_candidate(
+    candidate: ModelAnswerCandidate, *, has_tool_results: bool, allow_uncited_sections: bool = False
+) -> AnswerArtifact:
     """由 Host 确定性生成 block/evidence/binding identity，再交给同一 strict finalizer。"""
 
     blocks = tuple(AnswerContentBlock(f"claim-{i + 1}", c.text) for i, c in enumerate(candidate.claims))
@@ -264,19 +267,22 @@ def compile_model_answer_candidate(candidate: ModelAnswerCandidate, *, has_tool_
         if not has_tool_results:
             claim_lims = tuple(lim for c in candidate.claims for lim in c.limitations)
             return AnswerArtifact(content_blocks=blocks, limitations=(*candidate.limitations, *claim_lims))
-        evidence_items = tuple(
-            EvidenceItem(
-                evidence_id=f"e{i + 1}",
-                finding=c.finding if c.finding is not None else c.text[:120],
+        evidence_items: list[EvidenceItem] = []
+        bindings: list[CitationBinding] = []
+        uncited_lims: list[str] = []
+        for i, c in enumerate(candidate.claims):
+            if allow_uncited_sections and not c.sources:
+                uncited_lims.extend(c.limitations)
+                continue
+            eid = f"e{len(evidence_items) + 1}"
+            evidence_items.append(EvidenceItem(
+                evidence_id=eid, finding=c.finding if c.finding is not None else c.text[:120],
                 criterion=c.criterion if c.criterion is not None else "cited_sources",
-                sufficiency=c.sufficiency,
+                sufficiency=c.sufficiency, limitations=c.limitations,
                 sources=tuple(EvidenceSource(rel, SourceHandleReference(sid)) for sid, rel in c.sources),
-                limitations=c.limitations,
-            )
-            for i, c in enumerate(candidate.claims)
-        )
-        bindings = tuple(CitationBinding(f"claim-{i + 1}", (f"e{i + 1}",)) for i in range(len(candidate.claims)))
-        return AnswerArtifact(blocks, bindings, evidence_items, candidate.limitations)
+            ))
+            bindings.append(CitationBinding(f"claim-{i + 1}", (eid,)))
+        return AnswerArtifact(blocks, tuple(bindings), tuple(evidence_items), (*candidate.limitations, *uncited_lims))
     except AnswerContractError as exc:
         raise _model_error("INVALID_ANSWER_ARTIFACT", str(exc)) from exc
 
@@ -529,6 +535,7 @@ def validate_answer_artifact(
         for i, item in enumerate(artifact.evidence_items)
     )
     try:
+        validate_answer_web_urls(artifact, tool_results)
         return finalize_artifact_surface(replace(artifact, evidence_items=finalized_items), tool_results)
     except AnswerFinalizationError:
         raise
@@ -564,7 +571,9 @@ def _finalize_decoded_answer(
             outcome = classify_empty_result(tool_results)
             if outcome is not None:
                 return _finalize_empty_answer(outcome, ModelAnswerNoResult(decoded), tool_results)
-        candidate = compile_markdown_answer(decoded, has_tool_results=bool(tool_results))
+        candidate = compile_markdown_answer(
+            decoded, has_tool_results=bool(tool_results), allow_uncited_sections=has_web_tool_results(tool_results)
+        )
     elif decoded.get("kind") in EMPTY_ANSWER_KINDS:
         kind = decoded["kind"]
         empty = _parse_empty_outcome(decoded, kind)
@@ -574,20 +583,18 @@ def _finalize_decoded_answer(
             raise _model_error("INVALID_FINAL_OUTPUT", "insufficient-evidence answer lacks incomplete empty retrieval")
         return _finalize_empty_answer(kind, empty, tool_results)
     elif "claims" in decoded:
-        candidate = compile_model_answer_candidate(_parse_claims(decoded), has_tool_results=bool(tool_results))
+        candidate = compile_model_answer_candidate(
+            _parse_claims(decoded), has_tool_results=bool(tool_results), allow_uncited_sections=has_web_tool_results(tool_results)
+        )
     else:
         candidate = _parse_candidate(decoded)
     return validate_answer_artifact(candidate, run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids)
 
 
-def _finalize_empty_answer(
-    kind: str, empty: ModelAnswerNoResult, tool_results: tuple[ToolResultRecord, ...]
-) -> AnswerArtifact:
-    if kind == NO_RESULT_KIND:
-        artifact = compile_model_no_result_answer(empty)
-    else:
-        artifact = AnswerArtifact(
-            (AnswerContentBlock("insufficient-evidence", empty.summary),),
-            limitations=(*empty.limitations, INSUFFICIENT_EVIDENCE_KIND),
-        )
+def _finalize_empty_answer(kind: str, empty: ModelAnswerNoResult, tool_results: tuple[ToolResultRecord, ...]) -> AnswerArtifact:
+    artifact = (
+        compile_model_no_result_answer(empty) if kind == NO_RESULT_KIND
+        else AnswerArtifact((AnswerContentBlock("insufficient-evidence", empty.summary),), limitations=(*empty.limitations, INSUFFICIENT_EVIDENCE_KIND))
+    )
+    validate_answer_web_urls(artifact, tool_results)
     return finalize_artifact_surface(artifact, tool_results)

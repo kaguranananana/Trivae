@@ -11,6 +11,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from trivae.bootstrap.application import TrivaeApplication
+from trivae.capabilities.web_search import is_web_capability_ready
 from trivae.observability.contracts import TraceProjection
 from trivae.observability.sqlite import TraceStoreError
 
@@ -23,6 +24,7 @@ from .contracts import (
     QueryStopRequest,
     QueryStreamRequest,
 )
+from .digest_routes import mount_digest_routes
 from .projection import project_readiness, project_sessions
 from .streaming import QueryStopRegistry, stream_query
 from .system_status import (
@@ -54,7 +56,13 @@ def create_api_router(
 
     @router.get("/readiness")
     def readiness() -> dict[str, object]:
-        return project_readiness(application.readiness())
+        return {
+            **project_readiness(application.readiness()),
+            "web_search": {
+                "available": is_web_capability_ready(application.capability_registry),
+                "provider": "tinyfish",
+            },
+        }
 
     @router.get("/models")
     async def chat_models() -> dict[str, object]:
@@ -227,6 +235,7 @@ def create_api_router(
             detail={"error_code": exc.error_code, "message": exc.message},
         )
 
+    mount_digest_routes(router, application)
     router.include_router(
         create_admin_router(
             application,

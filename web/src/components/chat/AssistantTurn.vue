@@ -102,6 +102,12 @@ function segmentDuration(index: number): number {
 const trustedUrls = computed(() => {
   const urls = new Set<string>()
   for (const source of props.item.sources) {
+    if (source.kind === 'web' && source.url) {
+      urls.add(source.url)
+    }
+    for (const url of source.urls ?? []) {
+      urls.add(url)
+    }
     for (const url of source.snapshot?.urls ?? []) {
       urls.add(url)
     }

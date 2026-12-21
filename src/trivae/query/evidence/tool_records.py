@@ -33,6 +33,7 @@ from trivae.query.evidence.types import (
     extract_urls,
     scope_snapshot,
 )
+from trivae.query.evidence.web_evidence import build_web_tool_items, structured_handle_prefix
 from trivae.retrieval.context import MessageContextResult
 from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.identity import FindMembersResult
@@ -154,7 +155,8 @@ class ToolResultRecord:
 
     def structured_source_handle(self, item: ToolStructuredItem) -> str:
         try:
-            return f"s{self.model_scope_id}-{self.structured_items.index(item) + 1}"
+            prefix = structured_handle_prefix(self.tool_name)
+            return f"{prefix}{self.model_scope_id}-{self.structured_items.index(item) + 1}"
         except ValueError as exc:
             raise AnswerContractError("structured item does not belong to the tool result") from exc
 
@@ -172,17 +174,19 @@ class ToolResultRecord:
         if prefix == f"m{self.model_scope_id}" and index < len(self.message_items):
             if self.projected_message_handles is None or source_id in self.projected_message_handles:
                 return "message", self.message_items[index]
-        if prefix == f"s{self.model_scope_id}" and index < len(self.structured_items):
+        struct_prefix = structured_handle_prefix(self.tool_name)
+        if prefix == f"{struct_prefix}{self.model_scope_id}" and index < len(self.structured_items):
             return "structured", self.structured_items[index]
         return None
 
     def to_model_provenance(self, *, source_ids: set[str] | None = None) -> dict[str, object]:
         scope_id = self.model_scope_id
+        struct_prefix = structured_handle_prefix(self.tool_name)
         provenance: dict[str, object] = {"tool_result_scope": scope_id}
         structured_sources = [
             {"type": "structured", "source_id": sid, "locator_kind": item.locator_kind, "locator": item.locator}
             for index, item in enumerate(self.structured_items, start=1)
-            for sid in (f"s{scope_id}-{index}",)
+            for sid in (f"{struct_prefix}{scope_id}-{index}",)
             if source_ids is None or sid in source_ids
         ]
         if structured_sources:
@@ -461,6 +465,8 @@ def build_tool_result_record(
     elif isinstance(data, SQLQueryResult):
         query_snapshot = {"query": data.query.to_dict(), "scope": dict(data.metadata.filters)}
         structured_items = tuple(ToolStructuredItem("row", f"rows[{i}]", dict(r)) for i, r in enumerate(data.rows))
+    elif (web_built := build_web_tool_items(data)) is not None:
+        structured_items, query_snapshot = web_built
 
     limitations = _retrieval_limitations(envelope.status, data, envelope.error.code if envelope.error is not None else None)
     if "unexpanded_forward_content" not in limitations and any(i.message.unexpanded_forward_paths for i in message_items):

@@ -7,6 +7,7 @@ import { useScopeStore } from '@/stores/scope'
 import { onKeyStroke, useMediaQuery, useStorage, useEventListener } from '@vueuse/core'
 import AssistantTurn from '@/components/chat/AssistantTurn.vue'
 import AdminConsole from '@/components/admin/AdminConsole.vue'
+import DigestView from '@/components/digest/DigestView.vue'
 import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
 import ChatComposer from '@/components/composer/ChatComposer.vue'
 import ModelPicker from '@/components/composer/ModelPicker.vue'
@@ -20,12 +21,15 @@ import { splitQuotedUserMessage } from '@/utils/markdown'
 import { describeScope, navigationSelectionsEqual, type SelectedSourceScope } from '@/utils/scope'
 import {
   isAdminUrl,
+  isDigestUrl,
   readConversationIdFromUrl,
   readScopeFromUrl,
   writeAdminUrl,
   writeConversationIdToUrl,
+  writeDigestUrl,
   writeNavigationToUrl,
 } from '@/utils/url'
+import { api } from '@/api/client'
 
 const LAST_SCOPE_STORAGE_KEY = 'trivae:last-scope'
 
@@ -85,19 +89,56 @@ const selectedChatModel = ref<ChatModelSelection | null>(null)
 const systemStatusBar = ref<InstanceType<typeof SystemStatusBar> | null>(null)
 const systemStatus = ref<SystemStatusDTO | null>(null)
 const isAdminMode = ref(isAdminUrl())
-const chatMounted = ref(!isAdminMode.value)
+const isDigestMode = ref(isDigestUrl())
+const chatMounted = ref(!isAdminMode.value && !isDigestMode.value)
+const webSearchAvailable = ref(false)
+const webSearchEnabled = useStorage('trivae:web-search', true)
 
 function enterAdminConsole(): void {
   navigationGeneration += 1
   chat.cancelPendingOpen()
   sidebarOpen.value = false
   closeSourcePanel(false)
+  isDigestMode.value = false
   isAdminMode.value = true
 }
 
 function openAdminConsole(tab: AdminTabId = 'overview'): void {
   writeAdminUrl(tab)
   enterAdminConsole()
+}
+
+function enterDigestView(): void {
+  navigationGeneration += 1
+  chat.cancelPendingOpen()
+  sidebarOpen.value = false
+  closeSourcePanel(false)
+  isAdminMode.value = false
+  isDigestMode.value = true
+}
+
+function openDigestView(): void {
+  writeDigestUrl()
+  enterDigestView()
+}
+
+async function exitDigestView(): Promise<void> {
+  writeNavigationToUrl(currentBuffer.value?.conversationId ?? null, selectedSourceScope.value)
+  await returnToChat()
+}
+
+async function handleDigestAsk(payload: { sessionId: string | null; prompt: string }): Promise<void> {
+  const selection: SelectedSourceScope = payload.sessionId
+    ? { kind: 'session', sessionId: payload.sessionId }
+    : { kind: 'all' }
+  saveLastScope(selection)
+  writeNavigationToUrl(null, selection)
+  await returnToChat()
+  if (!scopeStore.catalogLoaded) await scopeStore.load()
+  scopeStore.select(selection)
+  if (scopeStore.scope) chat.newChat(scopeStore.scope)
+  await nextTick()
+  composer.value?.setDraft(payload.prompt)
 }
 
 async function exitAdminConsole(sessionId?: string): Promise<void> {
@@ -116,6 +157,7 @@ async function returnToChat() {
   const wasMounted = chatMounted.value
   chatMounted.value = true
   isAdminMode.value = false
+  isDigestMode.value = false
   if (wasMounted) {
     void systemStatusBar.value?.refreshStatus({ silent: true })
     void modelPicker.value?.refresh()
@@ -336,16 +378,24 @@ async function restoreUrl(allowDefault = false): Promise<void> {
 }
 
 onMounted(async () => {
+  void api.readiness()
+    .then((res) => {
+      webSearchAvailable.value = Boolean(res.web_search?.available)
+    })
+    .catch(() => {})
   isAdminMode.value = isAdminUrl()
-  if (isAdminMode.value) return
+  isDigestMode.value = !isAdminMode.value && isDigestUrl()
+  if (isAdminMode.value || isDigestMode.value) return
   await scopeStore.load()
   if (scopeStore.catalogError) readinessText.value = `聊天范围加载失败：${scopeStore.catalogError}`
   await restoreUrl(true)
 })
 useEventListener(window, 'popstate', () => {
   const adminNow = isAdminUrl()
+  const digestNow = !adminNow && isDigestUrl()
   if (adminNow) enterAdminConsole()
-  else if (isAdminMode.value) void returnToChat()
+  else if (digestNow) enterDigestView()
+  else if (isAdminMode.value || isDigestMode.value) void returnToChat()
   else {
     void (async () => {
       if (!scopeStore.catalogLoaded) await scopeStore.load()
@@ -355,7 +405,7 @@ useEventListener(window, 'popstate', () => {
 })
 
 onKeyStroke('Escape', (event) => {
-  if (isAdminMode.value || event.defaultPrevented || (event.target as HTMLElement)?.closest('dialog')) return
+  if (isAdminMode.value || isDigestMode.value || event.defaultPrevented || (event.target as HTMLElement)?.closest('dialog')) return
   if (activeSourcePanel.value) closeSourcePanel(true)
   else if (sidebarOpen.value) closeSidebar()
   else if (chat.activeStreamRequestId) void chat.stopCurrent()
@@ -376,11 +426,14 @@ async function handleSend(query: string, accepted: () => void, quote?: FollowUpQ
       })
     },
     (conversationId) => {
-      if (!isAdminMode.value && chat.currentBuffer?.conversationId === conversationId) writeConversationIdToUrl(conversationId)
+      if (!isAdminMode.value && !isDigestMode.value && chat.currentBuffer?.conversationId === conversationId) {
+        writeConversationIdToUrl(conversationId)
+      }
     },
     accepted,
     quote,
     selectedChatModel.value,
+    webSearchAvailable.value && webSearchEnabled.value,
   )
 }
 
@@ -492,7 +545,8 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
 
 <template>
   <AdminConsole v-if="isAdminMode" @exit="exitAdminConsole" />
-  <div v-if="chatMounted" v-show="!isAdminMode" class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
+  <DigestView v-else-if="isDigestMode" @exit="exitDigestView" @ask="handleDigestAsk" />
+  <div v-if="chatMounted" v-show="!isAdminMode && !isDigestMode" class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
     <button v-if="sidebarOpen" type="button" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
 
     <aside
@@ -508,15 +562,26 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
           <img src="/favicon.svg" alt="" aria-hidden="true" class="brand-icon" />
           <span class="brand-wordmark">Trivae</span>
         </span>
-        <button
-          type="button"
-          class="sidebar-admin-btn"
-          data-testid="open-admin-btn"
-          title="打开管理后台"
-          @click="openAdminConsole()"
-        >
-          后台
-        </button>
+        <div class="sidebar-brand-actions">
+          <button
+            type="button"
+            class="sidebar-nav-btn"
+            data-testid="open-digest-btn"
+            title="查看每日精选日报"
+            @click="openDigestView"
+          >
+            日报
+          </button>
+          <button
+            type="button"
+            class="sidebar-nav-btn"
+            data-testid="open-admin-btn"
+            title="打开管理后台"
+            @click="openAdminConsole()"
+          >
+            后台
+          </button>
+        </div>
         <button ref="sidebarClose" type="button" class="icon-button" aria-label="收起侧栏" title="收起侧栏" @click="collapseSidebar">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <rect x="3" y="4" width="18" height="16" rx="3" />
@@ -655,6 +720,20 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
           @update:selection="selectedChatModel = $event"
           @open-admin="openAdminConsole('models')"
         />
+        <button
+          v-if="webSearchAvailable"
+          type="button"
+          class="web-search-toggle"
+          :class="{ active: webSearchEnabled }"
+          :aria-pressed="webSearchEnabled"
+          :disabled="chat.busy || chat.activeStreamRequestId !== null"
+          data-testid="web-search-toggle"
+          title="开启后同时结合群聊记录与 TinyFish 联网搜索回答问题"
+          @click="webSearchEnabled = !webSearchEnabled"
+        >
+          <span class="web-search-dot" aria-hidden="true" />
+          <span>联网</span>
+        </button>
       </ChatComposer>
 
       <div v-if="isCenteredEmpty && scopeStore.sessions.length" class="empty-suggestions-wrap">

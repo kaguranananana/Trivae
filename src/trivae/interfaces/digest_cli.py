@@ -28,15 +28,41 @@ def configure_digest_parser(subparsers: argparse._SubParsersAction) -> None:
         command.add_argument("--output-dir", type=Path, default=Path("data/digests"))
         if name != "status":
             command.add_argument("--env-file", type=Path)
+            command.add_argument("--model", default=None, help="Named model profile override (e.g. deepseek-flash)")
         if name in ("run", "resume", "send"):
             command.add_argument("--mail-env-file", type=Path)
         if name == "run":
             command.add_argument("--delivery-day", type=date.fromisoformat, help="Explicit digest date for catch-up delivery")
+            command.add_argument(
+                "--scheduled-hour",
+                type=int,
+                choices=range(24),
+                metavar="HOUR",
+                help="Scheduled Beijing hour (0-23); persistent catch-up before this hour targets yesterday",
+            )
         if name == "preview":
             command.add_argument("--date", type=date.fromisoformat, help="Beijing calendar date; default: last 24h")
             command.add_argument("--resume-from", type=Path, help="Explicitly continue this same preview and date")
         if name in ("resume", "send"):
             command.add_argument("--run-id", required=True)
+
+
+def resolve_scheduled_delivery_day(
+    current: datetime,
+    *,
+    delivery_day: date | None = None,
+    scheduled_hour: int | None = None,
+) -> date | None:
+    """定时任务跨日补跑归属：若在计划触发小时前补跑，归属前一日，避免占用当天晚间发送名额。"""
+
+    if delivery_day is not None and scheduled_hour is not None:
+        raise ValueError("--delivery-day 与 --scheduled-hour 不能同时指定")
+    if delivery_day is not None:
+        return delivery_day
+    if scheduled_hour is None:
+        return None
+    beijing_now = current.astimezone(TIMEZONE)
+    return beijing_now.date() if beijing_now.hour >= scheduled_hour else (beijing_now - timedelta(days=1)).date()
 
 
 def run_digest_command(args: argparse.Namespace) -> int:
@@ -67,9 +93,10 @@ def run_digest_command(args: argparse.Namespace) -> int:
             end = start + timedelta(days=1)
         run_id = args.resume_from.name if args.resume_from else "preview-" + current.strftime("%Y%m%d-%H%M%S-%f")
         directory = args.resume_from or args.output_dir / run_id
+        model_kwargs = {"model_id": args.model} if args.model is not None else {}
         report = asyncio.run(generate_report(args.database, directory, run_id=run_id,
                                              start=int(start.timestamp() * 1000), end=int(end.timestamp() * 1000),
-                                             resume=args.resume_from is not None))
+                                             resume=args.resume_from is not None, **model_kwargs))
         result = {"status": "preview", "report_directory": str(directory.resolve()),
                   "items": len(report["items"]), "messages": report["root_message_count"],
                   "batches": report["batch_count"]}
@@ -78,9 +105,15 @@ def run_digest_command(args: argparse.Namespace) -> int:
             load_environment_file(args.mail_env_file)
         # 发件配置先于任何收费生成校验，缺授权码时仍可独立运行 preview。
         settings = MailSettings.from_environment()
+        model_kwargs = {"model_id": args.model} if args.model is not None else {}
         if args.digest_command == "run":
+            resolved_day = resolve_scheduled_delivery_day(
+                datetime.now(TIMEZONE),
+                delivery_day=args.delivery_day,
+                scheduled_hour=args.scheduled_hour,
+            )
             result = asyncio.run(run_daily_digest(args.database, state_path, args.output_dir, settings,
-                                                   delivery_day=args.delivery_day))
+                                                   delivery_day=resolved_day, **model_kwargs))
         else:
             with digest_lock(state_path):
                 state = SQLiteDigestState(state_path)
@@ -97,6 +130,7 @@ def run_digest_command(args: argparse.Namespace) -> int:
                                     args.database, Path(run["report_directory"]), run_id=args.run_id,
                                     start=run["start_timestamp"], end=run["end_timestamp"],
                                     after_revision=None if previous is None else previous["through_revision"], resume=True,
+                                    **model_kwargs,
                                 ))
                             except Exception as exc:
                                 # 真实续跑由额度不足变为TLS失败时，状态也必须保留本次错误。

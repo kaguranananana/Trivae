@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Trivae Daily Group Chat Digest at 22:00 UTC+8
+
+[Timer]
+OnCalendar=*-*-* 22:00:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

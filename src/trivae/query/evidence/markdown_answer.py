@@ -228,8 +228,10 @@ def split_markdown_sections(text: str) -> tuple[str, ...]:
     return tuple(refined)
 
 
-def compile_markdown_answer(output: str, *, has_tool_results: bool) -> AnswerArtifact:
-    """将原生 Markdown 回答确定性编译为 AnswerArtifact；有工具结果时每节均需绑定严格证据。"""
+def compile_markdown_answer(
+    output: str, *, has_tool_results: bool, allow_uncited_sections: bool = False
+) -> AnswerArtifact:
+    """将原生 Markdown 回答确定性编译为 AnswerArtifact；联网综合模式允许无引用的分析建议段。"""
 
     if not isinstance(output, str) or not output.strip():
         raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
@@ -240,24 +242,27 @@ def compile_markdown_answer(output: str, *, has_tool_results: bool) -> AnswerArt
         blocks = tuple(AnswerContentBlock(f"claim-{idx + 1}", section) for idx, section in enumerate(sections))
         if not has_tool_results:
             return AnswerArtifact(content_blocks=blocks)
-        evidence_items = tuple(
-            EvidenceItem(
-                evidence_id=f"e{idx + 1}",
-                finding=section[:120],
-                criterion="cited_sources",
-                sufficiency="partial",
-                sources=tuple(
-                    EvidenceSource("supports", SourceHandleReference(handle))
-                    for handle in extract_inline_citation_handles(section)
-                ),
+        evidence_list: list[EvidenceItem] = []
+        binding_list: list[CitationBinding] = []
+        for idx, section in enumerate(sections):
+            handles = extract_inline_citation_handles(section)
+            if allow_uncited_sections and not handles:
+                continue
+            eid = f"e{len(evidence_list) + 1}"
+            evidence_list.append(
+                EvidenceItem(
+                    evidence_id=eid,
+                    finding=section[:120],
+                    criterion="cited_sources",
+                    sufficiency="partial",
+                    sources=tuple(EvidenceSource("supports", SourceHandleReference(handle)) for handle in handles),
+                )
             )
-            for idx, section in enumerate(sections)
-        )
-        bindings = tuple(CitationBinding(f"claim-{idx + 1}", (f"e{idx + 1}",)) for idx in range(len(sections)))
+            binding_list.append(CitationBinding(f"claim-{idx + 1}", (eid,)))
         return AnswerArtifact(
             content_blocks=blocks,
-            citation_bindings=bindings,
-            evidence_items=evidence_items,
+            citation_bindings=tuple(binding_list),
+            evidence_items=tuple(evidence_list),
         )
     except AnswerContractError as exc:
         raise _model_error("INVALID_ANSWER_ARTIFACT", str(exc)) from exc

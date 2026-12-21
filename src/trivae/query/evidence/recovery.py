@@ -48,6 +48,7 @@ from trivae.query.evidence.types import (
     _model_error,
     _text,
 )
+from trivae.query.evidence.web_evidence import strip_unverified_web_urls
 
 _FATAL_GRACEFUL_CODES = frozenset({
     "INVALID_PROVENANCE", "SCOPE_VIOLATION", "MESSAGE_SOURCE_MISMATCH",
@@ -407,6 +408,11 @@ def finalize_answer_gracefully(
                 except AnswerContractError:
                     state.drop_citation()
             recovered = finalize_artifact_surface(replace(recovered, evidence_items=usable_evidence, citation_bindings=tuple(bindings)), tool_results)
+            recovered, removed_urls = strip_unverified_web_urls(recovered, tool_results)
+            if removed_urls:
+                for _ in range(removed_urls):
+                    state.drop_field("unverified_web_url")
+                state.add_code("unverified_web_url_stripped")
         except AnswerFinalizationError as recovery_error:
             return _recovery_error_result(recovery_error)
         except AnswerContractError:

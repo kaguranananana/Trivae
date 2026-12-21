@@ -19,6 +19,7 @@ from trivae.query.evidence import (
     StructuredSource,
     answer_source_summaries,
 )
+from trivae.query.evidence.web_evidence import is_web_locator
 from trivae.retrieval.structured import MessageProjection
 
 MAX_SOURCE_CONTEXT_MESSAGES = 12
@@ -116,6 +117,28 @@ def project_source_summary(summary: AnswerSourceSummary) -> dict[str, object]:
             base["snapshot"] = project_source_snapshot(reference.snapshot)
         return base
     if isinstance(reference, StructuredSource):
+        if is_web_locator(reference.locator) and isinstance(reference.value_snapshot, Mapping):
+            snap = reference.value_snapshot
+            base["kind"] = "web"
+            base["locator_kind"] = reference.locator_kind
+            base["locator"] = reference.locator
+            base["title"] = str(snap.get("title") or snap.get("url") or "外部网页")
+            base["url"] = str(snap.get("url") or "")
+            base["site_name"] = str(snap.get("site_name") or "")
+            base["excerpt"] = str(snap.get("snippet") or snap.get("excerpt") or "")
+            raw_urls = snap.get("urls")
+            web_urls = [str(u) for u in raw_urls if isinstance(u, str) and u] if isinstance(raw_urls, (list, tuple)) else []
+            if base["url"] and base["url"] not in web_urls:
+                web_urls.insert(0, str(base["url"]))
+            base["urls"] = web_urls
+            if snap.get("fetched_at"):
+                base["fetched_at"] = str(snap["fetched_at"])
+            if "from_cache" in snap:
+                base["from_cache"] = bool(snap["from_cache"])
+            base["value"] = _json_safe(reference.value_snapshot)
+            if reference.execution_limitations:
+                base["limitations"] = list(reference.execution_limitations)
+            return base
         base["kind"] = "structured"
         base["locator_kind"] = reference.locator_kind
         base["locator"] = reference.locator

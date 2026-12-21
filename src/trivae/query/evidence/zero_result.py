@@ -39,6 +39,7 @@ _RETRIEVAL_TOOL_NAMES = frozenset(
         "search_messages",
         "get_recent_messages",
         "get_message_context",
+        "web_search",
     }
 )
 

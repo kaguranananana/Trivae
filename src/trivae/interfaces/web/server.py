@@ -99,6 +99,8 @@ def create_web_app(
 
         @app.get("/admin")
         @app.get("/admin/{subpath:path}")
+        @app.get("/digests")
+        @app.get("/digests/{subpath:path}")
         def serve_admin_spa(subpath: str = "") -> FileResponse:
             _ = subpath
             return FileResponse(index_html)

@@ -23,8 +23,9 @@ from trivae.query.evidence.types import (
     SourceRelation,
     extract_urls,
 )
+from trivae.query.evidence.web_evidence import structured_handle_prefix
 
-_HANDLE_ATOM = r"[ms]\d+-\d+"
+_HANDLE_ATOM = r"[msw]\d+-\d+"
 # 省略号只分隔模型明确写出的端点，不补造任何中间编号。
 _HANDLE_LIST = rf"{_HANDLE_ATOM}(?:\s*[,，、;；…]\s*{_HANDLE_ATOM})*"
 _BRACKETED_HANDLES_RE = re.compile(
@@ -214,10 +215,11 @@ def compile_artifact_inline_citations(
         for handle, msg_item in record.model_messages():
             if (aliases := handles_by_msg_id.get(msg_item.message.internal_message_id)) is not None:
                 aliases.append(handle)
+        struct_prefix = structured_handle_prefix(record.tool_name)
         for struct_pos, struct_item in enumerate(record.structured_items, start=1):
             handles_by_struct_key.setdefault(
                 (record.tool_result_id, struct_item.locator_kind, struct_item.locator), []
-            ).append(f"s{record.model_scope_id}-{struct_pos}")
+            ).append(f"{struct_prefix}{record.model_scope_id}-{struct_pos}")
 
     evidence_by_id = {ev.evidence_id: ev for ev in artifact.evidence_items}
     bindings = {binding.content_block_id: binding.evidence_ids for binding in artifact.citation_bindings}

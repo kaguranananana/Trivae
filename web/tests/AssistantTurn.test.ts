@@ -527,4 +527,31 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     })
     wrapper.unmount()
   })
+
+  it('linkifies verified web source URLs in rendered markdown answers', () => {
+    const item = assistantItem([
+      {
+        index: 1,
+        kind: 'web',
+        evidence_ids: ['e1'],
+        relations: ['supports'],
+        title: 'Python 3.13 Release Notes',
+        url: 'https://docs.python.org/3.13/whatsnew/3.13.html',
+        urls: ['https://docs.python.org/3.13/whatsnew/3.13.html', 'https://docs.python.org/3.13/howto/free-threading-python.html'],
+        site_name: 'docs.python.org',
+        excerpt: 'Free threading and JIT',
+      },
+    ])
+    item.answer = '详见 [Python 3.13](https://docs.python.org/3.13/whatsnew/3.13.html) 与 https://docs.python.org/3.13/howto/free-threading-python.html[[cite:1]]。'
+    item.answerBlocks = [{ block_id: 'b1', text: item.answer, source_indices: [1] }]
+    const wrapper = mount(AssistantTurn, {
+      props: { item, conversationId: 'conv-web' },
+    })
+    const links = wrapper.findAll('.answer-blocks a')
+    expect(links.map((a) => a.attributes('href'))).toEqual([
+      'https://docs.python.org/3.13/whatsnew/3.13.html',
+      'https://docs.python.org/3.13/howto/free-threading-python.html',
+    ])
+    wrapper.unmount()
+  })
 })

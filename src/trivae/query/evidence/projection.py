@@ -33,21 +33,30 @@ from trivae.query.evidence.types import (
     ToolResultProjectionError,
     _is_int,
 )
+from trivae.query.evidence.web_evidence import structured_handle_prefix
 from trivae.retrieval.context import MessageContextResult
 from trivae.retrieval.hybrid import HybridRetrievalResult
 from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
 from trivae.retrieval.structured import RetrievalResult, StructuredMessageResult, message_sort_key
 
 _MessageResult = RetrievalResult | HybridRetrievalResult | SemanticRetrievalResult | StructuredMessageResult | MessageContextResult
-_STRUCTURED_LIST_FIELDS = (("candidates", "candidate"), ("tables", "table"), ("rows", "SQL row"), ("memories", "memory"))
+_STRUCTURED_LIST_FIELDS = (
+    ("candidates", "candidate"),
+    ("tables", "table"),
+    ("rows", "SQL row"),
+    ("memories", "memory"),
+    ("web_results", "web search hit"),
+    ("web_page", "web page"),
+)
 
 
 def _structured_projection(envelope: ToolEnvelope, record: ToolResultRecord, budget: int) -> dict[str, object]:
     payload = envelope.to_dict()
     data = payload["data"]
+    struct_prefix = structured_handle_prefix(record.tool_name)
     if isinstance(data, dict):
         handles = {
-            (item.locator_kind, item.locator): f"s{record.model_scope_id}-{i}"
+            (item.locator_kind, item.locator): f"{struct_prefix}{record.model_scope_id}-{i}"
             for i, item in enumerate(record.structured_items, 1)
         }
         for field, label in _STRUCTURED_LIST_FIELDS:
@@ -61,11 +70,37 @@ def _structured_projection(envelope: ToolEnvelope, record: ToolResultRecord, bud
                     raise ToolResultProjectionError("structured projection is missing from the canonical tool record")
                 rows[i] = {**row, "source_id": handle}
     payload["provenance"] = record.to_model_provenance(source_ids=_projected_source_ids(data))
+    max_chars = budget * MODEL_TOKEN_CHAR_RATIO
+    truncated = False
+    if isinstance(data, dict) and isinstance(pages := data.get("web_page"), list) and pages and isinstance(pages[0], dict):
+        raw_text = pages[0].get("text")
+        if isinstance(raw_text, str):
+            probe = _set_projection_metrics(
+                payload, record, projected_messages=0, token_budget=budget, truncated=False,
+                omitted_context_messages=0, omitted_hit_messages=0,
+            )
+            if probe > max_chars:
+                suffix = "…(预算截断)"
+                lo, hi, best = 0, len(raw_text), 0
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    pages[0] = {**pages[0], "text": raw_text[:mid] + suffix}
+                    candidate_size = _set_projection_metrics(
+                        payload, record, projected_messages=0, token_budget=budget, truncated=True,
+                        omitted_context_messages=0, omitted_hit_messages=0,
+                    )
+                    if candidate_size <= max_chars:
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                pages[0] = {**pages[0], "text": raw_text[:best] + suffix}
+                truncated = True
     size = _set_projection_metrics(
-        payload, record, projected_messages=0, token_budget=budget, truncated=False,
+        payload, record, projected_messages=0, token_budget=budget, truncated=truncated,
         omitted_context_messages=0, omitted_hit_messages=0,
     )
-    if size > budget * MODEL_TOKEN_CHAR_RATIO:
+    if size > max_chars:
         raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
     return payload
 

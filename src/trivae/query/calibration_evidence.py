@@ -27,6 +27,7 @@ from trivae.query.evidence.inline_citations import (
 )
 from trivae.query.evidence.tool_records import ReplyKey, reply_key
 from trivae.query.evidence.transcript import project_resolved_time_range_for_model
+from trivae.query.evidence.web_evidence import structured_handle_prefix
 from trivae.query.evidence.zero_result import classify_empty_result
 from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
 from trivae.retrieval.structured import message_sort_key
@@ -107,10 +108,11 @@ def _index_tool_results(tool_results: tuple[ToolResultRecord, ...]) -> _Evidence
                 reply_key_to_entry_key.setdefault(reply_key(item.message, item.message.source_message_id), entry_key)
         if seq:
             record_entry_sequences.append(seq)
+        struct_prefix = structured_handle_prefix(record.tool_name)
         for idx, s_item in enumerate(record.structured_items, start=1):
             if s_item.locator_kind == "field":
                 continue
-            s_handle = f"s{record.model_scope_id}-{idx}"
+            s_handle = f"{struct_prefix}{record.model_scope_id}-{idx}"
             structured_entries.append((s_handle, record, s_item))
             handle_by_struct_key[(record.tool_result_id, s_item.locator_kind, s_item.locator)] = s_handle
     return _EvidenceIndex(

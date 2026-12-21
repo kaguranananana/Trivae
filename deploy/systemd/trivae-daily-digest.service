@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Trivae Daily Group Chat Digest and Email Delivery
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/trivae
+EnvironmentFile=/opt/trivae/.env
+ExecStart=/opt/trivae/.venv/bin/python -m trivae digest run --database /opt/trivae/data/trivae.sqlite3 --output-dir /opt/trivae/data/digests --mail-env-file /opt/trivae/.env.digest --model deepseek-flash --scheduled-hour 22
+TimeoutStartSec=900
+Nice=10
+IOSchedulingClass=idle

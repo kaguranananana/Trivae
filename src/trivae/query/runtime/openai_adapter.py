@@ -66,7 +66,7 @@ from trivae.query.runtime.openai_tools import (
     protect_tool_result_budget,
     reserve_budget_stop_results,
 )
-from trivae.query.runtime.prompt import SYSTEM_PROMPT, build_runtime_dynamic_instructions
+from trivae.query.runtime.prompt import build_runtime_dynamic_instructions, build_system_prompt
 from trivae.query.runtime.provider_models import (
     _PROVIDER_RESPONSE_OBSERVER,
     _ObservedChatCompletionsModel,
@@ -84,6 +84,7 @@ from trivae.query.runtime.runtime_projection import (
     _project_usage_mapping,
 )
 from trivae.query.runtime.usage import aggregate_usage
+from trivae.query.runtime.web_tools import web_tool_specs
 
 
 class OpenAIAgentsRuntimeAdapter(AgentRuntime):
@@ -512,6 +513,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             ("search_memory", SearchMemorySDKToolAdapter, True),
             ("get_schema", GetSchemaSDKToolAdapter, False),
             ("execute_sql", ExecuteSQLSDKToolAdapter, True),
+            *web_tool_specs(),
         )
         tools: list[Any] = [
             adapter_cls(context.capability_registry).as_sdk_tool(
@@ -541,7 +543,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         )
         return Agent(
             name="Trivae Agent",
-            instructions=SYSTEM_PROMPT,
+            instructions=build_system_prompt(context.available_capabilities),
             model=self._model,
             model_settings=sdk_settings,
             tools=tools,

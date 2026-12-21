@@ -40,7 +40,8 @@ def digest_lock(state_path: Path) -> Iterator[None]:
 
 
 async def generate_report(database: Path, directory: Path, *, run_id: str, start: int, end: int,
-                          after_revision: int | None = None, resume: bool = False) -> dict[str, Any]:
+                          after_revision: int | None = None, resume: bool = False,
+                          model_id: str | None = None) -> dict[str, Any]:
     """先读完一致性快照，再惰性创建模型；不加载语义向量或另一套检索服务。"""
 
     snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
@@ -51,7 +52,7 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
 
         nonlocal runtime
         if runtime is None:
-            runtime = OpenAIAgentsRuntimeAdapter(settings=load_settings())
+            runtime = OpenAIAgentsRuntimeAdapter(settings=load_settings(model_id=model_id))
         return await runtime.complete_text_with_observation(prompt)
 
     try:
@@ -95,7 +96,8 @@ def deliver_report(state: SQLiteDigestState, run_id: str, settings: MailSettings
 
 
 async def run_daily_digest(database: Path, state_path: Path, output: Path, settings: MailSettings,
-                           *, now: datetime | None = None, delivery_day: date | None = None) -> dict[str, Any]:
+                           *, now: datetime | None = None, delivery_day: date | None = None,
+                           model_id: str | None = None) -> dict[str, Any]:
     """每个北京时间日期只发一期，只有成功邮件决定增量读取的起点。"""
 
     current = datetime.now(TIMEZONE) if now is None else now.astimezone(TIMEZONE)
@@ -126,8 +128,9 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             directory = output / run_id
             state.create(run_id, day, start, end, directory, current.isoformat())
             try:
+                extra_kwargs: dict[str, Any] = {"model_id": model_id} if model_id is not None else {}
                 report = await generate_report(database, directory, run_id=run_id, start=start, end=end,
-                                               after_revision=after_revision)
+                                               after_revision=after_revision, **extra_kwargs)
             except Exception as exc:
                 state.update(run_id, "generation_failed", error=f"{type(exc).__name__}: {exc}")
                 raise

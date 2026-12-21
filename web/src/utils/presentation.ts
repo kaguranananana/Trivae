@@ -171,10 +171,15 @@ export function buildReadingHints(
 
   const totalSourceCount = item.sources.length
   const messageSourceCount = item.sources.filter((source) => source.kind === 'message').length
+  const webSourceCount = item.sources.filter((source) => source.kind === 'web').length
   let citedSummary = ''
   if (totalSourceCount > 0) {
     if (messageSourceCount === totalSourceCount) {
       citedSummary = `回答引用 ${messageSourceCount} 条消息`
+    } else if (webSourceCount === totalSourceCount) {
+      citedSummary = `回答引用 ${webSourceCount} 条网页来源`
+    } else if (messageSourceCount > 0 && webSourceCount > 0) {
+      citedSummary = `回答引用 ${messageSourceCount} 条消息、${webSourceCount} 条网页来源`
     } else if (messageSourceCount > 0) {
       citedSummary = `回答引用 ${totalSourceCount} 条来源（含 ${messageSourceCount} 条消息）`
     } else {
@@ -358,6 +363,11 @@ export function formatAnswerAndSourcesForCopy(options: {
         const isTruncated = resolved ? resolved.truncated : Boolean(snapshot?.excerpt_truncated)
         const truncatedNote = isTruncated ? '\n（注：原消息较长，以上为截断摘录）' : ''
         sourceBlocks.push(`### [${source.index}] ${meta}${forwardSuffix}\n${body}${truncatedNote}`)
+      } else if (source.kind === 'web') {
+        const title = source.title || source.site_name || source.url || '外部网页'
+        const link = source.url ? `\n${source.url}` : ''
+        const excerpt = source.excerpt ? `\n${source.excerpt}` : ''
+        sourceBlocks.push(`### [${source.index}] 网页 · ${title}${link}${excerpt}`)
       } else if (source.kind === 'structured') {
         const locator = [source.locator_kind, source.locator].filter(Boolean).join(':') || 'structured'
         sourceBlocks.push(`### [${source.index}] 结构化结果 · ${locator}\n${JSON.stringify(source.value ?? null)}`)
@@ -372,9 +382,10 @@ export function formatAnswerAndSourcesForCopy(options: {
 }
 
 const toolLabels: Record<string, string> = {
-  lexical_search: '搜索关键词', semantic_search: '查找相关讨论', search_messages: '搜索消息',
+  lexical_search: '搜索关键词', semantic_search: '查找相关讨论', hybrid_search: '混合检索', search_messages: '搜索消息',
   get_recent_messages: '读取近期消息', get_message_context: '查看消息上下文',
   get_schema: '查看数据结构', find_members: '查找群成员', execute_sql: '统计与查询', run_sql: '统计与查询',
+  search_memory: '检索长期记忆', web_search: '联网搜索', web_fetch: '读取网页',
 }
 
 export function toolLabel(name: string): string {

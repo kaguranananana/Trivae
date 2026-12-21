@@ -7,6 +7,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { ContextMessageDTO, SourceContextResponseDTO, SourceInspectionTarget, SourceItem } from '@/types/contracts'
 import { api } from '@/api/client'
+import { isHttpUrl } from '@/utils/markdown'
 
 const props = defineProps<{
   target: SourceInspectionTarget
@@ -36,7 +37,7 @@ const filteredSources = computed(() => {
   const term = search.value.trim().toLocaleLowerCase()
   if (!term) return props.target.sources
   return props.target.sources.filter((item) =>
-    `${item.index} ${item.snapshot?.author_display ?? ''} ${item.snapshot?.session_display ?? ''} ${item.snapshot?.excerpt ?? ''} ${item.locator ?? ''}`
+    `${item.index} ${item.snapshot?.author_display ?? ''} ${item.snapshot?.session_display ?? ''} ${item.snapshot?.excerpt ?? ''} ${item.title ?? ''} ${item.site_name ?? ''} ${item.url ?? ''} ${item.excerpt ?? ''} ${item.locator ?? ''}`
       .toLocaleLowerCase()
       .includes(term),
   )
@@ -162,6 +163,9 @@ function sourceChipLabel(item: SourceItem): string {
   if (item.kind === 'message' && item.snapshot?.author_display) {
     return item.snapshot.author_display
   }
+  if (item.kind === 'web') {
+    return item.site_name || item.title || `网页 ${item.index}`
+  }
   if (item.kind === 'structured' && item.locator) {
     return item.locator
   }
@@ -245,6 +249,11 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
             <span class="source-meta-sub">
               {{ activeSource.snapshot.forward ? '转发到本群：' : '' }}{{ formatTimestamp(activeSource.snapshot.timestamp_ms) }}
             </span>
+          </template>
+          <template v-else-if="activeSource.kind === 'web'">
+            <span class="source-meta-author">{{ activeSource.site_name || '外部网页' }}</span>
+            <span v-if="activeSource.fetched_at" class="source-meta-sub">{{ activeSource.fetched_at }}</span>
+            <span v-if="activeSource.from_cache" class="source-meta-sub">缓存命中</span>
           </template>
           <template v-else-if="activeSource.kind === 'structured'">
             <span class="font-mono text-xs text-default">{{ activeSource.locator_kind }}:{{ activeSource.locator }}</span>
@@ -361,6 +370,21 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
             </div>
           </details>
         </template>
+
+        <div v-else-if="activeSource.kind === 'web'" class="source-web-card" data-testid="source-web-detail">
+          <h3 class="source-web-title">{{ activeSource.title || activeSource.site_name || '外部网页' }}</h3>
+          <a
+            v-if="activeSource.url && isHttpUrl(activeSource.url)"
+            :href="activeSource.url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="source-web-link"
+          >
+            {{ activeSource.url }} ↗
+          </a>
+          <span v-else-if="activeSource.url" class="source-web-link">{{ activeSource.url }}</span>
+          <p v-if="activeSource.excerpt" class="source-web-excerpt">{{ activeSource.excerpt }}</p>
+        </div>
 
         <div v-else-if="activeSource.kind === 'structured'" class="source-structured-box">
           <pre>{{ JSON.stringify(activeSource.value, null, 2) }}</pre>

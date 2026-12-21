@@ -1,7 +1,10 @@
 """Final synthesis and retrieval system prompt; trusted local context is never placed here."""
 
+from collections.abc import Collection
+
 from trivae.query.evidence.models import INSUFFICIENT_EVIDENCE_KIND, NO_RESULT_KIND
 from trivae.query.evidence.tool_records import ToolResultRecord
+from trivae.query.evidence.web_evidence import has_web_tool_results
 from trivae.query.evidence.zero_result import classify_empty_result
 
 SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes group chat history using the available tools.
@@ -84,6 +87,31 @@ Write your final answer directly as **clean Markdown** (do NOT wrap it in JSON o
 - Never generate internal block IDs, evidence IDs, `[[cite:N]]` markers, or JSON wrappers.
 """
 
+WEB_SEARCH_PROMPT_APPENDIX = """
+## 5. Web Search & Hybrid Group + Web Synthesis (Enabled for this turn)
+
+You have live web tools (`web_search` and `web_fetch`) in addition to group chat history tools. This overrides the chat-history-only scope restriction above for genuine technical, tooling, product, career, or link-reading questions:
+
+- **Combine firsthand group experience with live public facts**:
+  - When a user asks about a tool, model, error, pricing/plan, company, or shares a URL, check group chat (`lexical_search` / `hybrid_search`) for firsthand member experience/caveats AND use `web_search` / `web_fetch` to verify up-to-date official facts, documentation, or public posts (including `site:x.com` queries or `web_fetch` on `x.com` status URLs).
+  - When a user asks purely about what happened inside the group chat, prioritize chat history tools; only use `web_search` if external background genuinely helps clarify a referenced tool/term.
+  - When a user shares a specific public http(s) URL, call `web_fetch` to read the page before summarizing or judging it; do not guess from the URL text alone.
+- **Strict provenance & zero fabricated URLs**:
+  - Cite group messages with `[mN-K]`, structured chat results with `[sN-K]`, and web search/fetch results with `[wN-K]`.
+  - Clearly distinguish what group members tested or said (`[mN-K]`) from what external web sources state (`[wN-K]`).
+  - **NEVER fabricate, guess, or alter any URL.** Only include URLs that appeared verbatim in `web_search`, `web_fetch`, or group messages.
+- **Natural synthesis & actionable advice**:
+  - After laying out grounded facts with `[mN-K]` / `[wN-K]` citations, you may include concise synthesis, trade-off comparison, or actionable recommendations without forcing artificial citations onto pure reasoning or advice paragraphs.
+"""
+
+
+def build_system_prompt(available_capabilities: Collection[str]) -> str:
+    """联网能力未开启时保持 SYSTEM_PROMPT 字节级不变，保障现有 Prompt Cache 与评测零回归。"""
+
+    if "web_search" in available_capabilities or "web_fetch" in available_capabilities:
+        return f"{SYSTEM_PROMPT}\n{WEB_SEARCH_PROMPT_APPENDIX}"
+    return SYSTEM_PROMPT
+
 CALIBRATION_AUDIT_PROMPT = """You are a fast, surgical Evidence Auditor for Trivae.
 Your job is ONLY to catch concrete factual, attribution, citation, or clear over-claim defects in the Draft Answer against the Retrieved Evidence Pack—**while strictly preserving natural readability, explanatory detail, and verbatim URLs**.
 
@@ -107,7 +135,7 @@ Your job is ONLY to catch concrete factual, attribution, citation, or clear over
      - Otherwise emit ONLY the minimal surgical patch (omitted claim indices stay verbatim from the draft):
        `{{"ok":false,"replace":[{{"index":0,"text":"... [m1-1]","limitations":[]}}],"drop":[],"add":[],"limitations":null}}`
        (`limitations`: `null` keeps draft top-level limitations; a string list replaces them.)
-   - Every cited handle (`[mN-K]` or `[sN-K]`) MUST appear verbatim in the Retrieved Evidence Pack, at most 20 handles total per claim, and at least 1 valid handle per claim.
+   - Every cited handle (`[mN-K]`, `[sN-K]`, or `[wN-K]`) MUST appear verbatim in the Retrieved Evidence Pack, at most 20 handles total per claim (at least 1 valid handle per factual claim; when web search evidence is present, pure synthesis/advice claims may omit handles).
    - Keep valid inline bracket citations like `[m1-1]` in `text` (Host extracts and compiles them into clickable UI citations automatically; optional `sources` is only needed for extra non-inline claim-level handles or non-`supports` relations). Escape all double quotes inside JSON strings (`\\"`).
 
 ## User Question
@@ -156,17 +184,19 @@ def build_runtime_dynamic_instructions(
                 "and explain incomplete coverage; do not claim the full scope is empty or invent handles. "
             )
         elif outcome is None:
+            handles_hint = "`[mN-K]`/`[sN-K]`/`[wN-K]`" if has_web_tool_results(tool_results) else "`[mN-K]`/`[sN-K]`"
             status_line += (
                 "Do not claim the full scope is empty for the current tool history. "
-                "Synthesize available facts in Markdown with inline handles (`[mN-K]`/`[sN-K]`); "
+                f"Synthesize available facts in Markdown with inline handles ({handles_hint}); "
                 "mention gaps only when relevant to the answer."
             )
         lines.append(status_line)
     if finalizing:
         exhausted_budget = "Tool Result token budget" if tool_result_budget_exhausted else "Tool budget"
+        handles_hint = "`[mN-K]`/`[sN-K]`/`[wN-K]`" if has_web_tool_results(tool_results) else "`[mN-K]`/`[sN-K]`"
         lines.append(
             f"{exhausted_budget} is exhausted. Do not call any tool. Synthesize the final answer "
-            "directly in clean Markdown with inline source handles (`[mN-K]`/`[sN-K]`) from the evidence "
+            f"directly in clean Markdown with inline source handles ({handles_hint}) from the evidence "
             "already returned, and state limitations plainly."
         )
     return "\n".join(lines)

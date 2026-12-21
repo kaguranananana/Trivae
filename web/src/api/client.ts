@@ -4,6 +4,8 @@ import type {
   ChatModelsResponseDTO,
   ConversationDTO,
   ConversationSummaryDTO,
+  DigestDetailDTO,
+  DigestSummaryDTO,
   FollowUpQuoteRequestDTO,
   ReadinessDTO,
   ScopeRequest,
@@ -54,6 +56,10 @@ export const api = {
   systemStatus: () => request<SystemStatusDTO>('/api/system/status'),
 
   sessions: () => request<SessionDTO[]>('/api/source-sessions'),
+
+  digests: () => request<{ items: DigestSummaryDTO[] }>('/api/digests'),
+
+  digestDetail: (runId: string) => request<DigestDetailDTO>(`/api/digests/${encodeURIComponent(runId)}`),
 
   /** scope 过滤后的 conversation 列表：后端先过滤再排序、limit。 */
   conversations: (
@@ -121,6 +127,7 @@ export const api = {
       quote?: FollowUpQuoteRequestDTO
       model_profile_id?: string | null
       reasoning_effort?: string | null
+      web_search_enabled?: boolean
     },
     handlers: StreamHandlers,
     signal: AbortSignal,

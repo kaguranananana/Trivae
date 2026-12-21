@@ -21,6 +21,57 @@ export interface ReadinessDTO {
   database: { status: string; session_count: number | null; message_count: number | null; message?: string | null }
   semantic: { status: string } | null
   provider: { status: string; provider?: string | null; model?: string | null }
+  web_search?: { available: boolean; provider?: string | null }
+}
+
+export interface DigestSummaryDTO {
+  run_id: string
+  day: string
+  status: string
+  item_count: number
+  group_count: number
+  root_message_count: number
+  window_start: string
+  window_end: string
+  sent_at: string | null
+  groups: string[]
+  preview_titles: string[]
+}
+
+export interface DigestSourceDTO {
+  id: string
+  session_id: string
+  group: string
+  time: string
+  speaker: string
+  context_only: boolean
+  quote: string
+}
+
+export interface DigestTopicItemDTO {
+  index: number
+  category: string
+  category_label: string
+  title: string
+  summary: string
+  why_it_matters: string
+  action: string
+  urls: string[]
+  session_ids: string[]
+  groups: string[]
+  sources: DigestSourceDTO[]
+}
+
+export interface DigestDetailDTO {
+  run_id: string
+  day: string
+  status: string
+  sent_at: string | null
+  window_start: string
+  window_end: string
+  group_count: number
+  root_message_count: number
+  items: DigestTopicItemDTO[]
 }
 
 export interface ChatModelProfileDTO {
@@ -118,12 +169,19 @@ export interface SourceSnapshot {
 
 export interface SourceItem {
   index: number
-  kind: 'message' | 'structured' | 'unavailable'
+  kind: 'message' | 'web' | 'structured' | 'unavailable'
   evidence_ids: string[]
   relations: string[]
   session_id?: string
   internal_message_id?: string
   snapshot?: SourceSnapshot
+  title?: string
+  url?: string
+  urls?: string[]
+  site_name?: string
+  excerpt?: string
+  fetched_at?: string
+  from_cache?: boolean
   locator_kind?: string
   locator?: string
   value?: unknown
