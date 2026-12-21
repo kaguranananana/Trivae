@@ -4,6 +4,16 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · 修复云端定时晚报 DeepSeek 输出上限、JSON 未转义引号与单批校验失败中断
+
+- **根因排查（云端 `2026-12-21` 首期晚报失败）**：
+  1. `trivae-daily-digest.service` 于 `2026-12-21 22:00` 准时触发，但 [bootstrap/digest.py](../src/trivae/bootstrap/digest.py) 调用 `complete_text_with_observation(prompt)` 未传 `max_tokens_override`，默认落回短补全上限 `DEFAULT_COMPLETION_MAX_TOKENS = 2048`，`deepseek-flash` 思考过程耗尽全部 2,048 Token 致正文为空并触发 `finish_reason=length`。
+  2. 补跑推进至第 9 批时复现 DeepSeek 在字符串值内输出未转义双引号致 `JSONDecodeError`，以及单批 500+ 条消息偶发引用编号错位直接中止整期 20+ 批任务。
+- **修复内容**：
+  - [bootstrap/digest.py](../src/trivae/bootstrap/digest.py)：日报 completion 显式传入 `max_tokens_override=runtime.max_output_tokens`。
+  - [digest/generator.py](../src/trivae/digest/generator.py)：`parse_items` / `parse_synthesis` 复用 [json_repair.py](../src/trivae/query/json_repair.py) 的 `repair_unescaped_json_quotes`；`_complete` 在结构或引用校验失败时保留原 prompt 前缀（复用 Prompt Cache）带错误原因纠错重试一次，Provider 网络/HTTP 异常与长度截断不重试；显式 `resume` 按 `parse_items` 重新校验历史响应，同时兼容旧版 Trace 并避免复用失败批。同步 [daily-digest.md](guides/daily-digest.md)。
+- **审查与验证**：三批改动（`4c960fb3`、`02c9323f`、`6f495a44`）分别经 Medium 级 `~/.agents/skills/codex-review/run-review.sh` 审查并修复所有发现；验证通过：`ruff check src tests`、`mypy`（195 文件）、`pytest -q`（1,110 passed, 1 skipped）。已部署至云端（备份保留于 `/opt/trivae/backups/digest.py.bak-before-4c960fb3` 与 `/opt/trivae/backups/generator.py.bak-before-6f495a44`），`trivae-web` 与 `trivae-onebot` 均正常在线。云端补跑 `20261222-003136-1bc54fd0` 连续通过 1–15/25 批，在第 16 批因 DeepSeek API `HTTP 402`（余额不足）中止，待充值后即可触发补发。回滚方式：`git revert` 上述提交并恢复云端对应 `.bak` 文件（无数据库或配置变更）。
+
 ## 2026-12-21 · 晚报与全端对话保留真实群友昵称并做 `@昵称` 视觉标注
 
 - **真实发言人统一口径**：在 [contracts.py](../src/trivae/digest/contracts.py) 新增 `normalize_speaker_name` 与 `DigestExcerpt.speaker_display` 作为单一真源，移除 [generator.py](../src/trivae/digest/generator.py) 旧版 `群友1/群友2` 首次昵称缓存（同用户改名与缺失昵称均按单条消息自身昵称一致呈现，缺失统一显示“未知发言人”，不暴露内部 `sender_user_id`）；同步更新 [daily-digest.md](guides/daily-digest.md)。
