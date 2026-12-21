@@ -196,7 +196,7 @@ class DigestGenerator:
             requests: dict[str, str] = {}
             for line in (directory / "trace.jsonl").read_text(encoding="utf-8").splitlines():
                 entry = json.loads(line)
-                if entry["event"] == "request":
+                if entry["event"] == "request" and entry.get("attempt", 1) == 1:
                     requests[entry["stage"]] = entry["prompt"]
                 elif entry["event"] == "response" and entry["stage"].startswith("batch-"):
                     observation = entry.get("observation")
@@ -271,35 +271,59 @@ class DigestGenerator:
     async def _complete(self, prompt: str, sources: dict[str, DigestExcerpt],
                         directory: Path, *, stage: str,
                         references: dict[str, dict[str, str]] | None = None) -> list[dict[str, Any]]:
-        """请求前先落输入，响应先落原文再解析；失败不自动重试或替换输出。"""
+        """请求前先落输入，响应先落原文再解析；仅在校验失败时带原因纠错重试一次。"""
 
         trace = directory / "trace.jsonl"
         if stage in self.completed:
             previous_prompt, content = self.completed[stage]
             if previous_prompt != prompt:
                 raise ValueError(f"日报阶段输入已经变化，不能重用旧输出：{stage}")
-            # 原文引用重新校验后才记为重用；不追加伪造的模型响应或重复计算Usage。
-            items = parse_items(content, sources)
+            # 仅重用重新校验通过的历史响应（兼容旧版 Trace）；先前校验失败的批次落入下方重新请求。
+            try:
+                items = parse_items(content, sources)
+            except ValueError:
+                pass
+            else:
+                with trace.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"stage": stage, "event": "reused_completed_stage"}) + "\n")
+                return items
+        current_prompt = prompt
+        for attempt in (1, 2):
+            request_entry: dict[str, Any] = {"stage": stage, "event": "request", "prompt": current_prompt}
+            if attempt > 1:
+                request_entry["attempt"] = attempt
             with trace.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"stage": stage, "event": "reused_completed_stage"}) + "\n")
-            return items
-        with trace.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"stage": stage, "event": "request", "prompt": prompt}, ensure_ascii=False) + "\n")
-        try:
-            result = await invoke_completion(self.completion, prompt)
-        except CompletionProviderError as exc:
-            # 流中断也要保留Provider已有的安全诊断，不只留下没有传输事实的异常字符串。
-            observation = exc.completion_observation
+                stream.write(json.dumps(request_entry, ensure_ascii=False) + "\n")
+            try:
+                result = await invoke_completion(self.completion, current_prompt)
+            except CompletionProviderError as exc:
+                # 流中断也要保留Provider已有的安全诊断，不只留下没有传输事实的异常字符串。
+                observation = exc.completion_observation
+                with trace.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"stage": stage, "event": "provider_error", "error": str(exc),
+                                             "observation": None if observation is None else asdict(observation)},
+                                            ensure_ascii=False) + "\n")
+                raise
+            response_entry: dict[str, Any] = {
+                "stage": stage, "event": "response", "content": result.content,
+                "observation": None if result.observation is None else asdict(result.observation),
+            }
+            if attempt > 1:
+                response_entry["attempt"] = attempt
             with trace.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"stage": stage, "event": "provider_error", "error": str(exc),
-                                         "observation": None if observation is None else asdict(observation)},
-                                        ensure_ascii=False) + "\n")
-            raise
-        with trace.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"stage": stage, "event": "response", "content": result.content,
-                                     "observation": None if result.observation is None else asdict(result.observation)},
-                                    ensure_ascii=False) + "\n")
-        if result.observation is not None and result.observation.finish_reason == "length":
-            raise ValueError(f"日报模型输出达到长度上限：{stage}")
-        return (parse_items(result.content, sources) if references is None
-                else parse_synthesis(result.content, sources, references))
+                stream.write(json.dumps(response_entry, ensure_ascii=False) + "\n")
+            if result.observation is not None and result.observation.finish_reason == "length":
+                raise ValueError(f"日报模型输出达到长度上限：{stage}")
+            try:
+                return (parse_items(result.content, sources) if references is None
+                        else parse_synthesis(result.content, sources, references))
+            except ValueError as exc:
+                if attempt == 2:
+                    raise
+                logger.warning("日报阶段 %s 首次校验失败（%s），带错误原因重试一次", stage, exc)
+                # 复用原 prompt 前缀以保持 Provider Prompt Cache 命中，仅在尾部追加纠错提示。
+                current_prompt = (
+                    f"{prompt}\n\n[校验失败重试] 上一次输出未通过校验：{exc}。"
+                    "请仅修正该问题并重新输出完整合法 JSON，确保所有引用编号有效、quote 为对应原文连续子串且不跨群混用。"
+                )
+        raise AssertionError("unreachable")

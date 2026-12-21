@@ -870,3 +870,117 @@ def test_parse_items_and_synthesis_repair_unescaped_quotes_but_reject_truncated_
 
     with pytest.raises(json.JSONDecodeError):
         parse_items('{"items":[{"category":"practice","title":"截断', sources)
+
+
+def test_generator_retries_once_on_validation_error_and_preserves_resume(tmp_path: Path) -> None:
+    """单批引用编号错位时带错误原因重试一次即可恢复，且续跑仍按首轮输入复用该批。"""
+
+    database = tmp_path / "canonical.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "实际经验一")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("b", 2, 2000, "实际经验二")], group="222", name="乙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+    directory = tmp_path / "report"
+    prompts: list[str] = []
+
+    def first_run(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return json.dumps({"items": [_item("m1", "错位摘录")]}, ensure_ascii=False)
+        if len(prompts) == 2:
+            assert "日报引用摘录与原文不符：m1" in prompt
+            return json.dumps({"items": [_item("m1", "实际经验一")]}, ensure_ascii=False)
+        if len(prompts) == 3:
+            return json.dumps({"items": [_item("m2", "实际经验二")]}, ensure_ascii=False)
+        raise CompletionProviderError("HTTP 520 during synthesis")
+
+    with pytest.raises(CompletionProviderError, match="520"):
+        asyncio.run(DigestGenerator(first_run).generate(snapshot, directory, run_id="retry-run"))
+    assert len(prompts) == 4
+
+    resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "实际经验一"), "sources": ["r1"]}]}, ensure_ascii=False))
+    report = asyncio.run(DigestGenerator(resumed).generate(snapshot, directory, run_id="retry-run", resume=True))
+    assert resumed.call_count == 1
+    assert len(report["items"]) == 1
+
+
+@pytest.mark.parametrize("second_failure", ["validation", "provider"])
+def test_resume_re_requests_batch_whose_retry_also_failed_while_reusing_earlier_batches(
+    tmp_path: Path, second_failure: str
+) -> None:
+    """重试仍校验失败或遇 Provider 异常时，该批不记为可复用，续跑仅重跑该批与综合、仍复用先前成功批。"""
+
+    database = tmp_path / "canonical.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "实际经验一")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("b", 2, 2000, "实际经验二")], group="222", name="乙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+    directory = tmp_path / f"report-{second_failure}"
+    calls = 0
+
+    def failing_run(prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return json.dumps({"items": [_item("m1", "实际经验一")]}, ensure_ascii=False)
+        if calls == 2:
+            return json.dumps({"items": [_item("m2", "错位摘录一")]}, ensure_ascii=False)
+        if second_failure == "provider":
+            raise CompletionProviderError("HTTP 520 on retry")
+        return json.dumps({"items": [_item("m2", "错位摘录二")]}, ensure_ascii=False)
+
+    expected_exc = CompletionProviderError if second_failure == "provider" else ValueError
+    with pytest.raises(expected_exc):
+        asyncio.run(DigestGenerator(failing_run).generate(snapshot, directory, run_id="retry-fail"))
+    assert calls == 3
+
+    resumed_calls: list[str] = []
+
+    def resumed_run(prompt: str) -> str:
+        resumed_calls.append(prompt)
+        if len(resumed_calls) == 1:
+            return json.dumps({"items": [_item("m2", "实际经验二")]}, ensure_ascii=False)
+        return json.dumps({"items": [{**_item("m1", "实际经验一"), "sources": ["r1"]}]}, ensure_ascii=False)
+
+    report = asyncio.run(DigestGenerator(resumed_run).generate(snapshot, directory, run_id="retry-fail", resume=True))
+    assert len(resumed_calls) == 2 and len(report["items"]) == 1
+    events = [json.loads(line) for line in (directory / "trace.jsonl").read_text().splitlines()]
+    reused = [event["stage"] for event in events if event["event"] == "reused_completed_stage"]
+    assert reused == ["batch-1"]
+
+
+def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> None:
+    """不含新增标记的旧版 Trace 续跑时仍可直接复用已通过校验的批次。"""
+
+    database = tmp_path / "canonical.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "旧版记录经验")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("b", 2, 2000, "第二群经验")], group="222", name="乙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+    directory = tmp_path / "legacy"
+    calls = 0
+
+    def first_run(prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return json.dumps({"items": [_item("m1", "旧版记录经验")]}, ensure_ascii=False)
+        raise CompletionProviderError("HTTP 520 on batch-2")
+
+    with pytest.raises(CompletionProviderError):
+        asyncio.run(DigestGenerator(first_run).generate(snapshot, directory, run_id="legacy"))
+    # 模拟旧版 Trace：只保留 request/response/provider_error 事件。
+    legacy_lines = [
+        line for line in (directory / "trace.jsonl").read_text().splitlines()
+        if json.loads(line)["event"] in ("request", "response", "provider_error")
+    ]
+    (directory / "trace.jsonl").write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
+
+    resumed_calls = 0
+
+    def resumed_run(prompt: str) -> str:
+        nonlocal resumed_calls
+        resumed_calls += 1
+        if resumed_calls == 1:
+            return json.dumps({"items": [_item("m2", "第二群经验")]}, ensure_ascii=False)
+        return json.dumps({"items": [{**_item("m1", "旧版记录经验"), "sources": ["r1"]}]}, ensure_ascii=False)
+
+    report = asyncio.run(DigestGenerator(resumed_run).generate(snapshot, directory, run_id="legacy", resume=True))
+    assert resumed_calls == 2 and len(report["items"]) == 1
