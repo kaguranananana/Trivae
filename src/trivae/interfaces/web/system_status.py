@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -27,10 +30,16 @@ ENV_ONEBOT_QR_DOCKER_CONTAINER = "TRIVAE_ONEBOT_QR_DOCKER_CONTAINER"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _NAPCAT_CONTAINER_QR_PATH = "/app/napcat/cache/qrcode.png"
+_NAPCAT_CONTAINER_WEBUI_CONFIG_PATH = "/app/napcat/config/webui.json"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _MAX_QR_BYTES = 2 * 1024 * 1024
 _HEALTH_TIMEOUT_SECONDS = 1.5
 _DOCKER_TIMEOUT_SECONDS = 5.0
+_QR_REFRESH_LOGIN_TIMEOUT_SECONDS = 5.0
+_QR_REFRESH_ACTION_TIMEOUT_SECONDS = 12.0
+_QR_FILE_SYNC_TIMEOUT_SECONDS = 3.0
+_QR_FILE_SYNC_POLL_SECONDS = 0.15
+_qr_refresh_lock = threading.Lock()
 
 
 class OneBotQRCodeError(RuntimeError):
@@ -270,6 +279,149 @@ def read_onebot_qrcode(config: SystemStatusConfig) -> tuple[bytes, int | None]:
     raise OneBotQRCodeError("QR_NOT_CONFIGURED", "未配置 OneBot 二维码读取来源", 404)
 
 
+def _read_napcat_webui_target(container: str) -> tuple[str, int, str]:
+    try:
+        proc = subprocess.run(
+            ["docker", "exec", container, "cat", _NAPCAT_CONTAINER_WEBUI_CONFIG_PATH],
+            capture_output=True,
+            text=True,
+            timeout=_DOCKER_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OneBotQRCodeError("QR_REFRESH_CONFIG_FAILED", f"读取 NapCat WebUI 配置失败：{type(exc).__name__}", 503) from exc
+    if proc.returncode != 0:
+        raise OneBotQRCodeError("QR_REFRESH_CONFIG_FAILED", "无法读取 NapCat WebUI 配置", 503)
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise OneBotQRCodeError("QR_REFRESH_CONFIG_FAILED", "NapCat WebUI 配置格式无效", 503) from exc
+    if not isinstance(payload, dict):
+        raise OneBotQRCodeError("QR_REFRESH_CONFIG_FAILED", "NapCat WebUI 配置格式无效", 503)
+
+    raw_host = str(payload.get("host") or "").strip()
+    host = "127.0.0.1" if raw_host in {"", "0.0.0.0", "::"} else raw_host
+    if host not in _LOOPBACK_HOSTS:
+        raise OneBotQRCodeError("QR_REFRESH_UNSAFE_HOST", "NapCat WebUI 未监听本机回环地址，已拒绝刷新请求", 503)
+    raw_port = payload.get("port")
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int) or not (1 <= raw_port <= 65535):
+        raise OneBotQRCodeError("QR_REFRESH_CONFIG_FAILED", "NapCat WebUI 端口配置无效", 503)
+    token = str(payload.get("token") or "").strip()
+    if not token:
+        raise OneBotQRCodeError("QR_REFRESH_CONFIG_FAILED", "NapCat WebUI 缺少访问令牌", 503)
+    return host, raw_port, token
+
+
+def _napcat_webui_post(
+    base_url: str,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    credential: str | None = None,
+    timeout: float,
+) -> dict[str, Any]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {"Content-Type": "application/json"}
+    if credential is not None:
+        headers["Authorization"] = f"Bearer {credential}"
+    request = urllib.request.Request(
+        f"{base_url}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(65_536)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise OneBotQRCodeError("QR_REFRESH_UNREACHABLE", f"无法连接 NapCat WebUI：{type(exc).__name__}", 503) from exc
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OneBotQRCodeError("QR_REFRESH_INVALID_RESPONSE", "NapCat WebUI 返回了无效响应", 503) from exc
+    if not isinstance(body, dict):
+        raise OneBotQRCodeError("QR_REFRESH_INVALID_RESPONSE", "NapCat WebUI 返回了无效响应", 503)
+    if body.get("code") != 0:
+        message = str(body.get("message") or "NapCat 拒绝刷新二维码").strip()
+        if "QQ Is Logined" in message:
+            raise OneBotQRCodeError("ONEBOT_ALREADY_ONLINE", "NapCat 已在线，无需扫码", 409)
+        raise OneBotQRCodeError("QR_REFRESH_FAILED", f"重新生成二维码失败：{message}", 503)
+    return body
+
+
+def refresh_onebot_qrcode(config: SystemStatusConfig) -> tuple[bytes, int | None]:
+    """通知 NapCat 重新向腾讯申请登录二维码并读取最新 PNG 及修改时间。"""
+
+    if config.qr_docker_container is None:
+        if config.qr_path is not None:
+            return read_onebot_qrcode(config)
+        raise OneBotQRCodeError("QR_NOT_CONFIGURED", "未配置 OneBot 二维码读取来源", 404)
+
+    if not _qr_refresh_lock.acquire(blocking=False):
+        raise OneBotQRCodeError("QR_REFRESH_IN_PROGRESS", "正在重新生成二维码，请稍候", 409)
+    try:
+        prev_png: bytes | None = None
+        prev_updated_at_ms: int | None = None
+        try:
+            prev_png, prev_updated_at_ms = read_onebot_qrcode(config)
+        except OneBotQRCodeError:
+            pass
+
+        host, port, token = _read_napcat_webui_target(config.qr_docker_container)
+        host_part = f"[{host}]" if ":" in host else host
+        base_url = f"http://{host_part}:{port}"
+
+        password_hash = hashlib.sha256(f"{token}.napcat".encode("utf-8")).hexdigest()
+        login_resp = _napcat_webui_post(
+            base_url,
+            "/api/auth/login",
+            {"hash": password_hash},
+            timeout=_QR_REFRESH_LOGIN_TIMEOUT_SECONDS,
+        )
+        login_data = login_resp.get("data")
+        if not isinstance(login_data, dict):
+            raise OneBotQRCodeError("QR_REFRESH_AUTH_FAILED", "NapCat WebUI 认证响应无效", 503)
+        if login_data.get("require2FA"):
+            raise OneBotQRCodeError("QR_REFRESH_AUTH_FAILED", "NapCat WebUI 已启用两步验证，请前往 NapCat 面板手动刷新", 503)
+        credential = str(login_data.get("Credential") or "").strip()
+        if not credential:
+            raise OneBotQRCodeError("QR_REFRESH_AUTH_FAILED", "NapCat WebUI 未返回会话凭证", 503)
+
+        refresh_resp = _napcat_webui_post(
+            base_url,
+            "/api/QQLogin/RefreshQRcode",
+            {},
+            credential=credential,
+            timeout=_QR_REFRESH_ACTION_TIMEOUT_SECONDS,
+        )
+        refresh_data = refresh_resp.get("data")
+        if isinstance(refresh_data, dict) and refresh_data.get("restarting"):
+            raise OneBotQRCodeError("QR_NAPCAT_RESTARTING", "NapCat 正在重启登录服务，请几秒后再试", 503)
+
+        deadline = time.monotonic() + _QR_FILE_SYNC_TIMEOUT_SECONDS
+        while True:
+            try:
+                png, updated_at_ms = read_onebot_qrcode(config)
+                changed = (
+                    prev_png is None
+                    or png != prev_png
+                    or (
+                        updated_at_ms is not None
+                        and prev_updated_at_ms is not None
+                        and updated_at_ms > prev_updated_at_ms
+                    )
+                )
+                if changed:
+                    return png, updated_at_ms
+            except OneBotQRCodeError:
+                pass
+            if time.monotonic() >= deadline:
+                raise OneBotQRCodeError("QR_REFRESH_STALE", "NapCat 尚未写入新二维码图片，请稍后再试", 503)
+            time.sleep(_QR_FILE_SYNC_POLL_SECONDS)
+    finally:
+        _qr_refresh_lock.release()
+
+
 __all__ = [
     "ENV_ONEBOT_HEALTH_URL",
     "ENV_ONEBOT_QR_DOCKER_CONTAINER",
@@ -279,4 +431,5 @@ __all__ = [
     "collect_system_status",
     "probe_onebot_health",
     "read_onebot_qrcode",
+    "refresh_onebot_qrcode",
 ]

@@ -187,4 +187,58 @@ describe('SystemStatusBar', () => {
     expect(popover?.textContent).toContain('词法实时 · 向量已同步')
     wrapper.unmount()
   })
+
+  it('marks stale QR code as expired and triggers POST refresh to regenerate', async () => {
+    const staleTs = Date.now() - 180_000
+    const freshTs = Date.now()
+    let refreshCalls = 0
+    const createObjectURL = vi.fn().mockReturnValueOnce('blob:stale-qr').mockReturnValueOnce('blob:fresh-qr')
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() })
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/system/status') {
+        return new Response(
+          JSON.stringify(
+            makeStatus({
+              onebot: { configured: true, status: 'offline', ws_connections: 0, qr_available: true },
+            }),
+          ),
+          { status: 200 },
+        )
+      }
+      if (url === '/api/system/onebot-qrcode/refresh' && init?.method === 'POST') {
+        refreshCalls += 1
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 2]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-QR-Updated-At': String(freshTs) },
+        })
+      }
+      if (url.startsWith('/api/system/onebot-qrcode?')) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'X-QR-Updated-At': String(staleTs) },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(SystemStatusBar, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="system-status-trigger"]').trigger('click')
+    await flushPromises()
+
+    const overlay = document.body.querySelector<HTMLButtonElement>('[data-testid="onebot-qr-expired-overlay"]')
+    expect(overlay).not.toBeNull()
+    expect(overlay?.textContent).toContain('二维码已过期')
+
+    overlay?.click()
+    await flushPromises()
+
+    expect(refreshCalls).toBe(1)
+    expect(document.body.querySelector('[data-testid="onebot-qr-expired-overlay"]')).toBeNull()
+    expect(document.body.querySelector<HTMLImageElement>('[data-testid="onebot-qr-image"]')?.src).toBe('blob:fresh-qr')
+    wrapper.unmount()
+  })
 })

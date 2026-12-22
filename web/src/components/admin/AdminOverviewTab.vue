@@ -18,12 +18,16 @@ const backfilling = ref(false)
 const triggeringSemantic = ref(false)
 const testingMail = ref(false)
 
+const QR_VALID_MS = 115_000
+
 const qrObjectUrl = ref<string | null>(null)
 const qrUpdatedAtMs = ref<number | null>(null)
 const qrLoading = ref(false)
 const qrError = ref('')
+const qrNowMs = ref(Date.now())
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let qrClockTimer: ReturnType<typeof setInterval> | null = null
 
 const isOneBotOffline = computed(() => {
   const s = overview.value?.system.onebot.status
@@ -31,6 +35,13 @@ const isOneBotOffline = computed(() => {
 })
 
 const showQrCard = computed(() => Boolean(isOneBotOffline.value && overview.value?.system.onebot.qr_available))
+
+const qrRemainingSeconds = computed(() => {
+  if (!qrUpdatedAtMs.value) return null
+  return Math.max(0, Math.ceil((qrUpdatedAtMs.value + QR_VALID_MS - qrNowMs.value) / 1000))
+})
+
+const qrExpired = computed(() => qrRemainingSeconds.value !== null && qrRemainingSeconds.value <= 0)
 
 const cacheHitLabel = computed(() => {
   const rate = overview.value?.usage_7d.cache_hit_rate
@@ -43,48 +54,88 @@ function formatTime(ms: number | null | undefined): string {
   return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
+function formatClockSeconds(ms: number): string {
+  return new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+}
+
+function stopQrClock(): void {
+  if (qrClockTimer !== null) {
+    clearInterval(qrClockTimer)
+    qrClockTimer = null
+  }
+}
+
+function startQrClock(): void {
+  qrNowMs.value = Date.now()
+  if (qrClockTimer === null) {
+    qrClockTimer = setInterval(() => {
+      qrNowMs.value = Date.now()
+    }, 1000)
+  }
+}
+
 function revokeQr(): void {
+  stopQrClock()
   if (qrObjectUrl.value) {
     URL.revokeObjectURL(qrObjectUrl.value)
     qrObjectUrl.value = null
   }
+  qrUpdatedAtMs.value = null
 }
 
-async function loadQr(): Promise<void> {
+async function fetchQr(forceRefresh = false): Promise<void> {
   if (qrLoading.value) return
   qrLoading.value = true
   qrError.value = ''
   try {
-    const resp = await fetch(`/api/admin/onebot-qrcode?t=${Date.now()}`, {
+    const endpoint = forceRefresh
+      ? '/api/admin/onebot-qrcode/refresh'
+      : `/api/admin/onebot-qrcode?t=${Date.now()}`
+    const resp = await fetch(endpoint, {
+      method: forceRefresh ? 'POST' : 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
     })
-    if (resp.status === 409) {
-      revokeQr()
-      await refresh()
-      return
-    }
     if (!resp.ok) {
       let msg = `读取二维码失败（${resp.status}）`
+      let errorCode = ''
       try {
         const body = await resp.json()
-        if (body?.detail?.message) msg = String(body.detail.message)
+        if (typeof body?.detail === 'string') msg = body.detail
+        else if (body?.detail) {
+          if (body.detail.message) msg = String(body.detail.message)
+          if (body.detail.error_code) errorCode = String(body.detail.error_code)
+        }
       } catch {
         // ignore
+      }
+      if (resp.status === 409 && errorCode !== 'QR_REFRESH_IN_PROGRESS') {
+        revokeQr()
+        await refresh()
+        return
       }
       qrError.value = msg
       return
     }
     const updated = Number(resp.headers.get('X-QR-Updated-At'))
-    qrUpdatedAtMs.value = Number.isFinite(updated) && updated > 0 ? updated : Date.now()
     const blob = await resp.blob()
     revokeQr()
+    qrUpdatedAtMs.value = Number.isFinite(updated) && updated > 0 ? updated : Date.now()
     qrObjectUrl.value = URL.createObjectURL(blob)
+    startQrClock()
   } catch {
     qrError.value = '网络异常，无法拉取二维码'
   } finally {
     qrLoading.value = false
   }
+}
+
+function loadQr(): void {
+  void fetchQr(false)
+}
+
+function refreshQr(): void {
+  void fetchQr(true)
 }
 
 async function refresh(): Promise<void> {
@@ -354,17 +405,42 @@ onBeforeUnmount(() => {
         <div v-if="showQrCard" class="admin-qr-box" data-testid="admin-overview-qr">
           <div class="admin-qr-head">
             <strong>NapCat 断线扫码重连</strong>
-            <button type="button" class="admin-btn ghost small" :disabled="qrLoading" @click="loadQr">
-              {{ qrLoading ? '拉取中…' : '刷新二维码' }}
+            <button
+              type="button"
+              class="admin-btn ghost small"
+              :disabled="qrLoading"
+              data-testid="admin-qr-refresh"
+              @click="refreshQr"
+            >
+              {{ qrLoading ? '生成中…' : '重新生成二维码' }}
             </button>
           </div>
-          <div class="admin-qr-body">
+          <div class="admin-qr-body" :class="{ 'is-expired': qrExpired }">
             <img v-if="qrObjectUrl" :src="qrObjectUrl" alt="NapCat 登录二维码" class="admin-qr-img" />
             <div v-else class="admin-muted">{{ qrLoading ? '正在获取二维码…' : (qrError || '二维码暂不可用') }}</div>
+            <button
+              v-if="qrObjectUrl && qrExpired"
+              type="button"
+              class="admin-qr-expired-overlay"
+              :disabled="qrLoading"
+              data-testid="admin-qr-expired-overlay"
+              @click="refreshQr"
+            >
+              <span>二维码已过期</span>
+              <span class="admin-qr-expired-cta">{{ qrLoading ? '生成中…' : '点击重新生成' }}</span>
+            </button>
           </div>
-          <p class="admin-hint">
-            <template v-if="qrUpdatedAtMs">更新于 {{ formatTime(qrUpdatedAtMs) }} · </template>
-            手机 QQ 扫码确认后，页面每 5 秒自动检测上线并触发补漏。
+          <p v-if="qrError && qrObjectUrl" class="admin-qr-error" role="alert">{{ qrError }}</p>
+          <p class="admin-hint" :class="{ 'is-danger': qrExpired }">
+            <template v-if="qrUpdatedAtMs && qrExpired">
+              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 已超过有效期，请点击「重新生成二维码」后再扫码。
+            </template>
+            <template v-else-if="qrUpdatedAtMs && qrRemainingSeconds !== null">
+              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 剩余约 {{ qrRemainingSeconds }} 秒 · 扫码确认后页面每 5 秒自动检测上线并补漏。
+            </template>
+            <template v-else>
+              手机 QQ 扫码确认后，页面每 5 秒自动检测上线并触发补漏。
+            </template>
           </p>
         </div>
       </article>

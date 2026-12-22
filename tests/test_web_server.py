@@ -943,7 +943,12 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                             self.assertTrue(qr_resp.headers.get("x-qr-updated-at", "").isdigit())
                             self.assertEqual(qr_resp.content, png_bytes)
 
-                        # 在线态：qr_available=False，请求二维码返回 409 ONEBOT_ALREADY_ONLINE。
+                            refresh_resp = await client.post("/api/system/onebot-qrcode/refresh")
+                            self.assertEqual(refresh_resp.status_code, 200)
+                            self.assertEqual(refresh_resp.headers["content-type"], "image/png")
+                            self.assertEqual(refresh_resp.content, png_bytes)
+
+                        # 在线态：qr_available=False，请求二维码与刷新均返回 409 ONEBOT_ALREADY_ONLINE。
                         online_payload = {"configured": True, "status": "online", "ws_connections": 1, "inserted": 5}
                         with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=online_payload), \
                              patch("trivae.interfaces.web.routes.probe_onebot_health", return_value=online_payload):
@@ -956,7 +961,11 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                             self.assertEqual(qr_resp.status_code, 409)
                             self.assertEqual(qr_resp.json()["detail"]["error_code"], "ONEBOT_ALREADY_ONLINE")
 
-                    # 非回环直接监听时必须禁用二维码读取入口（防止无反向代理鉴权暴露登录二维码）。
+                            refresh_resp = await client.post("/api/system/onebot-qrcode/refresh")
+                            self.assertEqual(refresh_resp.status_code, 409)
+                            self.assertEqual(refresh_resp.json()["detail"]["error_code"], "ONEBOT_ALREADY_ONLINE")
+
+                    # 非回环直接监听时必须禁用二维码读取与刷新入口（防止无反向代理鉴权暴露登录二维码）。
                     remote_app = create_web_app(application, host="0.0.0.0", system_status_config=config)
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=remote_app), base_url="http://test") as client:
                         with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=offline_payload):
@@ -966,10 +975,99 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                         qr_resp = await client.get("/api/system/onebot-qrcode")
                         self.assertEqual(qr_resp.status_code, 403)
                         self.assertEqual(qr_resp.json()["detail"]["error_code"], "QR_LOCAL_ONLY")
+                        refresh_resp = await client.post("/api/system/onebot-qrcode/refresh")
+                        self.assertEqual(refresh_resp.status_code, 403)
+                        self.assertEqual(refresh_resp.json()["detail"]["error_code"], "QR_LOCAL_ONLY")
                 finally:
                     await application.aclose()
 
         self._run(scenario())
+
+    def test_refresh_onebot_qrcode_calls_napcat_webui_and_waits_for_new_png(self) -> None:
+        import hashlib
+        import subprocess
+        from unittest.mock import patch
+
+        from trivae.interfaces.web.system_status import (
+            OneBotQRCodeError,
+            SystemStatusConfig,
+            refresh_onebot_qrcode,
+        )
+
+        old_png = b"\x89PNG\r\n\x1a\n" + b"\x01" * 24
+        new_png = b"\x89PNG\r\n\x1a\n" + b"\x02" * 24
+        config = SystemStatusConfig(qr_docker_container="napcat")
+
+        reads = [
+            (old_png, 1_700_000_000_000),
+            (old_png, 1_700_000_000_000),
+            (new_png, 1_700_000_120_000),
+        ]
+        posted: list[tuple[str, str, dict[str, object], str | None]] = []
+
+        def fake_post(
+            base_url: str,
+            path: str,
+            payload: dict[str, object],
+            *,
+            credential: str | None = None,
+            timeout: float,
+        ) -> dict[str, object]:
+            posted.append((base_url, path, payload, credential))
+            if path == "/api/auth/login":
+                return {"code": 0, "data": {"Credential": "cred-token"}, "message": "success"}
+            return {"code": 0, "data": {"qrcodeurl": "https://txz.qq.com/p?k=new"}, "message": "success"}
+
+        webui_proc = subprocess.CompletedProcess(
+            args=["docker"],
+            returncode=0,
+            stdout='{"host":"127.0.0.1","port":6099,"token":"secret-webui-token"}',
+            stderr="",
+        )
+        with (
+            patch("trivae.interfaces.web.system_status.read_onebot_qrcode", side_effect=reads),
+            patch("trivae.interfaces.web.system_status.subprocess.run", return_value=webui_proc),
+            patch("trivae.interfaces.web.system_status._napcat_webui_post", side_effect=fake_post),
+            patch("trivae.interfaces.web.system_status.time.sleep", return_value=None),
+        ):
+            png, updated_ms = refresh_onebot_qrcode(config)
+
+        self.assertEqual(png, new_png)
+        self.assertEqual(updated_ms, 1_700_000_120_000)
+        expected_hash = hashlib.sha256(b"secret-webui-token.napcat").hexdigest()
+        self.assertEqual(
+            posted,
+            [
+                ("http://127.0.0.1:6099", "/api/auth/login", {"hash": expected_hash}, None),
+                ("http://127.0.0.1:6099", "/api/QQLogin/RefreshQRcode", {}, "cred-token"),
+            ],
+        )
+
+        # 非回环 WebUI host 必须被拒绝。
+        bad_host_proc = subprocess.CompletedProcess(
+            args=["docker"],
+            returncode=0,
+            stdout='{"host":"192.168.1.9","port":6099,"token":"secret-webui-token"}',
+            stderr="",
+        )
+        with (
+            patch("trivae.interfaces.web.system_status.read_onebot_qrcode", return_value=(old_png, 1_700_000_000_000)),
+            patch("trivae.interfaces.web.system_status.subprocess.run", return_value=bad_host_proc),
+        ):
+            with self.assertRaises(OneBotQRCodeError) as ctx:
+                refresh_onebot_qrcode(config)
+            self.assertEqual(ctx.exception.error_code, "QR_REFRESH_UNSAFE_HOST")
+
+        # NapCat 未写入新 PNG 时必须显式报 QR_REFRESH_STALE，不得静默返回旧码。
+        with (
+            patch("trivae.interfaces.web.system_status.read_onebot_qrcode", return_value=(old_png, 1_700_000_000_000)),
+            patch("trivae.interfaces.web.system_status.subprocess.run", return_value=webui_proc),
+            patch("trivae.interfaces.web.system_status._napcat_webui_post", side_effect=fake_post),
+            patch("trivae.interfaces.web.system_status._QR_FILE_SYNC_TIMEOUT_SECONDS", 0.0),
+        ):
+            with self.assertRaises(OneBotQRCodeError) as ctx:
+                refresh_onebot_qrcode(config)
+            self.assertEqual(ctx.exception.error_code, "QR_REFRESH_STALE")
 
 
 if __name__ == "__main__":  # pragma: no cover

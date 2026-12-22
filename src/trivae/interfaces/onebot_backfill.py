@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import threading
 import time
 import uuid
@@ -29,12 +30,15 @@ class OneBotBackfillSettings:
     """重连后自动拉取群历史消息的安全限额。"""
 
     enabled: bool = True
-    initial_delay_seconds: float = 2.0
+    initial_delay_seconds: float = 3.0
+    initial_delay_jitter_seconds: float = 3.0
     page_size: int = 50
     max_messages_per_group: int = 500
     max_lookback_hours: int = 48
     overlap_seconds: int = 60
     page_delay_seconds: float = 0.6
+    group_delay_seconds: float = 1.5
+    group_delay_jitter_seconds: float = 1.5
     action_timeout_seconds: float = 15.0
 
     @classmethod
@@ -224,6 +228,13 @@ async def _fetch_group_gap_messages(
     return ordered
 
 
+def _delay_with_jitter(base_seconds: float, jitter_seconds: float) -> float:
+    if base_seconds <= 0:
+        return 0.0
+    extra = random.uniform(0.0, jitter_seconds) if jitter_seconds > 0 else 0.0
+    return base_seconds + extra
+
+
 def capture_group_baselines(service: OneBotIngestService) -> dict[str, int | None]:
     """拍下当前白名单各群在库中的最新消息时间戳，防止实时消息抬高补采水位。"""
 
@@ -250,8 +261,9 @@ async def backfill_allowed_groups(
     if not allowed_groups:
         return OneBotBackfillSummary(groups_checked=0, inserted=0, duplicate=0, errors=0)
 
-    if settings.initial_delay_seconds > 0:
-        await asyncio.sleep(settings.initial_delay_seconds)
+    initial_wait = _delay_with_jitter(settings.initial_delay_seconds, settings.initial_delay_jitter_seconds)
+    if initial_wait > 0:
+        await asyncio.sleep(initial_wait)
 
     now_ms = int(time.time() * 1000) if now_ms_fn is None else now_ms_fn()
     lookback_floor_ms = now_ms - settings.max_lookback_hours * 3_600_000
@@ -259,7 +271,12 @@ async def backfill_allowed_groups(
     total_duplicate = 0
     total_errors = 0
 
-    for group_id in sorted(allowed_groups):
+    sorted_groups = sorted(allowed_groups)
+    for group_index, group_id in enumerate(sorted_groups):
+        if group_index > 0:
+            group_wait = _delay_with_jitter(settings.group_delay_seconds, settings.group_delay_jitter_seconds)
+            if group_wait > 0:
+                await asyncio.sleep(group_wait)
         if baseline_timestamps is not None and group_id in baseline_timestamps:
             latest_ts_ms = baseline_timestamps[group_id]
         else:

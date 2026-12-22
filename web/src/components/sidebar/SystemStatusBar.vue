@@ -13,6 +13,8 @@ const emit = defineEmits<{
   'status-change': [status: SystemStatusDTO | null]
 }>()
 
+const QR_VALID_MS = 115_000
+
 const status = ref<SystemStatusDTO | null>(null)
 const loading = ref(false)
 const loadError = ref('')
@@ -21,10 +23,12 @@ const qrObjectUrl = ref<string | null>(null)
 const qrUpdatedAtMs = ref<number | null>(null)
 const qrLoading = ref(false)
 const qrError = ref('')
+const qrNowMs = ref(Date.now())
 const justReconnected = ref(false)
 
 let normalPollTimer: ReturnType<typeof setInterval> | null = null
 let fastPollTimer: ReturnType<typeof setInterval> | null = null
+let qrClockTimer: ReturnType<typeof setInterval> | null = null
 let reconnectNoticeTimer: ReturnType<typeof setTimeout> | null = null
 
 const isOfflineAlert = computed(() => {
@@ -33,6 +37,13 @@ const isOfflineAlert = computed(() => {
 })
 
 const showQrSection = computed(() => Boolean(open.value && isOfflineAlert.value && status.value?.onebot.qr_available))
+
+const qrRemainingSeconds = computed(() => {
+  if (!qrUpdatedAtMs.value) return null
+  return Math.max(0, Math.ceil((qrUpdatedAtMs.value + QR_VALID_MS - qrNowMs.value) / 1000))
+})
+
+const qrExpired = computed(() => qrRemainingSeconds.value !== null && qrRemainingSeconds.value <= 0)
 
 const dotClass = computed(() => {
   if (!status.value) return 'muted'
@@ -145,32 +156,60 @@ function formatRelativeTime(timestampMs: number, nowMs: number): string {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
 }
 
+function stopQrClock(): void {
+  if (qrClockTimer !== null) {
+    clearInterval(qrClockTimer)
+    qrClockTimer = null
+  }
+}
+
+function startQrClock(): void {
+  qrNowMs.value = Date.now()
+  if (qrClockTimer === null) {
+    qrClockTimer = setInterval(() => {
+      qrNowMs.value = Date.now()
+    }, 1000)
+  }
+}
+
 function revokeQrUrl(): void {
+  stopQrClock()
   if (qrObjectUrl.value) {
     URL.revokeObjectURL(qrObjectUrl.value)
     qrObjectUrl.value = null
   }
+  qrUpdatedAtMs.value = null
 }
 
-async function loadQrCode(): Promise<void> {
+async function fetchQrCode(forceRefresh = false): Promise<void> {
   if (qrLoading.value) return
   qrLoading.value = true
   qrError.value = ''
   try {
-    const response = await fetch(`/api/system/onebot-qrcode?t=${Date.now()}`, { cache: 'no-store' })
-    if (response.status === 409) {
-      revokeQrUrl()
-      await refreshStatus()
-      return
-    }
+    const endpoint = forceRefresh
+      ? '/api/system/onebot-qrcode/refresh'
+      : `/api/system/onebot-qrcode?t=${Date.now()}`
+    const response = await fetch(endpoint, {
+      method: forceRefresh ? 'POST' : 'GET',
+      cache: 'no-store',
+    })
     if (!response.ok) {
       let message = `二维码加载失败（${response.status}）`
+      let errorCode = ''
       try {
-        const body = (await response.json()) as { detail?: { message?: string } | string }
+        const body = (await response.json()) as { detail?: { message?: string; error_code?: string } | string }
         if (typeof body.detail === 'string') message = body.detail
-        else if (body.detail?.message) message = body.detail.message
+        else if (body.detail) {
+          if (body.detail.message) message = body.detail.message
+          if (body.detail.error_code) errorCode = body.detail.error_code
+        }
       } catch {
         // 保留状态码提示
+      }
+      if (response.status === 409 && errorCode !== 'QR_REFRESH_IN_PROGRESS') {
+        revokeQrUrl()
+        await refreshStatus()
+        return
       }
       qrError.value = message
       return
@@ -179,12 +218,21 @@ async function loadQrCode(): Promise<void> {
     revokeQrUrl()
     qrObjectUrl.value = URL.createObjectURL(blob)
     const updatedHeader = response.headers.get('X-QR-Updated-At')
-    qrUpdatedAtMs.value = updatedHeader && /^\d+$/.test(updatedHeader) ? Number(updatedHeader) : null
+    qrUpdatedAtMs.value = updatedHeader && /^\d+$/.test(updatedHeader) ? Number(updatedHeader) : Date.now()
+    startQrClock()
   } catch (error) {
     qrError.value = error instanceof Error ? error.message : '网络异常，无法读取二维码'
   } finally {
     qrLoading.value = false
   }
+}
+
+function loadQrCode(): void {
+  void fetchQrCode(false)
+}
+
+function refreshQrCode(): void {
+  void fetchQrCode(true)
 }
 
 async function refreshStatus(options?: { silent?: boolean }): Promise<void> {
@@ -384,12 +432,12 @@ defineExpose({ openPanel, refreshStatus })
               class="system-qr-refresh"
               :disabled="qrLoading"
               data-testid="onebot-qr-refresh"
-              @click="loadQrCode"
+              @click="refreshQrCode"
             >
-              {{ qrLoading ? '加载中…' : '刷新二维码' }}
+              {{ qrLoading ? '生成中…' : '重新生成二维码' }}
             </button>
           </div>
-          <div class="system-qr-frame">
+          <div class="system-qr-frame" :class="{ 'is-expired': qrExpired }">
             <img
               v-if="qrObjectUrl"
               :src="qrObjectUrl"
@@ -399,10 +447,29 @@ defineExpose({ openPanel, refreshStatus })
             />
             <div v-else-if="qrLoading" class="system-qr-placeholder">正在拉取最新二维码…</div>
             <div v-else class="system-qr-placeholder text-danger">{{ qrError || '暂无可用二维码' }}</div>
+            <button
+              v-if="qrObjectUrl && qrExpired"
+              type="button"
+              class="system-qr-expired-overlay"
+              :disabled="qrLoading"
+              data-testid="onebot-qr-expired-overlay"
+              @click="refreshQrCode"
+            >
+              <span>二维码已过期</span>
+              <span class="system-qr-expired-cta">{{ qrLoading ? '生成中…' : '点击重新生成' }}</span>
+            </button>
           </div>
-          <p class="system-qr-hint">
-            <template v-if="qrUpdatedAtMs">生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 约 2 分钟有效 · </template>
-            扫码确认后将自动检测上线并补漏
+          <p v-if="qrError && qrObjectUrl" class="system-qr-error" role="alert">{{ qrError }}</p>
+          <p class="system-qr-hint" :class="{ 'text-danger': qrExpired }">
+            <template v-if="qrUpdatedAtMs && qrExpired">
+              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 已超过有效期，请重新生成后再扫码
+            </template>
+            <template v-else-if="qrUpdatedAtMs && qrRemainingSeconds !== null">
+              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 剩余约 {{ qrRemainingSeconds }} 秒 · 扫码确认后自动上线补漏
+            </template>
+            <template v-else>
+              扫码确认后将自动检测上线并补漏
+            </template>
           </p>
         </section>
       </div>

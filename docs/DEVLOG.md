@@ -4,6 +4,17 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · NapCat 登录二维码主动刷新、过期遮罩提示与补采跨群随机间隔
+
+- **根因排查（今早 `07:03` 掉线与 `09:11` 扫码刷新卡死）**：
+  1. `07:03:47` 腾讯下发 `[KickedOffLine]` 登录态失效通知（断线前近 10 小时 Trivae 零主动 QQ API 调用，`replied=0`），属云主机 IP + 协议端长期挂机的常规安全巡检；
+  2. `09:11:50` 扫到 `09:09:53` 生成的临期码后在 `09:11:53` 触发 `ErrType: 1 ErrCode: 10`。核查 `napcat.mjs` 确认 NapCat 仅在无人扫码过期（`ErrCode: 3`）时自动调用 `getQRCodePicture()`，遇 `ErrCode: 10` 后停更 `/app/napcat/cache/qrcode.png`，而 Trivae 原刷新按钮仅只读重拉旧图。
+- **修补内容**：
+  - **主动刷新二维码**：在 [system_status.py](../src/trivae/interfaces/web/system_status.py) 新增 `refresh_onebot_qrcode`（单飞锁防连点，校验回环地址后通过 NapCat 本机 WebUI `/api/auth/login` + `/api/QQLogin/RefreshQRcode` 触发重生并轮询确认新 PNG 落盘，未落盘显式报 `QR_REFRESH_STALE`）；在 [routes.py](../src/trivae/interfaces/web/routes.py) 与 [admin_routes.py](../src/trivae/interfaces/web/admin_routes.py) 新增 `POST /api/system/onebot-qrcode/refresh` 与 `POST /api/admin/onebot-qrcode/refresh`（沿用原本地/管理员鉴权与在线 `409` 护栏）。
+  - **前端有效期倒计时与过期遮罩**：在 [SystemStatusBar.vue](../web/src/components/sidebar/SystemStatusBar.vue)、[AdminOverviewTab.vue](../web/src/components/admin/AdminOverviewTab.vue) 与对应样式补充 115 秒倒计时、过期半透明遮罩与一键重新生成按钮，并显式展示刷新失败提示。
+  - **补采降突发节奏**：在 [onebot_backfill.py](../src/trivae/interfaces/onebot_backfill.py) 将重连补采初始延迟调整为 `3.0 + [0, 3.0]s` 随机抖动，并在跨群拉取间增加 `1.5 + [0, 1.5]s` 随机间隔（单测显式设 `0.0` 时零延迟）。
+- **验证**：用户指定小改跳过 Codex Review；本地通过 `ruff check src tests`、`mypy`（195 文件）、`pytest -q --tb=short -rs`（1,112 passed, 1 skipped）、`pnpm -C web lint && test && build`（111 passed）与 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，15 张截图目检无异常）。回滚方式：`git revert` 本提交并恢复云端对应应用文件与 `web/dist` 备份。
+
 ## 2026-12-22 · 修复云端定时晚报 DeepSeek 输出上限、JSON 未转义引号与单批校验失败中断
 
 - **根因排查（云端 `2026-12-21` 首期晚报失败）**：

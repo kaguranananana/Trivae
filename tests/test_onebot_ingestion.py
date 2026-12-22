@@ -1398,6 +1398,81 @@ class OneBotIngestionTests(unittest.TestCase):
 
                 asyncio.run(scenario())
 
+    def test_backfill_applies_initial_and_cross_group_jittered_delays(self) -> None:
+        import asyncio
+        import time
+        from unittest.mock import AsyncMock, patch
+
+        from trivae.interfaces.onebot_backfill import (
+            OneBotBackfillSettings,
+            OneBotWsActionClient,
+            backfill_allowed_groups,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "canonical.sqlite3"
+            now_sec = int(time.time())
+            with OneBotIngestService(db_path, allowed_group_ids=("31001", "31002", "31003")) as service:
+
+                async def scenario() -> None:
+                    client_holder: list[OneBotWsActionClient] = []
+
+                    async def fake_send(payload: dict[str, object]) -> None:
+                        client_holder[0].resolve_response(
+                            {
+                                "status": "ok",
+                                "retcode": 0,
+                                "echo": payload["echo"],
+                                "data": {"messages": []},
+                            }
+                        )
+
+                    action_client = OneBotWsActionClient(fake_send)
+                    client_holder.append(action_client)
+                    recorded_sleeps: list[float] = []
+
+                    async def fake_sleep(seconds: float) -> None:
+                        recorded_sleeps.append(seconds)
+
+                    with (
+                        patch("trivae.interfaces.onebot_backfill.asyncio.sleep", new=AsyncMock(side_effect=fake_sleep)),
+                        patch("trivae.interfaces.onebot_backfill.random.uniform", side_effect=[1.2, 0.5, 1.0]),
+                    ):
+                        summary = await backfill_allowed_groups(
+                            service,
+                            action_client,
+                            OneBotBackfillSettings(
+                                enabled=True,
+                                initial_delay_seconds=3.0,
+                                initial_delay_jitter_seconds=3.0,
+                                group_delay_seconds=1.5,
+                                group_delay_jitter_seconds=1.5,
+                                page_delay_seconds=0.0,
+                            ),
+                            now_ms_fn=lambda: now_sec * 1000,
+                        )
+                    self.assertEqual(summary.groups_checked, 3)
+                    # 1 次初始延迟 (3.0 + 1.2) + 2 次跨群延迟 (1.5 + 0.5, 1.5 + 1.0)，最后一组后不 sleep。
+                    self.assertEqual(recorded_sleeps, [4.2, 2.0, 2.5])
+
+                    # 显式设为 0 时不触发 sleep（兼容单测与快速手动补采配置）。
+                    recorded_sleeps.clear()
+                    with patch("trivae.interfaces.onebot_backfill.asyncio.sleep", new=AsyncMock(side_effect=fake_sleep)):
+                        await backfill_allowed_groups(
+                            service,
+                            action_client,
+                            OneBotBackfillSettings(
+                                enabled=True,
+                                initial_delay_seconds=0.0,
+                                group_delay_seconds=0.0,
+                                page_delay_seconds=0.0,
+                            ),
+                            now_ms_fn=lambda: now_sec * 1000,
+                        )
+                    self.assertEqual(recorded_sleeps, [])
+
+                asyncio.run(scenario())
+
     def test_onebot_monitor_debounce_alert_and_recovery_mail(self) -> None:
         from datetime import datetime, timedelta
 

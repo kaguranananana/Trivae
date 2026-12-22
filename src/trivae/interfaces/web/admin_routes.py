@@ -40,6 +40,7 @@ from .system_status import (
     collect_system_status,
     probe_onebot_health,
     read_onebot_qrcode,
+    refresh_onebot_qrcode,
 )
 
 _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
@@ -239,6 +240,33 @@ def create_admin_router(
                 )
         try:
             png_bytes, updated_at_ms = await asyncio.to_thread(read_onebot_qrcode, system_status_config)
+        except OneBotQRCodeError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error_code": exc.error_code, "message": exc.message},
+            ) from exc
+        headers = {"Cache-Control": "no-store"}
+        if updated_at_ms is not None:
+            headers["X-QR-Updated-At"] = str(updated_at_ms)
+        return Response(content=png_bytes, media_type="image/png", headers=headers)
+
+    @router.post("/onebot-qrcode/refresh")
+    async def admin_refresh_onebot_qrcode(request: Request) -> Response:
+        auth.require(request)
+        if not system_status_config.qr_configured:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "QR_NOT_CONFIGURED", "message": "未配置 OneBot 二维码读取来源"},
+            )
+        if system_status_config.onebot_health_url is not None:
+            health = await asyncio.to_thread(probe_onebot_health, system_status_config.onebot_health_url)
+            if health.get("status") == "online":
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error_code": "ONEBOT_ALREADY_ONLINE", "message": "NapCat 已在线，无需扫码"},
+                )
+        try:
+            png_bytes, updated_at_ms = await asyncio.to_thread(refresh_onebot_qrcode, system_status_config)
         except OneBotQRCodeError as exc:
             raise HTTPException(
                 status_code=exc.status_code,
