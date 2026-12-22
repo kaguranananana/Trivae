@@ -813,12 +813,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             projection["response_format"] = {"type": "json_object"}
         return projection
 
-    def _calibration_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
-        """校准阶段仅做轻量硬伤保底 Patch；对 DeepSeek Flash 关闭长链思考避免前台长时阻塞。"""
-
+    def fast_completion_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
+        """轻量结构化提取/核验阶段对 DeepSeek Flash 关闭长链思考，其余模型保持自身配置。"""
         if self._provider_name == "deepseek" and self._model_name == "deepseek-flash":
             return "none"
         return self._resolved_reasoning_effort()
+    _calibration_reasoning_effort = fast_completion_reasoning_effort
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:
         """复用同一精确能力 registry，允许显式配置覆盖默认 reasoning 档位。"""

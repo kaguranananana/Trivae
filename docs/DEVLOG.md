@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · 日报无损省 Token 优化（元数据压缩、占位过滤与分阶段思考控制）
+
+- **根因排查（云端真实 Trace 统计）**：云端 43 小时窗口（21,126 条消息）输入字符中，旧版每条消息的元数据头（`[mN 时间 昵称 msg=... offset=0]`）占 **81.5%**（126.7 万/155.4 万），纯媒体占位消息（`[图片]`/`[表情]`/`[语音]` 等）占 **19.3%**；同时 `deepseek-flash` 默认思考导致输出 Token 中 **75.7%** 消耗在 `reasoning_tokens`（单批 ~6.2k 思考 Token）。
+- **无损改造**：
+  - **纯媒体占位与孤立前情过滤**：在 [generator.py](../src/trivae/digest/generator.py) 的 `make_excerpts` 跳过无人回复的纯媒体占位消息，并复用 [tool_records.py](../src/trivae/query/evidence/tool_records.py) 的 `reply_key` 统一过滤、分页与渲染的回复容器身份（隔离不同合并转发内的重复来源 ID）；仅保留被本期有效新增消息直接回复的旧前情及其完整转发树，杜绝孤立 `ctx` 批次触发模型请求。
+  - **批内紧凑格式与逐字节预算一致**：按日分组（`=== YYYY-MM-DD ===`）、同分钟省略 `HH:MM`、去掉全量冗余 `msg=` 与 `offset=0`、同批回复直连短句柄 `->mN`（全批扫描构建句柄映射，支持同时间戳无 `seq` 场景下父消息后置并精确回填预算），使 `make_batches` 与 `_render_batch_text` 逐字节一致；同步精简综合阶段 `source_excerpts` 的冗余空字段。云端 24 小时快照（13,313 条）仿真显示批数由 **25 批降至 10 批**、紧凑总字符由 99.5 万降至 37.4 万（-62.4%）。
+  - **分阶段思考控制**：在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 暴露 `fast_completion_reasoning_effort()`（对 `deepseek-flash` 返回 `"none"`，其余模型保持自身配置），在 [bootstrap/digest.py](../src/trivae/bootstrap/digest.py) 与 [generator.py](../src/trivae/digest/generator.py) 对多批首轮阅读关闭思考，而单批终稿、最终综合及校验失败第 2 次纠错重试保留模型默认思考档位兜底质量；同步更新 [daily-digest.md](guides/daily-digest.md)。
+- **审查与验证**：经 Medium 级 `~/.agents/skills/codex-review/run-review.sh`（`gpt-6.3-astra`）两轮审查，第 1 轮发现 2 项 Important（跨转发容器回复键碰撞、跨期纯媒体回复残留孤立旧前情）与 1 项 Nit（同批父消息排序靠后丢失回复指向），全部根因修复并补齐 3 项回归测试；第 2 轮复检 `No issues found.`。验证通过：`ruff check src tests`、`mypy`（195 文件）、全量 `pytest`（**1,119 passed, 1 skipped**）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，2,588ms，`trace-c8408802f9604134b70a28009845249c`）及云端 `deepseek-flash` `reasoning_effort="none"` 真实探测（`finish_reason=stop`, `reasoning_tokens=0`）。按用户要求云端 `trivae-daily-digest.timer` 当前保持停用。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端 `.bak` 备份文件。
+
 ## 2026-12-22 · 收口 `hybrid_search` 时间衰减跨度并对齐降级口径
 
 - **根因**：[hybrid.py](../src/trivae/retrieval/hybrid.py) 原配置 `DEFAULT_RECENCY_HALF_LIFE_DAYS = 14.0` 与 `RECENCY_DECAY_FLOOR = 0.25`（4 倍跨度）与 `RRF_K = 60` 的窄分差（单路 #1 `1/61` 相对 #40 `1/100` 仅 1.64 倍、双路 #1 仅 3.28 倍）严重失配，导致 15 天前单路 #1 与 53 天前双路 #1 均会被今天第 40 名擦边消息反超，且语义降级叠加时间衰减时返回未衰减 BM25 分数与 `fts5_bm25 (semantic_degraded)` 描述，与实际排序不一致。

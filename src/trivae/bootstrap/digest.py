@@ -47,19 +47,38 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
     snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
     runtime: OpenAIAgentsRuntimeAdapter | None = None
 
-    async def completion(prompt: str) -> Any:
+    def get_runtime() -> OpenAIAgentsRuntimeAdapter:
         """沿用用户已配置的模型和登录状态，不新增 Provider 或凭据。"""
 
         nonlocal runtime
         if runtime is None:
             runtime = OpenAIAgentsRuntimeAdapter(settings=load_settings(model_id=model_id))
-        return await runtime.complete_text_with_observation(
+        return runtime
+
+    async def batch_completion(prompt: str) -> Any:
+        """多批首轮阅读使用轻量思考策略，避免每批消耗大量思考 Token。"""
+
+        active = get_runtime()
+        return await active.complete_text_with_observation(
             prompt,
-            max_tokens_override=runtime.max_output_tokens,
+            reasoning_effort_override=active.fast_completion_reasoning_effort(),
+            max_tokens_override=active.max_output_tokens,
+        )
+
+    async def synthesis_completion(prompt: str) -> Any:
+        """最终综合、单批终稿及校验重试保留模型默认思考档位以保证成稿质量。"""
+
+        active = get_runtime()
+        return await active.complete_text_with_observation(
+            prompt,
+            max_tokens_override=active.max_output_tokens,
         )
 
     try:
-        report = await DigestGenerator(completion).generate(snapshot, directory, run_id=run_id, resume=resume)
+        report = await DigestGenerator(
+            batch_completion,
+            synthesis_completion=synthesis_completion,
+        ).generate(snapshot, directory, run_id=run_id, resume=resume)
         write_digest_files(report, directory)
         return report
     except Exception:

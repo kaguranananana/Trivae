@@ -811,13 +811,21 @@ def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypa
             self.settings = settings
             self.max_output_tokens = 12_345
 
+        def fast_completion_reasoning_effort(self) -> str:
+            return "none"
+
         async def complete_text_with_observation(
             self,
             prompt: str,
             *,
+            reasoning_effort_override: str | None = None,
             max_tokens_override: int | None = None,
         ) -> CompletionResult:
-            observed_calls.append({"prompt_len": len(prompt), "max_tokens_override": max_tokens_override})
+            observed_calls.append({
+                "prompt_len": len(prompt),
+                "reasoning_effort_override": reasoning_effort_override,
+                "max_tokens_override": max_tokens_override,
+            })
             return CompletionResult(content='{"items":[]}', observation=None)
 
         async def aclose(self) -> None:
@@ -838,6 +846,7 @@ def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypa
     assert report["items"] == []
     assert len(observed_calls) == 1
     assert observed_calls[0]["max_tokens_override"] == 12_345
+    assert observed_calls[0]["reasoning_effort_override"] is None
     assert closed == [True]
 
 
@@ -984,3 +993,227 @@ def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> 
 
     report = asyncio.run(DigestGenerator(resumed_run).generate(snapshot, directory, run_id="legacy", resume=True))
     assert resumed_calls == 2 and len(report["items"]) == 1
+
+
+def test_make_excerpts_skips_unreplied_media_placeholders_but_keeps_replied_and_text(tmp_path: Path) -> None:
+    """无人回复的纯媒体占位不送模型；被有效文字回复的占位父消息及含文字/文件名消息完整保留。"""
+
+    database = tmp_path / "placeholders.sqlite3"
+    _import(database, tmp_path, [
+        make_message("img_only", 1, 1000, "[图片]"),
+        make_message("face_combo", 2, 2000, "[表情] [动画表情]"),
+        make_message("img_replied_by_face", 3, 3000, "[图片]"),
+        make_message("face_reply", 4, 4000, "[表情]", reply_to="img_replied_by_face"),
+        make_message("img_replied_by_text", 5, 5000, "[图片]"),
+        make_message("text_reply", 6, 6000, "这个报错把超时改大即可", reply_to="img_replied_by_text"),
+        make_message("img_with_text", 7, 7000, "[图片] 架构图见上"),
+        make_message("named_file", 8, 8000, "[文件:设计方案.pdf]"),
+    ])
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=9000)
+    excerpts = make_excerpts(snapshot)
+    assert [item.message.source_message_id for item in excerpts] == [
+        "img_replied_by_text",
+        "text_reply",
+        "img_with_text",
+        "named_file",
+    ]
+    assert [item.handle for item in excerpts] == ["m1", "m2", "m3", "m4"]
+
+    # 纯媒体占位窗口不发起模型调用。
+    only_media_db = tmp_path / "only_media.sqlite3"
+    _import(only_media_db, tmp_path, [make_message("p1", 1, 1000, "[图片]"), make_message("p2", 2, 2000, "[语音]")])
+    only_media_snapshot = read_digest_snapshot(only_media_db, start_timestamp=0, end_timestamp=3000)
+    complete = Mock(side_effect=AssertionError("placeholder-only window must not call model"))
+    report = asyncio.run(DigestGenerator(complete).generate(only_media_snapshot, tmp_path / "empty_out", run_id="ph"))
+    assert report["items"] == [] and report["batch_count"] == 0
+
+
+def test_compact_batch_format_elides_redundant_metadata_and_links_in_batch_replies(tmp_path: Path) -> None:
+    """紧凑格式按日分组、同分钟省略时间、去掉冗余 msg=/offset=0，并仅对同批父消息标注 ->mN。"""
+
+    from trivae.digest.generator import _render_batch_text
+
+    database = tmp_path / "compact.sqlite3"
+    t1 = int(datetime(2026, 12, 21, 15, 23, 5, tzinfo=TIMEZONE).timestamp() * 1000)
+    t2 = int(datetime(2026, 12, 21, 15, 23, 42, tzinfo=TIMEZONE).timestamp() * 1000)
+    t3 = int(datetime(2026, 12, 21, 15, 24, 10, tzinfo=TIMEZONE).timestamp() * 1000)
+    t4 = int(datetime(2026, 12, 22, 9, 5, 0, tzinfo=TIMEZONE).timestamp() * 1000)
+    _import(database, tmp_path, [
+        make_message("orig_1", 1, t1, "工具入口 https://example.com/a"),
+        make_message("orig_2", 2, t2, "同分钟回复实测可用", reply_to="orig_1"),
+        make_message("orig_3", 3, t3, "第一行说明\n第二行细节"),
+        make_message("orig_4", 4, t4, "跨天补充说明", reply_to="orig_1"),
+    ])
+    snapshot = read_digest_snapshot(database, start_timestamp=t1 - 1000, end_timestamp=t4 + 1000)
+    excerpts = make_excerpts(snapshot)
+    rendered = _render_batch_text(list(excerpts))
+    assert "=== 2026-12-21 ===" in rendered
+    assert "=== 2026-12-22 ===" in rendered
+    assert "msg=" not in rendered and "offset=0" not in rendered
+    assert "m1 15:23 " in rendered
+    # 同分钟第二条省略时间并直连回复句柄 m1。
+    assert "m2 15:23" not in rendered
+    assert "->m1: 同分钟回复实测可用" in rendered
+    # 多行消息正文换行输出。
+    assert ":\n第一行说明\n第二行细节\n" in rendered
+
+    # 强制跨批时，后一批不得泄露前批句柄 ->m1，避免模型误引用批外来源。
+    small_batches = make_batches(excerpts, batch_chars=120)
+    assert len(small_batches) >= 2
+    for batch in small_batches:
+        text = _render_batch_text(batch)
+        assert len(text) <= 120
+    last_batch_text = _render_batch_text(small_batches[-1])
+    if all(item.handle != "m1" for item in small_batches[-1]):
+        assert "->m1" not in last_batch_text
+
+
+def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_for_synthesis_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """多批首轮阅读关闭长链思考省 Token，校验重试与最终综合保留默认思考档位保质量。"""
+
+    database = tmp_path / "staged.sqlite3"
+    stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
+    _import(database, tmp_path, [make_message("g1", 1, stamp, "实操经验甲")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("g2", 2, stamp + 1000, "实操经验乙")], group="222", name="乙群")
+    observed: list[dict[str, object]] = []
+
+    class StubRuntime:
+        def __init__(self, *, settings: object) -> None:
+            self.settings = settings
+            self.max_output_tokens = 8192
+
+        def fast_completion_reasoning_effort(self) -> str:
+            return "none"
+
+        async def complete_text_with_observation(
+            self,
+            prompt: str,
+            *,
+            reasoning_effort_override: str | None = None,
+            max_tokens_override: int | None = None,
+        ) -> CompletionResult:
+            call_idx = len(observed)
+            observed.append({
+                "reasoning_effort_override": reasoning_effort_override,
+                "max_tokens_override": max_tokens_override,
+                "is_synthesis": "以下是完整分批阅读" in prompt,
+            })
+            if call_idx == 0:
+                # batch-1 首轮故意返回错位摘录，验证第 2 次纠错重试恢复默认思考。
+                return CompletionResult(content=json.dumps({"items": [_item("m1", "不存在的摘录")]}, ensure_ascii=False))
+            if call_idx == 1:
+                return CompletionResult(content=json.dumps({"items": [_item("m1", "实操经验甲")]}, ensure_ascii=False))
+            if call_idx == 2:
+                return CompletionResult(content=json.dumps({"items": [_item("m2", "实操经验乙")]}, ensure_ascii=False))
+            return CompletionResult(
+                content=json.dumps({"items": [{**_item("m1", "实操经验甲"), "sources": ["r1"]}]}, ensure_ascii=False)
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(bootstrap, "load_settings", lambda *, model_id=None: {"model_id": model_id})
+    monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", StubRuntime)
+    report = asyncio.run(
+        bootstrap.generate_report(
+            database,
+            tmp_path / "staged-run",
+            run_id="staged-run",
+            start=stamp - 60_000,
+            end=stamp + 60_000,
+            model_id="deepseek-flash",
+        )
+    )
+    assert len(report["items"]) == 1
+    assert [entry["reasoning_effort_override"] for entry in observed] == ["none", None, "none", None]
+    assert [entry["is_synthesis"] for entry in observed] == [False, False, False, True]
+    assert all(entry["max_tokens_override"] == 8192 for entry in observed)
+
+
+def test_forward_container_reply_keys_do_not_collide_across_forwards(tmp_path: Path) -> None:
+    """两份合并转发各自包含相同来源 ID 时，第二份转发内的回复必须绑定到自身容器的父消息。"""
+
+    from trivae.digest.generator import _render_batch_text
+
+    database = tmp_path / "fwd_reply.sqlite3"
+    fwd1 = make_message("fwd1", 1, 1000, "", message_type="forward")
+    fwd1["content"]["elements"] = [{"type": "forward", "data": {"messages": [
+        make_message("1", 1, 900, "甲方案"),
+    ]}}]
+    fwd2 = make_message("fwd2", 2, 2000, "", message_type="forward")
+    fwd2["content"]["elements"] = [{"type": "forward", "data": {"messages": [
+        make_message("1", 1, 1800, "乙方案"),
+        make_message("2", 2, 1900, "实测有效", reply_to="1"),
+    ]}}]
+    _import(database, tmp_path, [fwd1, fwd2])
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+    excerpts = make_excerpts(snapshot)
+    assert [item.text for item in excerpts] == ["甲方案", "乙方案", "实测有效"]
+    rendered = _render_batch_text(list(excerpts))
+    assert "m3 " in rendered
+    assert "->m2 fwd: 实测有效" in rendered
+    assert "->m1 fwd: 实测有效" not in rendered
+
+
+def test_cross_window_placeholder_reply_drops_orphaned_context_and_keeps_substantive_reply_context(
+    tmp_path: Path,
+) -> None:
+    """跨期仅含纯媒体回复时不残留孤立旧前情（0 模型调用）；有效文字回复仍保留旧父消息及转发树。"""
+
+    # 1. 跨期纯表情回复旧教程 -> 0 有效片段、0 模型调用。
+    db_only_ph = tmp_path / "cross_ph.sqlite3"
+    _import(db_only_ph, tmp_path, [
+        make_message("old_guide", 1, 1000, "昨日详细部署教程"),
+        make_message("emoji_reply", 2, 3000, "[表情]", reply_to="old_guide"),
+    ])
+    snap_only_ph = read_digest_snapshot(db_only_ph, start_timestamp=2000, end_timestamp=4000)
+    assert make_excerpts(snap_only_ph) == ()
+    complete = Mock(side_effect=AssertionError("orphaned context must not call model"))
+    report = asyncio.run(DigestGenerator(complete).generate(snap_only_ph, tmp_path / "ph_out", run_id="ctx-ph"))
+    assert report["items"] == [] and report["batch_count"] == 0
+
+    # 2. 跨期有效文字回复旧转发树，同时另一条纯表情回复另一条旧教程 -> 仅保留有效回复关联的前情树。
+    db_mixed = tmp_path / "cross_mixed.sqlite3"
+    old_fwd = make_message("old_fwd", 1, 1000, "", message_type="forward")
+    old_fwd["content"]["elements"] = [{"type": "forward", "data": {"messages": [
+        make_message("in1", 1, 900, "旧转发里的配置参数"),
+    ]}}]
+    _import(db_mixed, tmp_path, [
+        old_fwd,
+        make_message("old_orphan", 2, 1100, "不该被保留的孤立旧教程"),
+        make_message("real_reply", 3, 3000, "按这个参数跑通了", reply_to="old_fwd"),
+        make_message("ph_reply", 4, 3100, "[图片]", reply_to="old_orphan"),
+    ])
+    snap_mixed = read_digest_snapshot(db_mixed, start_timestamp=2000, end_timestamp=4000)
+    excerpts = make_excerpts(snap_mixed)
+    assert [item.text for item in excerpts] == ["旧转发里的配置参数", "按这个参数跑通了"]
+    assert [item.context_only for item in excerpts] == [True, False]
+
+
+def test_in_batch_reply_to_later_sorted_parent_preserves_link_and_exact_batch_budget(tmp_path: Path) -> None:
+    """同时间戳、缺失序号下父消息排在回复之后时，仍保留 ->m2 指向且分页预算与实际渲染逐字节一致。"""
+
+    from trivae.digest.generator import _render_batch_text
+
+    database = tmp_path / "reverse_order.sqlite3"
+    # 故意让回复的 source_message_id 字典序小于父消息、同时间戳且无 seq，使回复排在父消息之前。
+    reply_msg = make_message("a_reply", 0, 5000, "这个问题已修复", reply_to="z_parent")
+    parent_msg = make_message("z_parent", 0, 5000, "[图片]")
+    reply_msg["seq"] = None
+    parent_msg["seq"] = None
+    _import(database, tmp_path, [reply_msg, parent_msg])
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=6000)
+    excerpts = make_excerpts(snapshot)
+    assert [item.message.source_message_id for item in excerpts] == ["a_reply", "z_parent"]
+    rendered = _render_batch_text(list(excerpts))
+    assert "m1 " in rendered and "->m2: 这个问题已修复" in rendered
+
+    # 验证刚好卡在回填长度边界时，make_batches 会准确切批，确保每批渲染严格 <= batch_chars。
+    exact_len = len(rendered)
+    assert len(make_batches(excerpts, batch_chars=exact_len)) == 1
+    split_batches = make_batches(excerpts, batch_chars=exact_len - 1)
+    assert len(split_batches) == 2
+    for batch in split_batches:
+        assert len(_render_batch_text(batch)) <= exact_len - 1
