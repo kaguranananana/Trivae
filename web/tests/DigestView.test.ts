@@ -526,6 +526,65 @@ describe('DigestView', () => {
       vi.useRealTimers()
     }
   })
+
+  it('does not count superseded non-resumable failed runs in the actionable badge', async () => {
+    mockedApi.digests.mockResolvedValue({ items: [] })
+    mockedAdminApi.authStatus.mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    mockedAdminApi.digestStatus.mockResolvedValue({
+      job: {
+        running: false,
+        external_running: false,
+        action: null,
+        run_id: null,
+        started_at_ms: null,
+        finished_at_ms: null,
+        last_result: null,
+        last_error: null,
+      },
+      schedule_paused: false,
+      effective_model: { status: 'ready', profile_id: 'gpt-6.3-astra', model: 'gpt-6.3-astra' },
+      mail_configured: true,
+      recipient: 'owner@example.com',
+      mail_error: null,
+      runs: [
+        {
+          run_id: '20261221-old-1',
+          kind: 'formal',
+          day: '2026-12-21',
+          status: 'generation_failed',
+          created_at: '2026-12-21T22:00:00+08:00',
+          sent_at: null,
+          last_error: 'old error',
+          has_report: false,
+          item_count: null,
+          root_message_count: null,
+          can_resume: false,
+          can_send: false,
+        },
+        {
+          run_id: '20261222-latest',
+          kind: 'formal',
+          day: '2026-12-21',
+          status: 'generation_failed',
+          created_at: '2026-12-22T17:14:00+08:00',
+          sent_at: null,
+          last_error: 'latest error',
+          has_report: false,
+          item_count: null,
+          root_message_count: null,
+          can_resume: true,
+          can_send: false,
+        },
+      ],
+    })
+
+    const wrapper = mount(DigestView)
+    await flushPromises()
+    expect(wrapper.find('.digest-alert-badge').text()).toBe('1 待处理')
+    expect(wrapper.find('[data-testid="digest-resume-20261221-old-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="digest-resume-20261222-latest"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
 
 describe('SourceSidePanel web source', () => {

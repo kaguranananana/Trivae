@@ -20,7 +20,12 @@ from trivae.config.runtime_control import (
 )
 from trivae.config.runtime_control_store import read_control_config_readonly
 from trivae.config.settings import ModelSettings, load_settings
-from trivae.data.storage.sqlite_digest import SQLiteDigestState, read_digest_snapshot
+from trivae.data.storage.sqlite_digest import (
+    SQLiteDigestState,
+    non_resumable_reason,
+    read_digest_snapshot,
+    read_saved_inventory_bounds,
+)
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.generator import DigestGenerator
 from trivae.digest.mail import MailNotSubmittedError, MailSettings, send_digest_mail
@@ -83,11 +88,15 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
 
     control_config = read_control_config_readonly(default_control_database_path(database))
     excluded_sessions = excluded_digest_session_ids(control_config)
+    # 断点续跑按原快照修订锁定上界，防止实时采集新消息推高全局 revision 误伤原窗口或提前跳过新消息。
+    saved_bounds = read_saved_inventory_bounds(directory) if resume else None
+    saved_revision = None if saved_bounds is None else saved_bounds[0]
     snapshot = read_digest_snapshot(
         database,
         start_timestamp=start,
         end_timestamp=end,
         after_revision=after_revision,
+        through_revision=saved_revision,
         excluded_session_ids=excluded_sessions,
     )
     runtime: OpenAIAgentsRuntimeAdapter | None = None
@@ -232,8 +241,9 @@ async def resume_and_deliver_report(
         try:
             run = state.get(run_id)
             if run["status"] != "sent":
-                if run["status"] not in ("generating", "generation_failed"):
-                    raise ValueError("显式续跑只用于生成中断；已生成正文请检查状态并使用补发邮件")
+                reason = non_resumable_reason(run, state.all_runs())
+                if reason is not None:
+                    raise ValueError(reason)
                 previous = state.last_sent()
                 state.update(run_id, "generating")
                 extra_kwargs: dict[str, Any] = {"model_id": model_id} if model_id is not None else {}

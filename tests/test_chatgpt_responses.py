@@ -960,3 +960,69 @@ def test_metadata_does_not_hide_failure_or_wrong_response_identity(terminal, exp
         finally:
             await model.close()
     asyncio.run(run())
+
+
+def test_keepalive_events_are_ignored_before_completion_and_counted():
+    """长耗时流中的 keepalive 心跳应被严格校验后跳过，不得中断流式补全。"""
+
+    async def run():
+        observations = []
+        stream_body = sse(
+            {"type": "keepalive"},
+            {"type": "keepalive", "sequence_number": 2},
+            completed([message('{"items":[]}')]),
+        )
+        model = ChatGPTResponsesModel(
+            MODEL,
+            FakeAuth(),
+            observer=observations.append,
+            client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=stream_body)
+                )
+            ),
+        )
+        runtime = OpenAIAgentsRuntimeAdapter(model=model, settings=settings())
+        try:
+            result = await runtime.complete_text_with_observation("Return JSON.")
+            assert result.content == '{"items":[]}'
+            assert result.observation.transport["stream_completed"] is True
+            assert result.observation.transport["keepalive_events"] == 2
+            assert observations[-1]["keepalive_events"] == 2
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "event,code",
+    [
+        ({"type": "keepalive", "extra": "not-allowed"}, "MALFORMED_STREAM"),
+        ({"type": "keepalive", "sequence_number": True}, "MALFORMED_STREAM"),
+        ({"type": "keepalive", "sequence_number": -1}, "MALFORMED_STREAM"),
+        ({"type": "keepalive"}, "STREAM_INTERRUPTED"),
+    ],
+)
+def test_keepalive_invalid_payload_or_without_terminal_remains_explicit(event, code):
+    """keepalive 不放宽额外字段/非法序号，且单独出现绝不算流完成。"""
+
+    async def run():
+        model = ChatGPTResponsesModel(
+            MODEL,
+            FakeAuth(),
+            client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse(event))
+                )
+            ),
+        )
+        try:
+            with pytest.raises(ChatGPTResponsesError) as failure:
+                await model.get_response(**sdk_args())
+            assert failure.value.code == code
+            assert failure.value.safe_observation["stream_completed"] is False
+        finally:
+            await model.close()
+
+    asyncio.run(run())

@@ -211,6 +211,11 @@ def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.Mon
     state_path = db_path.with_name("trivae.digest.sqlite3")
     report_dir = db_path.parent / "digests" / "20261222-220000-fail"
     report_dir.mkdir(parents=True, exist_ok=True)
+    # 待补发 2026-12-21 发送后水位将为 1，因此 2026-12-22 失败任务以 after_revision=1、revision=2 落盘快照。
+    (report_dir / "inventory.json").write_text(
+        json.dumps({"revision": 2, "after_revision": 1, "messages": []}),
+        encoding="utf-8",
+    )
     state = SQLiteDigestState(state_path)
     state.create("20261222-220000-fail", "2026-12-22", 1000, 2000, report_dir, "2026-12-22T22:00:00+08:00")
     state.update("20261222-220000-fail", "generation_failed", error="HTTP 402")
@@ -240,13 +245,15 @@ def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.Mon
     state.close()
 
     runs = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
-    assert runs["20261222-220000-fail"]["can_resume"] is True
+    # 存在跨日待补发任务时禁止续跑其他失败任务，防止重复投递；补发完成后才恢复可续跑。
+    assert runs["20261222-220000-fail"]["can_resume"] is False
     assert runs["20261222-220000-fail"]["can_send"] is False
     assert runs["20261221-220000-ready"]["can_resume"] is False
     assert runs["20261221-220000-ready"]["can_send"] is True
 
-    # 错误状态拒绝
+    # 错误状态及跨日待发期间均拒绝
     assert client.post("/api/admin/digests/20261221-220000-ready/resume", json={}).status_code == 409
+    assert client.post("/api/admin/digests/20261222-220000-fail/resume", json={}).status_code == 409
     assert client.post("/api/admin/digests/20261222-220000-fail/send").status_code == 409
 
     with patch("trivae.bootstrap.digest.send_digest_mail", return_value="<msg-1@example.com>"):
@@ -255,6 +262,9 @@ def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.Mon
         _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
     assert client.get("/api/admin/digests/status").json()["job"]["last_result"]["status"] == "sent"
     assert client.post("/api/admin/digests/20261221-220000-ready/send").status_code == 409
+
+    runs_ready_to_resume = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
+    assert runs_ready_to_resume["20261222-220000-fail"]["can_resume"] is True
 
     async def fake_resume_gen(_db: Path, directory: Path, *, run_id: str, **_kwargs):
         return {
@@ -277,6 +287,83 @@ def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.Mon
         assert resume_resp.status_code == 202
         _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
     assert client.get("/api/admin/digests/status").json()["job"]["last_result"]["status"] == "sent"
+
+
+def test_digest_superseded_and_already_sent_runs_are_not_resumable(
+    admin_env, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from trivae.bootstrap.digest import resume_and_deliver_report
+
+    client, db_path, _, _ = admin_env
+    monkeypatch.setenv("TRIVAE_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("TRIVAE_SMTP_PORT", "465")
+    monkeypatch.setenv("TRIVAE_SMTP_USERNAME", "bot@example.com")
+    monkeypatch.setenv("TRIVAE_SMTP_PASSWORD", "app-pass")
+    monkeypatch.setenv("TRIVAE_MAIL_FROM", "bot@example.com")
+    monkeypatch.setenv("TRIVAE_MAIL_TO", "owner@example.com")
+    mail = MailSettings("smtp.example.com", 465, "bot@example.com", "app-pass", "bot@example.com", "owner@example.com")
+
+    state_path = db_path.with_name("trivae.digest.sqlite3")
+    base_dir = db_path.parent / "digests" / "20261220-220000-base"
+    old_dir = db_path.parent / "digests" / "20261221-220000-old"
+    day21_dir = db_path.parent / "digests" / "20261222-003000-day21"
+    day22_dir = db_path.parent / "digests" / "20261222-220000-day22"
+    missing_inv_dir = db_path.parent / "digests" / "20261223-220000-missing"
+    for folder in (base_dir, old_dir, day21_dir, day22_dir, missing_inv_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+    # 两个跨日失败任务基于同一已发送水位 10：(10, 15] 与 (10, 20]；missing_inv_dir 缺少 inventory.json。
+    (old_dir / "inventory.json").write_text(json.dumps({"revision": 12, "after_revision": 10, "messages": []}), encoding="utf-8")
+    (day21_dir / "inventory.json").write_text(json.dumps({"revision": 15, "after_revision": 10, "messages": []}), encoding="utf-8")
+    (day22_dir / "inventory.json").write_text(json.dumps({"revision": 20, "after_revision": 10, "messages": []}), encoding="utf-8")
+
+    state = SQLiteDigestState(state_path)
+    state.create("20261220-220000-base", "2026-12-20", 0, 1000, base_dir, "2026-12-20T22:00:00+08:00")
+    state.update("20261220-220000-base", "sent", revision=10, sent_at="2026-12-20T22:02:00+08:00")
+    state.create("20261221-220000-old", "2026-12-21", 1000, 2000, old_dir, "2026-12-21T22:00:00+08:00")
+    state.update("20261221-220000-old", "generation_failed", error="length limit")
+    state.create("20261222-003000-day21", "2026-12-21", 1000, 3000, day21_dir, "2026-12-22T00:30:00+08:00")
+    state.update("20261222-003000-day21", "generation_failed", error="HTTP 402")
+    state.create("20261222-220000-day22", "2026-12-22", 1000, 4000, day22_dir, "2026-12-22T22:00:00+08:00")
+    state.update("20261222-220000-day22", "generation_failed", error="timeout")
+    state.create("20261223-220000-missing", "2026-12-23", 1000, 5000, missing_inv_dir, "2026-12-23T22:00:00+08:00")
+    state.update("20261223-220000-missing", "generation_failed", error="crashed before snapshot")
+    state.close()
+
+    runs = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
+    # 同日旧失败与缺少 inventory.json 的任务不可续跑；最新且起点匹配水位的任务（即使尚未生成 trace.jsonl）可续跑
+    assert runs["20261221-220000-old"]["can_resume"] is False
+    assert runs["20261223-220000-missing"]["can_resume"] is False
+    assert runs["20261222-003000-day21"]["can_resume"] is True
+    assert runs["20261222-220000-day22"]["can_resume"] is True
+    assert client.post("/api/admin/digests/20261221-220000-old/resume", json={}).status_code == 409
+    assert client.post("/api/admin/digests/20261223-220000-missing/resume", json={}).status_code == 409
+    with pytest.raises(ValueError, match="缺少有效的数据快照"):
+        asyncio.run(resume_and_deliver_report(db_path, state_path, "20261223-220000-missing", mail))
+
+    # 跨日待发邮件存在时（如 day22 进入 send_failed），必须阻止续跑其他日期的旧任务，防止重复投递
+    state = SQLiteDigestState(state_path)
+    state.update("20261222-220000-day22", "send_failed", revision=20, error="SMTP reset")
+    state.close()
+    runs_pending = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
+    assert runs_pending["20261222-003000-day21"]["can_resume"] is False
+    assert client.post("/api/admin/digests/20261222-003000-day21/resume", json={}).status_code == 409
+    with pytest.raises(ValueError, match="待发送或待确认"):
+        asyncio.run(resume_and_deliver_report(db_path, state_path, "20261222-003000-day21", mail))
+
+    # 恢复 day22 为 generation_failed，若 day21 续跑成功并推进已发送水位至 15，
+    # 原基于水位 10 的 day22 (10, 20] 与新水位 15 起点不再一致，Web 和 CLI 必须统一拒绝
+    state = SQLiteDigestState(state_path)
+    state.update("20261222-220000-day22", "generation_failed", error="timeout")
+    state.update("20261222-003000-day21", "sent", revision=15, sent_at="2026-12-22T01:00:00+08:00")
+    state.close()
+
+    runs_after = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
+    assert runs_after["20261222-220000-day22"]["can_resume"] is False
+    assert client.post("/api/admin/digests/20261222-220000-day22/resume", json={}).status_code == 409
+    with pytest.raises(ValueError, match="原快照起点不一致"):
+        asyncio.run(resume_and_deliver_report(db_path, state_path, "20261222-220000-day22", mail))
 
 
 def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env) -> None:

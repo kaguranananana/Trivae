@@ -33,30 +33,28 @@ _EVENT_ADAPTER: TypeAdapter[Any] = TypeAdapter(Annotated[ResponseStreamEvent, Fi
 class _ResponseMetadataEvent(BaseModel):
     """订阅服务已实测的旁路事件；官方 Codex 支持，Python SDK 联合类型尚未包含。"""
 
-    # 仅扩展已证实的 envelope，不放宽其它事件或接受未知顶层业务字段。
     model_config = ConfigDict(strict=True, extra="forbid")
-    # 只接受这个已验证的扩展名称，不能把其它未知 tag 一并放行。
     type: Literal["response.metadata"]
-    # 响应身份必须非空，后续用它关联同流元数据与完成终态。
     response_id: Annotated[str, Field(min_length=1)]
-    # 严格整数约束同时拒绝字符串、布尔值和负序号。
     sequence_number: Annotated[int, Field(ge=0)]
-    # Provider 自有元数据保留 JSON 形状，不能当 assistant 内容、Usage 或成功终态。
     metadata: dict[str, JsonValue]
+
+
+class _KeepaliveEvent(BaseModel):
+    """长耗时流式响应中的服务端保活心跳；不含业务正文，不得视作成功终态。"""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    type: Literal["keepalive"]
+    sequence_number: Annotated[int, Field(ge=0)] | None = None
 
 
 class _NestedResponseErrorDetail(BaseModel):
     """订阅服务实测的错误叶子；不把外层 SSE 类型误当作错误代码。"""
 
-    # 仅接受已证实字段与严格 JSON 类型，拒绝夹带 output 或其它业务正文。
     model_config = ConfigDict(strict=True, extra="forbid")
-    # 保留 Provider 的真实错误类别，不将内层类别与外层 SSE type 混淆。
     type: Annotated[str, Field(min_length=1)]
-    # 实际叶子代码驱动既有 stops_inference，不能用外层 error 替代额度代码。
     code: Annotated[str, Field(min_length=1)]
-    # 非空消息来自 Provider；进入公开异常和 Trace 前仍由认证边界脱敏。
     message: Annotated[str, Field(min_length=1)]
-    # 真实额度响应的 param 为 null；字段必须存在，也允许明确的字符串参数名。
     param: str | None
 
 
@@ -64,11 +62,8 @@ class _NestedResponseErrorEvent(BaseModel):
     """HTTP 200 SSE 中实测的嵌套 error envelope；独立于既有平铺 error。"""
 
     model_config = ConfigDict(strict=True, extra="forbid")
-    # 仅扩展本次已证实的 error 事件，不泛化放行未知 SSE tag。
     type: Literal["error"]
-    # 序号保持严格非负整数，不能用布尔值或字符串绕过协议合同。
     sequence_number: Annotated[int, Field(ge=0)]
-    # 叶子独立严格校验后才允许分类，不直接信任外层嵌套字典。
     error: _NestedResponseErrorDetail
 
 
@@ -297,6 +292,7 @@ class ChatGPTResponsesModel(Model):
             "chunk_count": 0,
             "request": self.request_projection(json_mode=is_json_mode),
             "metadata_events": [],
+            "keepalive_events": 0,
         }
         try:
             await self._validate_model()
@@ -346,6 +342,10 @@ class ChatGPTResponsesModel(Model):
                         raw = json.loads(data)
                         event_type = raw.get("type")
                         # 只有确证的订阅旁路事件进入专用合同，标准事件继续 SDK 路径。
+                        if event_type == "keepalive":
+                            _KeepaliveEvent.model_validate(raw)
+                            observation["keepalive_events"] = cast(int, observation["keepalive_events"]) + 1
+                            continue
                         if event_type == "response.metadata":
                             # 显式验证订阅扩展；其它未知类型仍进入原 SDK 严格判别联合。
                             metadata = _ResponseMetadataEvent.model_validate(raw)

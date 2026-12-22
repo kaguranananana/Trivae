@@ -1334,3 +1334,142 @@ def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path:
     asyncio.run(DigestGenerator(single_complete).generate(single_snap, tmp_path / "single-out", run_id="single"))
     assert len(single_prompts) == 1
     assert single_prompts[0].startswith(_SINGLE_BATCH_INSTRUCTIONS)
+
+
+def test_resume_succeeds_after_live_messages_outside_window_and_preserves_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实时采集推高全局 revision 但原窗口消息未变时，断点续跑必须成功并保留原修订水位。"""
+
+    database = tmp_path / "chat.sqlite3"
+    _import(database, tmp_path, [make_message("m1", 1, 1000, "甲群有效实操经验")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("m2", 2, 1500, "乙群有效工具推荐")], group="222", name="乙群")
+
+    calls: list[str] = []
+    fail_second = True
+
+    class FakeRuntime:
+        max_output_tokens = 4096
+
+        def fast_completion_reasoning_effort(self) -> None:
+            return None
+
+        async def complete_text_with_observation(self, prompt: str, **_kwargs: object) -> CompletionResult:
+            calls.append(prompt)
+            if "以下是完整分批阅读" in prompt:
+                return CompletionResult(json.dumps({"items": [{**_item("m1", "甲群有效实操经验"), "sources": ["r1"]}]}, ensure_ascii=False))
+            if "乙群" in prompt:
+                if fail_second:
+                    raise CompletionProviderError("transient", CompletionObservation(transport={"status_code": 502}))
+                return CompletionResult(json.dumps({"items": [_item("m2", "乙群有效工具推荐")]}, ensure_ascii=False))
+            return CompletionResult(json.dumps({"items": [_item("m1", "甲群有效实操经验")]}, ensure_ascii=False))
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", lambda **_kwargs: FakeRuntime())
+    monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda *_args, **_kwargs: Mock())
+
+    directory = tmp_path / "run-live"
+    with pytest.raises(CompletionProviderError):
+        asyncio.run(bootstrap.generate_report(database, directory, run_id="run-live", start=0, end=2000))
+    initial_rev = json.loads((directory / "inventory.json").read_text(encoding="utf-8"))["revision"]
+    assert len(calls) == 2
+
+    # 模拟 OneBot 实时采集窗口之后的新消息，全局 canonical_revision 递增
+    _import(database, tmp_path, [make_message("after", 3, 3000, "窗口后的新消息")], group="111", name="甲群")
+    fail_second = False
+    report = asyncio.run(
+        bootstrap.generate_report(database, directory, run_id="run-live", start=0, end=2000, resume=True)
+    )
+    # 复用 batch-1，只补跑 batch-2 和 synthesis
+    assert len(calls) == 4
+    # 水位锁定在原快照 revision，保证后续增量日报不会跳过窗口后的新消息
+    assert report["revision"] == initial_rev
+    next_snap = read_digest_snapshot(database, start_timestamp=2000, end_timestamp=5000, after_revision=report["revision"])
+    assert [msg.source_message_id for msg in next_snap.messages] == ["after"]
+
+    # 若窗口内被补录了迟到消息，续跑仍必须显式拒绝混入旧批次
+    _import(database, tmp_path, [make_message("late-inside", 4, 1800, "窗口内迟到补录")], group="111", name="甲群")
+    with pytest.raises(ValueError, match="日报数据快照已经变化"):
+        asyncio.run(
+            bootstrap.generate_report(database, directory, run_id="run-live", start=0, end=2000, resume=True)
+        )
+
+
+def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """增量模式断点续跑按原 inventory.revision 锁定上界，新入库消息留给下一期增量。"""
+
+    database = tmp_path / "chat.sqlite3"
+    state_path = tmp_path / "digest.sqlite3"
+    settings = MailSettings("smtp.example.com", 465, "user", "private", "from@example.com", "to@example.com")
+    now = datetime(2026, 12, 22, 22, 0, tzinfo=TIMEZONE)
+    t1 = int((now - timedelta(hours=2)).timestamp() * 1000)
+    _import(database, tmp_path, [make_message("day1", 1, t1, "首期内容")], group="111", name="甲群")
+
+    fail_day2 = True
+    calls = 0
+
+    class FakeRuntime:
+        max_output_tokens = 4096
+
+        def fast_completion_reasoning_effort(self) -> None:
+            return None
+
+        async def complete_text_with_observation(self, prompt: str, **_kwargs: object) -> CompletionResult:
+            nonlocal calls
+            calls += 1
+            if "以下是完整分批阅读" in prompt:
+                return CompletionResult('{"items":[]}')
+            if fail_day2 and "乙群" in prompt:
+                raise CompletionProviderError("transient", CompletionObservation(transport={"status_code": 502}))
+            return CompletionResult('{"items":[]}')
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", lambda **_kwargs: FakeRuntime())
+    monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda *_args, **_kwargs: Mock())
+    monkeypatch.setattr(bootstrap, "send_digest_mail", Mock(return_value="<msg@example.com>"))
+
+    # Day 1 正常发送建立初始水位
+    res1 = asyncio.run(bootstrap.run_daily_digest(database, state_path, tmp_path / "out", settings, now=now))
+    assert res1["status"] == "sent"
+
+    # Day 2 新增两群消息并在第 2 批失败
+    t2 = int((now + timedelta(hours=2)).timestamp() * 1000)
+    _import(database, tmp_path, [make_message("d2-a", 2, t2, "次日甲群消息")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("d2-b", 3, t2 + 1000, "次日乙群消息")], group="222", name="乙群")
+    day2_now = now + timedelta(days=1)
+    with pytest.raises(CompletionProviderError):
+        asyncio.run(bootstrap.run_daily_digest(database, state_path, tmp_path / "out", settings, now=day2_now))
+
+    state = SQLiteDigestState(state_path)
+    failed_run = state.latest(day2_now.date().isoformat())
+    state.close()
+    assert failed_run is not None and failed_run["status"] == "generation_failed"
+    saved_rev = json.loads((Path(failed_run["report_directory"]) / "inventory.json").read_text(encoding="utf-8"))["revision"]
+
+    # 续跑前有新消息入库推高全局 revision
+    _import(database, tmp_path, [make_message("day3-early", 4, t2 + 60_000, "续跑前实时入库消息")], group="111", name="甲群")
+    fail_day2 = False
+    calls_before_resume = calls
+    res2 = asyncio.run(
+        bootstrap.resume_and_deliver_report(database, state_path, failed_run["run_id"], settings)
+    )
+    assert res2["status"] == "sent"
+    # 只补跑失败的第 2 批（batch-1 复用且候选为空无需综合）
+    assert calls - calls_before_resume == 1
+
+    state = SQLiteDigestState(state_path)
+    sent_day2 = state.get(failed_run["run_id"])
+    state.close()
+    assert sent_day2["through_revision"] == saved_rev
+
+    # 下一期增量读取仍能完整拿到续跑前实时入库的 day3-early
+    day3_snap = read_digest_snapshot(
+        database, start_timestamp=0, end_timestamp=t2 + 120_000, after_revision=sent_day2["through_revision"]
+    )
+    assert [msg.source_message_id for msg in day3_snap.messages] == ["day3-early"]

@@ -318,23 +318,38 @@ class DigestGenerator:
         directory.mkdir(parents=True, exist_ok=resume)
         excerpts = make_excerpts(snapshot)
         batches = make_batches(excerpts, batch_chars=self.batch_chars)
-        inventory = {"revision": snapshot.revision, "messages": [item.to_dict() for item in excerpts]}
+        inventory = {
+            "revision": snapshot.revision,
+            "after_revision": snapshot.after_revision,
+            "messages": [item.to_dict() for item in excerpts],
+        }
         self.completed.clear()
         if resume:
             # 真实HTTP520发生在最后综合阶段；显式续跑只重用同一快照、同一输入的成功批次。
             previous = json.loads((directory / "inventory.json").read_text(encoding="utf-8"))
-            if previous != inventory:
+            previous_normalized = (
+                {
+                    "revision": previous.get("revision"),
+                    "after_revision": previous.get("after_revision"),
+                    "messages": previous.get("messages"),
+                }
+                if isinstance(previous, dict)
+                else None
+            )
+            if previous_normalized != inventory:
                 raise ValueError("日报数据快照已经变化，不能把旧批次混入新输入；请重新生成")
             requests: dict[str, str] = {}
-            for line in (directory / "trace.jsonl").read_text(encoding="utf-8").splitlines():
-                entry = json.loads(line)
-                if entry["event"] == "request" and entry.get("attempt", 1) == 1:
-                    requests[entry["stage"]] = entry["prompt"]
-                elif entry["event"] == "response" and entry["stage"].startswith("batch-"):
-                    observation = entry.get("observation")
-                    if observation is not None and observation.get("finish_reason") == "length":
-                        raise ValueError("旧阶段输出已达到长度上限，不能将截断响应作为成功批次重用")
-                    self.completed[entry["stage"]] = (requests[entry["stage"]], entry["content"])
+            trace_path = directory / "trace.jsonl"
+            if trace_path.is_file():
+                for line in trace_path.read_text(encoding="utf-8").splitlines():
+                    entry = json.loads(line)
+                    if entry["event"] == "request" and entry.get("attempt", 1) == 1:
+                        requests[entry["stage"]] = entry["prompt"]
+                    elif entry["event"] == "response" and entry["stage"].startswith("batch-"):
+                        observation = entry.get("observation")
+                        if observation is not None and observation.get("finish_reason") == "length":
+                            raise ValueError("旧阶段输出已达到长度上限，不能将截断响应作为成功批次重用")
+                        self.completed[entry["stage"]] = (requests[entry["stage"]], entry["content"])
         else:
             (directory / "inventory.json").write_text(json.dumps(inventory, ensure_ascii=False), encoding="utf-8")
         candidates: list[dict[str, Any]] = []

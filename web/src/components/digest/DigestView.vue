@@ -68,7 +68,7 @@ const isJobBusy = computed(() =>
 )
 
 const actionableRuns = computed<AdminDigestRunDTO[]>(() =>
-  (opsStatus.value?.runs ?? []).filter((r) => r.can_resume || r.can_send || r.status.includes('failed')),
+  (opsStatus.value?.runs ?? []).filter((r) => r.can_resume || r.can_send),
 )
 
 const effectiveModelLabel = computed(() => {
@@ -250,7 +250,7 @@ async function refreshOpsStatus(options?: { fromPoll?: boolean }): Promise<void>
       } else {
         opsError.value = ''
         opsNotice.value = '外部日报任务已结束，请核对下方最新运行记录。'
-        if (formalRuns.some((r) => r.can_resume || r.can_send || r.status.includes('failed'))) {
+        if (formalRuns.some((r) => r.can_resume || r.can_send)) {
           showRunsPanel.value = true
         }
       }

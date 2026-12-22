@@ -4,6 +4,16 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · 修复 `chatgpt-plan` 长流式 `keepalive` 报错与日报断点续跑修订漂移/过时任务守卫
+
+- **根因排查（云端日报连续失败）**：
+  1. 云端以 `gpt-6.3-astra` 运行近 24 小时预览（`preview-20261223-003903-238741`）在前 8 批全部成功后，第 9 批耗时 31s 收到服务端 SSE 保活帧 `{"type": "keepalive"}`，[chatgpt_responses.py](../src/trivae/query/runtime/chatgpt_responses.py) 将其送入 OpenAI SDK 严格判别联合导致 `MALFORMED_STREAM` 中断。
+  2. 正式日报断点续跑在 [generator.py](../src/trivae/digest/generator.py) 对比包含全局 `canonical_revision` 的 `inventory.json`，在 OneBot 持续采集新消息的云端环境下，全局修订秒级递增必然触发「日报数据快照已经变化」；同时旧版对同一天已被替代的历史失败记录、跨日待发邮件及已落后水位的旧任务未统一拦截，造成前端显示多个误导性「继续生成」。
+- **修复内容**：
+  - [chatgpt_responses.py](../src/trivae/query/runtime/chatgpt_responses.py)：新增严格 `_KeepaliveEvent`（`extra="forbid"`，仅接受 `type="keepalive"` 及可选非负整 `sequence_number`），校验通过后跳过并计入 `observation["keepalive_events"]`；非法载荷仍报 `MALFORMED_STREAM`，仅心跳无 `response.completed` 仍报 `STREAM_INTERRUPTED`。
+  - [contracts.py](../src/trivae/digest/contracts.py)、[sqlite_digest.py](../src/trivae/data/storage/sqlite_digest.py)、[generator.py](../src/trivae/digest/generator.py)、[bootstrap/digest.py](../src/trivae/bootstrap/digest.py)：`DigestSnapshot` 与 `inventory.json` 持久化 `after_revision`，`read_digest_snapshot` 新增 `through_revision` 上界锁定，续跑按原快照修订读取并保留原水位（新消息不丢失，窗口内补录/变动仍严格拒绝）；抽出单一真源 `non_resumable_reason` + `read_saved_inventory_bounds`，在 Web（[admin_digest.py](../src/trivae/interfaces/web/admin_digest.py)）与 CLI 统一拦截跨日待发互斥、同日新运行/已发送替代、水位漂移与缺失/损坏清单；[DigestView.vue](../web/src/components/digest/DigestView.vue) 的「待处理」徽章仅计入真实可执行 `can_resume || can_send` 的任务。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep` 两轮审查（第 1 轮 2 项 Important + 1 项 Nit 全部根因修复并补回归，第 2 轮 `No issues found.`）。复验通过：`ruff check src tests`、`mypy`（198 文件）、全量 `pytest -q --tb=short -rs`（**1,141 passed, 1 skipped**）、`pnpm -C web lint && test && build`（**116 passed**）、`.agents/skills/verify-trivae/verify-agent.sh --model gpt-6.3-astra`（`valid`，15,203ms，`trace-e0a0c8ad740545b49ace3773f3b46e07`）及隔离 `/digests` 桌面/移动端 Chrome 截图目检（`overflow=0`、`1 待处理`）。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端旧版应用文件与 `web/dist` 备份（旧版不识别新增 `after_revision` 字段，回滚后相关中断任务需重新生成）。
+
 ## 2026-12-23 · 日常运维能力集中到 Web UI（日报任务中心、向量重建/续建、模型测试/删除、Trace 导出与导入诊断）
 
 - **需求与设计**：将日常仍需在终端触发的高频运维操作集中到 Web UI（长期记忆蒸馏按用户要求暂缓），同时保持 CLI 与 Web 共享单一真相源与跨进程互斥边界。

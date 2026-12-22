@@ -23,6 +23,7 @@ class DigestSnapshot:
     messages: tuple[MessageProjection, ...]
     context_ids: frozenset[str]
     missing_forward_paths: tuple[str, ...]
+    after_revision: int | None = None
 
 
 @dataclass(frozen=True)

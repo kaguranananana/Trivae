@@ -26,6 +26,7 @@ from trivae.bootstrap.digest import (
 )
 from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.runtime_control_store import RuntimeControlStore
+from trivae.data.storage.sqlite_digest import SENDABLE_STATUSES, non_resumable_reason
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailSettings
 
@@ -36,8 +37,6 @@ from .digest_routes import _report_day
 
 DigestAction = Literal["preview", "run", "resume", "send"]
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,96}$")
-_RESUMABLE_STATUSES = frozenset({"generating", "generation_failed"})
-_SENDABLE_STATUSES = frozenset({"ready", "send_not_submitted", "send_failed", "sending"})
 
 
 def digest_state_path(database_path: Path) -> Path:
@@ -109,16 +108,16 @@ def _report_summary(report_dir: Path) -> tuple[bool, int | None, int | None, str
 def list_admin_digest_runs(database_path: Path, *, busy: bool, limit: int = 20) -> list[dict[str, object]]:
     """合并正式运行状态表与近期预览样稿，暴露失败原因与可恢复动作。"""
 
-    state_rows = _query_digest_state(
+    all_state_rows = _query_digest_state(
         digest_state_path(database_path),
-        "SELECT run_id, day, status, report_directory, created_at, sent_at, last_error "
-        "FROM digest_runs ORDER BY created_at DESC LIMIT ?",
-        (limit,),
+        "SELECT run_id, day, status, through_revision, report_directory, created_at, sent_at, last_error "
+        "FROM digest_runs ORDER BY created_at DESC, run_id DESC",
+        (),
     )
     runs: list[dict[str, object]] = []
     seen_ids: set[str] = set()
 
-    for row in state_rows:
+    for row in all_state_rows[:limit]:
         run_id = str(row.get("run_id") or "")
         if not run_id or run_id in seen_ids:
             continue
@@ -136,8 +135,8 @@ def list_admin_digest_runs(database_path: Path, *, busy: bool, limit: int = 20) 
             "has_report": has_report,
             "item_count": item_count,
             "root_message_count": message_count,
-            "can_resume": (not busy) and status in _RESUMABLE_STATUSES,
-            "can_send": (not busy) and has_report and status in _SENDABLE_STATUSES,
+            "can_resume": (not busy) and non_resumable_reason(row, all_state_rows) is None,
+            "can_send": (not busy) and has_report and status in SENDABLE_STATUSES,
         })
 
     output_dir = digest_output_dir(database_path)
@@ -312,11 +311,17 @@ class DigestJobRunner:
         return self._start_job(action="run", initial_run_id=None, start_event=f"后台手动触发正式日报生成并发送（{day_label}）", fn=_exec)
 
     def trigger_resume(self, *, run_id: str, settings: MailSettings, model_id: str | None = None) -> dict[str, object]:
-        rows = _query_digest_state(self._state_path, "SELECT * FROM digest_runs WHERE run_id = ?", (run_id,))
-        if not rows:
+        all_rows = _query_digest_state(
+            self._state_path,
+            "SELECT * FROM digest_runs ORDER BY created_at DESC, run_id DESC",
+            (),
+        )
+        target = next((row for row in all_rows if row.get("run_id") == run_id), None)
+        if target is None:
             raise HTTPException(404, detail={"error_code": "DIGEST_RUN_NOT_FOUND", "message": f"未找到日报运行记录：{run_id}"})
-        if rows[0]["status"] not in _RESUMABLE_STATUSES:
-            raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": f"当前状态（{rows[0]['status']}）不支持续跑"})
+        reason = non_resumable_reason(target, all_rows)
+        if reason is not None:
+            raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": reason})
 
         def _exec() -> dict[str, object]:
             return asyncio.run(resume_and_deliver_report(self._database_path, self._state_path, run_id, settings, model_id=model_id))
@@ -330,7 +335,7 @@ class DigestJobRunner:
         row = rows[0]
         if row["status"] == "sent":
             raise HTTPException(409, detail={"error_code": "DIGEST_ALREADY_SENT", "message": "该期日报已发送，无需重复投递"})
-        if row["status"] not in _SENDABLE_STATUSES:
+        if row["status"] not in SENDABLE_STATUSES:
             raise HTTPException(409, detail={"error_code": "DIGEST_NOT_SENDABLE", "message": f"当前状态（{row['status']}）尚未成稿，请先续跑生成"})
         has_report, _, _, _ = _report_summary(Path(str(row.get("report_directory") or "")))
         if not has_report:
