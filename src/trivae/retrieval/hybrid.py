@@ -32,13 +32,13 @@ from trivae.retrieval.structured import (
 from trivae.retrieval.timing import RetrievalTimer
 
 RRF_K = 60
-DEFAULT_RECENCY_HALF_LIFE_DAYS = 14.0
-RECENCY_DECAY_FLOOR = 0.25
+DEFAULT_RECENCY_HALF_LIFE_DAYS = 30.0
+RECENCY_DECAY_FLOOR = 0.70
 _MS_PER_DAY = 86_400_000.0
 
 
 def recency_multiplier(age_days: float, *, half_life_days: float) -> float:
-    """按天指数衰减并保留底线权重，让近 1–2 周热讨论优先且不淹没强相关旧答案。"""
+    """按天指数衰减并保留高底线权重，同等相关性时新讨论优先且不淹没强相关旧答案。"""
 
     if age_days <= 0.0:
         return 1.0
@@ -238,12 +238,12 @@ class HybridRetrieval:
         selected = fused[: query.limit]
         hits = tuple(
             lex_hits_by_id[mid]
-            if semantic_error is not None and mid in lex_hits_by_id
+            if semantic_error is not None and not apply_recency and mid in lex_hits_by_id
             else MessageHit(
                 message=messages_by_id[mid],
                 matched_terms=lex_hits_by_id[mid].matched_terms if mid in lex_ranks else (),
                 score=round(-neg_score, 6),
-                score_type="rrf",
+                score_type="rrf_recency" if apply_recency else "rrf",
             )
             for neg_score, _, mid in selected
         )
@@ -297,7 +297,10 @@ class HybridRetrieval:
             "semantic_candidates": len(sem_ranks),
             "rrf_k": RRF_K,
             "fused_unique_candidates": total_fused,
+            "lexical_ordering": lex_result.metadata.ordering,
         }
+        if sem_result is not None:
+            details["semantic_ordering"] = sem_result.metadata.ordering
         if lex_result.total_hits == 0 and (term_counts := lex_result.metadata.details.get("zero_hit_term_counts")) is not None:
             details["zero_hit_term_counts"] = term_counts
         if semantic_error is not None:
@@ -310,8 +313,22 @@ class HybridRetrieval:
             details["semantic_lag_message_count"] = sem_result.metadata.details.get("semantic_lag_message_count")
         if apply_recency:
             details["recency_half_life_days"] = half_life
+            details["recency_decay_floor"] = RECENCY_DECAY_FLOOR
         if query.resolved_time_range is not None:
             details["resolved_time_range"] = dict(query.resolved_time_range)
+
+        if semantic_error is not None:
+            ordering = (
+                "rrf(lexical_rank) * recency DESC (semantic_degraded)"
+                if apply_recency
+                else f"{lex_result.metadata.ordering} (semantic_degraded)"
+            )
+        else:
+            ordering = (
+                "rrf(lexical_rank, semantic_rank) * recency DESC"
+                if apply_recency
+                else "rrf(lexical_rank, semantic_rank) DESC"
+            )
 
         timer.mark("coverage")
         return HybridRetrievalResult(
@@ -334,11 +351,7 @@ class HybridRetrieval:
             truncated=truncated,
             metadata=RetrievalMetadata(
                 filters=query.to_dict(),
-                ordering=(
-                    "fts5_bm25 (semantic_degraded)"
-                    if semantic_error is not None
-                    else "rrf(fts5_bm25, cosine_similarity) DESC"
-                ),
+                ordering=ordering,
                 latency_ms=timer.elapsed_ms(),
                 stage_timings_ms={
                     **timer.stages,

@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · 收口 `hybrid_search` 时间衰减跨度并对齐降级口径
+
+- **根因**：[hybrid.py](../src/trivae/retrieval/hybrid.py) 原配置 `DEFAULT_RECENCY_HALF_LIFE_DAYS = 14.0` 与 `RECENCY_DECAY_FLOOR = 0.25`（4 倍跨度）与 `RRF_K = 60` 的窄分差（单路 #1 `1/61` 相对 #40 `1/100` 仅 1.64 倍、双路 #1 仅 3.28 倍）严重失配，导致 15 天前单路 #1 与 53 天前双路 #1 均会被今天第 40 名擦边消息反超，且语义降级叠加时间衰减时返回未衰减 BM25 分数与 `fts5_bm25 (semantic_degraded)` 描述，与实际排序不一致。
+- **修复**：
+  - 将 `DEFAULT_RECENCY_HALF_LIFE_DAYS` 调整为 `30.0`、`RECENCY_DECAY_FLOOR` 提高至 `0.70`，保持同等相关性下新讨论优先，同时确保 90 天前双路 #1 与 1 年前单路高排旧答案不被今天第 40 名尾噪淹没；`details` 同步记录 `recency_decay_floor`、`lexical_ordering` 与 `semantic_ordering`。
+  - 对齐正常融合与语义降级在启用/关闭时间衰减 4 种组合下的 `score`、`score_type`（`rrf_recency` / `rrf` / `fts5_bm25`）与 `metadata.ordering`（以 `lexical_rank` / `semantic_rank` 描述 RRF 输入）。
+  - 在 [test_memory.py](../tests/test_memory.py) 更新曲线与降级单测，新增 `test_hybrid_recency_preserves_strong_old_answer_over_fresh_tail_noise` 回归。
+- **审查与验证**：经 Medium 级 `~/.agents/skills/codex-review/run-review.sh`（`gpt-6.3-astra`）主审报告 `Found 0 Important, 1 Nit, 0 Pre-existing.`，已采纳 Nit 修正 `ordering` 并保留分支排序来源；验证通过：`ruff check src tests`、`mypy`（195 文件）、全量 `pytest`（1,112 passed + 修正新单测时间戳后受影响 4 个测试文件 41 passed）。真实模型冒烟 `.agents/skills/verify-trivae/verify-agent.sh` 未通过外部环境检查（`deepseek-flash` 返回 `APIStatusError`、`gpt-6.3-astra`/`gpt-6.2-sol` 返回 `AUTH_REQUIRED`，均未进入工具调用）。回滚方式：`git revert` 本提交并恢复云端旧版 `src/trivae/retrieval/hybrid.py`（无数据库或配置变更）。
+
 ## 2026-12-22 · NapCat 登录二维码主动刷新、过期遮罩提示与补采跨群随机间隔
 
 - **根因排查（今早 `07:03` 掉线与 `09:11` 扫码刷新卡死）**：

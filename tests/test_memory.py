@@ -23,7 +23,13 @@ from trivae.memory.store import SQLiteMemoryStore
 from trivae.query.completion import CompletionObservation, CompletionResult
 from trivae.query.contracts import QueryRequest
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
-from trivae.retrieval.hybrid import HybridQuery, HybridRetrieval, recency_multiplier
+from trivae.retrieval.hybrid import (
+    DEFAULT_RECENCY_HALF_LIFE_DAYS,
+    RECENCY_DECAY_FLOOR,
+    HybridQuery,
+    HybridRetrieval,
+    recency_multiplier,
+)
 from trivae.retrieval.structured import InvalidRetrievalQuery, MessageProjection
 
 
@@ -590,19 +596,23 @@ def test_hybrid_recency_decay_prioritizes_fresh_and_disables_on_explicit_window(
 
     from tests.test_ingestion import make_message, write_export
 
-    # 校验数学衰减曲线与非法参数拒收
-    assert recency_multiplier(0.0, half_life_days=14.0) == 1.0
-    assert abs(recency_multiplier(14.0, half_life_days=14.0) - 0.625) < 1e-6
-    assert recency_multiplier(90.0, half_life_days=14.0) < 0.27
-    with pytest.raises(InvalidRetrievalQuery):
-        HybridQuery(query="test", recency_half_life_days=0)
+    # 校验数学衰减曲线（30 天半衰期、0.70 底线）与非法参数拒收
+    assert DEFAULT_RECENCY_HALF_LIFE_DAYS == 30.0
+    assert RECENCY_DECAY_FLOOR == 0.70
+    assert recency_multiplier(0.0, half_life_days=30.0) == 1.0
+    assert abs(recency_multiplier(30.0, half_life_days=30.0) - 0.85) < 1e-6
+    assert abs(recency_multiplier(90.0, half_life_days=30.0) - 0.7375) < 1e-6
+    assert recency_multiplier(3650.0, half_life_days=30.0) >= 0.70
+    for bad in (0, -1, float("nan"), True):
+        with pytest.raises(InvalidRetrievalQuery):
+            HybridQuery(query="test", recency_half_life_days=bad)
 
     raw = tmp_path / "raw"
     raw.mkdir()
     old_ts = 1_790_000_000_000
     fresh_ts = old_ts + 45 * 86_400_000  # 45 天后
     messages = [
-        # 旧消息重复词更多，在纯 BM25 下可能略占优势
+        # 旧消息重复词更多，在纯 BM25 下略占优势；未建向量索引时走 semantic_degraded
         make_message("old-hit", 1, old_ts, "sglang 部署 sglang 显存配置 sglang 方案"),
         make_message("fresh-hit", 2, fresh_ts, "最新实测 sglang 部署显存配置方案"),
     ]
@@ -612,12 +622,17 @@ def test_hybrid_recency_decay_prioritizes_fresh_and_disables_on_explicit_window(
         app.rebuild_lexical_index()
         hybrid = HybridRetrieval(app.lexical_retrieval, app.semantic_retrieval)
 
-        # 未指定时间窗：14 天按天衰减生效，45 天后的新消息排第 1
+        # 未指定时间窗：30 天温和衰减生效，相邻名次下 45 天后的新消息排第 1，且降级口径/分数保持单调一致
         fresh_first = hybrid.search(HybridQuery(query="sglang 显存配置", keyword="sglang", session_ids=("qq:300",), limit=5))
         assert fresh_first.hits[0].message.internal_message_id == "qq:300:fresh-hit"
-        assert fresh_first.metadata.details.get("recency_half_life_days") == 14.0
+        assert fresh_first.hits[0].score_type == "rrf_recency"
+        assert fresh_first.hits[0].score > fresh_first.hits[1].score
+        assert fresh_first.metadata.ordering == "rrf(lexical_rank) * recency DESC (semantic_degraded)"
+        assert fresh_first.metadata.details.get("lexical_ordering")
+        assert fresh_first.metadata.details.get("recency_half_life_days") == 30.0
+        assert fresh_first.metadata.details.get("recency_decay_floor") == 0.70
 
-        # 显式指定历史时间窗：自动关闭时间衰减，保持原始词法相关性排序
+        # 显式指定历史时间窗：自动关闭时间衰减，降级分支恢复纯 BM25 原始排序与分数类型
         explicit_window = hybrid.search(
             HybridQuery(
                 query="sglang 显存配置",
@@ -629,7 +644,93 @@ def test_hybrid_recency_decay_prioritizes_fresh_and_disables_on_explicit_window(
             )
         )
         assert "recency_half_life_days" not in explicit_window.metadata.details
+        assert "recency_decay_floor" not in explicit_window.metadata.details
         assert explicit_window.hits[0].message.internal_message_id == "qq:300:old-hit"
+        assert explicit_window.hits[0].score_type == "fts5_bm25"
+        assert explicit_window.metadata.ordering.endswith("(semantic_degraded)")
+        assert "FTS5 score ASC" in explicit_window.metadata.ordering
+
+
+def test_hybrid_recency_preserves_strong_old_answer_over_fresh_tail_noise() -> None:
+    """温和衰减下：90 天前双路 #1 与 1 年前单路高排旧干货不被今天第 40 名擦边噪音淹没。"""
+    from types import SimpleNamespace
+
+    from trivae.retrieval.semantic.contracts import SemanticQuery, SemanticRetrievalResult
+    from trivae.retrieval.structured import Coverage, LexicalQuery, MessageHit, RetrievalMetadata, RetrievalResult
+
+    day_ms = 86_400_000
+    today_ts = 1_798_000_000_000
+
+    old_double = _msg(1, "完整排障教程", ts_ms=today_ts - 90 * day_ms)
+    old_single = _msg(2, "一年前单路精准配置说明", ts_ms=today_ts - 365 * day_ms)
+    fresh_single = _msg(3, "今天语义第 1 名新讨论", ts_ms=today_ts)
+    fresh_noise = _msg(100, "今天第 40 名擦边水话", ts_ms=today_ts)
+    fillers = tuple(_msg(i, f"历史填充消息 {i}", ts_ms=today_ts - 400 * day_ms) for i in range(4, 41))
+
+    # 词法 40 条：#1=old_double(90天前)、#2=old_single(365天前)、#3..#39=fillers、#40=fresh_noise(今天)
+    lex_messages = (old_double, old_single, *fillers[:37], fresh_noise)
+    lex_hits = tuple(MessageHit(m, ("排障",), -10.0 + idx * 0.1, "fts5_bm25") for idx, m in enumerate(lex_messages))
+    lex_res = RetrievalResult(
+        query=LexicalQuery(keyword="排障", limit=40, context_before=0, context_after=0),
+        filters={},
+        strategy="lexical",
+        hits=lex_hits,
+        expanded_messages=lex_messages,
+        total_hits=40,
+        returned_messages=40,
+        coverage=Coverage("complete", "canonical_plus_lexical_index"),
+        partial=False,
+        truncated=False,
+        metadata=RetrievalMetadata(filters={}, ordering="fts5_bm25", latency_ms=0.0),
+    )
+    # 语义 2 条：#1=fresh_single(今天)、#2=old_double(90天前，形成双路命中)
+    sem_res = SemanticRetrievalResult(
+        query=SemanticQuery(query="排障教程", limit=10, context_before=0, context_after=0),
+        filters={},
+        strategy="semantic",
+        hits=(),
+        expanded_messages=(fresh_single, old_double),
+        total_hits=2,
+        returned_messages=2,
+        coverage=Coverage("complete", "canonical_plus_semantic_index"),
+        partial=False,
+        truncated=False,
+        metadata=RetrievalMetadata(filters={}, ordering="cos", latency_ms=0.0),
+        primary_message_ids=(fresh_single.internal_message_id, old_double.internal_message_id),
+    )
+    fake_repo = SimpleNamespace()
+    hybrid = HybridRetrieval(
+        SimpleNamespace(repository=fake_repo, search=lambda _q: lex_res),  # type: ignore[arg-type]
+        SimpleNamespace(search=lambda _q: sem_res),  # type: ignore[arg-type]
+    )
+
+    result = hybrid.search(HybridQuery(query="排障教程", keyword="排障", limit=5))
+    ordered_ids = [hit.message.internal_message_id for hit in result.hits]
+    assert ordered_ids[:3] == [
+        old_double.internal_message_id,
+        fresh_single.internal_message_id,
+        old_single.internal_message_id,
+    ]
+    assert fresh_noise.internal_message_id not in ordered_ids[:3]
+    assert all(hit.score_type == "rrf_recency" for hit in result.hits)
+    scores = [hit.score for hit in result.hits]
+    assert scores == sorted(scores, reverse=True)
+    assert result.metadata.ordering == "rrf(lexical_rank, semantic_rank) * recency DESC"
+    assert result.metadata.details.get("lexical_ordering") == "fts5_bm25"
+    assert result.metadata.details.get("semantic_ordering") == "cos"
+
+    # 显式关闭时间衰减（传入时间窗）时恢复纯 RRF 排序与 score_type="rrf"
+    unweighted = hybrid.search(
+        HybridQuery(
+            query="排障教程",
+            keyword="排障",
+            start_timestamp=today_ts - 400 * day_ms,
+            end_timestamp=today_ts + day_ms,
+            limit=5,
+        )
+    )
+    assert all(hit.score_type == "rrf" for hit in unweighted.hits)
+    assert unweighted.metadata.ordering == "rrf(lexical_rank, semantic_rank) DESC"
 
 
 def test_search_memory_tool_integration_scope_isolation_and_citation_finalization(tmp_path: Path) -> None:
