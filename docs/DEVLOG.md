@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · 后台「群聊与权限」界面信息架构与防跳动重构
+
+- **方案设计（`/codex-plan --mode propose`）**：与 Codex 独立盲写方案对照后，核实「实时采集 / 参与日报 / @ 回复」在后端三者相互独立（日报以排除名单读取本地新增与 QCE 导入消息），确立纯前端重构方向：不破坏 QCE 导入契约，同时从布局源头彻底消除开关切换引起的错位与跳动。
+- **落地内容**：
+  - **页面信息架构重整**（[AdminGroupsTab.vue](../web/src/components/admin/AdminGroupsTab.vue)、[admin.css](../web/src/styles/admin.css)）：顶部收口为单行全局状态摘要与按需展开的三分组策略面板；活跃纳管群默认置顶且单群保存不重排列表；筛选器精简为「全部 / 已开采集 / 有效日报 / 已设回复 / 未启用」，其中「有效日报」仅计入已开采集或有本地记录且未排除的群；表格容器改用 `v-show` 保活行实例防零匹配丢草稿，并基于 `@container (max-width: 620px)` 在中窄桌面与移动端自动切换为清晰分行的卡片布局。
+  - **单群零跳动对齐与即时交互**（[AdminGroupRow.vue](../web/src/components/admin/AdminGroupRow.vue)）：桌面端表头与数据行共用固定 CSS Grid 列轨道；「实时采集」「参与日报」与非白名单「@ 回复」改为统一单群串行写队列的乐观自动保存（失败按字段回滚并保留错误信息）；未开采集且无本地记录群的日报开关展示柔和「待机」态（仍支持全部 4 种组合自由切换）；切入「指定成员」自动展开详情表单并在点击「保存设置」时与白名单原子提交（切离时清理隐藏名单草稿，详情保存中锁定回复模式防竞态）；低频模型/限额配置与完整统计下沉至详情区并展示真实继承值。
+  - **测试与 E2E 回归**（[AdminConsole.test.ts](../web/tests/AdminConsole.test.ts)、[browser_e2e.mjs](../.agents/skills/verify-trivae/scripts/browser_e2e.mjs)）：补齐自动保存/串行排队/失败回滚/空搜索保草稿/白名单原子提交/隐藏草稿清理单测，E2E 新增精确 PATCH 响应等待、桌面/移动端开关切换 `≤1px` 布局稳定断言及 `940px`/`1024px` 按钮防裁切断言。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep` 两轮审查，修复第 1 轮 4 项 Important + 2 项 Nit 及第 2 轮 2 项 Important 并补充对应单测；复验通过：`pnpm -C web lint && test && build`（15 文件 **111 passed**）、`uv run pytest -q tests/test_repo_guardrails.py`（3 passed）、`.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，桌面/移动端截图目检通过）。无后端或数据库变更；回滚方式：`git revert` 本提交并恢复云端 `web/dist` 备份。
+
 ## 2026-12-22 · 日报按群开关、共享规则收口与 Map/Reduce 职责解耦
 
 - **方案前置审核（`/codex-plan --mode review`）**：采纳全部 3 条意见——收紧 [scheduler.py](../src/trivae/memory/scheduler.py) 显式采集策略判定避免仅配日报开关误伤记忆范围、共享返回清洗文本的 `strip_media_placeholders`、Map/Reduce 首版不额外扩展不可引用的父消息。

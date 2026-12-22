@@ -174,15 +174,73 @@ try {
   await page.getByTestId('admin-nav-groups').click()
   await page.getByTestId('admin-tab-groups').waitFor({ timeout: 10000 })
   await page.getByTestId('admin-group-row-100').waitFor({ timeout: 10000 })
+  const waitGroupPatch = async (expectedKeys) => {
+    const res = await page.waitForResponse(
+      r => r.url().endsWith('/api/admin/groups/100') && r.request().method() === 'PATCH',
+      { timeout: 10000 },
+    )
+    assert.equal(res.status(), 200, 'Group PATCH must succeed')
+    const sent = JSON.parse(res.request().postData() || '{}')
+    for (const key of expectedKeys) assert(key in sent, `Expected ${key} in group PATCH payload`)
+    return res
+  }
+  const desktopRowBefore = await page.getByTestId('admin-group-row-100').boundingBox()
+  const desktopDigestBefore = await page.getByTestId('admin-digest-100').boundingBox()
+  const desktopReplyBefore = await page.getByTestId('admin-group-reply-mode-100').boundingBox()
+  const ingestPatch = waitGroupPatch(['ingest_enabled'])
+  await page.getByTestId('admin-ingest-100').click()
+  await ingestPatch
+  const replyPatch = waitGroupPatch(['reply_mode'])
   await page.getByTestId('admin-group-reply-mode-100').selectOption('admins_only')
-  await page.getByTestId('admin-group-save-100').click()
-  await page.getByText(/已热更新/).waitFor({ timeout: 10000 })
+  await replyPatch
+  await page.waitForTimeout(200)
+  const desktopRowAfter = await page.getByTestId('admin-group-row-100').boundingBox()
+  const desktopDigestAfter = await page.getByTestId('admin-digest-100').boundingBox()
+  const desktopReplyAfter = await page.getByTestId('admin-group-reply-mode-100').boundingBox()
+  assert(
+    desktopRowBefore && desktopRowAfter && desktopDigestBefore && desktopDigestAfter && desktopReplyBefore && desktopReplyAfter,
+    'Group row controls must have valid bounding boxes',
+  )
+  assert(
+    Math.abs(desktopRowAfter.height - desktopRowBefore.height) <= 1
+      && Math.abs(desktopDigestAfter.x - desktopDigestBefore.x) <= 1
+      && Math.abs(desktopReplyAfter.x - desktopReplyBefore.x) <= 1,
+    `Desktop group row shifted on toggle: rowH ${desktopRowBefore.height}->${desktopRowAfter.height}, digestX ${desktopDigestBefore.x}->${desktopDigestAfter.x}, replyX ${desktopReplyBefore.x}->${desktopReplyAfter.x}`,
+  )
   await assertNoHorizontalOverflow('desktop-admin-groups')
   await capture('08-admin-groups-desktop.png')
 
+  // Verify settings button is never clipped at medium desktop widths (940px & 1024px)
+  for (const width of [940, 1024]) {
+    await page.setViewportSize({ width, height: 850 })
+    await page.waitForTimeout(120)
+    await assertNoHorizontalOverflow(`desktop-admin-groups-${width}`)
+    const tableBox = await page.locator('.admin-group-table').boundingBox()
+    const btnBox = await page.getByTestId('admin-group-settings-100').boundingBox()
+    assert(
+      tableBox && btnBox && btnBox.x >= tableBox.x - 1 && btnBox.x + btnBox.width <= tableBox.x + tableBox.width + 1,
+      `Settings button clipped at width=${width}: btn=${JSON.stringify(btnBox)}, table=${JSON.stringify(tableBox)}`,
+    )
+  }
+
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForTimeout(200)
+  const mobileRowBefore = await page.getByTestId('admin-group-row-100').boundingBox()
+  const digestPatch = waitGroupPatch(['digest_enabled'])
+  await page.getByTestId('admin-digest-100').click()
+  await digestPatch
+  await page.waitForTimeout(200)
+  const mobileRowAfter = await page.getByTestId('admin-group-row-100').boundingBox()
+  assert(
+    mobileRowBefore && mobileRowAfter && Math.abs(mobileRowAfter.height - mobileRowBefore.height) <= 1,
+    `Mobile group row height shifted on toggle: ${mobileRowBefore?.height}->${mobileRowAfter?.height}`,
+  )
   await page.getByTestId('admin-group-reply-mode-100').selectOption('allowlist')
-  await page.getByPlaceholder('用逗号或空格分隔').filter({ visible: true }).fill('123456')
+  await page.getByTestId('admin-group-allowlist-100').fill('123456')
+  const allowlistPatch = waitGroupPatch(['reply_mode', 'reply_allowlist_user_ids'])
+  await page.getByTestId('admin-group-save-100').click()
+  await allowlistPatch
+  await page.getByText(/详情设置已热更新/).waitFor({ timeout: 10000 })
   await page.waitForTimeout(200)
   await assertNoHorizontalOverflow('mobile-groups')
   await capture('08b-admin-groups-mobile.png')

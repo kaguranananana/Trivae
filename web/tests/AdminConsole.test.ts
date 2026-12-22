@@ -179,11 +179,11 @@ describe('AdminConsole', () => {
     vi.mocked(adminApi.groups).mockResolvedValue(structuredClone(mockGroups))
     vi.mocked(adminApi.groupStats).mockResolvedValue({})
     vi.mocked(adminApi.qqGroups).mockResolvedValue({ error: { message: 'QQ 暂时离线' } })
-    vi.mocked(adminApi.patchGroup).mockResolvedValue({
-      group_id: '31001',
+    vi.mocked(adminApi.patchGroup).mockImplementation(async (groupId, patch) => ({
+      group_id: groupId,
       version: 3,
-      rule: { ...mockGroups.groups[0]!.rule, digest_enabled: false, reply_mode: 'everyone' },
-    })
+      rule: { ...mockGroups.groups[0]!.rule, ...patch },
+    }))
     vi.mocked(adminApi.traces).mockResolvedValue({
       total: 1,
       items: [
@@ -309,18 +309,22 @@ describe('AdminConsole', () => {
       }),
     )
 
-    // 切到群聊权限页并同时关闭日报、把群回复改为所有人
+    // 切到群聊权限页：高频开关与回复模式拨动即保存，详情表单单独保存
     await wrapper.find('[data-testid="admin-nav-groups"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('技术交流群')
     await wrapper.find('[data-testid="admin-digest-31001"]').setValue(false)
+    await flushPromises()
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('31001', { digest_enabled: false })
     await wrapper.find('[data-testid="admin-group-reply-mode-31001"]').setValue('everyone')
+    await flushPromises()
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('31001', { reply_mode: 'everyone' })
+    await wrapper.find('[data-testid="admin-group-settings-31001"]').trigger('click')
+    expect(wrapper.get('[data-testid="admin-group-model-31001"]').text()).toContain('继承 QQ 默认（deepseek-flash）')
+    await wrapper.find('[data-testid="admin-group-model-31001"]').setValue('gpt-6.2-sol')
     await wrapper.find('[data-testid="admin-group-save-31001"]').trigger('click')
     await flushPromises()
-    expect(adminApi.patchGroup).toHaveBeenCalledWith(
-      '31001',
-      expect.objectContaining({ digest_enabled: false, reply_mode: 'everyone' }),
-    )
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('31001', { model_id: 'gpt-6.2-sol' })
 
     // 切到思考与工具监控页，自动加载首条 Trace 的思考与工具调用详情
     await wrapper.find('[data-testid="admin-nav-traces"]').trigger('click')
@@ -389,26 +393,140 @@ describe('AdminConsole', () => {
     expect(buildingWrapper.text()).not.toContain('最近同步于')
     expect(buildingWrapper.text()).not.toContain('索引更新')
   })
-  it('shows the directory before stats or model setup and only patches the edited field', async () => {
+  it('shows the directory before stats or model setup, auto-saves quick toggles with rollback on error, and distinguishes standby digest', async () => {
     window.history.replaceState(null, '', '/admin?tab=groups')
     vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
     vi.mocked(adminApi.groupStats).mockReturnValueOnce(new Promise(() => {}))
     vi.mocked(adminApi.getConfig).mockReturnValueOnce(new Promise(() => {}))
     let resolveLive!: (payload: Awaited<ReturnType<typeof adminApi.qqGroups>>) => void
     vi.mocked(adminApi.qqGroups).mockReturnValueOnce(new Promise(resolve => { resolveLive = resolve }))
+    vi.mocked(adminApi.patchGroup).mockImplementation(async (groupId, patch) => ({
+      group_id: groupId,
+      version: 4,
+      rule: { ...mockGroups.groups[0]!.rule, ...patch },
+    }))
     const wrapper = mount(AdminConsole, { attachTo: document.body })
     await flushPromises()
     expect(wrapper.find('[data-testid="admin-group-row-31001"]').exists()).toBe(true)
-    const newGroup = { ...mockGroups.groups[0]!, group_id: '222', name: '未入库群', in_qq: true, has_session: false }
-    resolveLive({ ...structuredClone(mockGroups), groups: [...mockGroups.groups, newGroup] })
+    const dormantGroup = {
+      ...structuredClone(mockGroups.groups[0]!),
+      group_id: '222',
+      session_id: 'qq:222',
+      name: '未入库群',
+      in_qq: true,
+      has_session: false,
+      is_custom_rule: false,
+      rule: {
+        ...mockGroups.groups[0]!.rule,
+        ingest_enabled: false,
+        digest_enabled: true,
+        reply_mode: 'off' as const,
+      },
+    }
+    resolveLive({ ...structuredClone(mockGroups), groups: [dormantGroup, structuredClone(mockGroups.groups[0]!)] })
     await flushPromises()
+
+    // 活跃群自动置顶；未采集且无记录的群日报显示“待机”，且不计入“有效日报”筛选数
+    const rows = wrapper.findAll('[data-testid^="admin-group-row-"]')
+    expect(rows[0]!.attributes('data-testid')).toBe('admin-group-row-31001')
+    expect(wrapper.get('[data-testid="admin-group-row-222"]').text()).toContain('待机')
+    expect(wrapper.get('[data-testid="admin-digest-222"]').classes()).toContain('is-dormant')
+    const digestFilterBtn = wrapper.findAll('.admin-groups-filters button').find(btn => btn.text().includes('有效日报'))
+    expect(digestFilterBtn?.text()).toContain('1')
+
+    // 切到“指定成员”不立即激活旧白名单，而是进入详情草稿，填写后点击保存原子提交
     await wrapper.get('[data-testid="admin-group-reply-mode-222"]').setValue('allowlist')
+    await flushPromises()
+    expect(adminApi.patchGroup).not.toHaveBeenCalledWith('222', expect.anything())
+    expect(wrapper.find('[data-testid="admin-group-allowlist-222"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="admin-group-allowlist-222"]').setValue('99001')
+
+    // 搜索零匹配后清空，不销毁行实例，草稿与脏状态完整保留
+    await wrapper.get('.admin-search-input').setValue('不存在的群名')
+    await flushPromises()
+    await wrapper.get('.admin-search-input').setValue('')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="admin-group-allowlist-222"]').element as HTMLInputElement).value).toBe('99001')
+    expect((wrapper.get('[data-testid="admin-group-save-222"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // 详情保存期间禁用回复模式下拉框，避免在途 allowlist 保存被旧值竞态吞掉
+    let resolveAllowlistSave!: (value: Awaited<ReturnType<typeof adminApi.patchGroup>>) => void
+    vi.mocked(adminApi.patchGroup).mockImplementationOnce(
+      () => new Promise(resolve => { resolveAllowlistSave = resolve }),
+    )
+    await wrapper.get('[data-testid="admin-group-save-222"]').trigger('click')
+    expect((wrapper.get('[data-testid="admin-group-reply-mode-222"]').element as HTMLSelectElement).disabled).toBe(true)
+    resolveAllowlistSave({
+      group_id: '222',
+      version: 4,
+      rule: { ...dormantGroup.rule, reply_mode: 'allowlist', reply_allowlist_user_ids: ['99001'] },
+    })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="admin-group-reply-mode-222"]').element as HTMLSelectElement).disabled).toBe(false)
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('222', {
+      reply_mode: 'allowlist',
+      reply_allowlist_user_ids: ['99001'],
+    })
+
+    // 已启用指定成员的群编辑名单后切离该模式，自动清理隐藏的名单草稿，保留其他详情修改
+    await wrapper.get('[data-testid="admin-group-allowlist-222"]').setValue('88001')
+    const group222Cooldown = wrapper.get('[data-testid="admin-group-row-222"] input[type="number"]')
+    await group222Cooldown.setValue('20')
+    await wrapper.get('[data-testid="admin-group-reply-mode-222"]').setValue('off')
+    await flushPromises()
+    expect(adminApi.patchGroup).toHaveBeenCalledWith('222', { reply_mode: 'off' })
+    await wrapper.get('[data-testid="admin-group-save-222"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.patchGroup).toHaveBeenLastCalledWith('222', { cooldown_seconds: 20 })
+
+    // 快捷开关与详情保存严格串行，避免慢响应覆盖最新配置
+    await wrapper.get('[data-testid="admin-group-settings-31001"]').trigger('click')
+    const cooldownInput = wrapper.get('[data-testid="admin-group-row-31001"] input[type="number"]')
+    await cooldownInput.setValue('30')
+    let resolveFirst!: (value: Awaited<ReturnType<typeof adminApi.patchGroup>>) => void
+    const calls: Array<{ groupId: string; patch: Record<string, unknown> }> = []
+    vi.mocked(adminApi.patchGroup).mockImplementation((groupId, patch) => {
+      calls.push({ groupId, patch: patch as Record<string, unknown> })
+      if (calls.length === 1) {
+        return new Promise(resolve => { resolveFirst = resolve })
+      }
+      return Promise.resolve({
+        group_id: groupId,
+        version: 6,
+        rule: { ...mockGroups.groups[0]!.rule, ingest_enabled: false, cooldown_seconds: 30 },
+      })
+    })
     await wrapper.get('[data-testid="admin-ingest-31001"]').setValue(false)
     await wrapper.get('[data-testid="admin-group-save-31001"]').trigger('click')
     await flushPromises()
-    expect(adminApi.patchGroup).toHaveBeenCalledWith('31001', { ingest_enabled: false })
+    // 第二个请求必须等待第一个请求完成，不会并发发出
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual({ groupId: '31001', patch: { ingest_enabled: false } })
+    resolveFirst({
+      group_id: '31001',
+      version: 5,
+      rule: { ...mockGroups.groups[0]!.rule, ingest_enabled: false },
+    })
+    await flushPromises()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toEqual({ groupId: '31001', patch: { cooldown_seconds: 30 } })
+    expect((cooldownInput.element as HTMLInputElement).value).toBe('30')
+
+    // 连续两次快捷操作，第一次失败、第二次成功时，第一次的报错不得被第二次成功吞掉
+    vi.mocked(adminApi.patchGroup)
+      .mockRejectedValueOnce(new Error('采集保存失败'))
+      .mockResolvedValueOnce({
+        group_id: '31001',
+        version: 7,
+        rule: { ...mockGroups.groups[0]!.rule, ingest_enabled: false, digest_enabled: false, cooldown_seconds: 30 },
+      })
+    await wrapper.get('[data-testid="admin-ingest-31001"]').setValue(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-digest-31001"]').setValue(false)
+    await flushPromises()
+    expect((wrapper.get('[data-testid="admin-ingest-31001"]').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get('[data-testid="admin-group-row-31001"]').text()).toContain('采集保存失败')
     expect(adminApi.groups).toHaveBeenCalledTimes(1)
-    expect(wrapper.get<HTMLSelectElement>('[data-testid="admin-group-reply-mode-222"]').element.value).toBe('allowlist')
     wrapper.unmount()
   })
 
