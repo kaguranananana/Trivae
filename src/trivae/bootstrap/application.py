@@ -699,24 +699,20 @@ class TrivaeApplication:
                     "prior_context_count": len(effective_request.prior_context),
                 },
             )
-            runtime, orchestrator = self._runtime_manager.get_runtime_and_orchestrator(group_id=model_group_id, model_profile_id=traced_request.model_profile_id, reasoning_effort=traced_request.reasoning_effort)
-            safe_configuration = getattr(runtime, "safe_configuration", None)
-            if callable(safe_configuration):
-                trace.emit(
-                    stage="runtime",
-                    operation="runtime.configuration",
-                    phase="completed",
-                    operation_id="runtime-configuration",
-                    parent_operation_id="query",
-                    outcome="ok",
-                    payload=safe_configuration(),
+            async with self._runtime_manager.lease_runtime_and_orchestrator(
+                group_id=model_group_id, model_profile_id=traced_request.model_profile_id, reasoning_effort=traced_request.reasoning_effort,
+            ) as (runtime, orchestrator):
+                safe_configuration = getattr(runtime, "safe_configuration", None)
+                if callable(safe_configuration):
+                    trace.emit(
+                        stage="runtime", operation="runtime.configuration", phase="completed",
+                        operation_id="runtime-configuration", parent_operation_id="query",
+                        outcome="ok", payload=safe_configuration(),
+                    )
+                result = await orchestrator.run(
+                    effective_request, trace=trace,
+                    runtime_event_observer=stream_adapter.handle_runtime_event, abort_event=abort_event,
                 )
-            result = await orchestrator.run(
-                effective_request,
-                trace=trace,
-                runtime_event_observer=stream_adapter.handle_runtime_event,
-                abort_event=abort_event,
-            )
             assistant_ordinal: int | None = None
             if result.is_successful:
                 assistant_ordinal = self._commit_successful_turn(

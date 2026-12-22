@@ -1,15 +1,27 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { adminApi } from '@/api/admin'
-import type { AdminConfigResponseDTO, ModelProfileInput, ModelProfileStatusDTO } from '@/types/admin'
+import type {
+  AdminConfigResponseDTO,
+  ChatGPTAccountDTO,
+  ChatGPTAccountsStatusDTO,
+  ModelProfileInput,
+  ModelProfileStatusDTO,
+} from '@/types/admin'
 
 const emit = defineEmits<{ selected: [config: AdminConfigResponseDTO] }>()
 const data = ref<AdminConfigResponseDTO | null>(null)
+const formRevision = ref<string | null>(null)
+const chatgpt = ref<ChatGPTAccountsStatusDTO | null>(null)
+const chatgptBusy = ref(false)
+const chatgptError = ref('')
+const chatgptNotice = ref('')
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const web = ref('')
 const qq = ref('')
+const digest = ref('')
 const rounds = ref<number | ''>('')
 const chatgptEffort = ref('')
 const apiEffort = ref('')
@@ -19,8 +31,14 @@ const apiEffortTouched = ref(false)
 const calibrationTouched = ref(false)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
+
+let loginPollTimer: number | null = null
+let awaitingLoginCompletion = false
+
 const available = computed(() => data.value?.model_profiles.filter(p => p.ready) ?? [])
-const selectedProfiles = computed(() => available.value.filter(p => p.id === web.value || p.id === qq.value))
+const selectedProfiles = computed(() =>
+  (data.value?.model_profiles ?? []).filter(p => p.id === web.value || p.id === qq.value || p.id === digest.value),
+)
 const chatgptProfiles = computed(() => selectedProfiles.value.filter(p => p.provider === 'chatgpt-plan'))
 const apiProfiles = computed(() => selectedProfiles.value.filter(p => p.provider !== 'chatgpt-plan'))
 const chatgptEfforts = computed(() => [...new Set(chatgptProfiles.value.flatMap(p => p.supported_reasoning_efforts))])
@@ -41,13 +59,191 @@ const webDisplayName = computed(() => {
   return eff?.model ?? eff?.profile_id ?? '未选择'
 })
 
-function effectiveSummary(channel: 'web' | 'onebot'): string {
+const chatgptStatusBadge = computed(() => {
+  const state = chatgpt.value
+  if (!state) return { label: '未检测', tone: '' }
+  if (state.mode === 'bridge' && state.bridge_online === false) {
+    return { label: 'Mac 桥接离线', tone: 'danger' }
+  }
+  const prefix = state.mode === 'bridge' ? 'Mac 桥接' : '本机'
+  if (state.authenticated && state.plan_usage_enabled) {
+    return { label: `${prefix} · 已授权`, tone: 'accent' }
+  }
+  if (state.authenticated) {
+    return { label: `${prefix} · 缺少订阅权限`, tone: 'danger' }
+  }
+  return { label: `${prefix} · 未登录`, tone: 'danger' }
+})
+
+const chatgptActionsDisabled = computed(() => {
+  const state = chatgpt.value
+  return chatgptBusy.value || !state || state.login_in_progress || (state.mode === 'bridge' && state.bridge_online === false)
+})
+
+function effectiveSummary(channel: 'web' | 'onebot' | 'digest'): string {
   const eff = data.value?.effective_models[channel]
   if (!eff || eff.status !== 'ready') return eff?.error ? `不可用（${eff.error}）` : '未配置'
   const baseName = eff.profile_id && eff.model && eff.profile_id !== eff.model
     ? `${eff.profile_id} (${eff.model})`
     : (eff.model ?? eff.profile_id ?? '未配置')
   return eff.reasoning_effort ? `${baseName} · ${eff.reasoning_effort}` : baseName
+}
+
+function isActiveAccount(account: ChatGPTAccountDTO): boolean {
+  const active = chatgpt.value?.active_account || chatgpt.value?.selected_account
+  return !!active && account.account_id === active
+}
+
+function shortAccountId(accountId: string): string {
+  if (accountId.length <= 18) return accountId
+  return `${accountId.slice(0, 8)}…${accountId.slice(-6)}`
+}
+
+function stopLoginPolling() {
+  if (loginPollTimer !== null) {
+    window.clearInterval(loginPollTimer)
+    loginPollTimer = null
+  }
+}
+
+function startLoginPolling() {
+  if (loginPollTimer !== null) return
+  loginPollTimer = window.setInterval(() => {
+    void pollChatGPTAccounts()
+  }, 2000)
+}
+
+function applyChatGPTState(state: ChatGPTAccountsStatusDTO | null) {
+  chatgpt.value = state
+  if (!state) {
+    stopLoginPolling()
+    awaitingLoginCompletion = false
+    return
+  }
+  const hasTransportError = Boolean(state.error) || (state.mode === 'bridge' && state.bridge_online === false)
+  if (hasTransportError) {
+    stopLoginPolling()
+    awaitingLoginCompletion = false
+    chatgptNotice.value = ''
+    chatgptError.value = state.error || '本机 ChatGPT 桥接离线，无法确认授权状态。'
+    return
+  }
+  if (state.login_in_progress) {
+    awaitingLoginCompletion = true
+    startLoginPolling()
+    return
+  }
+  stopLoginPolling()
+  if (awaitingLoginCompletion) {
+    awaitingLoginCompletion = false
+    if (state.last_login_error) {
+      chatgptError.value = `授权未完成：${state.last_login_error}`
+      chatgptNotice.value = ''
+    } else if (state.last_login_account_id) {
+      chatgptError.value = ''
+      chatgptNotice.value = 'ChatGPT 账号登录完成，已立即生效。'
+      void refreshModelConfigQuietly()
+    } else {
+      chatgptNotice.value = ''
+      void refreshModelConfigQuietly()
+    }
+  }
+}
+
+async function pollChatGPTAccounts() {
+  try {
+    const res = await adminApi.chatgptAccounts()
+    applyChatGPTState(res)
+  } catch (err) {
+    awaitingLoginCompletion = false
+    chatgptNotice.value = ''
+    chatgptError.value = err instanceof Error ? err.message : String(err)
+    stopLoginPolling()
+  }
+}
+
+function refreshCatalogState(res: AdminConfigResponseDTO) {
+  // 账号切号或登录后只刷新目录就绪态与生效摘要，保留用户尚未保存的模型表单草稿。
+  data.value = res
+}
+
+async function refreshModelConfigQuietly() {
+  try {
+    refreshCatalogState(await adminApi.getConfig())
+  } catch {
+    // 保持当前页面内容，等待用户手动刷新
+  }
+}
+
+async function loadChatGPTAccounts() {
+  if (typeof adminApi.chatgptAccounts !== 'function') return
+  chatgptBusy.value = true
+  chatgptError.value = ''
+  try {
+    const res = await adminApi.chatgptAccounts()
+    if (res) applyChatGPTState(res)
+  } catch (err) {
+    chatgptError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    chatgptBusy.value = false
+  }
+}
+
+async function selectChatGPTAccount(account: ChatGPTAccountDTO) {
+  if (chatgptActionsDisabled.value) return
+  chatgptBusy.value = true
+  chatgptError.value = ''
+  chatgptNotice.value = ''
+  try {
+    const res = await adminApi.selectChatGPTAccount(account.account_id)
+    applyChatGPTState(res)
+    await refreshModelConfigQuietly()
+    chatgptNotice.value = `已切换至 ${account.email || shortAccountId(account.account_id)}，下次提问立即生效。`
+  } catch (err) {
+    chatgptError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    chatgptBusy.value = false
+  }
+}
+
+async function startChatGPTLogin(options: { new_account?: boolean; account_id?: string }) {
+  if (chatgptActionsDisabled.value) return
+  chatgptBusy.value = true
+  chatgptError.value = ''
+  chatgptNotice.value = ''
+  try {
+    const res = await adminApi.loginChatGPTAccount(options)
+    awaitingLoginCompletion = true
+    applyChatGPTState(res)
+    if (res.login_in_progress) {
+      chatgptNotice.value = res.mode === 'bridge'
+        ? '已在 Mac 系统浏览器打开授权页，完成登录后将自动刷新并生效。'
+        : '已在系统浏览器打开授权页，完成登录后将自动刷新并生效。'
+    }
+  } catch (err) {
+    chatgptError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    chatgptBusy.value = false
+  }
+}
+
+async function logoutChatGPTAccount(account: ChatGPTAccountDTO) {
+  if (chatgptActionsDisabled.value) return
+  chatgptBusy.value = true
+  chatgptError.value = ''
+  chatgptNotice.value = ''
+  try {
+    const res = await adminApi.logoutChatGPTAccount(account.account_id)
+    applyChatGPTState(res)
+    await refreshModelConfigQuietly()
+    chatgptNotice.value = res.warning
+      ? `本地令牌已清除（${res.warning}）`
+      : `已退出 ${account.email || shortAccountId(account.account_id)}。`
+  } catch (err) {
+    chatgptError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    chatgptBusy.value = false
+  }
 }
 
 watch(apiEfforts, list => {
@@ -68,19 +264,18 @@ watch(chatgptEfforts, list => {
 
 function hydrate(res: AdminConfigResponseDTO) {
   data.value = res
+  formRevision.value = res.catalog_revision
   const m = res.config.models
   const current = m.web_model_id ?? res.effective_models.web.profile_id
   web.value = available.value.find(p => p.id === current)?.id ?? ''
   qq.value = m.onebot_model_id ?? ''
+  digest.value = m.digest_model_id ?? ''
   rounds.value = m.max_tool_rounds ?? ''
-  const effWeb = res.effective_models.web
-  const effOb = res.effective_models.onebot
-  const liveChatgptEffort = effWeb.provider === 'chatgpt-plan'
-    ? effWeb.reasoning_effort
-    : (effOb.provider === 'chatgpt-plan' ? effOb.reasoning_effort : null)
-  const liveApiEffort = effWeb.provider !== 'chatgpt-plan'
-    ? effWeb.reasoning_effort
-    : (effOb.provider !== 'chatgpt-plan' ? effOb.reasoning_effort : null)
+  const effList = [res.effective_models.web, res.effective_models.onebot, res.effective_models.digest].filter(
+    (item): item is NonNullable<typeof item> => !!item,
+  )
+  const liveChatgptEffort = effList.find(item => item.provider === 'chatgpt-plan')?.reasoning_effort ?? null
+  const liveApiEffort = effList.find(item => item.provider !== 'chatgpt-plan')?.reasoning_effort ?? null
   chatgptEffort.value = m.reasoning_effort ?? liveChatgptEffort ?? defaultChatgptEffort.value ?? ''
   apiEffort.value = m.api_reasoning_effort ?? liveApiEffort ?? defaultApiEffort.value ?? ''
   calibration.value = m.answer_calibration_enabled
@@ -108,10 +303,11 @@ async function run(action: () => Promise<void>) {
 
 function load() {
   void run(async () => hydrate(await adminApi.getConfig()))
+  void loadChatGPTAccounts()
 }
 
 function save() {
-  const revision = data.value?.catalog_revision
+  const revision = formRevision.value
   if (!revision || !web.value) return
   void run(async () => {
     const existing = data.value?.config.models
@@ -131,6 +327,7 @@ function save() {
       models: {
         web_model_id: web.value,
         onebot_model_id: qq.value || null,
+        digest_model_id: digest.value || null,
         max_tool_rounds: rounds.value === '' ? null : rounds.value,
         reasoning_effort: resolvedChatgptEffort,
         api_reasoning_effort: resolvedApiEffort,
@@ -138,7 +335,7 @@ function save() {
       },
     }))
     if (data.value) emit('selected', data.value)
-    notice.value = '已写入模型配置文件，下次提问生效。'
+    notice.value = '已写入模型配置文件，下次提问及日报运行生效。'
   })
 }
 
@@ -162,16 +359,20 @@ function saveProfile() {
   const revision = data.value?.catalog_revision
   if (!profile || !revision) return
   void run(async () => {
+    const prevRev = data.value?.catalog_revision
     const res = await adminApi.saveProfile(profile, editing.value, revision)
     data.value = res
+    if (formRevision.value === prevRev) formRevision.value = res.catalog_revision
     editor.value = null
     if (!web.value && available.value.some(p => p.id === profile.id)) web.value = profile.id
-    const active = [res.effective_models.web, res.effective_models.onebot].some(p => p.profile_id === profile.id)
-    notice.value = active ? '模型已保存，下次提问使用新配置。' : '模型已保存，请在对话设置中选择使用。'
+    const active = [res.effective_models.web, res.effective_models.onebot, res.effective_models.digest]
+      .some(p => p?.profile_id === profile.id)
+    notice.value = active ? '模型已保存，下次提问及日报使用新配置。' : '模型已保存，请在左侧模型分配中选择使用。'
   })
 }
 
 onMounted(load)
+onUnmounted(stopLoginPolling)
 </script>
 
 <template>
@@ -179,7 +380,7 @@ onMounted(load)
     <div class="admin-section-head">
       <div>
         <h2>模型配置</h2>
-        <p class="admin-subtitle">网页和 QQ 可以使用不同的模型。保存后，下次提问生效。</p>
+        <p class="admin-subtitle">网页对话、QQ 机器人和每日日报可以分别指定模型，并在此直接切换 ChatGPT 订阅账号。</p>
       </div>
       <button type="button" class="admin-btn secondary" :disabled="busy || !!editor" @click="load">重新读取</button>
     </div>
@@ -189,7 +390,7 @@ onMounted(load)
     <div v-if="data" class="admin-two-col">
       <article class="admin-card">
         <div class="admin-card-head">
-          <h3>对话使用的模型</h3>
+          <h3>模型分配与参数</h3>
           <span class="admin-pill">models.yaml</span>
         </div>
         <dl class="admin-effective-summary" data-testid="admin-effective-summary">
@@ -200,6 +401,10 @@ onMounted(load)
           <div>
             <dt>当前 QQ 机器人</dt>
             <dd>{{ effectiveSummary('onebot') }}</dd>
+          </div>
+          <div v-if="data.effective_models.digest">
+            <dt>当前每日日报</dt>
+            <dd>{{ effectiveSummary('digest') }}</dd>
           </div>
           <div>
             <dt>引用复核</dt>
@@ -212,6 +417,7 @@ onMounted(load)
               <span>网页对话</span>
               <select v-model="web" required data-testid="admin-web-model-select">
                 <option disabled value="">请选择模型</option>
+                <option v-if="web && !available.some(p => p.id === web)" disabled :value="web">所选模型当前不可用，请重新选择</option>
                 <option v-for="p in available" :key="p.id" :value="p.id">{{ p.id }}{{ p.id !== p.model ? ' · ' + p.model : '' }}</option>
               </select>
             </label>
@@ -224,11 +430,20 @@ onMounted(load)
               </select>
               <small>可以在「群聊与权限」中给单个群指定模型。</small>
             </label>
+            <label class="admin-field">
+              <span>每日日报</span>
+              <select v-model="digest" data-testid="admin-digest-model-select">
+                <option value="">跟随网页（当前：{{ webDisplayName }}）</option>
+                <option v-if="digest && !available.some(p => p.id === digest)" disabled :value="digest">原模型不可用，请重新选择</option>
+                <option v-for="p in available" :key="p.id" :value="p.id">{{ p.id }}{{ p.id !== p.model ? ' · ' + p.model : '' }}</option>
+              </select>
+              <small>用于云端每晚定时日报及未显式指定 --model 的日报命令。</small>
+            </label>
             <p v-if="!available.length" class="admin-hint is-danger">还没有已配置凭据的模型，请先添加模型或补充密钥。</p>
             <p v-else-if="!data.effective_models.web.profile_id && data.effective_models.web.model" class="admin-hint">
-              当前使用升级前的模型 {{ data.effective_models.web.model }}，保存对话设置后使用此处选择的模型。
+              当前使用升级前的模型 {{ data.effective_models.web.model }}，保存设置后使用此处选择的模型。
             </p>
-            <p v-else-if="!web" class="admin-hint is-danger">原配置不在可选目录，请重新选择网页模型。</p>
+            <p v-else-if="!web || !available.some(p => p.id === web)" class="admin-hint is-danger">所选网页模型当前不可用或不在可选目录，请重新选择或恢复账号授权。</p>
             <label class="admin-field">
               <span>每次提问最多调用工具的轮数</span>
               <input v-model="rounds" type="number" min="1" max="12" :placeholder="`当前默认 ${defaultToolRounds} 轮`" data-testid="admin-max-tool-rounds" />
@@ -259,18 +474,19 @@ onMounted(load)
             <div class="admin-actions-row">
               <button
                 type="submit" class="admin-btn primary" data-testid="admin-save-models"
-                :disabled="!web || (!!qq && !available.some(p => p.id === qq))"
+                :disabled="!web || !available.some(p => p.id === web) || (!!qq && !available.some(p => p.id === qq)) || (!!digest && !available.some(p => p.id === digest))"
               >
-                保存对话设置
+                保存模型设置
               </button>
             </div>
           </fieldset>
         </form>
       </article>
 
-      <article class="admin-card">
-        <div class="admin-card-head">
-          <h3>{{ editor ? (editing ? '编辑模型' : '添加模型') : '我的模型' }}</h3>
+      <div class="admin-col-stack">
+        <article class="admin-card">
+          <div class="admin-card-head">
+            <h3>{{ editor ? (editing ? '编辑模型' : '添加模型') : '我的模型' }}</h3>
           <button
             v-if="!editor" type="button" class="admin-btn secondary small" data-testid="admin-add-model"
             :disabled="busy || !data.catalog_revision" @click="openEditor()"
@@ -311,7 +527,7 @@ onMounted(load)
                 <small>密钥单独保存在服务端，不会写入 YAML 或在页面回显。</small>
               </label>
             </template>
-            <p v-else class="admin-hint">使用本机 ChatGPT 登录。保存时会核对账号的可用型号。</p>
+            <p v-else class="admin-hint">使用本机 ChatGPT 订阅账号。保存时会核对当前账号的可用型号。</p>
             <div v-if="error" class="admin-banner error" role="alert">{{ error }}</div>
             <div class="admin-actions-row">
               <button class="admin-btn primary" type="submit" data-testid="admin-save-profile">{{ busy ? '正在保存…' : '保存模型' }}</button>
@@ -332,16 +548,119 @@ onMounted(load)
               </span>
               <span v-if="data.effective_models.web.profile_id === p.id" class="admin-pill">网页</span>
               <span v-if="data.effective_models.onebot.profile_id === p.id" class="admin-pill">QQ</span>
+              <span v-if="data.effective_models.digest?.profile_id === p.id" class="admin-pill">日报</span>
             </div>
             <p v-if="!p.ready" class="admin-profile-err">
               {{ p.error_code === 'CHATGPT_BRIDGE_OFFLINE'
                 ? (p.message || '本机 ChatGPT 桥接离线，请唤醒 Mac 或切换其他模型。')
-                : (p.auth_type === 'api_key' ? '请编辑模型，填写 API Key。' : '请重新登录 ChatGPT 并授权。') }}
+                : (p.auth_type === 'api_key' ? '请编辑模型，填写 API Key。' : '请在下方「ChatGPT 订阅账号」完成登录或切号。') }}
             </p>
           </div>
-          <p class="admin-hint">仅已配置凭据的模型可供选择。实际可用性取决于服务商授权和额度。</p>
-        </template>
-      </article>
+            <p class="admin-hint">仅已配置凭据的模型可供选择。实际可用性取决于服务商授权和额度。</p>
+          </template>
+        </article>
+
+        <article v-if="chatgpt || chatgptError" class="admin-card" data-testid="admin-chatgpt-accounts-card">
+          <div class="admin-card-head admin-card-head-wrap">
+            <div class="admin-account-title">
+              <h3>ChatGPT 订阅账号</h3>
+              <span class="admin-pill" :class="chatgptStatusBadge.tone">{{ chatgptStatusBadge.label }}</span>
+            </div>
+            <div class="admin-actions-row">
+              <button
+                type="button"
+                class="admin-btn primary small"
+                data-testid="admin-chatgpt-login-new"
+                :disabled="chatgptActionsDisabled"
+                @click="startChatGPTLogin({ new_account: true })"
+              >
+                {{ chatgpt?.login_in_progress ? '等待浏览器授权…' : '＋ 登录新账号' }}
+              </button>
+              <button
+                type="button"
+                class="admin-btn secondary small"
+                data-testid="admin-chatgpt-refresh"
+                :disabled="chatgptBusy"
+                @click="loadChatGPTAccounts"
+              >
+                刷新
+              </button>
+            </div>
+          </div>
+
+          <div v-if="chatgptError" class="admin-banner error" role="alert">{{ chatgptError }}</div>
+          <div v-if="chatgptNotice" class="admin-banner success" role="status">{{ chatgptNotice }}</div>
+          <div v-if="chatgpt?.login_in_progress" class="admin-banner" role="status" data-testid="admin-chatgpt-login-pending">
+            正在等待浏览器完成 ChatGPT 登录与授权，完成后将自动切换并生效…
+          </div>
+
+          <template v-if="chatgpt">
+            <p v-if="chatgpt.mode === 'bridge' && chatgpt.bridge_online === false" class="admin-hint is-danger">
+              本机 ChatGPT 桥接当前离线，无法读取或切换 Mac 侧账号。请唤醒 Mac 并确认「Trivae 云端」运行后点击刷新。
+            </p>
+            <div v-else-if="chatgpt.accounts.length" class="admin-account-list">
+              <div
+                v-for="account in chatgpt.accounts"
+                :key="account.account_id"
+                class="admin-account-item"
+                :class="{ 'is-active': isActiveAccount(account) }"
+                :data-testid="`admin-chatgpt-account-${account.account_id}`"
+              >
+                <div class="admin-account-main">
+                  <div class="admin-account-head">
+                    <strong>{{ account.email || shortAccountId(account.account_id) }}</strong>
+                    <span v-if="isActiveAccount(account)" class="admin-pill accent">当前使用中</span>
+                    <span v-if="account.signed_in && account.plan_usage_enabled" class="admin-pill">已授权</span>
+                    <span v-else-if="account.signed_in" class="admin-pill danger">缺少订阅权限</span>
+                    <span v-else class="admin-pill danger">已退出</span>
+                  </div>
+                  <div class="admin-profile-meta" :title="account.account_id">
+                    ID: {{ shortAccountId(account.account_id) }}
+                  </div>
+                </div>
+                <div class="admin-account-actions">
+                  <button
+                    v-if="!isActiveAccount(account) && account.signed_in"
+                    type="button"
+                    class="admin-btn primary small"
+                    :data-testid="`admin-chatgpt-select-${account.account_id}`"
+                    :disabled="chatgptActionsDisabled"
+                    @click="selectChatGPTAccount(account)"
+                  >
+                    切换到此账号
+                  </button>
+                  <button
+                    v-if="!account.signed_in || !account.plan_usage_enabled"
+                    type="button"
+                    class="admin-btn secondary small"
+                    :data-testid="`admin-chatgpt-relogin-${account.account_id}`"
+                    :disabled="chatgptActionsDisabled"
+                    @click="startChatGPTLogin({ new_account: false, account_id: account.account_id })"
+                  >
+                    重新登录
+                  </button>
+                  <button
+                    v-if="account.signed_in"
+                    type="button"
+                    class="admin-btn ghost small"
+                    :data-testid="`admin-chatgpt-logout-${account.account_id}`"
+                    :disabled="chatgptActionsDisabled"
+                    @click="logoutChatGPTAccount(account)"
+                  >
+                    退出
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p v-else class="admin-hint">
+              尚未保存 ChatGPT 订阅账号。点击右上角「＋ 登录新账号」即可在系统浏览器完成授权，支持保存多个账号随时一键切换。
+            </p>
+            <p class="admin-hint">
+              OAuth 凭据仅保存在{{ chatgpt.mode === 'bridge' ? ' Mac 本机受保护存储' : '本机受保护存储' }}，切号后无需重启服务，下次对话立即使用新账号。
+            </p>
+          </template>
+        </article>
+      </div>
     </div>
   </section>
 </template>

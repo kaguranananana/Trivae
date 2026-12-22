@@ -153,7 +153,11 @@ def parse_catalog(raw: Any, *, revision: str) -> ModelCatalog:
             channels = ModelControlConfig.from_dict(values)
         except RuntimeControlError as exc:
             raise ModelConfigurationError(str(exc)) from exc
-        for ref in (channels.web_model_id, channels.onebot_model_id or channels.web_model_id):
+        for ref in (
+            channels.web_model_id,
+            channels.onebot_model_id or channels.web_model_id,
+            channels.digest_model_id or channels.web_model_id,
+        ):
             if not ref or ref not in profiles or not profiles[ref].selectable:
                 raise ModelConfigurationError("请选择已启用的模型")
     return ModelCatalog(profiles, query, agent, judge, web, channels, revision)

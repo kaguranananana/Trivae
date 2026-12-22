@@ -16,6 +16,10 @@ vi.mock('@/api/admin', () => ({
     qqGroups: vi.fn(),
     groupStats: vi.fn(),
     saveProfile: vi.fn(),
+    chatgptAccounts: vi.fn(),
+    selectChatGPTAccount: vi.fn(),
+    loginChatGPTAccount: vi.fn(),
+    logoutChatGPTAccount: vi.fn(),
     importQce: vi.fn(),
     patchGroup: vi.fn(),
     triggerBackfill: vi.fn(),
@@ -72,6 +76,7 @@ const mockOverview = {
     models: {
       web_model_id: 'gpt-6.2-sol',
       onebot_model_id: 'deepseek-flash',
+      digest_model_id: 'deepseek-flash' as string | null,
       max_tool_rounds: 6,
       reasoning_effort: 'medium',
       api_reasoning_effort: null as string | null,
@@ -91,6 +96,7 @@ const mockOverview = {
   effective_models: {
     web: { status: 'ready' as const, profile_id: 'gpt-6.2-sol', provider: 'chatgpt-plan', model: 'gpt-6.2-sol', max_tool_rounds: 6, reasoning_effort: 'medium' as string | null, answer_calibration_enabled: true },
     onebot: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null, answer_calibration_enabled: true },
+    digest: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null, answer_calibration_enabled: true },
   },
   semantic_job: { running: false, last_started_at_ms: null, last_finished_at_ms: null, last_result: null, last_error: null },
   notifications: { mail_configured: true, mail_env_source: '.env.alert', recipient: 'admin@example.com', smtp_host: 'smtp.qq.com', mail_error: null, monitor_state: {} },
@@ -176,6 +182,37 @@ describe('AdminConsole', () => {
     vi.mocked(adminApi.overview).mockResolvedValue(mockOverview)
     vi.mocked(adminApi.getConfig).mockResolvedValue(mockConfig)
     vi.mocked(adminApi.patchConfig).mockResolvedValue(mockConfig)
+    vi.mocked(adminApi.chatgptAccounts).mockResolvedValue({
+      mode: 'bridge',
+      bridge_online: true,
+      authenticated: true,
+      plan_usage_enabled: true,
+      selected_account: 'acct-alpha',
+      active_account: 'acct-alpha',
+      accounts: [
+        {
+          account_id: 'acct-alpha',
+          email: 'alpha@example.com',
+          label: 'alpha@example.com (acct-alpha)',
+          signed_in: true,
+          plan_usage_enabled: true,
+          expires_at: 2000000000,
+        },
+        {
+          account_id: 'acct-beta',
+          email: 'beta@example.com',
+          label: 'beta@example.com (acct-beta)',
+          signed_in: true,
+          plan_usage_enabled: true,
+          expires_at: 2000000000,
+        },
+      ],
+      login_in_progress: false,
+      last_login_error: null,
+      last_login_account_id: null,
+      error: null,
+      error_code: null,
+    })
     vi.mocked(adminApi.groups).mockResolvedValue(structuredClone(mockGroups))
     vi.mocked(adminApi.groupStats).mockResolvedValue({})
     vi.mocked(adminApi.qqGroups).mockResolvedValue({ error: { message: 'QQ 暂时离线' } })
@@ -676,9 +713,170 @@ describe('AdminConsole', () => {
     await flushPromises()
     expect(adminApi.expireMemories).toHaveBeenCalledTimes(1)
 
-    await wrapper.get('[data-testid="admin-memory-rollback-7"]').trigger('click')
+    expect(wrapper.get('[data-testid="admin-memory-rollback-7"]').trigger('click')).toBeTruthy()
     await flushPromises()
     expect(adminApi.rollbackMemoryRevision).toHaveBeenCalledWith(7)
+    wrapper.unmount()
+  })
+
+  it('configures digest model separately and switches/logs in ChatGPT accounts from Web UI', async () => {
+    window.history.replaceState(null, '', '/admin?tab=models')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    vi.mocked(adminApi.selectChatGPTAccount).mockResolvedValue({
+      mode: 'bridge',
+      bridge_online: true,
+      authenticated: true,
+      plan_usage_enabled: true,
+      selected_account: 'acct-beta',
+      active_account: 'acct-beta',
+      accounts: [
+        {
+          account_id: 'acct-alpha',
+          email: 'alpha@example.com',
+          label: 'alpha@example.com (acct-alpha)',
+          signed_in: true,
+          plan_usage_enabled: true,
+          expires_at: 2000000000,
+        },
+        {
+          account_id: 'acct-beta',
+          email: 'beta@example.com',
+          label: 'beta@example.com (acct-beta)',
+          signed_in: true,
+          plan_usage_enabled: true,
+          expires_at: 2000000000,
+        },
+      ],
+      login_in_progress: false,
+      last_login_error: null,
+      last_login_account_id: null,
+      error: null,
+      error_code: null,
+    })
+    vi.mocked(adminApi.loginChatGPTAccount).mockResolvedValue({
+      mode: 'bridge',
+      bridge_online: true,
+      authenticated: true,
+      plan_usage_enabled: true,
+      selected_account: 'acct-beta',
+      active_account: 'acct-beta',
+      accounts: [],
+      login_in_progress: true,
+      last_login_error: null,
+      last_login_account_id: null,
+      error: null,
+      error_code: null,
+    })
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+
+    // 1. 先编辑每日日报模型与 ChatGPT 推理强度但暂不保存，验证切号、暂时退出再恢复时均不覆盖草稿且保留原始 revision（防绕过 409）
+    expect(wrapper.get('[data-testid="admin-effective-summary"]').text()).toContain('当前每日日报')
+    await wrapper.get('[data-testid="admin-digest-model-select"]').setValue('gpt-6.2-sol')
+    await wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]').setValue('high')
+
+    // 2. 退出账号导致 gpt-6.2-sol 暂时 ready=false，再切号恢复 ready=true，同时模拟另一标签页把 catalog_revision 改成了 rev-other-tab
+    const loggedOutConfig = structuredClone(mockConfig)
+    loggedOutConfig.catalog_revision = 'rev-other-tab'
+    loggedOutConfig.model_profiles[0]!.ready = false
+    const recoveredConfig = structuredClone(mockConfig)
+    recoveredConfig.catalog_revision = 'rev-other-tab'
+    vi.mocked(adminApi.logoutChatGPTAccount).mockResolvedValueOnce({
+      mode: 'bridge',
+      bridge_online: true,
+      authenticated: false,
+      plan_usage_enabled: false,
+      selected_account: 'acct-alpha',
+      active_account: 'acct-alpha',
+      accounts: [
+        {
+          account_id: 'acct-alpha',
+          email: 'alpha@example.com',
+          label: 'alpha@example.com (acct-alpha)',
+          signed_in: false,
+          plan_usage_enabled: false,
+          expires_at: 0,
+        },
+        {
+          account_id: 'acct-beta',
+          email: 'beta@example.com',
+          label: 'beta@example.com (acct-beta)',
+          signed_in: true,
+          plan_usage_enabled: true,
+          expires_at: 2000000000,
+        },
+      ],
+      login_in_progress: false,
+      last_login_error: null,
+      last_login_account_id: null,
+      error: null,
+      error_code: null,
+    })
+    vi.mocked(adminApi.getConfig)
+      .mockResolvedValueOnce(loggedOutConfig)
+      .mockResolvedValueOnce(recoveredConfig)
+
+    await wrapper.get('[data-testid="admin-chatgpt-logout-acct-alpha"]').trigger('click')
+    await flushPromises()
+    // 暂时退出后，推理强度草稿仍保持为 high，不被重置为默认值
+    expect((wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]').element as HTMLSelectElement).value).toBe('high')
+
+    // 切换到已授权账号 acct-beta，未保存的日报草稿和推理强度 high 必须全部保留，且提交时仍携带原始 revision "sample"（不绕过 409 冲突检查）
+    expect(wrapper.get('[data-testid="admin-chatgpt-accounts-card"]').text()).toContain('alpha@example.com')
+    expect(wrapper.get('[data-testid="admin-chatgpt-accounts-card"]').text()).toContain('beta@example.com')
+    await wrapper.get('[data-testid="admin-chatgpt-select-acct-beta"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.selectChatGPTAccount).toHaveBeenCalledWith('acct-beta')
+    expect(wrapper.get('[data-testid="admin-chatgpt-account-acct-beta"]').text()).toContain('当前使用中')
+    expect((wrapper.get('[data-testid="admin-digest-model-select"]').element as HTMLSelectElement).value).toBe('gpt-6.2-sol')
+    expect((wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]').element as HTMLSelectElement).value).toBe('high')
+
+    // 提交保存模型设置：必须携带初始 revision "sample" 和草稿推理强度 "high"
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(adminApi.patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        revision: 'sample',
+        models: expect.objectContaining({
+          web_model_id: 'gpt-6.2-sol',
+          digest_model_id: 'gpt-6.2-sol',
+          reasoning_effort: 'high',
+        }),
+      }),
+    )
+
+    // 3. 点击登录新账号后轮询遇到桥接离线：必须报错，绝不可误报为授权成功
+    vi.useFakeTimers()
+    try {
+      await wrapper.get('[data-testid="admin-chatgpt-login-new"]').trigger('click')
+      await flushPromises()
+      expect(adminApi.loginChatGPTAccount).toHaveBeenCalledWith({ new_account: true })
+      expect(wrapper.find('[data-testid="admin-chatgpt-login-pending"]').exists()).toBe(true)
+
+      vi.mocked(adminApi.chatgptAccounts).mockResolvedValueOnce({
+        mode: 'bridge',
+        bridge_online: false,
+        authenticated: false,
+        plan_usage_enabled: false,
+        selected_account: null,
+        active_account: null,
+        accounts: [],
+        login_in_progress: false,
+        last_login_error: null,
+        last_login_account_id: null,
+        error: '本机 ChatGPT 桥接离线',
+        error_code: 'CHATGPT_BRIDGE_OFFLINE',
+      })
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushPromises()
+      const cardText = wrapper.get('[data-testid="admin-chatgpt-accounts-card"]').text()
+      expect(cardText).toContain('本机 ChatGPT 桥接离线')
+      expect(cardText).not.toContain('登录完成')
+    } finally {
+      vi.useRealTimers()
+    }
+
     wrapper.unmount()
   })
 

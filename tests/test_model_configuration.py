@@ -393,7 +393,7 @@ def test_chatgpt_loopback_bridge_validation_readiness_and_responses(monkeypatch)
         seen_urls.append(str(request.url))
         seen_headers.append(dict(request.headers))
         if request.url.path == "/v1/models":
-            return httpx.Response(200, json={"models": [{"slug": "gpt-6.3-astra"}]})
+            return httpx.Response(200, json={"models": [{"slug": "gpt-6.3-astra"}], "account_id": "acct-bridge-pinned"})
         if request.url.path == "/v1/responses":
             body = (
                 'data: {"type":"response.completed","sequence_number":1,"response":'
@@ -432,6 +432,7 @@ def test_chatgpt_loopback_bridge_validation_readiness_and_responses(monkeypatch)
     asyncio.run(run_bridge_call())
     assert seen_urls == ["http://127.0.0.1:18715/v1/models", "http://127.0.0.1:18715/v1/responses"]
     assert all("authorization" not in {k.lower() for k in hdr} for hdr in seen_headers)
+    assert {k.lower(): v for k, v in seen_headers[1].items()}.get("x-trivae-account-id") == "acct-bridge-pinned"
     assert probe_bridge_status("http://127.0.0.1:1")["online"] is False
 
     # 查询期间桥接断连（无论在目录校验还是 Responses 阶段）统一返回 CHATGPT_BRIDGE_OFFLINE。
@@ -745,3 +746,529 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
         assert resolved_low.reasoning_effort == "low"
     finally:
         app_core.close()
+
+
+def test_admin_digest_model_config_and_resolution(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from trivae.bootstrap.application import create_application
+    from trivae.bootstrap.digest import _resolve_digest_settings
+    from trivae.interfaces.web.server import create_web_app
+
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(
+        "models:\n"
+        "  deepseek-flash:\n"
+        "    provider: deepseek\n"
+        "    model: deepseek-flash\n"
+        "    base_url: https://api.deepseek.com\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: DEEPSEEK_API_KEY\n"
+        "  office-fast:\n"
+        "    provider: openai-compatible\n"
+        "    model: office-fast-v1\n"
+        "    base_url: https://office.example.com/v1\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: OFFICE_API_KEY\n"
+        "  hidden-only:\n"
+        "    selectable: false\n"
+        "    provider: deepseek\n"
+        "    model: deepseek-flash\n"
+        "    base_url: https://api.deepseek.com\n"
+        "    auth:\n"
+        "      type: api_key\n"
+        "      env: DEEPSEEK_API_KEY\n"
+        "defaults:\n  web: deepseek-flash\n  query: hidden-only\n"
+        "evaluation:\n  agent: hidden-only\n  judge: hidden-only\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(cfg_path))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-fixture")
+    monkeypatch.setenv("OFFICE_API_KEY", "sk-office-fixture")
+    monkeypatch.delenv("TRIVAE_MODEL_ID", raising=False)
+    monkeypatch.delenv("TRIVAE_MODEL_PROVIDER", raising=False)
+    monkeypatch.delenv("TRIVAE_MODEL_NAME", raising=False)
+
+    app_core = create_application(tmp_path / "trivae.sqlite3")
+    try:
+        client = TestClient(create_web_app(app_core))
+        initial = client.get("/api/admin/config")
+        assert initial.status_code == 200
+        body = initial.json()
+        assert body["effective_models"]["digest"]["profile_id"] == "deepseek-flash"
+        revision = body["catalog_revision"]
+
+        # 拒绝将不可选 profile 设为日报模型。
+        rejected = client.patch(
+            "/api/admin/config",
+            json={
+                "revision": revision,
+                "models": {"web_model_id": "deepseek-flash", "digest_model_id": "hidden-only"},
+            },
+        )
+        assert rejected.status_code == 400
+
+        # 保存独立日报模型：网页用 deepseek-flash，日报用 office-fast。
+        saved = client.patch(
+            "/api/admin/config",
+            json={
+                "revision": revision,
+                "models": {
+                    "web_model_id": "deepseek-flash",
+                    "onebot_model_id": None,
+                    "digest_model_id": "office-fast",
+                },
+            },
+        )
+        assert saved.status_code == 200
+        saved_body = saved.json()
+        assert saved_body["config"]["models"]["digest_model_id"] == "office-fast"
+        assert saved_body["effective_models"]["web"]["profile_id"] == "deepseek-flash"
+        assert saved_body["effective_models"]["digest"]["profile_id"] == "office-fast"
+
+        # _resolve_digest_settings 未传 CLI --model 时走后台日报配置；传 --model 时优先覆盖。
+        resolved_from_ui = _resolve_digest_settings(None)
+        assert resolved_from_ui.model_profile == "office-fast"
+        assert resolved_from_ui.model_name == "office-fast-v1"
+        resolved_override = _resolve_digest_settings(None, model_id="deepseek-flash")
+        assert resolved_override.model_profile == "deepseek-flash"
+
+        # 清空 digest_model_id 后，日报自动跟随网页模型，且不向 models.yaml 写入 null 键以保持旧版兼容。
+        follow = client.patch(
+            "/api/admin/config",
+            json={
+                "revision": saved_body["catalog_revision"],
+                "models": {"web_model_id": "office-fast", "digest_model_id": None},
+            },
+        )
+        assert follow.status_code == 200
+        assert follow.json()["effective_models"]["digest"]["profile_id"] == "office-fast"
+        assert _resolve_digest_settings(None).model_profile == "office-fast"
+        assert "digest_model_id" not in cfg_path.read_text(encoding="utf-8")
+    finally:
+        app_core.close()
+
+
+def test_macos_chatgpt_bridge_account_switch_login_and_logout():
+    import importlib.util
+
+    import httpx
+
+    from trivae.auth import ChatGPTAuthError
+
+    bridge_path = Path(__file__).resolve().parents[1] / "scripts" / "macos" / "chatgpt_bridge.py"
+    spec = importlib.util.spec_from_file_location("chatgpt_bridge_accounts_mod", bridge_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    accounts_state: dict[str, dict[str, object]] = {
+        "acct-A": {
+            "account_id": "acct-A",
+            "email": "alpha@example.com",
+            "label": "alpha@example.com (acct-A)",
+            "signed_in": True,
+            "plan_usage_enabled": True,
+            "expires_at": 2000000000.0,
+        },
+        "acct-B": {
+            "account_id": "acct-B",
+            "email": "beta@example.com",
+            "label": "beta@example.com (acct-B)",
+            "signed_in": True,
+            "plan_usage_enabled": True,
+            "expires_at": 2000000000.0,
+        },
+    }
+    selected_holder = ["acct-A"]
+    persisted_gen = [1]
+    login_gate: list[asyncio.Event] = []
+
+    class FakeStore:
+        def status(self) -> dict[str, object]:
+            cur = accounts_state.get(selected_holder[0])
+            return {
+                "selected_account": selected_holder[0],
+                "auth_generation": persisted_gen[0],
+                "accounts": [dict(item) for item in accounts_state.values()],
+                "authenticated": bool(cur and cur["signed_in"]),
+                "plan_usage_enabled": bool(cur and cur["plan_usage_enabled"]),
+            }
+
+        def select_account(self, account_id: str) -> None:
+            if account_id not in accounts_state:
+                raise ChatGPTAuthError("AUTH_REQUIRED", "unknown account")
+            selected_holder[0] = account_id
+            persisted_gen[0] += 1
+
+        async def async_select_account(self, account_id: str) -> None:
+            self.select_account(account_id)
+
+    class FakeManager:
+        def __init__(self, account_id: str | None = None) -> None:
+            self.store = FakeStore()
+            self.account_id = account_id
+
+        async def access_token(self) -> str:
+            if self.account_id is None:
+                self.account_id = selected_holder[0]
+            return f"token-{self.account_id}"
+
+        async def list_models(self) -> list[dict[str, object]]:
+            if self.account_id is None:
+                self.account_id = selected_holder[0]
+            return [{"slug": "gpt-6.3-astra"}]
+
+        async def login(self, *, new_account: bool = False, timeout_seconds: float = 300) -> dict[str, object]:
+            del timeout_seconds
+            gate = asyncio.Event()
+            login_gate.append(gate)
+            await gate.wait()
+            new_id = "acct-C" if new_account else (self.account_id or selected_holder[0])
+            accounts_state[new_id] = {
+                "account_id": new_id,
+                "email": "gamma@example.com" if new_account else "alpha@example.com",
+                "label": f"{new_id}",
+                "signed_in": True,
+                "plan_usage_enabled": True,
+                "expires_at": 2000000000.0,
+            }
+            selected_holder[0] = new_id
+            persisted_gen[0] += 1
+            self.account_id = new_id
+            return accounts_state[new_id]
+
+        async def logout(self) -> None:
+            target = self.account_id or selected_holder[0]
+            accounts_state[target]["signed_in"] = False
+            accounts_state[target]["plan_usage_enabled"] = False
+            persisted_gen[0] += 1
+            if target == "acct-B":
+                raise ChatGPTAuthError("AUTH_REVOCATION", "Local tokens cleared; remote revocation unconfirmed.")
+
+        def redact(self, msg: str) -> str:
+            return msg
+
+        async def aclose(self) -> None:
+            pass
+
+    seen_auth: list[str] = []
+
+    def upstream_handler(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization", ""))
+        return httpx.Response(200, content=b"data: {}\n\n", headers={"content-type": "text/event-stream"})
+
+    real_async_client = httpx.AsyncClient
+
+    async def exercise() -> None:
+        with (
+            patch.object(mod, "ChatGPTAuthManager", FakeManager),
+            patch.object(mod, "ChatGPTAuthStore", FakeStore),
+            patch.object(
+                mod.httpx,
+                "AsyncClient",
+                side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(upstream_handler), **kw),
+            ),
+        ):
+            app = mod.create_bridge_app()
+            async with (
+                app.router.lifespan_context(app),
+                real_async_client(transport=httpx.ASGITransport(app=app), base_url="http://bridge") as client,
+            ):
+                # 初始调用绑定 acct-A（包含目录拉取返回 account_id）。
+                models_resp = await client.get("/v1/models")
+                assert models_resp.status_code == 200
+                assert models_resp.json()["account_id"] == "acct-A"
+                assert (
+                    await client.post("/v1/responses", json={"model": "gpt-6.3-astra"}, headers={"X-Trivae-Account-Id": "acct-A"})
+                ).status_code == 200
+                assert seen_auth == ["Bearer token-acct-A"]
+                health0 = (await client.get("/health")).json()
+                gen0 = health0["auth_generation"]
+                assert gen0 == 1
+                assert health0["active_account"] == "acct-A"
+
+                # 非法 JSON 请求必须返回 400，不得静默退化为退出当前账号或发起登录。
+                bad_logout = await client.post("/auth/logout", content=b"{bad", headers={"content-type": "application/json"})
+                assert bad_logout.status_code == 400
+                assert accounts_state["acct-A"]["signed_in"] is True
+                bad_login = await client.post("/auth/login", content=b"{bad", headers={"content-type": "application/json"})
+                assert bad_login.status_code == 400
+                assert (await client.get("/auth/status")).json()["login_in_progress"] is False
+
+                # 通过 /auth/select 热切换到 acct-B：
+                # - 已在途的 acct-A 查询后续轮次携带 X-Trivae-Account-Id: acct-A 仍保持用 acct-A 凭据；
+                # - 新查询不带旧账号头（或带新账号头）立即使用 acct-B。
+                sw = await client.post("/auth/select", json={"account_id": "acct-B"})
+                assert sw.status_code == 200
+                assert sw.json()["active_account"] == "acct-B"
+                assert sw.json()["auth_generation"] > gen0
+                assert (
+                    await client.post("/v1/responses", json={"model": "gpt-6.3-astra"}, headers={"X-Trivae-Account-Id": "acct-A"})
+                ).status_code == 200
+                assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
+                assert seen_auth == ["Bearer token-acct-A", "Bearer token-acct-A", "Bearer token-acct-B"]
+
+                # 发起异步新增账号登录，期间并发 select/login 均返回 409。
+                login_start = await client.post("/auth/login", json={"new_account": True})
+                assert login_start.status_code == 202
+                assert login_start.json()["login_in_progress"] is True
+                await asyncio.sleep(0)
+                assert (await client.post("/auth/select", json={"account_id": "acct-A"})).status_code == 409
+                assert (await client.post("/auth/login", json={"new_account": True})).status_code == 409
+
+                # 放行浏览器授权完成后自动热切换到 acct-C。
+                login_gate[-1].set()
+                for _ in range(20):
+                    st = (await client.get("/auth/status")).json()
+                    if not st["login_in_progress"]:
+                        break
+                    await asyncio.sleep(0.01)
+                assert st["login_in_progress"] is False
+                assert st["active_account"] == "acct-C"
+                assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
+                assert seen_auth[-1] == "Bearer token-acct-C"
+
+                # 退出 acct-B 触发 AUTH_REVOCATION warning，但仍正常返回 200 和最新账号状态。
+                out = await client.post("/auth/logout", json={"account_id": "acct-B"})
+                assert out.status_code == 200
+                assert "warning" in out.json()
+                acct_b = next(a for a in out.json()["accounts"] if a["account_id"] == "acct-B")
+                assert acct_b["signed_in"] is False
+
+            # 模拟 CLI 切号并重启桥接进程：新实例必须继续暴露持久化的 auth_generation 与 active_account，而非重置为 0。
+            restarted_app = mod.create_bridge_app()
+            async with (
+                restarted_app.router.lifespan_context(restarted_app),
+                real_async_client(transport=httpx.ASGITransport(app=restarted_app), base_url="http://bridge") as client2,
+            ):
+                restarted_health = (await client2.get("/health")).json()
+                assert restarted_health["auth_generation"] == persisted_gen[0]
+                assert restarted_health["auth_generation"] > gen0
+                assert restarted_health["active_account"] == "acct-C"
+
+    asyncio.run(exercise())
+
+
+def test_admin_chatgpt_account_routes_bridge_local_and_runtime_invalidation(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from trivae.auth import ChatGPTAuthError
+    from trivae.bootstrap.application import create_application
+    from trivae.interfaces.web.server import create_web_app
+
+    app_core = create_application(tmp_path / "trivae.sqlite3")
+    try:
+        # 1. 管理门禁保护：需要密码且未登录时拒绝访问 ChatGPT 账号接口。
+        secured = TestClient(create_web_app(app_core, admin_password="secret-password"))
+        assert secured.get("/api/admin/chatgpt/accounts").status_code == 401
+        assert secured.post("/api/admin/chatgpt/accounts/select", json={"account_id": "acct-A"}).status_code == 401
+
+        client = TestClient(create_web_app(app_core))
+
+        # 2. 桥接模式：离线时优雅返回 bridge_online=False；切号时淘汰 ChatGPT Runtime 缓存但保留 DeepSeek 缓存。
+        monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
+        with patch(
+            "trivae.interfaces.web.admin_chatgpt.bridge_auth_status",
+            new=AsyncMock(side_effect=ChatGPTAuthError("CHATGPT_BRIDGE_OFFLINE", "bridge offline")),
+        ):
+            offline_res = client.get("/api/admin/chatgpt/accounts")
+            assert offline_res.status_code == 200
+            assert offline_res.json()["mode"] == "bridge"
+            assert offline_res.json()["bridge_online"] is False
+
+        closed_runtimes: list[str] = []
+
+        class StubRuntime:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            async def aclose(self) -> None:
+                closed_runtimes.append(self.tag)
+
+        app_core._runtime_manager._cache[("chatgpt-plan", "gpt-6.3-astra")] = (StubRuntime("gpt"), object())  # type: ignore[assignment]
+        app_core._runtime_manager._cache[("deepseek", "deepseek-flash")] = (StubRuntime("ds"), object())  # type: ignore[assignment]
+
+        bridge_payload = {
+            "authenticated": True,
+            "plan_usage_enabled": True,
+            "selected_account": "acct-B",
+            "active_account": "acct-B",
+            "auth_generation": 2,
+            "accounts": [
+                {"account_id": "acct-A", "email": "a@example.com", "label": "a", "signed_in": True, "plan_usage_enabled": True, "expires_at": 2e9},
+                {"account_id": "acct-B", "email": "b@example.com", "label": "b", "signed_in": True, "plan_usage_enabled": True, "expires_at": 2e9},
+            ],
+            "login_in_progress": False,
+            "last_login_error": None,
+            "last_login_account_id": None,
+        }
+        with patch(
+            "trivae.interfaces.web.admin_chatgpt.bridge_select_account",
+            new=AsyncMock(return_value=bridge_payload),
+        ):
+            selected = client.post("/api/admin/chatgpt/accounts/select", json={"account_id": "acct-B"})
+            assert selected.status_code == 200
+            assert selected.json()["active_account"] == "acct-B"
+        assert closed_runtimes == ["gpt"]
+        assert ("chatgpt-plan", "gpt-6.3-astra") not in app_core._runtime_manager._cache
+        assert ("deepseek", "deepseek-flash") in app_core._runtime_manager._cache
+
+        # 同账号重新授权完成（active_account 仍为 acct-B，但 auth_generation 递增）必须淘汰旧缓存。
+        app_core._runtime_manager._cache[("chatgpt-plan", "gpt-6.3-astra")] = (StubRuntime("gpt-reauth"), object())  # type: ignore[assignment]
+        with patch(
+            "trivae.interfaces.web.admin_chatgpt.bridge_auth_status",
+            new=AsyncMock(return_value={**bridge_payload, "auth_generation": 3}),
+        ):
+            polled = client.get("/api/admin/chatgpt/accounts")
+            assert polled.status_code == 200
+        assert closed_runtimes == ["gpt", "gpt-reauth"]
+
+        # 3. 本机直连模式：无桥接变量时直接操作本地 ChatGPTAuthStore（异步切号）。
+        monkeypatch.delenv("TRIVAE_CHATGPT_BRIDGE_URL", raising=False)
+        local_store_state = {"selected": "acct-1", "gen": 0}
+
+        class FakeLocalStore:
+            def status(self) -> dict[str, object]:
+                return {
+                    "selected_account": local_store_state["selected"],
+                    "auth_generation": local_store_state["gen"],
+                    "authenticated": True,
+                    "plan_usage_enabled": True,
+                    "accounts": [
+                        {"account_id": "acct-1", "email": "one@example.com", "label": "one", "signed_in": True, "plan_usage_enabled": True, "expires_at": 2e9},
+                        {"account_id": "acct-2", "email": "two@example.com", "label": "two", "signed_in": True, "plan_usage_enabled": True, "expires_at": 2e9},
+                    ],
+                }
+
+            async def async_select_account(self, account_id: str) -> None:
+                local_store_state["selected"] = account_id
+                local_store_state["gen"] = int(local_store_state["gen"]) + 1
+
+        with patch("trivae.interfaces.web.admin_chatgpt.ChatGPTAuthStore", FakeLocalStore):
+            local_get = client.get("/api/admin/chatgpt/accounts")
+            assert local_get.status_code == 200
+            assert local_get.json()["mode"] == "local"
+            assert local_get.json()["active_account"] == "acct-1"
+
+            local_sel = client.post("/api/admin/chatgpt/accounts/select", json={"account_id": "acct-2"})
+            assert local_sel.status_code == 200
+            assert local_sel.json()["active_account"] == "acct-2"
+    finally:
+        app_core.close()
+
+
+def test_async_select_account_no_deadlock_and_runtime_lease_defers_close(tmp_path: Path, monkeypatch):
+    from trivae.auth import ChatGPTAuthStore
+    from trivae.bootstrap.runtime_manager import DynamicRuntimeManager
+    from trivae.capabilities.registry import CapabilityRegistry
+    from trivae.config.runtime_control_store import RuntimeControlStore
+
+    # 1. 真实文件锁并发验证：在途刷新持有 async_locked() 时，async_select_account 让出事件循环不死锁。
+    store = ChatGPTAuthStore(tmp_path / "chatgpt-store")
+    store._prepare()
+    store._write(
+        {
+            "ext_agent_host_id": "urn:uuid:test-host",
+            "selected_account": "acct-A",
+            "auth_generation": 1,
+            "accounts": {
+                "acct-A": {
+                    "client_id": "acct-A", "subject": "sub-a", "email": "a@example.com",
+                    "issuer": "https://auth.openai.com", "access_token": "tok-a", "refresh_token": "ref-a",
+                    "id_token": "id-a", "scopes": ["openid", "resource.invoke", "chatgpt.tokens.use.direct"],
+                    "expires_at": 2e9, "token_type": "Bearer",
+                },
+                "acct-B": {
+                    "client_id": "acct-B", "subject": "sub-b", "email": "b@example.com",
+                    "issuer": "https://auth.openai.com", "access_token": "tok-b", "refresh_token": "ref-b",
+                    "id_token": "id-b", "scopes": ["openid", "resource.invoke", "chatgpt.tokens.use.direct"],
+                    "expires_at": 2e9, "token_type": "Bearer",
+                },
+            },
+            "pending_registrations": [],
+        }
+    )
+
+    async def exercise_lock() -> None:
+        lock_acquired = asyncio.Event()
+        release_lock = asyncio.Event()
+
+        async def hold_refresh_lock() -> None:
+            async with store.async_locked():
+                lock_acquired.set()
+                await release_lock.wait()
+
+        holder = asyncio.create_task(hold_refresh_lock())
+        await lock_acquired.wait()
+        switcher = asyncio.create_task(store.async_select_account("acct-B"))
+        await asyncio.sleep(0.08)
+        assert not switcher.done()
+        release_lock.set()
+        await asyncio.wait_for(asyncio.gather(holder, switcher), timeout=2.0)
+
+    asyncio.run(exercise_lock())
+    st = store.status()
+    assert st["selected_account"] == "acct-B"
+    assert st["auth_generation"] == 2
+
+    # 2. 在途查询租借保护 + 无轮询 auth_generation 自动换新。
+    monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
+    control_store = RuntimeControlStore.for_canonical_database(tmp_path / "trivae.sqlite3")
+    control_store.update_config({"models": {"web_model_id": "gpt-6.2-sol"}}, validate_models=False)
+    closed_tags: list[str] = []
+    created_tags: list[str] = []
+
+    class TrackedRuntime:
+        def __init__(self, *, capability_registry: object, settings: object) -> None:
+            del capability_registry, settings
+            self.tag = f"rt-{len(created_tags) + 1}"
+            created_tags.append(self.tag)
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed_tags.append(self.tag)
+
+    current_gen = [1]
+
+    async def exercise_lease() -> None:
+        manager = DynamicRuntimeManager(
+            capability_registry=CapabilityRegistry(),
+            control_store=control_store,
+            channel="web",
+        )
+        try:
+            with (
+                patch("trivae.bootstrap.runtime_manager.chatgpt_auth_epoch", side_effect=lambda: ("bridge", "http://127.0.0.1:18715", current_gen[0])),
+                patch("trivae.query.runtime.openai_adapter.OpenAIAgentsRuntimeAdapter", TrackedRuntime),
+            ):
+                # 正在执行查询 1（持有 rt-1）期间触发 invalidate_chatgpt，rt-1 不得立即关闭。
+                async with manager.lease_runtime_and_orchestrator() as (rt1, _):
+                    assert rt1.tag == "rt-1"
+                    current_gen[0] = 2
+                    await manager.invalidate_chatgpt()
+                    assert rt1.closed is False
+                    assert closed_tags == []
+
+                    # 并发的新查询 2（即使没有触发后台轮询）自动拿到全新的 rt-2。
+                    async with manager.lease_runtime_and_orchestrator() as (rt2, _):
+                        assert rt2.tag == "rt-2"
+                        assert rt1.closed is False
+
+                # 查询 1 结束后，已淘汰的 rt-1 立即关闭，rt-2 仍保持活跃。
+                assert closed_tags == ["rt-1"]
+
+                # 模拟用户离开管理页、Mac 后台同号重登完成（gen 2 -> 3），下次查询直接拿到 rt-3，无需轮询。
+                current_gen[0] = 3
+                async with manager.lease_runtime_and_orchestrator() as (rt3, _):
+                    assert rt3.tag == "rt-3"
+                assert closed_tags == ["rt-1", "rt-2"]
+        finally:
+            await manager.aclose()
+            control_store.close()
+
+    asyncio.run(exercise_lease())
+    assert closed_tags == ["rt-1", "rt-2", "rt-3"]

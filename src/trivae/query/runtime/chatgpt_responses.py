@@ -305,6 +305,8 @@ class ChatGPTResponsesModel(Model):
             headers = {"Accept": "text/event-stream"}
             if access_token:
                 headers["Authorization"] = f"Bearer {access_token}"
+            if self._is_bridged and (pinned_account := getattr(self.auth, "account_id", None)):
+                headers["X-Trivae-Account-Id"] = str(pinned_account)
             async with self._client.stream(
                 "POST",
                 self._endpoint,

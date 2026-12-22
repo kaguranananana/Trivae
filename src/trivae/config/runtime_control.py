@@ -119,10 +119,11 @@ def _validate_optional_bool(raw: Any, *, field_name: str) -> bool | None:
 
 @dataclass(frozen=True)
 class ModelControlConfig:
-    """网页和 QQ 的模型与推理参数。未指定 QQ 模型时使用网页模型。"""
+    """网页、QQ 与每日日报的模型与推理参数。未单独指定时跟随网页模型。"""
 
     web_model_id: str | None = None
     onebot_model_id: str | None = None
+    digest_model_id: str | None = None
     max_tool_rounds: int | None = None
     reasoning_effort: str | None = None
     api_reasoning_effort: str | None = None
@@ -132,6 +133,7 @@ class ModelControlConfig:
         return {
             "web_model_id": self.web_model_id,
             "onebot_model_id": self.onebot_model_id,
+            "digest_model_id": self.digest_model_id,
             "max_tool_rounds": self.max_tool_rounds,
             "reasoning_effort": self.reasoning_effort,
             "api_reasoning_effort": self.api_reasoning_effort,
@@ -146,26 +148,22 @@ class ModelControlConfig:
         effort = _validate_optional_str(data.get("reasoning_effort"), field_name="models.reasoning_effort")
         if effort is not None and effort not in {"low", "medium", "high"}:
             raise RuntimeControlError("models.reasoning_effort must be low, medium, high, or null")
-        api_effort = _validate_optional_str(
-            data.get("api_reasoning_effort"), field_name="models.api_reasoning_effort"
-        )
+        api_effort = _validate_optional_str(data.get("api_reasoning_effort"), field_name="models.api_reasoning_effort")
         valid_api_efforts = frozenset().union(*API_REASONING_EFFORTS.values())
         if api_effort is not None and api_effort not in valid_api_efforts:
             raise RuntimeControlError("models.api_reasoning_effort must be low, high, max, or null")
         return cls(
             web_model_id=_validate_optional_str(data.get("web_model_id"), field_name="models.web_model_id"),
             onebot_model_id=_validate_optional_str(data.get("onebot_model_id"), field_name="models.onebot_model_id"),
+            digest_model_id=_validate_optional_str(data.get("digest_model_id"), field_name="models.digest_model_id"),
             max_tool_rounds=_validate_optional_int(
-                data.get("max_tool_rounds"),
-                field_name="models.max_tool_rounds",
-                minimum=_MIN_TOOL_ROUNDS,
-                maximum=_MAX_TOOL_ROUNDS,
+                data.get("max_tool_rounds"), field_name="models.max_tool_rounds",
+                minimum=_MIN_TOOL_ROUNDS, maximum=_MAX_TOOL_ROUNDS,
             ),
             reasoning_effort=effort,
             api_reasoning_effort=api_effort,
             answer_calibration_enabled=_validate_optional_bool(
-                data.get("answer_calibration_enabled"),
-                field_name="models.answer_calibration_enabled",
+                data.get("answer_calibration_enabled"), field_name="models.answer_calibration_enabled",
             ),
         )
 
@@ -297,16 +295,8 @@ class OneBotControlConfig:
             private_reply_enabled=private_enabled,
             private_reply_user_ids=private_ids,
             default_group_cooldown_seconds=15.0 if cooldown is None else cooldown,
-            default_group_daily_limit=_validate_optional_int(
-                data.get("default_group_daily_limit"),
-                field_name="onebot.default_group_daily_limit",
-                minimum=1,
-            ),
-            default_user_daily_limit=_validate_optional_int(
-                data.get("default_user_daily_limit"),
-                field_name="onebot.default_user_daily_limit",
-                minimum=1,
-            ),
+            default_group_daily_limit=_validate_optional_int(data.get("default_group_daily_limit"), field_name="onebot.default_group_daily_limit", minimum=1),
+            default_user_daily_limit=_validate_optional_int(data.get("default_user_daily_limit"), field_name="onebot.default_user_daily_limit", minimum=1),
             groups=groups,
         )
 
@@ -354,6 +344,7 @@ def validate_model_references(config: RuntimeControlConfig, *, environ: Mapping[
     refs: list[tuple[str, str | None]] = [
         ("models.web_model_id", config.models.web_model_id),
         ("models.onebot_model_id", config.models.onebot_model_id),
+        ("models.digest_model_id", config.models.digest_model_id),
     ]
     for gid, rule in config.onebot.groups.items():
         if rule.model_id is not None:
@@ -366,7 +357,7 @@ def validate_model_references(config: RuntimeControlConfig, *, environ: Mapping[
 def resolve_effective_model_settings(
     config: RuntimeControlConfig,
     *,
-    channel: Literal["web", "onebot"],
+    channel: Literal["web", "onebot", "digest"],
     group_id: str | None = None,
     environ: Mapping[str, str] | None = None,
     catalog: ModelCatalog | None = None,
@@ -393,6 +384,8 @@ def resolve_effective_model_settings(
             or models.onebot_model_id
             or models.web_model_id
         )
+    elif channel == "digest":
+        selected_id = models.digest_model_id or models.web_model_id
     else:
         selected_id = models.web_model_id
 

@@ -17,8 +17,8 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 
 ### 网页和 QQ 模型
 
-- 在 `/admin?tab=models` 编辑或添加模型。「保存模型」写入 `models`，「保存对话设置」写入 `channels`。Web 和 OneBot 进程应使用同一个可写文件，默认位置可通过 `TRIVAE_MODELS_CONFIG` 更换。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
-- 选择顺序为单群指定模型、QQ 默认模型、网页模型、`defaults.web`。网页只使用后两项。没有 `channels` 时沿用控制库中已明确保存的模型与预算。旧文件缺少 `defaults.web` 时使用 `defaults.query`。下次请求读取新配置，无需重启。升级前若通过 `TRIVAE_MODEL_ID` 或 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 明确指定模型，首次保存通道前仍沿用该选择。首次保存后，这些变量不再影响 Web 或 QQ 的模型选择。
+- 在 `/admin?tab=models` 编辑或添加模型。「保存模型」写入 `models`，「保存模型设置」写入 `channels`（分别指定网页对话、QQ 机器人和每日日报的模型）。Web、OneBot 与日报进程应使用同一个可写文件，默认位置可通过 `TRIVAE_MODELS_CONFIG` 更换。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
+- 选择顺序：网页对话为 `channels.web_model_id` → `defaults.web`；QQ 机器人为单群指定模型 → `channels.onebot_model_id` → `channels.web_model_id` → `defaults.web`；每日日报为 CLI 显式 `--model` → `channels.digest_model_id` → `channels.web_model_id` → `defaults.web`。没有 `channels` 时沿用控制库中已明确保存的模型与预算。旧文件缺少 `defaults.web` 时使用 `defaults.query`。下次请求或下次日报运行读取新配置，无需重启。升级前若通过 `TRIVAE_MODEL_ID` 或 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 明确指定模型，首次保存通道前仍沿用该选择。首次保存后，这些变量不再影响 Web、QQ 或未传 `--model` 的日报模型选择。
 - DeepSeek 和 OpenAI 兼容服务使用 API Key。内置 DeepSeek 可读 `DEEPSEEK_API_KEY`。后台录入的密钥存放在模型文件同级的 `.trivae-keys/`，新文件权限为 `0600`，YAML 只存 `auth.key_id`。修改端点必须重新输入密钥，远程地址要求 HTTPS，本机回环可用 HTTP。密钥轮换会保留旧文件供回滚，确认不再使用后可自行清理。不要提交或分享密钥目录。
 - 「凭据已配置」只说明本机可读取凭据。ChatGPT 订阅新增或换型号时还会检查当前账号模型目录。预置 `gpt-plus`、`gpt-6.2-sol` 和 `gpt-6.3-astra` 标为 `selectable: false`，保留供独立配置与评测使用。后台选择不改变 `evaluation.agent`、`evaluation.judge` 或 `defaults.query`。评测可指定 `--models-config`、`--agent-model` 和 `--judge-model`。
 
@@ -107,7 +107,7 @@ uv run trivae auth select --provider chatgpt --account '<已签发client_id>'
 uv run trivae auth models --provider chatgpt
 ```
 
-运行中的 Runtime 绑定首次选定的注册会话。切换账号或添加账号后，重新启动 Web / CLI，并核对该账号的模型 slug，确保目录和 OAuth 会话一致。配置 readiness 只检查本地授权与 scope，不保证网络、额度或实际模型调用成功。
+运行中的 Runtime 绑定首次选定的注册会话。也可直接在管理后台 `/admin?tab=models` 的「ChatGPT 订阅账号」卡片中查看已保存账号、点击「切换到此账号」或「＋ 登录新账号」（本机直连与 Mac 反向桥接均支持热切，会自动淘汰旧 ChatGPT Runtime 缓存，无需重启 Web 或桥接进程）。若改用终端 CLI 切换账号，仍需重新启动 Web / CLI（或云端桥接），并核对该账号的模型 slug，确保目录和 OAuth 会话一致。配置 readiness 只检查本地授权与 scope，不保证网络、额度或实际模型调用成功。
 
 ### 额度、退出与切回 API key
 

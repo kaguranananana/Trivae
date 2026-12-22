@@ -22,7 +22,7 @@
 
 ## 邮件配置与发送
 
-复制 `.env.digest.example` 为本机 `.env.digest`，填写 SMTP 服务、发件地址、收件地址及授权码。模型仍读取原来的 `.env` 和登录状态；不需要另一份模型密钥。QQ邮箱使用 `smtp.qq.com:465`、SSL及邮箱授权码；授权码的获取与管理见[QQ邮箱官方帮助](https://help.mail.qq.com/detail/0/985)。不要将授权码写入聊天或Git。
+复制 `.env.digest.example` 为本机 `.env.digest`，填写 SMTP 服务、发件地址、收件地址及授权码。日报模型默认读取后台 `/admin?tab=models` 保存的「每日日报」模型（未单独指定时跟随网页模型），也可通过命令行 `--model <profile_id>` 临时覆盖；密钥与登录状态沿用现有配置，不需要另一份模型密钥。QQ邮箱使用 `smtp.qq.com:465`、SSL及邮箱授权码；授权码的获取与管理见[QQ邮箱官方帮助](https://help.mail.qq.com/detail/0/985)。不要将授权码写入聊天或Git。
 
 SMTP不会自动使用HTTP客户端的`HTTPS_PROXY`。若现有网络需要HTTP隧道，可在本机显式配置`TRIVAE_SMTP_HTTP_PROXY=http://127.0.0.1:7892`，由该代理处理SMTP域名与CONNECT连接，隧道内继续校验原SMTP主机的TLS证书；不修改系统DNS或QQ。此项仅支持无认证的HTTP代理，留空为标准直连，配置后不会在失败时自动退回直连、换端口或换代理。代理未就绪或拒绝CONNECT在邮件提交前明确失败，沿用`send_not_submitted`状态。
 

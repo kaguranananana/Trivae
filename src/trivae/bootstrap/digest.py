@@ -12,9 +12,14 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from trivae.config.runtime_control import default_control_database_path, excluded_digest_session_ids
+from trivae.config.runtime_control import (
+    RuntimeControlConfig,
+    default_control_database_path,
+    excluded_digest_session_ids,
+    resolve_effective_model_settings,
+)
 from trivae.config.runtime_control_store import read_control_config_readonly
-from trivae.config.settings import load_settings
+from trivae.config.settings import ModelSettings, load_settings
 from trivae.data.storage.sqlite_digest import SQLiteDigestState, read_digest_snapshot
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.generator import DigestGenerator
@@ -41,14 +46,25 @@ def digest_lock(state_path: Path) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def _resolve_digest_settings(
+    control_config: RuntimeControlConfig | None,
+    *,
+    model_id: str | None = None,
+) -> ModelSettings:
+    """优先使用 CLI 显式 --model，否则走 models.yaml / 后台保存的每日日报模型设置。"""
+
+    if model_id is not None:
+        return load_settings(model_id=model_id)
+    return resolve_effective_model_settings(control_config or RuntimeControlConfig(), channel="digest")
+
+
 async def generate_report(database: Path, directory: Path, *, run_id: str, start: int, end: int,
                           after_revision: int | None = None, resume: bool = False,
                           model_id: str | None = None) -> dict[str, Any]:
     """先读完一致性快照，再惰性创建模型；不加载语义向量或另一套检索服务。"""
 
-    excluded_sessions = excluded_digest_session_ids(
-        read_control_config_readonly(default_control_database_path(database))
-    )
+    control_config = read_control_config_readonly(default_control_database_path(database))
+    excluded_sessions = excluded_digest_session_ids(control_config)
     snapshot = read_digest_snapshot(
         database,
         start_timestamp=start,
@@ -59,11 +75,13 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
     runtime: OpenAIAgentsRuntimeAdapter | None = None
 
     def get_runtime() -> OpenAIAgentsRuntimeAdapter:
-        """沿用用户已配置的模型和登录状态，不新增 Provider 或凭据。"""
+        """沿用后台日报模型或 CLI 覆盖配置与现有登录状态，不新增 Provider 或凭据。"""
 
         nonlocal runtime
         if runtime is None:
-            runtime = OpenAIAgentsRuntimeAdapter(settings=load_settings(model_id=model_id))
+            runtime = OpenAIAgentsRuntimeAdapter(
+                settings=_resolve_digest_settings(control_config, model_id=model_id)
+            )
         return runtime
 
     async def batch_completion(prompt: str) -> Any:

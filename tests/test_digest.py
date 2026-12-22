@@ -831,7 +831,7 @@ def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypa
         async def aclose(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(bootstrap, "load_settings", lambda *, model_id=None: {"model_id": model_id})
+    monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda _cfg, *, model_id=None: {"model_id": model_id})
     monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", StubRuntime)
     report = asyncio.run(
         bootstrap.generate_report(
@@ -1114,7 +1114,7 @@ def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_fo
         async def aclose(self) -> None:
             return None
 
-    monkeypatch.setattr(bootstrap, "load_settings", lambda *, model_id=None: {"model_id": model_id})
+    monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda _cfg, *, model_id=None: {"model_id": model_id})
     monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", StubRuntime)
     report = asyncio.run(
         bootstrap.generate_report(
@@ -1258,7 +1258,7 @@ def test_digest_group_exclusion_from_control_store_and_incremental_window(
         async def aclose(self) -> None:
             return None
 
-    monkeypatch.setattr(bootstrap, "load_settings", lambda *, model_id=None: {"model_id": model_id})
+    monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda _cfg, *, model_id=None: {"model_id": model_id})
     monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", StubRuntime)
     asyncio.run(bootstrap.generate_report(database, tmp_path / "all-groups", run_id="all", start=2000, end=4000))
     assert not control_db.exists()

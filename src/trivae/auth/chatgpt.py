@@ -192,12 +192,27 @@ class ChatGPTAuthStore:
             self._write(data)
             return str(data["ext_agent_host_id"])
 
+    @staticmethod
+    def _bump_generation(data: dict[str, Any]) -> None:
+        raw = data.get("auth_generation", 0)
+        data["auth_generation"] = (raw if isinstance(raw, int) and not isinstance(raw, bool) else 0) + 1
+
     def select_account(self, account_id: str) -> None:
         """只按签发 client ID 选择注册，邮箱和 subject 不作为工作区键。"""
         with self.locked():
             data = self._read()
             self._credential(data, account_id)
             data["selected_account"] = account_id
+            self._bump_generation(data)
+            self._write(data)
+
+    async def async_select_account(self, account_id: str) -> None:
+        """异步切号：复用 async_locked 避免与同事件循环中的令牌刷新死锁。"""
+        async with self.async_locked():
+            data = self._read()
+            self._credential(data, account_id)
+            data["selected_account"] = account_id
+            self._bump_generation(data)
             self._write(data)
 
     def status(self) -> dict[str, object]:
@@ -206,9 +221,11 @@ class ChatGPTAuthStore:
         data = self._read()
         accounts = [self._credential(data, key).metadata() for key in data["accounts"]]
         selected = next((item for item in accounts if item["account_id"] == data["selected_account"]), None)
+        raw_gen = data.get("auth_generation", 0)
         return {
             "provider": "chatgpt-plan",
             "selected_account": data["selected_account"],
+            "auth_generation": raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 0,
             "accounts": accounts,
             "authenticated": bool(selected and selected["signed_in"]),
             "plan_usage_enabled": bool(selected and selected["plan_usage_enabled"]),
@@ -628,6 +645,7 @@ class ChatGPTAuthManager:
             current["selected_account"] = client_id
             if client_id in current.get("pending_registrations", []):
                 current["pending_registrations"].remove(client_id)
+            self.store._bump_generation(current)
             self.store._write(current)
         # 此 manager 的后续 models / inference 都绑定刚验证成功的同一注册。
         self.account_id = credential.client_id
@@ -664,6 +682,7 @@ class ChatGPTAuthManager:
                     expires_at=0,
                 )
             )
+            self.store._bump_generation(data)
             self.store._write(data)
         if failure:
             raise ChatGPTAuthError(

@@ -23,6 +23,7 @@ from trivae.observability.admin_reader import (
 from trivae.observability.sqlite import TraceStoreError
 
 from .admin_auth import AdminAuthGate
+from .admin_chatgpt import mount_admin_chatgpt_routes
 from .admin_import import rebuild_lexical, upload_qce
 from .admin_memory import mount_admin_memory_routes
 from .admin_models import check_web_model, project_config, require_selectable, save_models
@@ -148,7 +149,7 @@ def create_admin_router(
         auth.require(request)
         if "models" in payload:
             save_models(application.control_store.read_config(), payload, profile=False)
-            message = "更新网页与 QQ 模型设置"
+            message = "更新网页、QQ 与日报模型设置"
         else:
             try:
                 if set(payload) != {"onebot"}:
@@ -371,6 +372,7 @@ def create_admin_router(
                 detail={"error_code": "MAIL_SEND_FAILED", "message": str(exc)},
             ) from exc
 
+    mount_admin_chatgpt_routes(router, application, auth)
     mount_admin_memory_routes(router, application, auth)
     return router
 

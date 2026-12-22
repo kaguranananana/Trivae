@@ -4,6 +4,19 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · 后台每日日报模型独立配置与 ChatGPT 订阅账号一键热切换
+
+- **需求与设计**：解决此前每日日报模型写死在 systemd `--model` 参数、且 ChatGPT 订阅多账号切换需在终端跑 CLI 并重启桥接/进程的问题，在 `/admin?tab=models` 统一整合每日日报模型配置与 ChatGPT 订阅账号管理（同时支持本机直连与 Mac 反向桥接）。
+- **落地内容**：
+  - **每日日报模型独立配置**：在 [runtime_control.py](../src/trivae/config/runtime_control.py)、[models.py](../src/trivae/config/models.py) 与 [admin_models.py](../src/trivae/interfaces/web/admin_models.py) 新增 `channels.digest_model_id`（未指定时跟随网页模型并从 `models.yaml` 省略 `null` 键保持旧版兼容）；[bootstrap/digest.py](../src/trivae/bootstrap/digest.py) 改为按 `CLI --model` → `channels.digest_model_id` → `channels.web_model_id` → `defaults.web` 解析；移除 [trivae-daily-digest.service](../deploy/systemd/trivae-daily-digest.service) 的 `--model deepseek-flash` 硬编码；[AdminOverviewTab.vue](../web/src/components/admin/AdminOverviewTab.vue) 与 [AdminModelsTab.vue](../web/src/components/admin/AdminModelsTab.vue) 新增每日日报模型选择器、生效摘要与标签。
+  - **Web 后台 ChatGPT 订阅账号管理与无感热切**：
+    - [chatgpt.py](../src/trivae/auth/chatgpt.py) 新增持久化单调 `auth_generation` 与非阻塞 `async_select_account`（复用 `async_locked` 防止与令牌刷新并发死锁）；
+    - [chatgpt_bridge.py](../scripts/macos/chatgpt_bridge.py) 新增 `/auth/status`、`/auth/select`、`/auth/login`（异步唤起 Mac 系统浏览器授权）与 `/auth/logout`（严格校验 JSON，非空非法 JSON 统一返回 400），`/health` 暴露持久化 `auth_generation` 与 `active_account`，`/v1/models` 返回绑定账号并由 `/v1/responses` 按 `X-Trivae-Account-Id` 保证在途多轮查询不跨账号混用凭据；
+    - [chatgpt_bridge.py](../src/trivae/auth/chatgpt_bridge.py) 与 [chatgpt_responses.py](../src/trivae/query/runtime/chatgpt_responses.py) 补齐桥接账号管理客户端、`chatgpt_auth_epoch()` 与请求头账号透传；[runtime_manager.py](../src/trivae/bootstrap/runtime_manager.py) 与 [application.py](../src/trivae/bootstrap/application.py) 引入 `lease_runtime_and_orchestrator` 在途租借与安全延迟关闭，并将 `chatgpt_auth_epoch()` 纳入 `chatgpt-plan` 缓存键（无页面轮询、同号重登及桥接重启均可自动换新）；
+    - [admin_chatgpt.py](../src/trivae/interfaces/web/admin_chatgpt.py) 与 [AdminModelsTab.vue](../web/src/components/admin/AdminModelsTab.vue) 接入管理门禁保护的 `/api/admin/chatgpt/accounts*` 路由与「ChatGPT 订阅账号」卡片（展示状态、一键切换、登录新账号、重新登录与退出；轮询区分桥接离线/失败/明确完成；切号或暂时退出保留未保存模型/推理草稿及原始 `formRevision` 避免绕过 409）。
+  - 同步更新 [configuration.md](guides/configuration.md)、[cloud-access.md](guides/cloud-access.md) 与 [daily-digest.md](guides/daily-digest.md)。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep` 两轮审查（第 1 轮 7 项 Important、第 2 轮 4 项 Important），全部 11 项问题逐一修复并补充对应回归测试（真实文件锁异步并发、在途租借延迟关闭、无轮询/同号重登/桥接重启代际失效、多轮查询跨轮账号固定、非法 JSON 400、登录轮询离线报错、表单草稿与 409 版本号及推理强度保留）。最终复验通过：`ruff check src tests scripts/macos/chatgpt_bridge.py`、`mypy`（196 文件）、全量 `pytest -q --tb=short -rs`（**1,126 passed, 1 skipped**）、`pnpm -C web lint && test && build`（**112 passed**）、`node --test scripts/macos/cloud.test.mjs`、Chrome E2E（`admin-overview,admin-models`，3 张桌面/移动端截图目检通过）及 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，3,899ms，`trace-21c78b4c552a4e17b31563f627553735`）。无数据库迁移；回滚方式：`git revert` 本提交，恢复云端应用文件、`web/dist`、`config/models.yaml`（或移除 `channels.digest_model_id`）、systemd unit 与 Mac 侧 `chatgpt_bridge.py` 备份并重启对应服务。
+
 ## 2026-12-22 · 后台「群聊与权限」界面信息架构与防跳动重构
 
 - **方案设计（`/codex-plan --mode propose`）**：与 Codex 独立盲写方案对照后，核实「实时采集 / 参与日报 / @ 回复」在后端三者相互独立（日报以排除名单读取本地新增与 QCE 导入消息），确立纯前端重构方向：不破坏 QCE 导入契约，同时从布局源头彻底消除开关切换引起的错位与跳动。

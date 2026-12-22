@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import inspect
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Literal
 
+from trivae.auth import chatgpt_auth_epoch
 from trivae.bootstrap.status import ProviderReadiness
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.config.runtime_control import RuntimeControlConfig, resolve_effective_model_settings
@@ -18,7 +20,7 @@ from trivae.query.orchestrator import QueryOrchestrator
 from trivae.query.runtime.contracts import AgentRuntime
 
 
-def _settings_signature(settings: ModelSettings) -> tuple[object, ...]:
+def _settings_signature(settings: ModelSettings, *, chatgpt_epoch: object = None) -> tuple[object, ...]:
     return (
         settings.provider,
         settings.model_name,
@@ -35,7 +37,16 @@ def _settings_signature(settings: ModelSettings) -> tuple[object, ...]:
         settings.tool_result_budget_mode,
         settings.model_context_window_tokens,
         settings.run_tool_evidence_budget,
+        chatgpt_epoch,
     )
+
+
+async def _close_runtime(runtime: AgentRuntime) -> None:
+    closer = getattr(runtime, "aclose", None)
+    if callable(closer):
+        result = closer()
+        if inspect.isawaitable(result):
+            await result
 
 
 class DynamicRuntimeManager:
@@ -58,6 +69,8 @@ class DynamicRuntimeManager:
         self._pinned_orchestrator: QueryOrchestrator | None = None
         self._lock = threading.RLock()
         self._cache: dict[tuple[object, ...], tuple[AgentRuntime, QueryOrchestrator]] = {}
+        self._in_flight: dict[int, int] = {}
+        self._retired: dict[int, AgentRuntime] = {}
 
     @property
     def pinned_runtime(self) -> AgentRuntime | None:
@@ -96,10 +109,18 @@ class DynamicRuntimeManager:
                 model_profile_id=model_profile_id,
                 reasoning_effort=reasoning_effort,
             )
-            signature = _settings_signature(settings)
+            epoch = chatgpt_auth_epoch() if settings.provider == "chatgpt-plan" else None
+            signature = _settings_signature(settings, chatgpt_epoch=epoch)
             cached = self._cache.get(signature)
             if cached is not None:
                 return cached
+
+            if settings.provider == "chatgpt-plan":
+                stale_keys = [key for key in self._cache if key and key[0] == "chatgpt-plan" and key[-1] != epoch]
+                for stale_key in stale_keys:
+                    stale_entry = self._cache.pop(stale_key, None)
+                    if stale_entry is not None:
+                        self._retired[id(stale_entry[0])] = stale_entry[0]
 
             from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
@@ -111,9 +132,56 @@ class DynamicRuntimeManager:
             # 最多保留 8 个近期热切组合，覆盖多模型 × 推理档位切换且限制 HTTP client 数量。
             if len(self._cache) >= 8:
                 oldest_key = next(iter(self._cache))
-                self._cache.pop(oldest_key, None)
+                oldest_entry = self._cache.pop(oldest_key, None)
+                if oldest_entry is not None:
+                    self._retired[id(oldest_entry[0])] = oldest_entry[0]
             self._cache[signature] = (runtime, orchestrator)
             return runtime, orchestrator
+
+    @asynccontextmanager
+    async def lease_runtime_and_orchestrator(
+        self,
+        *,
+        group_id: str | None = None,
+        model_profile_id: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> AsyncIterator[tuple[AgentRuntime, QueryOrchestrator]]:
+        """在查询期间租借 Runtime；切号淘汰只移出缓存，待最后一个在途使用者释放后再关闭。"""
+
+        with self._lock:
+            runtime, orchestrator = self.get_runtime_and_orchestrator(
+                group_id=group_id,
+                model_profile_id=model_profile_id,
+                reasoning_effort=reasoning_effort,
+            )
+            tracked = runtime is not self._pinned_runtime
+            if tracked:
+                rid = id(runtime)
+                self._in_flight[rid] = self._in_flight.get(rid, 0) + 1
+            idle_retired = self._drain_idle_retired_locked()
+        for retired in idle_retired:
+            await _close_runtime(retired)
+        try:
+            yield runtime, orchestrator
+        finally:
+            to_close: list[AgentRuntime] = []
+            if tracked:
+                with self._lock:
+                    rid = id(runtime)
+                    remaining = self._in_flight.get(rid, 0) - 1
+                    if remaining > 0:
+                        self._in_flight[rid] = remaining
+                    else:
+                        self._in_flight.pop(rid, None)
+                        retired_rt = self._retired.pop(rid, None)
+                        if retired_rt is not None:
+                            to_close.append(retired_rt)
+            for retired in to_close:
+                await _close_runtime(retired)
+
+    def _drain_idle_retired_locked(self) -> list[AgentRuntime]:
+        idle_ids = [rid for rid in self._retired if self._in_flight.get(rid, 0) <= 0]
+        return [self._retired.pop(rid) for rid in idle_ids]
 
     def get_runtime(
         self,
@@ -161,20 +229,39 @@ class DynamicRuntimeManager:
             calibrator=calibrator,
         )
 
+    async def invalidate_chatgpt(self) -> None:
+        """切号或重新授权后将已缓存的 ChatGPT Runtime 移出缓存；无在途查询时立即关闭，否则延迟到最后一个查询结束后关闭。"""
+
+        with self._lock:
+            keys = [key for key in self._cache if key and key[0] == "chatgpt-plan"]
+            to_close: list[AgentRuntime] = []
+            for key in keys:
+                entry = self._cache.pop(key, None)
+                if entry is None:
+                    continue
+                runtime = entry[0]
+                rid = id(runtime)
+                if self._in_flight.get(rid, 0) > 0:
+                    self._retired[rid] = runtime
+                else:
+                    to_close.append(runtime)
+            to_close.extend(self._drain_idle_retired_locked())
+        for runtime in to_close:
+            await _close_runtime(runtime)
+
     async def aclose(self) -> None:
         with self._lock:
             runtimes: list[AgentRuntime] = []
             if self._pinned_runtime is not None:
                 runtimes.append(self._pinned_runtime)
             runtimes.extend(runtime for runtime, _ in self._cache.values())
+            runtimes.extend(self._retired.values())
             self._cache.clear()
+            self._retired.clear()
+            self._in_flight.clear()
             self._pinned_orchestrator = None
         for runtime in runtimes:
-            closer = getattr(runtime, "aclose", None)
-            if callable(closer):
-                result = closer()
-                if inspect.isawaitable(result):
-                    await result
+            await _close_runtime(runtime)
 
 
 __all__ = ["DynamicRuntimeManager"]

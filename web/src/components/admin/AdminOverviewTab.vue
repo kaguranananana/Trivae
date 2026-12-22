@@ -361,6 +361,10 @@ onBeforeUnmount(() => {
             <dt>QQ 机器人模型</dt>
             <dd>{{ overview.effective_models.onebot.status === 'ready' ? overview.effective_models.onebot.model : '请配置模型' }}</dd>
           </div>
+          <div v-if="overview.effective_models.digest">
+            <dt>每日日报模型</dt>
+            <dd>{{ overview.effective_models.digest.status === 'ready' ? overview.effective_models.digest.model : '请配置模型' }}</dd>
+          </div>
           <div>
             <dt>最近断线补漏</dt>
             <dd>

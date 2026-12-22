@@ -12,6 +12,7 @@ import type {
   AdminTraceDetailDTO,
   AdminTraceSummaryDTO,
   AdminUsageResponseDTO,
+  ChatGPTAccountsStatusDTO,
   GroupControlRuleDTO,
   GroupStatsDTO,
   ImportResultDTO,
@@ -76,6 +77,26 @@ export const adminApi = {
   saveProfile: (profile: ModelProfileInput, edit: boolean, revision: string) =>
     adminRequest<AdminConfigResponseDTO>('/api/admin/models', {
       method: 'POST', body: JSON.stringify({ profile, edit, revision }),
+    }),
+
+  chatgptAccounts: () => adminRequest<ChatGPTAccountsStatusDTO>('/api/admin/chatgpt/accounts'),
+
+  selectChatGPTAccount: (accountId: string) =>
+    adminRequest<ChatGPTAccountsStatusDTO>('/api/admin/chatgpt/accounts/select', {
+      method: 'POST',
+      body: JSON.stringify({ account_id: accountId }),
+    }),
+
+  loginChatGPTAccount: (payload?: { new_account?: boolean; account_id?: string }) =>
+    adminRequest<ChatGPTAccountsStatusDTO>('/api/admin/chatgpt/accounts/login', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  logoutChatGPTAccount: (accountId?: string) =>
+    adminRequest<ChatGPTAccountsStatusDTO>('/api/admin/chatgpt/accounts/logout', {
+      method: 'POST',
+      body: JSON.stringify(accountId ? { account_id: accountId } : {}),
     }),
 
   groups: () => adminRequest<AdminGroupsResponseDTO>('/api/admin/groups?include_stats=false'),

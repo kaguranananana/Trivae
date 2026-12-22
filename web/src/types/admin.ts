@@ -27,6 +27,7 @@ export interface AdminAuthStatusDTO {
 export interface ModelControlConfigDTO {
   web_model_id: string | null
   onebot_model_id: string | null
+  digest_model_id?: string | null
   max_tool_rounds: number | null
   reasoning_effort: string | null
   api_reasoning_effort?: string | null
@@ -97,6 +98,32 @@ export interface ModelProfileStatusDTO {
   message: string | null
 }
 
+export interface ChatGPTAccountDTO {
+  account_id: string
+  email: string
+  label: string
+  signed_in: boolean
+  plan_usage_enabled: boolean
+  expires_at: number | null
+}
+
+export interface ChatGPTAccountsStatusDTO {
+  mode: 'bridge' | 'local'
+  bridge_online: boolean | null
+  authenticated: boolean
+  plan_usage_enabled: boolean
+  selected_account: string | null
+  active_account: string | null
+  auth_generation?: number | null
+  accounts: ChatGPTAccountDTO[]
+  login_in_progress: boolean
+  last_login_error: string | null
+  last_login_account_id: string | null
+  error: string | null
+  error_code: string | null
+  warning?: string | null
+}
+
 export interface AdminConfigResponseDTO {
   catalog_revision: string | null
   config: RuntimeControlConfigDTO
@@ -108,6 +135,7 @@ export interface AdminConfigResponseDTO {
   effective_models: {
     web: EffectiveModelDTO
     onebot: EffectiveModelDTO
+    digest?: EffectiveModelDTO
   }
 }
 
@@ -153,6 +181,7 @@ export interface AdminOverviewDTO {
   effective_models: {
     web: EffectiveModelDTO
     onebot: EffectiveModelDTO
+    digest?: EffectiveModelDTO
   }
   semantic_job: SemanticJobStatusDTO
   notifications: AdminNotificationsDTO

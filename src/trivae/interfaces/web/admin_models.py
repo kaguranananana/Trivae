@@ -11,7 +11,7 @@ import uuid
 from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
@@ -80,11 +80,13 @@ def _service_defaults() -> dict[str, object]:
     }
 
 
-def _effective(config: RuntimeControlConfig, channel: str, catalog: ModelCatalog) -> dict[str, object]:
+def _effective(
+    config: RuntimeControlConfig,
+    channel: Literal["web", "onebot", "digest"],
+    catalog: ModelCatalog,
+) -> dict[str, object]:
     try:
-        settings = resolve_effective_model_settings(
-            config, channel="onebot" if channel == "onebot" else "web", catalog=catalog,
-        )
+        settings = resolve_effective_model_settings(config, channel=channel, catalog=catalog)
         status = ProviderReadiness.from_settings(settings)
         return {
             "status": status.status,
@@ -149,7 +151,7 @@ def project_config(config: RuntimeControlConfig) -> dict[str, object]:
         return {
             "config": config.to_dict(), "model_profiles": [], "catalog_revision": None,
             "service_defaults": defaults,
-            "effective_models": {c: {"status": "not_configured", "error": str(exc)} for c in ("web", "onebot")},
+            "effective_models": {c: {"status": "not_configured", "error": str(exc)} for c in ("web", "onebot", "digest")},
         }
     models = catalog.channels or config.models
     return {
@@ -157,7 +159,11 @@ def project_config(config: RuntimeControlConfig) -> dict[str, object]:
         "catalog_revision": catalog.revision,
         "service_defaults": defaults,
         "model_profiles": list_model_profiles_status(catalog),
-        "effective_models": {c: _effective(config, c, catalog) for c in ("web", "onebot")},
+        "effective_models": {
+            "web": _effective(config, "web", catalog),
+            "onebot": _effective(config, "onebot", catalog),
+            "digest": _effective(config, "digest", catalog),
+        },
     }
 
 
@@ -280,10 +286,16 @@ def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profil
                 merged_channels = {**(catalog.channels or config.models).to_dict(), **changes}
                 if merged_channels.get("api_reasoning_effort") is None:
                     merged_channels.pop("api_reasoning_effort", None)
+                if merged_channels.get("digest_model_id") is None:
+                    merged_channels.pop("digest_model_id", None)
                 raw["channels"] = merged_channels
             updated = parse_catalog(raw, revision="")
             if not profile and updated.channels:
-                for pid in (updated.channels.web_model_id, updated.channels.onebot_model_id):
+                for pid in (
+                    updated.channels.web_model_id,
+                    updated.channels.onebot_model_id,
+                    updated.channels.digest_model_id,
+                ):
                     if pid:
                         require_selectable(updated, pid)
             if load_model_catalog(path).revision != catalog.revision:

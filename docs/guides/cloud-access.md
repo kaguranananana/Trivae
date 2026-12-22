@@ -15,7 +15,7 @@
 当云端主机无法直连 OpenAI 官方端点时，可在 Mac 侧启用 [chatgpt_bridge.py](../../scripts/macos/chatgpt_bridge.py)，由 `cloud.mjs` 监听用户私有目录的 `0600` Unix Socket，并通过独立 SSH `-R` 通道反向映射至云端回环端口（`127.0.0.1:18715`，与网页 `-L` 隧道隔离）。云端配置 `TRIVAE_CHATGPT_BRIDGE_URL=http://127.0.0.1:18715`（只接受显式回环 HTTP 原点）后，在后台 `/admin?tab=models` 点击「＋ 添加模型 → ChatGPT 订阅」添加如 `gpt-6.3-astra`（或在云端 `config/models.yaml` 将对应 profile 设为 `selectable: true`），即可在对话框模型选择器中选用。仓库内置 `config/models.yaml` 默认仍保留 `selectable: false` 供独立配置与评测使用。
 
 - ChatGPT OAuth 凭证与刷新令牌始终留在 Mac 本机，云端配置桥接后不会读取或发送本地 OAuth 凭证。
-- 桥接进程首次使用后会固定当前授权账号，`/health` 同步检查该绑定账号状态；在 Mac 切换 ChatGPT 账号后执行 `launchctl kickstart -k gui/$(id -u)/local.trivae.cloud` 重启桥接以绑定新账号。
+- 桥接进程首次使用后会固定当前授权账号，`/health` 同步检查该绑定账号状态；可在后台 `/admin?tab=models` 的「ChatGPT 订阅账号」卡片中直接切换已保存账号、退出或唤起 Mac 系统浏览器登录新账号（桥接自动热切并淘汰云端 ChatGPT Runtime 缓存，无需重启服务）。若改在 Mac 终端使用 CLI 切换账号，需执行 `launchctl kickstart -k gui/$(id -u)/local.trivae.cloud` 重启桥接以绑定新账号。
 - Mac 休眠或断网时，云端立即报告 `CHATGPT_BRIDGE_OFFLINE`，不影响 DeepSeek 网页对话或固定使用 `deepseek-flash` 的 QQ 机器人。
 - 回滚 Mac 侧改动时，恢复 `~/.config/trivae/cloud/cloud.mjs` 与 `~/Library/LaunchAgents/local.trivae.cloud.plist` 备份并重新加载 LaunchAgent 即可。
 
