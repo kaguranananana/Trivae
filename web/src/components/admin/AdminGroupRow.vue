@@ -59,6 +59,7 @@ async function save() {
       ...props.item, is_custom_rule: true,
       rule: {
         ...saved, ingest_enabled: saved.ingest_enabled ?? props.item.rule.ingest_enabled,
+        digest_enabled: saved.digest_enabled !== false,
         reply_mode: saved.reply_mode ?? props.item.rule.reply_mode,
       },
     })
@@ -99,6 +100,13 @@ async function save() {
               :data-testid="`admin-ingest-${item.group_id}`" @change="change('ingest_enabled', ($event.target as HTMLInputElement).checked)"
             />
             实时采集
+          </label>
+          <label class="admin-switch-inline">
+            <input
+              type="checkbox" role="switch" :checked="rule.digest_enabled !== false"
+              :data-testid="`admin-digest-${item.group_id}`" @change="change('digest_enabled', ($event.target as HTMLInputElement).checked)"
+            />
+            参与日报
           </label>
           <label class="admin-switch-inline">@ 回复
             <select

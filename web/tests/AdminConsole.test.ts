@@ -154,6 +154,7 @@ const mockGroups = {
       is_custom_rule: true,
       rule: {
         ingest_enabled: true,
+        digest_enabled: true,
         reply_mode: 'admins_only' as const,
         reply_allowlist_user_ids: [],
         cooldown_seconds: null,
@@ -178,7 +179,11 @@ describe('AdminConsole', () => {
     vi.mocked(adminApi.groups).mockResolvedValue(structuredClone(mockGroups))
     vi.mocked(adminApi.groupStats).mockResolvedValue({})
     vi.mocked(adminApi.qqGroups).mockResolvedValue({ error: { message: 'QQ 暂时离线' } })
-    vi.mocked(adminApi.patchGroup).mockResolvedValue({ group_id: '31001', version: 3, rule: { ...mockGroups.groups[0]!.rule, reply_mode: 'everyone' } })
+    vi.mocked(adminApi.patchGroup).mockResolvedValue({
+      group_id: '31001',
+      version: 3,
+      rule: { ...mockGroups.groups[0]!.rule, digest_enabled: false, reply_mode: 'everyone' },
+    })
     vi.mocked(adminApi.traces).mockResolvedValue({
       total: 1,
       items: [
@@ -304,16 +309,17 @@ describe('AdminConsole', () => {
       }),
     )
 
-    // 切到群聊权限页并把群回复改为所有人
+    // 切到群聊权限页并同时关闭日报、把群回复改为所有人
     await wrapper.find('[data-testid="admin-nav-groups"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('技术交流群')
+    await wrapper.find('[data-testid="admin-digest-31001"]').setValue(false)
     await wrapper.find('[data-testid="admin-group-reply-mode-31001"]').setValue('everyone')
     await wrapper.find('[data-testid="admin-group-save-31001"]').trigger('click')
     await flushPromises()
     expect(adminApi.patchGroup).toHaveBeenCalledWith(
       '31001',
-      expect.objectContaining({ reply_mode: 'everyone' }),
+      expect.objectContaining({ digest_enabled: false, reply_mode: 'everyone' }),
     )
 
     // 切到思考与工具监控页，自动加载首条 Trace 的思考与工具调用详情

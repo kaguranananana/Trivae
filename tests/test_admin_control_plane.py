@@ -426,10 +426,14 @@ class AdminControlPlaneTests(unittest.TestCase):
 
                 patch_group = client.patch(
                     "/api/admin/groups/555666",
-                    json={"ingest_enabled": True, "reply_mode": "admins_only"},
+                    json={"ingest_enabled": True, "digest_enabled": False, "reply_mode": "admins_only"},
                 )
                 self.assertEqual(patch_group.status_code, 200)
                 self.assertEqual(patch_group.json()["rule"]["reply_mode"], "admins_only")
+                self.assertIs(patch_group.json()["rule"]["digest_enabled"], False)
+
+                bad_digest = client.patch("/api/admin/groups/555666", json={"digest_enabled": "no"})
+                self.assertEqual(bad_digest.status_code, 400)
 
                 groups_resp = client.get("/api/admin/groups")
                 self.assertEqual(groups_resp.status_code, 200)
@@ -437,6 +441,7 @@ class AdminControlPlaneTests(unittest.TestCase):
                 self.assertEqual(groups[0]["group_id"], "555666")
                 self.assertEqual(groups[0]["message_count"], 1)
                 self.assertEqual(groups[0]["rule"]["reply_mode"], "admins_only")
+                self.assertIs(groups[0]["rule"]["digest_enabled"], False)
 
                 events_resp = client.get("/api/admin/events")
                 self.assertEqual(events_resp.status_code, 200)

@@ -35,6 +35,7 @@ export interface ModelControlConfigDTO {
 
 export interface GroupControlRuleDTO {
   ingest_enabled: boolean | null
+  digest_enabled?: boolean | null
   reply_mode?: GroupReplyMode | null
   reply_allowlist_user_ids: string[]
   cooldown_seconds: number | null
@@ -168,7 +169,7 @@ export interface AdminGroupItemDTO {
   in_qq: boolean | null
   has_session: boolean
   is_custom_rule: boolean
-  rule: GroupControlRuleDTO & { ingest_enabled: boolean; reply_mode: GroupReplyMode }
+  rule: GroupControlRuleDTO & { ingest_enabled: boolean; digest_enabled: boolean; reply_mode: GroupReplyMode }
   today_reply_count: number
 }
 

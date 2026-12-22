@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
+from trivae.config.runtime_control import default_control_database_path, excluded_digest_session_ids
+from trivae.config.runtime_control_store import read_control_config_readonly
 from trivae.config.settings import load_settings
 from trivae.data.storage.sqlite_digest import SQLiteDigestState, read_digest_snapshot
 from trivae.digest.contracts import TIMEZONE
@@ -44,7 +46,16 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
                           model_id: str | None = None) -> dict[str, Any]:
     """先读完一致性快照，再惰性创建模型；不加载语义向量或另一套检索服务。"""
 
-    snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
+    excluded_sessions = excluded_digest_session_ids(
+        read_control_config_readonly(default_control_database_path(database))
+    )
+    snapshot = read_digest_snapshot(
+        database,
+        start_timestamp=start,
+        end_timestamp=end,
+        after_revision=after_revision,
+        excluded_session_ids=excluded_sessions,
+    )
     runtime: OpenAIAgentsRuntimeAdapter | None = None
 
     def get_runtime() -> OpenAIAgentsRuntimeAdapter:

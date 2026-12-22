@@ -215,10 +215,11 @@ def create_admin_router(
             ) from exc
         rule = saved.onebot.groups.get(gid)
         ingest_label = "继承默认" if (rule is None or rule.ingest_enabled is None) else ("开" if rule.ingest_enabled else "关")
+        digest_label = "默认开" if (rule is None or rule.digest_enabled is None) else ("开" if rule.digest_enabled else "关")
         application.control_store.record_event(
             level="info",
             category="group_policy",
-            message=f"更新群 {gid} 策略（采集={ingest_label}，回复={rule.reply_mode if rule and rule.reply_mode else '默认'}）",
+            message=f"更新群 {gid} 策略（采集={ingest_label}，日报={digest_label}，回复={rule.reply_mode if rule and rule.reply_mode else '默认'}）",
             detail={"group_id": gid, "rule": None if rule is None else rule.to_dict()},
         )
         return {"group_id": gid, "version": saved.version, "rule": None if rule is None else rule.to_dict()}

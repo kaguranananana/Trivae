@@ -6,8 +6,19 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, ClassVar
+
+_MEDIA_PLACEHOLDER_RE = re.compile(
+    r"\[(?:图片|表情|动画表情|语音|视频|文件|卡片消息|合并转发|转发消息|聊天记录|红包|戳一戳|位置|名片|小程序|音乐|推荐|图片消息|语音消息)\]"
+)
+
+
+def strip_media_placeholders(text: str) -> str:
+    """移除无文字语义的纯媒体/系统占位标签并裁剪首尾空白，供日报与记忆共用。"""
+
+    return _MEDIA_PLACEHOLDER_RE.sub("", text).strip()
 
 
 class IngestionError(Exception):

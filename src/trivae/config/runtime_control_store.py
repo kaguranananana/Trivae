@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -383,4 +384,22 @@ class RuntimeControlStore:
             raise RuntimeControlError("runtime control store is closed")
 
 
-__all__ = ["CONTROL_SCHEMA_SQL", "RuntimeControlStore"]
+def read_control_config_readonly(control_db: Path) -> RuntimeControlConfig | None:
+    """以只读 URI 读取伴生控制库配置，绝不创建空库或触发 WAL/DDL 写入。"""
+
+    if not control_db.is_file():
+        return None
+    with closing(sqlite3.connect(control_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_config'"
+        ).fetchone()
+        if table is None:
+            return None
+        row = conn.execute(
+            "SELECT version, config_json, updated_at FROM runtime_config WHERE id = 1"
+        ).fetchone()
+        return _decode_config(row)
+
+
+__all__ = ["CONTROL_SCHEMA_SQL", "RuntimeControlStore", "read_control_config_readonly"]

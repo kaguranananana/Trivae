@@ -1559,6 +1559,40 @@ def test_watermark_regressions_forward_split_bootstrap_settle_reject_and_exact_b
     assert r_sp_3["batches_executed"] == 0
 
 
+def test_digest_only_group_rule_does_not_disable_memory_distill_scope_and_shares_placeholder_strip(
+    tmp_path: Path, monkeypatch: object,
+) -> None:
+    """仅配置某群 digest_enabled=False 时不得误触发记忆蒸馏显式采集策略；占位符清洗共用完整词表。"""
+
+    from trivae.config.runtime_control import default_control_database_path
+    from trivae.config.runtime_control_store import RuntimeControlStore
+    from trivae.memory.episodes import _substantive_text
+    from trivae.memory.scheduler import resolve_allowed_group_sessions
+
+    monkeypatch.delenv("TRIVAE_ONEBOT_GROUP_IDS", raising=False)  # type: ignore[attr-defined]
+    db_path = tmp_path / "mem_scope.sqlite3"
+    store = RuntimeControlStore(default_control_database_path(db_path))
+    try:
+        # 仅关闭日报，所有群 ingest_enabled 仍为 None -> 不视为显式采集策略（返回 None 表示不限群）。
+        store.update_config({"onebot": {"groups": {"152349548": {"digest_enabled": False}}}}, validate_models=False)
+        assert resolve_allowed_group_sessions(db_path) is None
+
+        # 显式关闭全部采集（ingest_enabled=False）-> 仍准确返回空集合。
+        store.update_config(
+            {"onebot": {"groups": {"152349548": {"ingest_enabled": False, "digest_enabled": False}}}},
+            validate_models=False,
+        )
+        assert resolve_allowed_group_sessions(db_path) == frozenset()
+    finally:
+        store.close()
+
+    # 共享占位符清洗覆盖 OneBot 实际生成的 [卡片消息]/[合并转发]，同时保留混合文字的去噪语义。
+    assert _substantive_text("[卡片消息]") == ""
+    assert _substantive_text("[合并转发] [图片]") == ""
+    assert _substantive_text("[图片]收到") == ""
+    assert _substantive_text("[卡片消息] 这篇论文讲清了 KV cache 优化") == "这篇论文讲清了 KV cache 优化"
+
+
 
 
 

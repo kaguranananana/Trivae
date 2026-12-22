@@ -1217,3 +1217,120 @@ def test_in_batch_reply_to_later_sorted_parent_preserves_link_and_exact_batch_bu
     assert len(split_batches) == 2
     for batch in split_batches:
         assert len(_render_batch_text(batch)) <= exact_len - 1
+
+
+def test_digest_group_exclusion_from_control_store_and_incremental_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """控制面关闭某群日报后，首期与增量快照均排除该群（含其回复父消息），且无控制库时不建空库。"""
+
+    from trivae.config.runtime_control import default_control_database_path
+    from trivae.config.runtime_control_store import RuntimeControlStore
+
+    database = tmp_path / "groups_filter.sqlite3"
+    control_db = default_control_database_path(database)
+    _import(database, tmp_path, [
+        make_message("k1", 1, 1000, "保留群的旧消息"),
+        make_message("k2", 2, 3000, "保留群的新实操经验", reply_to="k1"),
+    ], group="10001", name="技术群")
+    _import(database, tmp_path, [
+        make_message("m1", 1, 1000, "水群的旧消息"),
+        make_message("m2", 2, 3000, "水群的新消息", reply_to="m1"),
+    ], group="20002", name="水群")
+
+    # 1. 无控制库时默认读取全部群，且不得创建空控制库。
+    seen_prompts: list[str] = []
+
+    class StubRuntime:
+        def __init__(self, *, settings: object) -> None:
+            self.max_output_tokens = 4096
+
+        def fast_completion_reasoning_effort(self) -> str:
+            return "none"
+
+        async def complete_text_with_observation(
+            self, prompt: str, *, reasoning_effort_override: str | None = None, max_tokens_override: int | None = None,
+        ) -> CompletionResult:
+            del reasoning_effort_override, max_tokens_override
+            seen_prompts.append(prompt)
+            return CompletionResult(content='{"items":[]}', observation=None)
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(bootstrap, "load_settings", lambda *, model_id=None: {"model_id": model_id})
+    monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", StubRuntime)
+    asyncio.run(bootstrap.generate_report(database, tmp_path / "all-groups", run_id="all", start=2000, end=4000))
+    assert not control_db.exists()
+    assert len(seen_prompts) == 2
+
+    # 2. 在控制库中关闭 20002 的日报：只读保留群，不读水群及其回复父消息。
+    store = RuntimeControlStore(control_db)
+    try:
+        store.update_config({"onebot": {"groups": {"20002": {"digest_enabled": False}}}}, validate_models=False)
+    finally:
+        store.close()
+    seen_prompts.clear()
+    report = asyncio.run(bootstrap.generate_report(database, tmp_path / "filtered", run_id="flt", start=2000, end=4000))
+    assert report["group_count"] == 1
+    assert len(seen_prompts) == 1
+    assert "保留群的新实操经验" in seen_prompts[0]
+    assert "水群的新消息" not in seen_prompts[0] and "水群的旧消息" not in seen_prompts[0]
+
+    # 3. 增量路径（after_revision）下水群有新消息但保留群无新消息 -> 0 消息、0 模型调用。
+    baseline_rev = report["revision"]
+    _import(database, tmp_path, [make_message("m3", 3, 5000, "水群后续刷屏")], group="20002", name="水群")
+    seen_prompts.clear()
+    inc_report = asyncio.run(
+        bootstrap.generate_report(
+            database, tmp_path / "inc-excluded", run_id="inc", start=4000, end=6000, after_revision=baseline_rev,
+        )
+    )
+    assert inc_report["root_message_count"] == 0 and inc_report["batch_count"] == 0
+    assert seen_prompts == []
+
+
+def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path: Path) -> None:
+    """多批模式首轮返回精炼召回候选，最终报告采用综合阶段结合原文生成的详细正文并保留原来源绑定。"""
+
+    from trivae.digest.generator import _BATCH_RECALL_INSTRUCTIONS, _SINGLE_BATCH_INSTRUCTIONS
+
+    # 多批（两群）
+    multi_db = tmp_path / "multi.sqlite3"
+    _import(multi_db, tmp_path, [make_message("a", 1, 1000, "甲群项目经验：参数 timeout=30s 实测稳定")], group="111", name="甲群")
+    _import(multi_db, tmp_path, [make_message("b", 2, 2000, "乙群实操经验")], group="222", name="乙群")
+    multi_snap = read_digest_snapshot(multi_db, start_timestamp=0, end_timestamp=3000)
+    multi_prompts: list[str] = []
+
+    def multi_complete(prompt: str) -> str:
+        multi_prompts.append(prompt)
+        if len(multi_prompts) == 1:
+            return json.dumps({"items": [{**_item("m1", "甲群项目经验：参数 timeout=30s 实测稳定"), "summary": "精炼候选摘要"}]}, ensure_ascii=False)
+        if len(multi_prompts) == 2:
+            return json.dumps({"items": [{**_item("m2", "乙群实操经验"), "summary": "乙群候选摘要"}]}, ensure_ascii=False)
+        return json.dumps({"items": [{
+            **_item("m1", "甲群项目经验：参数 timeout=30s 实测稳定"),
+            "summary": "最终综合精修正文：完整说明参数 timeout=30s 的适用条件与实测结果。",
+            "sources": ["r1"],
+        }]}, ensure_ascii=False)
+
+    multi_report = asyncio.run(DigestGenerator(multi_complete).generate(multi_snap, tmp_path / "multi-out", run_id="multi"))
+    assert len(multi_prompts) == 3
+    assert multi_prompts[0].startswith(_BATCH_RECALL_INSTRUCTIONS)
+    assert multi_prompts[1].startswith(_BATCH_RECALL_INSTRUCTIONS)
+    assert multi_report["items"][0]["summary"].startswith("最终综合精修正文")
+    assert multi_report["items"][0]["sources"] == [{"id": "m1", "quote": "甲群项目经验：参数 timeout=30s 实测稳定"}]
+
+    # 单批直出直接走成稿指令，无需综合阶段。
+    single_db = tmp_path / "single.sqlite3"
+    _import(single_db, tmp_path, [make_message("a", 1, 1000, "单批实操经验")], group="111", name="甲群")
+    single_snap = read_digest_snapshot(single_db, start_timestamp=0, end_timestamp=2000)
+    single_prompts: list[str] = []
+
+    def single_complete(prompt: str) -> str:
+        single_prompts.append(prompt)
+        return json.dumps({"items": [_item("m1", "单批实操经验")]}, ensure_ascii=False)
+
+    asyncio.run(DigestGenerator(single_complete).generate(single_snap, tmp_path / "single-out", run_id="single"))
+    assert len(single_prompts) == 1
+    assert single_prompts[0].startswith(_SINGLE_BATCH_INSTRUCTIONS)

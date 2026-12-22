@@ -1012,7 +1012,6 @@
   .admin-group-controls { flex: 1 1 100%; gap: 10px; }
   .admin-group-controls .admin-compact-select { min-width: 0; width: 128px; }
   .admin-group-controls .admin-btn { min-height: 34px; }
-  .admin-group-controls label:nth-child(2) { margin-left: auto; }
   .admin-group-row { padding-inline: 10px; }
   .admin-section { gap: 12px; }
   .admin-sidebar-foot { display: flex; padding: 0; border: 0; }

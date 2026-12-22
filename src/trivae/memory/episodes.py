@@ -8,14 +8,12 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from trivae.data.model import strip_media_placeholders
 from trivae.data.storage.sqlite_read import ORDER_BY_SQL, PROJECTION_COLUMNS, _row_to_forward_tree
 from trivae.digest.contracts import local_time
 from trivae.memory.contracts import DistillConfig, EpisodeBatch, MemoryEpisode, MessageCursor
 from trivae.retrieval.structured import MessageProjection
 
-_MEDIA_PLACEHOLDER_RE = re.compile(
-    r"\[(?:图片|表情|动画表情|语音|视频|文件|转发消息|聊天记录|红包|戳一戳|位置|名片|小程序|音乐|推荐)\]"
-)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _PURE_FILLER_RE = re.compile(
     r"^(?:哈+|呵+|嘻+|嘿+|草+|牛+逼?|强+|绝了|离谱|确实|同意|收到|好的?|ok+|6+|1+|\+1|嗯+|哦+|啊+|额+|笑死|破防|难绷|可以|行|谢谢|感谢|早安?|晚安|签到|打卡|[?？!！.。~～…,\s]+)$",
@@ -26,7 +24,7 @@ _PURE_FILLER_RE = re.compile(
 def _substantive_text(text: str) -> str:
     """剥离纯媒体占位与首尾空白，判断一条消息是否包含有效文字内容。"""
 
-    cleaned = _MEDIA_PLACEHOLDER_RE.sub("", text).strip()
+    cleaned = strip_media_placeholders(text)
     if not cleaned or _PURE_FILLER_RE.fullmatch(cleaned):
         return ""
     return cleaned

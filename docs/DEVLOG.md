@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-22 · 日报按群开关、共享规则收口与 Map/Reduce 职责解耦
+
+- **方案前置审核（`/codex-plan --mode review`）**：采纳全部 3 条意见——收紧 [scheduler.py](../src/trivae/memory/scheduler.py) 显式采集策略判定避免仅配日报开关误伤记忆范围、共享返回清洗文本的 `strip_media_placeholders`、Map/Reduce 首版不额外扩展不可引用的父消息。
+- **落地内容**：
+  - **共享原语收口**：在 [model.py](../src/trivae/data/model.py) 新增单一真源 `strip_media_placeholders` 供 [generator.py](../src/trivae/digest/generator.py) 与 [episodes.py](../src/trivae/memory/episodes.py) 共用；在 [runtime_control_store.py](../src/trivae/config/runtime_control_store.py) 新增 `read_control_config_readonly` 供 `memory` 与 `digest` 共用（不建空控制库）。
+  - **参与日报的群开关**：在 [runtime_control.py](../src/trivae/config/runtime_control.py) `GroupControlRule` 新增 `digest_enabled: bool | None = None`（默认开启）与 `excluded_digest_session_ids`；[sqlite_digest.py](../src/trivae/data/storage/sqlite_digest.py) 在首期与增量 SQL 查询中直接排除已关闭群；[admin_ops.py](../src/trivae/interfaces/web/admin_ops.py)、[admin_routes.py](../src/trivae/interfaces/web/admin_routes.py) 与前端 [AdminGroupsTab.vue](../web/src/components/admin/AdminGroupsTab.vue) / [AdminGroupRow.vue](../web/src/components/admin/AdminGroupRow.vue) / [admin.css](../web/src/styles/admin.css) 新增「参与日报」开关与筛选芯片。
+  - **Map / Reduce 解耦**：[generator.py](../src/trivae/digest/generator.py) 多批首轮阅读改为轻量海选召回指令，单批终稿与最终综合保留完整 400–800 字成稿写作指令；同步更新 [daily-digest.md](guides/daily-digest.md)。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep`（`gpt-6.3-astra`）主审报告 `Found 0 Important, 2 Nit, 1 Pre-existing.`（无需复检），已采纳全部 2 项 Nit（`AdminGroupRow` 将 `null` 按默认开启还原、精简 Map/Reduce 测试不再依赖文案关键字）；验证通过：`ruff check src tests`、`mypy`（195 文件）、全量 `pytest`（**1,122 passed, 1 skipped**）、`pnpm -C web lint && test && build`（111 passed）与 `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，15 张桌面/移动端截图逐张目检通过）。按用户要求在云端上线后将 `1039179741`（cs61abc）加入采集与日报、关闭 `152349548` 与 `1006782423` 的日报，并保持 `trivae-daily-digest.timer` 暂停。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端对应应用文件与 `web/dist` 备份。
+
 ## 2026-12-22 · 日报无损省 Token 优化（元数据压缩、占位过滤与分阶段思考控制）
 
 - **根因排查（云端真实 Trace 统计）**：云端 43 小时窗口（21,126 条消息）输入字符中，旧版每条消息的元数据头（`[mN 时间 昵称 msg=... offset=0]`）占 **81.5%**（126.7 万/155.4 万），纯媒体占位消息（`[图片]`/`[表情]`/`[语音]` 等）占 **19.3%**；同时 `deepseek-flash` 默认思考导致输出 Token 中 **75.7%** 消耗在 `reasoning_tokens`（单批 ~6.2k 思考 Token）。

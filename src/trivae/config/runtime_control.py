@@ -178,6 +178,7 @@ class GroupControlRule:
     """
 
     ingest_enabled: bool | None = None
+    digest_enabled: bool | None = None
     reply_mode: GroupReplyMode | None = None
     reply_allowlist_user_ids: tuple[str, ...] = ()
     cooldown_seconds: float | None = None
@@ -188,12 +189,16 @@ class GroupControlRule:
     def should_ingest(self, gid: str, allowed: Collection[str] | None) -> bool:
         return (allowed is not None and gid in allowed) if self.ingest_enabled is None else self.ingest_enabled
 
+    def should_digest(self) -> bool:
+        return self.digest_enabled is not False
+
     def effective_reply_mode(self, gid: str, allowed: Collection[str]) -> GroupReplyMode:
         return self.reply_mode or ("everyone" if gid in allowed else "off")
 
     def to_dict(self) -> dict[str, object]:
         return {
             "ingest_enabled": self.ingest_enabled,
+            "digest_enabled": self.digest_enabled,
             **({"reply_mode": self.reply_mode} if self.reply_mode is not None else {}),
             "reply_allowlist_user_ids": list(self.reply_allowlist_user_ids),
             "cooldown_seconds": self.cooldown_seconds,
@@ -206,31 +211,19 @@ class GroupControlRule:
     def from_dict(cls, raw: Mapping[str, Any], *, group_id: str) -> GroupControlRule:
         if not isinstance(raw, Mapping):
             raise RuntimeControlError(f"groups[{group_id}] must be an object")
-        ingest = raw.get("ingest_enabled")
-        if ingest is not None and not isinstance(ingest, bool):
-            raise RuntimeControlError(f"groups[{group_id}].ingest_enabled must be a boolean or null")
+        ingest = _validate_optional_bool(raw.get("ingest_enabled"), field_name=f"groups[{group_id}].ingest_enabled")
+        digest = _validate_optional_bool(raw.get("digest_enabled"), field_name=f"groups[{group_id}].digest_enabled")
         mode = raw.get("reply_mode")
         if mode is not None and (not isinstance(mode, str) or mode not in _VALID_REPLY_MODES):
             raise RuntimeControlError(f"groups[{group_id}].reply_mode must be one of {sorted(_VALID_REPLY_MODES)}")
         return cls(
             ingest_enabled=ingest,
+            digest_enabled=digest,
             reply_mode=cast(GroupReplyMode | None, mode),
-            reply_allowlist_user_ids=_validate_id_tuple(
-                raw.get("reply_allowlist_user_ids"),
-                field_name=f"groups[{group_id}].reply_allowlist_user_ids",
-            ),
-            cooldown_seconds=_validate_optional_float(
-                raw.get("cooldown_seconds"),
-                field_name=f"groups[{group_id}].cooldown_seconds",
-                minimum=0.0,
-                maximum=_MAX_COOLDOWN_SECONDS,
-            ),
+            reply_allowlist_user_ids=_validate_id_tuple(raw.get("reply_allowlist_user_ids"), field_name=f"groups[{group_id}].reply_allowlist_user_ids"),
+            cooldown_seconds=_validate_optional_float(raw.get("cooldown_seconds"), field_name=f"groups[{group_id}].cooldown_seconds", minimum=0.0, maximum=_MAX_COOLDOWN_SECONDS),
             daily_limit=_validate_optional_int(raw.get("daily_limit"), field_name=f"groups[{group_id}].daily_limit", minimum=1),
-            user_daily_limit=_validate_optional_int(
-                raw.get("user_daily_limit"),
-                field_name=f"groups[{group_id}].user_daily_limit",
-                minimum=1,
-            ),
+            user_daily_limit=_validate_optional_int(raw.get("user_daily_limit"), field_name=f"groups[{group_id}].user_daily_limit", minimum=1),
             model_id=_validate_optional_str(raw.get("model_id"), field_name=f"groups[{group_id}].model_id"),
         )
 
@@ -485,10 +478,19 @@ def effective_ingest_group_ids(
     )
 
 
+def excluded_digest_session_ids(config: RuntimeControlConfig | None) -> frozenset[str]:
+    """返回在控制面显式关闭日报的 QQ 群会话 ID 集合。"""
+
+    if config is None:
+        return frozenset()
+    return frozenset(f"qq:{gid}" for gid, rule in config.onebot.groups.items() if not rule.should_digest())
+
+
 __all__ = [
     "DEFAULT_ONEBOT_MONITOR_STATE_PATH", "ENV_ONEBOT_GROUP_IDS", "ENV_ONEBOT_REPLY_GROUP_IDS",
     "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS", "ENV_ONEBOT_TOKEN", "GroupControlRule", "GroupReplyMode",
     "ModelControlConfig", "OneBotControlConfig", "RuntimeControlConfig", "RuntimeControlError",
-    "default_control_database_path", "effective_ingest_group_ids", "is_group_ingest_enabled",
-    "list_model_profiles_status", "resolve_effective_model_settings", "today_date_key", "validate_model_references",
+    "default_control_database_path", "effective_ingest_group_ids", "excluded_digest_session_ids",
+    "is_group_ingest_enabled", "list_model_profiles_status", "resolve_effective_model_settings",
+    "today_date_key", "validate_model_references",
 ]

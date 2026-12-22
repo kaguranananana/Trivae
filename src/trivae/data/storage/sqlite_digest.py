@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Collection
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,16 @@ from trivae.retrieval.structured import MessageProjection
 
 
 def read_digest_snapshot(
-    database: Path, *, start_timestamp: int, end_timestamp: int, after_revision: int | None = None,
+    database: Path,
+    *,
+    start_timestamp: int,
+    end_timestamp: int,
+    after_revision: int | None = None,
+    excluded_session_ids: Collection[str] = (),
 ) -> DigestSnapshot:
     """首期按明确时间窗读取；后续复用变更日志补上迟到消息及转发正文补齐。"""
 
+    excluded = tuple(sorted({sid.strip() for sid in excluded_session_ids if sid and sid.strip()}))
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
         # 修订水位、根消息及回复必须来自同一个读快照；读完就释放事务，不占用模型等待时间。
@@ -29,7 +36,7 @@ def read_digest_snapshot(
         if after_revision is None:
             change_join = ""
             where = "m.timestamp >= ? AND m.timestamp < ?"
-            parameters = (start_timestamp, end_timestamp)
+            parameters: tuple[object, ...] = (start_timestamp, end_timestamp)
         else:
             # 用日志中的群与消息时间定位变化，不能用发言时间过滤掉刚入库的旧消息。
             change_join = """JOIN (
@@ -38,6 +45,10 @@ def read_digest_snapshot(
             ) AS changed ON changed.new_session_id = m.session_id AND changed.new_timestamp = m.timestamp """
             where = "1 = 1"
             parameters = (after_revision, revision)
+        if excluded:
+            placeholders = ", ".join("?" for _ in excluded)
+            where = f"({where}) AND m.session_id NOT IN ({placeholders})"
+            parameters = (*parameters, *excluded)
         rows = connection.execute(
             f"SELECT {PROJECTION_COLUMNS} FROM messages AS m JOIN chat_sessions AS s USING(session_id) "
             f"{change_join}WHERE {where} ORDER BY m.session_id, {ORDER_BY_SQL}", parameters,

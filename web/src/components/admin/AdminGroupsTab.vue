@@ -17,7 +17,7 @@ const savingGlobal = ref(false)
 const error = ref('')
 const notice = ref('')
 const query = ref('')
-const filter = ref<'all' | 'joined' | 'on' | 'off' | 'reply'>('all')
+const filter = ref<'all' | 'joined' | 'on' | 'off' | 'digest' | 'reply'>('all')
 const dirty = ref(new Set<string>())
 const policy = ref({
   reply_paused: false, adminIds: '', private_reply_enabled: false, privateIds: '', customIds: false,
@@ -31,6 +31,7 @@ const filters = computed(() => [
   { id: 'joined', label: 'QQ 已加入', count: joined.value.length },
   { id: 'on', label: '已开采集', count: groups.value.filter(g => g.rule.ingest_enabled).length },
   { id: 'off', label: '未开采集', count: groups.value.filter(g => !g.rule.ingest_enabled).length },
+  { id: 'digest', label: '参与日报', count: groups.value.filter(g => g.rule.digest_enabled).length },
   { id: 'reply', label: '已设回复', count: groups.value.filter(g => g.rule.reply_mode !== 'off').length },
 ] as const)
 const visible = computed(() => {
@@ -41,6 +42,7 @@ const visible = computed(() => {
       case 'joined': return g.in_qq
       case 'on': return g.rule.ingest_enabled
       case 'off': return !g.rule.ingest_enabled
+      case 'digest': return g.rule.digest_enabled
       case 'reply': return g.rule.reply_mode !== 'off'
       default: return true
     }
@@ -62,6 +64,7 @@ function addDraft() {
     in_qq: null, has_session: false, today_reply_count: 0, is_custom_rule: false,
     rule: {
       ingest_enabled: defaults.ingest_group_ids === null || defaults.ingest_group_ids.includes(gid),
+      digest_enabled: true,
       reply_mode: defaults.reply_group_ids.includes(gid) ? 'everyone' : 'off',
       model_id: null, reply_allowlist_user_ids: [], cooldown_seconds: null, daily_limit: null, user_daily_limit: null,
     },

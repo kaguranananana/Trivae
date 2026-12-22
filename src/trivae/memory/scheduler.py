@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import sqlite3
 import uuid
@@ -19,6 +18,7 @@ from trivae.config.runtime_control import (
     default_control_database_path,
     effective_ingest_group_ids,
 )
+from trivae.config.runtime_control_store import read_control_config_readonly
 from trivae.memory.contracts import (
     BEIJING_TZ,
     DistillConfig,
@@ -54,30 +54,6 @@ def memory_distill_lock(memory_db: Path) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def _read_control_config_readonly(control_db: Path) -> RuntimeControlConfig | None:
-    """以只读 URI 解码控制库配置，绝不触发 WAL/DDL 写入（兼容 --dry-run 与只读挂载）。"""
-
-    if not control_db.is_file():
-        return None
-    with closing(sqlite3.connect(control_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_config'"
-        ).fetchone()
-        if table is None:
-            return None
-        row = conn.execute(
-            "SELECT version, config_json, updated_at FROM runtime_config WHERE id = 1"
-        ).fetchone()
-        if row is None:
-            return RuntimeControlConfig()
-        return RuntimeControlConfig.from_dict(
-            json.loads(str(row["config_json"])),
-            version=int(row["version"]),
-            updated_at=str(row["updated_at"]),
-        )
-
-
 class _ReadonlyControlReader:
     def __init__(self, config: RuntimeControlConfig) -> None:
         self._config = config
@@ -97,9 +73,12 @@ def _parse_startup_group_ids() -> frozenset[str] | None:
 def resolve_allowed_group_sessions(database: Path) -> frozenset[str] | None:
     """统一读取已授权采集群集合；空集合表示明确全关，None 表示未配置显式策略。"""
 
-    control_config = _read_control_config_readonly(default_control_database_path(database))
+    control_config = read_control_config_readonly(default_control_database_path(database))
     startup_ids = _parse_startup_group_ids()
-    has_explicit_policy = startup_ids is not None or (control_config is not None and bool(control_config.onebot.groups))
+    has_explicit_policy = startup_ids is not None or (
+        control_config is not None
+        and any(rule.ingest_enabled is not None for rule in control_config.onebot.groups.values())
+    )
     if not has_explicit_policy:
         return None
     reader = None if control_config is None else _ReadonlyControlReader(control_config)
