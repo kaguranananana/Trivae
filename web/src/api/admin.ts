@@ -3,8 +3,10 @@
 import type {
   AdminAuthStatusDTO,
   AdminConfigResponseDTO,
+  AdminDigestStatusDTO,
   AdminEventDTO,
   AdminGroupsResponseDTO,
+  AdminImportDiagnosticsDTO,
   AdminMemoryDetailResponseDTO,
   AdminMemoryListResponseDTO,
   AdminNotificationsDTO,
@@ -13,11 +15,13 @@ import type {
   AdminTraceSummaryDTO,
   AdminUsageResponseDTO,
   ChatGPTAccountsStatusDTO,
+  DigestJobStatusDTO,
   GroupControlRuleDTO,
   GroupStatsDTO,
   ImportResultDTO,
   MemoryEntryDTO,
   ModelProfileInput,
+  SemanticJobMode,
   SemanticJobStatusDTO,
 } from '@/types/admin'
 
@@ -56,7 +60,11 @@ export const adminApi = {
 
   overview: () => adminRequest<AdminOverviewDTO>('/api/admin/overview'),
 
-  checkWebModel: () => adminRequest<{ model: string }>('/api/admin/models/check', { method: 'POST' }),
+  checkWebModel: (profileId?: string) =>
+    adminRequest<{ model: string }>('/api/admin/models/check', {
+      method: 'POST',
+      body: JSON.stringify(profileId ? { profile_id: profileId } : {}),
+    }),
 
   importQce: (file: File) => adminRequest<ImportResultDTO>('/api/admin/imports/qce', {
     method: 'POST',
@@ -65,6 +73,9 @@ export const adminApi = {
   }),
 
   rebuildLexical: () => adminRequest<{ indexed: number }>('/api/admin/imports/lexical', { method: 'POST' }),
+
+  importDiagnostics: (limit = 20) =>
+    adminRequest<AdminImportDiagnosticsDTO>(`/api/admin/imports/diagnostics?limit=${limit}`),
 
   getConfig: () => adminRequest<AdminConfigResponseDTO>('/api/admin/config'),
 
@@ -78,6 +89,12 @@ export const adminApi = {
     adminRequest<AdminConfigResponseDTO>('/api/admin/models', {
       method: 'POST', body: JSON.stringify({ profile, edit, revision }),
     }),
+
+  deleteProfile: (profileId: string, revision: string) =>
+    adminRequest<AdminConfigResponseDTO>(
+      `/api/admin/models/${encodeURIComponent(profileId)}?revision=${encodeURIComponent(revision)}`,
+      { method: 'DELETE' },
+    ),
 
   chatgptAccounts: () => adminRequest<ChatGPTAccountsStatusDTO>('/api/admin/chatgpt/accounts'),
 
@@ -119,10 +136,43 @@ export const adminApi = {
 
   semanticStatus: () => adminRequest<SemanticJobStatusDTO>('/api/admin/semantic/update'),
 
-  triggerSemanticUpdate: () =>
+  triggerSemanticUpdate: (mode: SemanticJobMode = 'update') =>
     adminRequest<{ started: boolean; job: SemanticJobStatusDTO }>('/api/admin/semantic/update', {
       method: 'POST',
+      body: JSON.stringify({ mode }),
     }),
+
+  digestStatus: () => adminRequest<AdminDigestStatusDTO>('/api/admin/digests/status'),
+
+  triggerDigestPreview: (payload?: { date?: string | null; model_id?: string | null }) =>
+    adminRequest<{ started: boolean; job: DigestJobStatusDTO }>('/api/admin/digests/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  triggerDigestRun: (payload?: { delivery_day?: string | null; model_id?: string | null }) =>
+    adminRequest<{ started: boolean; job: DigestJobStatusDTO }>('/api/admin/digests/run', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  resumeDigestRun: (runId: string, payload?: { model_id?: string | null }) =>
+    adminRequest<{ started: boolean; job: DigestJobStatusDTO }>(
+      `/api/admin/digests/${encodeURIComponent(runId)}/resume`,
+      { method: 'POST', body: JSON.stringify(payload ?? {}) },
+    ),
+
+  sendDigestRun: (runId: string) =>
+    adminRequest<{ started: boolean; job: DigestJobStatusDTO }>(
+      `/api/admin/digests/${encodeURIComponent(runId)}/send`,
+      { method: 'POST' },
+    ),
+
+  traceExportUrl: (traceId: string, view: 'transcript' | 'raw' = 'transcript', context: 'delta' | 'full' = 'delta') => {
+    const qs = new URLSearchParams({ view })
+    if (view === 'transcript' && context !== 'delta') qs.set('context', context)
+    return `/api/admin/traces/${encodeURIComponent(traceId)}/export?${qs.toString()}`
+  },
 
   traces: (params?: {
     limit?: number

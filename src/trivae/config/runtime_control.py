@@ -81,13 +81,7 @@ def _validate_optional_str(raw: Any, *, field_name: str) -> str | None:
     return cleaned or None
 
 
-def _validate_optional_int(
-    raw: Any,
-    *,
-    field_name: str,
-    minimum: int,
-    maximum: int | None = None,
-) -> int | None:
+def _validate_optional_int(raw: Any, *, field_name: str, minimum: int, maximum: int | None = None) -> int | None:
     if raw is None or raw == "":
         return None
     if isinstance(raw, bool) or not isinstance(raw, int):
@@ -302,11 +296,32 @@ class OneBotControlConfig:
 
 
 @dataclass(frozen=True)
+class DigestControlConfig:
+    """每日日报定时调度控制（不影响手动运行）。"""
+
+    schedule_paused: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {"schedule_paused": self.schedule_paused}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> DigestControlConfig:
+        data = raw or {}
+        if not isinstance(data, Mapping):
+            raise RuntimeControlError("digest config must be an object")
+        paused = data.get("schedule_paused", False)
+        if not isinstance(paused, bool):
+            raise RuntimeControlError("digest.schedule_paused must be a boolean")
+        return cls(schedule_paused=paused)
+
+
+@dataclass(frozen=True)
 class RuntimeControlConfig:
     """统一控制面快照。"""
 
     models: ModelControlConfig = ModelControlConfig()
     onebot: OneBotControlConfig = OneBotControlConfig()
+    digest: DigestControlConfig = DigestControlConfig()
     version: int = 0
     updated_at: str | None = None
 
@@ -316,15 +331,12 @@ class RuntimeControlConfig:
             "updated_at": self.updated_at,
             "models": self.models.to_dict(),
             "onebot": self.onebot.to_dict(),
+            "digest": self.digest.to_dict(),
         }
 
     @classmethod
     def from_dict(
-        cls,
-        raw: Mapping[str, Any] | None,
-        *,
-        version: int = 0,
-        updated_at: str | None = None,
+        cls, raw: Mapping[str, Any] | None, *, version: int = 0, updated_at: str | None = None,
     ) -> RuntimeControlConfig:
         data = raw or {}
         if not isinstance(data, Mapping):
@@ -332,6 +344,7 @@ class RuntimeControlConfig:
         return cls(
             models=ModelControlConfig.from_dict(data.get("models")),
             onebot=OneBotControlConfig.from_dict(data.get("onebot")),
+            digest=DigestControlConfig.from_dict(data.get("digest")),
             version=version,
             updated_at=updated_at,
         )
@@ -446,44 +459,35 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
 
 
 def is_group_ingest_enabled(
-    group_id: str,
-    *,
-    control_store: RuntimeControlStore | None,
-    startup_allowed_group_ids: Collection[str] | None,
+    group_id: str, *, control_store: RuntimeControlStore | None, startup_allowed_group_ids: Collection[str] | None,
 ) -> bool:
     """单一真相源：判断某个群当前是否允许实时入库。"""
-
     groups = control_store.read_config().onebot.groups if control_store else {}
     return groups.get(group_id, GroupControlRule()).should_ingest(group_id, startup_allowed_group_ids)
 
 
 def effective_ingest_group_ids(
-    *,
-    control_store: RuntimeControlStore | None,
-    startup_allowed_group_ids: Collection[str] | None,
+    *, control_store: RuntimeControlStore | None, startup_allowed_group_ids: Collection[str] | None,
 ) -> frozenset[str]:
     """补采和实时写入共用群授权规则，缺省不采集。"""
     groups = control_store.read_config().onebot.groups if control_store else {}
     candidates = set(startup_allowed_group_ids or ()) | groups.keys()
-    return frozenset(
-        gid for gid in candidates
-        if groups.get(gid, GroupControlRule()).should_ingest(gid, startup_allowed_group_ids)
-    )
+    return frozenset(gid for gid in candidates if groups.get(gid, GroupControlRule()).should_ingest(gid, startup_allowed_group_ids))
 
 
 def excluded_digest_session_ids(config: RuntimeControlConfig | None) -> frozenset[str]:
     """返回在控制面显式关闭日报的 QQ 群会话 ID 集合。"""
-
     if config is None:
         return frozenset()
     return frozenset(f"qq:{gid}" for gid, rule in config.onebot.groups.items() if not rule.should_digest())
 
 
 __all__ = [
-    "DEFAULT_ONEBOT_MONITOR_STATE_PATH", "ENV_ONEBOT_GROUP_IDS", "ENV_ONEBOT_REPLY_GROUP_IDS",
-    "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS", "ENV_ONEBOT_TOKEN", "GroupControlRule", "GroupReplyMode",
-    "ModelControlConfig", "OneBotControlConfig", "RuntimeControlConfig", "RuntimeControlError",
-    "default_control_database_path", "effective_ingest_group_ids", "excluded_digest_session_ids",
-    "is_group_ingest_enabled", "list_model_profiles_status", "resolve_effective_model_settings",
-    "today_date_key", "validate_model_references",
+    "DEFAULT_ONEBOT_MONITOR_STATE_PATH", "DigestControlConfig", "ENV_ONEBOT_GROUP_IDS",
+    "ENV_ONEBOT_REPLY_GROUP_IDS", "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS", "ENV_ONEBOT_TOKEN",
+    "GroupControlRule", "GroupReplyMode", "ModelControlConfig", "OneBotControlConfig",
+    "RuntimeControlConfig", "RuntimeControlError", "default_control_database_path",
+    "effective_ingest_group_ids", "excluded_digest_session_ids", "is_group_ingest_enabled",
+    "list_model_profiles_status", "resolve_effective_model_settings", "today_date_key",
+    "validate_model_references",
 ]

@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · 日常运维能力集中到 Web UI（日报任务中心、向量重建/续建、模型测试/删除、Trace 导出与导入诊断）
+
+- **需求与设计**：将日常仍需在终端触发的高频运维操作集中到 Web UI（长期记忆蒸馏按用户要求暂缓），同时保持 CLI 与 Web 共享单一真相源与跨进程互斥边界。
+- **落地内容**：
+  - **每日日报任务中心**：在 [bootstrap/digest.py](../src/trivae/bootstrap/digest.py) 抽出 CLI 与 Web 共用的 `resume_and_deliver_report`、`deliver_existing_report`、`probe_digest_lock_busy` 及 `run_daily_digest(..., scheduled=...)` 定时放行检查；在 [runtime_control.py](../src/trivae/config/runtime_control.py) / [runtime_control_store.py](../src/trivae/config/runtime_control_store.py) 新增向后兼容的 `digest.schedule_paused`；新增 [admin_digest.py](../src/trivae/interfaces/web/admin_digest.py)（`/api/admin/digests/status|preview|run|{run_id}/resume|{run_id}/send`，严格隔离 `.env.digest` 不回落 `.env.alert`，预览不占正式交付锁，复用 `_report_day` 对齐日期口径）与 [DigestView.vue](../web/src/components/digest/DigestView.vue) 日报控制栏（一键预览、正式生成发信、应用层定时放行开关、自动轮询区分本地/外部任务与前后快照变化、中断续跑与补发邮件）。
+  - **向量索引重建/续建与跨进程写锁**：新增 [semantic/lock.py](../src/trivae/retrieval/semantic/lock.py) 在 [builder.py](../src/trivae/retrieval/semantic/builder.py) 入口统一 CLI/定时任务/Web 写互斥；[admin_ops.py](../src/trivae/interfaces/web/admin_ops.py) 的 `SemanticUpdateRunner` 扩展 `update`/`rebuild`/`resume` 三模式且全部在 `read_snapshot()` 内构建+校验（同步修正 `reused_chunk_count`/`embedding_count` 统计字段）；[AdminOverviewTab.vue](../web/src/components/admin/AdminOverviewTab.vue) 新增断点续建、带二次确认的全量重建、外部构建互斥禁用以及日报/掉线巡检/联网检索状态摘要。
+  - **模型配置、Trace 导出与导入诊断**：[admin_models.py](../src/trivae/interfaces/web/admin_models.py) 与 [admin_routes.py](../src/trivae/interfaces/web/admin_routes.py) 支持单模型连接测试（`POST /api/admin/models/check` 可选 `profile_id`）、带共享 `models_catalog_lock` 目录锁与引用保护（含旧部署无凭据 `TRIVAE_MODEL_ID` 与单群覆盖）的模型删除及无引用密钥清理、`GET /api/admin/traces/{trace_id}/export` 文本导出与 `GET /api/admin/imports/diagnostics` 历史导入批次诊断；同步更新 [AdminModelsTab.vue](../web/src/components/admin/AdminModelsTab.vue)、[AdminTracesTab.vue](../web/src/components/admin/AdminTracesTab.vue)（`fetch` + `Blob` 下载兼容 Mac 代理）、[AdminSetupTab.vue](../web/src/components/admin/AdminSetupTab.vue)、[PROJECT_STATUS.md](PROJECT_STATUS.md) 与 [daily-digest.md](guides/daily-digest.md)。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep` 两轮审查（第 1 轮 8 项 Important + 2 项 Nit + 1 项 Pre-existing，第 2 轮 2 项 Important + 1 项 Nit），全部逐一根因修复并补齐回归测试（[test_admin_ops_consolidation.py](../tests/test_admin_ops_consolidation.py)、[DigestView.test.ts](../web/tests/DigestView.test.ts)、[AdminConsole.test.ts](../web/tests/AdminConsole.test.ts)）。最终复验通过：`ruff check src tests`、`mypy`（198 文件）、全量 `pytest -q --tb=short -rs`（**1,133 passed, 1 skipped**）、`pnpm -C web lint && test && build`（**115 passed**）、全范围 Chrome E2E `.agents/skills/verify-trivae/verify-web.sh`（`BROWSER_E2E_PASS`，15 张截图目检通过）及隔离 `/digests`（桌面+移动端）与 `/admin?tab=setup` 导入诊断截图目检（`overflow=0`）。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端旧版应用文件、`web/dist` 及 `config/models.yaml` + `.trivae-keys` 备份。
+
 ## 2026-12-22 · 后台每日日报模型独立配置与 ChatGPT 订阅账号一键热切换
 
 - **需求与设计**：解决此前每日日报模型写死在 systemd `--model` 参数、且 ChatGPT 订阅多账号切换需在终端跑 CLI 并重启桥接/进程的问题，在 `/admin?tab=models` 统一整合每日日报模型配置与 ChatGPT 订阅账号管理（同时支持本机直连与 Mac 反向桥接）。

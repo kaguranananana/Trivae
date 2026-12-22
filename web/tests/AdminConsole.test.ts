@@ -16,17 +16,21 @@ vi.mock('@/api/admin', () => ({
     qqGroups: vi.fn(),
     groupStats: vi.fn(),
     saveProfile: vi.fn(),
+    deleteProfile: vi.fn(),
+    checkWebModel: vi.fn(),
     chatgptAccounts: vi.fn(),
     selectChatGPTAccount: vi.fn(),
     loginChatGPTAccount: vi.fn(),
     logoutChatGPTAccount: vi.fn(),
     importQce: vi.fn(),
+    importDiagnostics: vi.fn(),
     patchGroup: vi.fn(),
     triggerBackfill: vi.fn(),
     semanticStatus: vi.fn(),
     triggerSemanticUpdate: vi.fn(),
     traces: vi.fn(),
     traceDetail: vi.fn(),
+    traceExportUrl: vi.fn((id: string, view = 'transcript') => `/api/admin/traces/${id}/export?view=${view}`),
     usage: vi.fn(),
     events: vi.fn(),
     notifications: vi.fn(),
@@ -429,6 +433,8 @@ describe('AdminConsole', () => {
     expect(buildingWrapper.text()).toContain('外部构建执行中（最近进度')
     expect(buildingWrapper.text()).not.toContain('最近同步于')
     expect(buildingWrapper.text()).not.toContain('索引更新')
+    expect((buildingWrapper.get('[data-testid="admin-trigger-semantic"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((buildingWrapper.get('[data-testid="admin-trigger-semantic-rebuild"]').element as HTMLButtonElement).disabled).toBe(true)
   })
   it('shows the directory before stats or model setup, auto-saves quick toggles with rollback on error, and distinguishes standby digest', async () => {
     window.history.replaceState(null, '', '/admin?tab=groups')
@@ -877,6 +883,136 @@ describe('AdminConsole', () => {
       vi.useRealTimers()
     }
 
+    wrapper.unmount()
+  })
+
+  it('supports semantic rebuild/resume, digest schedule toggle, per-model check/delete, trace export, and import diagnostics', async () => {
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    vi.mocked(adminApi.overview).mockResolvedValue({
+      ...mockOverview,
+      system: {
+        ...mockOverview.system,
+        semantic: {
+          status: 'partial',
+          canonical_message_count: 1200,
+          indexed_message_count: 800,
+          lag_messages: 400,
+          last_error: null,
+          updated_at: 1765410600000,
+        },
+      },
+      digest: {
+        schedule_paused: false,
+        job: {
+          running: false,
+          external_running: false,
+          action: null,
+          run_id: null,
+          started_at_ms: null,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+        latest_run: null,
+      },
+      web_search: { available: true, provider: 'tinyfish' },
+      notifications: {
+        ...mockOverview.notifications,
+        monitor_state: { last_status: 'online', last_checked_at: '2026-12-22T23:00:00+08:00' },
+      },
+    })
+    vi.mocked(adminApi.triggerSemanticUpdate).mockResolvedValue({
+      started: true,
+      job: { running: true, mode: 'rebuild', last_started_at_ms: 1765411300000, last_finished_at_ms: null, last_result: null, last_error: null },
+    })
+    vi.mocked(adminApi.checkWebModel).mockResolvedValue({ model: 'deepseek-flash' })
+    vi.mocked(adminApi.deleteProfile).mockResolvedValue({
+      ...mockConfig,
+      catalog_revision: 'rev-after-delete',
+      model_profiles: mockConfig.model_profiles.filter(p => p.id !== 'deepseek-flash'),
+    })
+    vi.mocked(adminApi.importDiagnostics).mockResolvedValue({
+      total: 1,
+      batches: [
+        {
+          batch_id: 'batch-1',
+          source_file: '群聊(10001).json',
+          source_id: 'src-1',
+          session_id: 'qq:10001',
+          started_at: '2026-12-22T10:00:00+08:00',
+          finished_at: '2026-12-22T10:00:05+08:00',
+          received_count: 100,
+          inserted_count: 98,
+          duplicate_count: 1,
+          conflict_count: 0,
+          error_count: 1,
+          status: 'completed',
+          error_message: null,
+          errors: [
+            { error_id: 'e1', error_code: 'BAD_RECORD', error_message: 'missing timestamp', source_record_index: 5, raw_locator: 'messages[5]' },
+          ],
+        },
+      ],
+    })
+
+    const wrapper = mount(AdminConsole, { attachTo: document.body })
+    await flushPromises()
+
+    // 总览页：展示掉线巡检、TinyFish 状态、断点续建与全量重建二次确认、每日日报开关与直达按钮
+    expect(wrapper.text()).toContain('TinyFish 已就绪')
+    expect(wrapper.find('[data-testid="admin-trigger-semantic-resume"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="admin-trigger-semantic-resume"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.triggerSemanticUpdate).toHaveBeenCalledWith('resume')
+
+    await wrapper.find('[data-testid="admin-trigger-semantic-rebuild"]').trigger('click')
+    await wrapper.find('[data-testid="admin-confirm-semantic-rebuild"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.triggerSemanticUpdate).toHaveBeenCalledWith('rebuild')
+
+    await wrapper.find('[data-testid="admin-toggle-digest-schedule"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.patchConfig).toHaveBeenCalledWith({ digest: { schedule_paused: true } })
+
+    await wrapper.find('[data-testid="admin-open-digest"]').trigger('click')
+    expect(wrapper.emitted('openDigest')).toBeTruthy()
+
+    // 模型页：单模型测试 + 二次确认删除
+    await wrapper.find('[data-testid="admin-nav-models"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="admin-test-profile-deepseek-flash"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.checkWebModel).toHaveBeenCalledWith('deepseek-flash')
+    expect(wrapper.text()).toContain('连接测试成功')
+
+    await wrapper.find('[data-testid="admin-delete-profile-deepseek-flash"]').trigger('click')
+    await wrapper.find('[data-testid="admin-confirm-delete-profile-deepseek-flash"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.deleteProfile).toHaveBeenCalledWith('deepseek-flash', 'sample')
+
+    // 开始与导入页：展开历史导入诊断
+    await wrapper.find('[data-testid="admin-nav-setup"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="admin-toggle-import-diagnostics"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.importDiagnostics).toHaveBeenCalledWith(20)
+    expect(wrapper.text()).toContain('群聊(10001).json')
+    expect(wrapper.text()).toContain('BAD_RECORD')
+
+    // 查询详情页：导出可读日志调用 fetch
+    await wrapper.find('[data-testid="admin-nav-traces"]').trigger('click')
+    await flushPromises()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('Trivae Trace Log\n', { status: 200, headers: { 'Content-Type': 'text/plain' } }),
+    )
+    const createObjSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:trace-log')
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    await wrapper.find('[data-testid="admin-trace-export-transcript"]').trigger('click')
+    await flushPromises()
+    expect(fetchSpy).toHaveBeenCalledWith('/api/admin/traces/trace-demo-1/export?view=transcript', { credentials: 'same-origin' })
+    fetchSpy.mockRestore()
+    createObjSpy.mockRestore()
+    revokeSpy.mockRestore()
     wrapper.unmount()
   })
 

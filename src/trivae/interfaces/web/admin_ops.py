@@ -31,6 +31,7 @@ from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailNotSubmittedError, MailSettings, send_digest_mail
 from trivae.interfaces.onebot_directory import DEFAULT_ONEBOT_HEALTH_URL, directory_signature
 from trivae.interfaces.onebot_reply import coerce_positive_id, parse_id_allowlist
+from trivae.retrieval.semantic.builder import probe_semantic_lock_busy
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ENV_ADMIN_DISABLE_MAIL_ENV_FILES = "TRIVAE_ADMIN_DISABLE_MAIL_ENV_FILES"
@@ -269,14 +270,25 @@ def onebot_admin_action(
         return 503, {"error_code": "ONEBOT_UNREACHABLE", "message": f"无法连接 OneBot 服务：{type(exc).__name__}"}
 
 
+SemanticJobMode = Literal["update", "rebuild", "resume"]
+VALID_SEMANTIC_MODES = frozenset({"update", "rebuild", "resume"})
+_SEMANTIC_MODE_LABELS: dict[str, str] = {
+    "update": "增量更新",
+    "rebuild": "全量重建",
+    "resume": "断点续建",
+}
+
+
 class SemanticUpdateRunner:
-    """后台异步执行单实例向量增量更新；在工作线程独立构造 Application 保证 SQLite 写事务与线程归属一致。"""
+    """后台异步执行单实例向量索引任务（增量更新 / 断点续建 / 全量重建）。"""
 
     def __init__(self, database_path: Path, control_store: RuntimeControlStore) -> None:
         self._database_path = database_path
+        self._semantic_path = database_path.with_name(f"{database_path.stem}.semantic.sqlite3")
         self._control_store = control_store
         self._lock = threading.RLock()
         self._running = False
+        self._mode: SemanticJobMode | None = None
         self._last_started_at_ms: int | None = None
         self._last_finished_at_ms: int | None = None
         self._last_result: dict[str, object] | None = None
@@ -285,6 +297,8 @@ class SemanticUpdateRunner:
     def _status_unlocked(self) -> dict[str, object]:
         return {
             "running": self._running,
+            "external_running": (not self._running) and probe_semantic_lock_busy(self._semantic_path),
+            "mode": self._mode,
             "last_started_at_ms": self._last_started_at_ms,
             "last_finished_at_ms": self._last_finished_at_ms,
             "last_result": self._last_result,
@@ -295,11 +309,15 @@ class SemanticUpdateRunner:
         with self._lock:
             return self._status_unlocked()
 
-    def trigger(self) -> tuple[bool, dict[str, object]]:
+    def trigger(self, *, mode: SemanticJobMode = "update") -> tuple[bool, dict[str, object]]:
+        if mode not in VALID_SEMANTIC_MODES:
+            raise ValueError(f"unsupported semantic mode: {mode!r}")
+        label = _SEMANTIC_MODE_LABELS[mode]
         with self._lock:
-            if self._running:
+            if self._running or probe_semantic_lock_busy(self._semantic_path):
                 return False, self._status_unlocked()
             self._running = True
+            self._mode = mode
             self._last_started_at_ms = int(time.time() * 1000)
             self._last_error = None
             snapshot = self._status_unlocked()
@@ -307,25 +325,39 @@ class SemanticUpdateRunner:
         def _worker() -> None:
             try:
                 self._control_store.record_event(
-                    level="info", category="semantic", message="后台手动触发向量增量更新"
+                    level="info", category="semantic", message=f"后台手动触发向量索引{label}"
                 )
                 with create_application(self._database_path, control_store=self._control_store) as worker_app:
-                    stats = worker_app.update_semantic_index()
+                    with worker_app.read_snapshot():
+                        if mode == "update":
+                            stats = worker_app.update_semantic_index()
+                        else:
+                            stats = worker_app.rebuild_semantic_index(resume=(mode == "resume"))
+                        integrity = worker_app.validate_semantic_index()
+                integrity_status = getattr(integrity, "status", "valid")
                 result: dict[str, object] = {
-                    "status": "completed",
+                    "status": "completed" if integrity_status == "valid" else str(integrity_status),
+                    "mode": mode,
                     "chunk_count": stats.chunk_count,
                     "indexed_message_count": stats.indexed_message_count,
-                    "reused_chunks": getattr(stats, "reused_chunks", None),
-                    "embedded_chunks": getattr(stats, "embedded_chunks", None),
+                    "reused_chunks": stats.reused_chunk_count,
+                    "embedded_chunks": stats.embedding_count,
+                    "integrity_status": integrity_status,
                 }
+                err_msg = None if integrity_status == "valid" else f"索引完整性校验未通过：{integrity_status}"
                 with self._lock:
                     self._last_result = result
+                    self._last_error = err_msg
                     self._last_finished_at_ms = int(time.time() * 1000)
                     self._running = False
                 self._control_store.record_event(
-                    level="info",
+                    level="warning" if err_msg else "info",
                     category="semantic",
-                    message=f"向量增量更新完成（已索引 {stats.indexed_message_count} 条，{stats.chunk_count} 块）",
+                    message=(
+                        f"向量索引{label}完成但校验异常（{integrity_status}）"
+                        if err_msg
+                        else f"向量索引{label}完成（已索引 {stats.indexed_message_count} 条，{stats.chunk_count} 块）"
+                    ),
                     detail=result,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -337,38 +369,46 @@ class SemanticUpdateRunner:
                 self._control_store.record_event(
                     level="error",
                     category="semantic",
-                    message=f"向量增量更新失败：{type(exc).__name__}",
-                    detail={"error": err_msg},
+                    message=f"向量索引{label}失败：{type(exc).__name__}",
+                    detail={"error": err_msg, "mode": mode},
                 )
 
-        threading.Thread(target=_worker, name="trivae-admin-semantic", daemon=True).start()
+        threading.Thread(target=_worker, name=f"trivae-admin-semantic-{mode}", daemon=True).start()
         return True, snapshot
 
 
-def _resolve_mail_env_map() -> tuple[dict[str, str], str | None]:
+def _resolve_mail_env_map(
+    *, env_files: tuple[str, ...] = (".env.alert", ".env.digest")
+) -> tuple[dict[str, str], str | None]:
     env_map = dict(os.environ)
     if env_map.get(ENV_ADMIN_DISABLE_MAIL_ENV_FILES, "").strip().lower() in {"1", "true", "yes"}:
         return env_map, None
-    for candidate_name in (".env.alert", ".env.digest"):
+    for candidate_name in env_files:
         candidate = Path.cwd() / candidate_name
         if candidate.is_file():
-            try:
-                load_environment_file(candidate, environ=env_map)
-                return env_map, candidate_name
-            except Exception:  # noqa: BLE001
-                continue
+            # 配置文件存在但语法损坏时必须显式报错，绝不静默退化到另一用途的发件配置。
+            load_environment_file(candidate, environ=env_map)
+            return env_map, candidate_name
     return env_map, None
+
+
+def resolve_mail_settings(*, env_files: tuple[str, ...] = (".env.alert", ".env.digest")) -> MailSettings:
+    """解析邮件 SMTP 配置；日报与告警按各自隔离的文件列表加载，不串用收件人。"""
+
+    env_map, _ = _resolve_mail_env_map(env_files=env_files)
+    return MailSettings.from_environment(env_map)
 
 
 def collect_notifications_status() -> dict[str, object]:
     """读取邮件告警/晚报配置摘要（不暴露任何密码）及最近巡检状态。"""
 
-    env_map, source_file = _resolve_mail_env_map()
     mail_configured = False
+    source_file: str | None = None
     recipient: str | None = None
     smtp_host: str | None = None
     mail_error: str | None = None
     try:
+        env_map, source_file = _resolve_mail_env_map()
         settings = MailSettings.from_environment(env_map)
         mail_configured = True
         recipient = settings.recipient
@@ -422,9 +462,12 @@ def send_admin_test_mail(control_store: RuntimeControlStore) -> dict[str, object
 
 
 __all__ = [
+    "SemanticJobMode",
     "SemanticUpdateRunner",
+    "VALID_SEMANTIC_MODES",
     "collect_groups_dashboard",
     "collect_notifications_status",
+    "resolve_mail_settings",
     "send_admin_test_mail",
     "onebot_admin_action",
 ]

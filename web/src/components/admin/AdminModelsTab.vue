@@ -31,6 +31,8 @@ const apiEffortTouched = ref(false)
 const calibrationTouched = ref(false)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
+const testingProfileId = ref<string | null>(null)
+const confirmDeleteId = ref<string | null>(null)
 
 let loginPollTimer: number | null = null
 let awaitingLoginCompletion = false
@@ -371,6 +373,34 @@ function saveProfile() {
   })
 }
 
+async function testProfile(p: ModelProfileStatusDTO) {
+  if (busy.value || testingProfileId.value) return
+  testingProfileId.value = p.id
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await adminApi.checkWebModel(p.id)
+    notice.value = `模型 ${p.id}（${res.model}）连接测试成功。`
+  } catch (err) {
+    error.value = `测试 ${p.id} 失败：${err instanceof Error ? err.message : String(err)}`
+  } finally {
+    testingProfileId.value = null
+  }
+}
+
+function deleteProfile(p: ModelProfileStatusDTO) {
+  const revision = data.value?.catalog_revision
+  if (!revision || busy.value) return
+  confirmDeleteId.value = null
+  void run(async () => {
+    const prevRev = data.value?.catalog_revision
+    const res = await adminApi.deleteProfile(p.id, revision)
+    data.value = res
+    if (formRevision.value === prevRev) formRevision.value = res.catalog_revision
+    notice.value = `已删除模型配置 ${p.id}。`
+  })
+}
+
 onMounted(load)
 onUnmounted(stopLoginPolling)
 </script>
@@ -539,7 +569,40 @@ onUnmounted(stopLoginPolling)
           <div v-for="p in data.model_profiles" :key="p.id" class="admin-profile-item">
             <div class="admin-profile-top">
               <strong>{{ p.id }}</strong>
-              <button type="button" class="admin-btn secondary small" :disabled="busy" @click="openEditor(p)">编辑</button>
+              <div class="admin-actions-row">
+                <button
+                  type="button"
+                  class="admin-btn secondary small"
+                  :disabled="busy || !p.ready || testingProfileId !== null"
+                  :data-testid="`admin-test-profile-${p.id}`"
+                  @click="testProfile(p)"
+                >
+                  {{ testingProfileId === p.id ? '测试中…' : '测试' }}
+                </button>
+                <button type="button" class="admin-btn secondary small" :disabled="busy" @click="openEditor(p)">编辑</button>
+                <button
+                  v-if="confirmDeleteId !== p.id"
+                  type="button"
+                  class="admin-btn ghost small"
+                  :disabled="busy"
+                  :data-testid="`admin-delete-profile-${p.id}`"
+                  @click="confirmDeleteId = p.id"
+                >
+                  删除
+                </button>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="admin-btn danger-outline small"
+                    :disabled="busy"
+                    :data-testid="`admin-confirm-delete-profile-${p.id}`"
+                    @click="deleteProfile(p)"
+                  >
+                    确认删除
+                  </button>
+                  <button type="button" class="admin-btn ghost small" @click="confirmDeleteId = null">取消</button>
+                </template>
+              </div>
             </div>
             <div class="admin-profile-meta">{{ p.provider }} · {{ p.model }}</div>
             <div class="admin-actions-row">

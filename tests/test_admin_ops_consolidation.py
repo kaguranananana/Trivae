@@ -1,0 +1,495 @@
+"""Web UI 运维控制台补全回归：日报触发/续跑/补发/定时暂停、向量重建/续建、单模型测试/删除、Trace 导出与导入诊断。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from tests.test_ingestion import make_message, write_export
+from trivae.bootstrap.application import create_application
+from trivae.bootstrap.digest import digest_lock, run_daily_digest
+from trivae.data.ingestion.importer import SharedImporter
+from trivae.data.storage.sqlite import SQLiteCanonicalStore
+from trivae.data.storage.sqlite_digest import SQLiteDigestState
+from trivae.digest.contracts import TIMEZONE
+from trivae.digest.mail import MailSettings
+from trivae.interfaces.web.server import create_web_app
+from trivae.observability.contracts import NormalizedQueryEvent
+from trivae.retrieval.semantic.builder import semantic_write_lock
+from trivae.retrieval.semantic.contracts import EmbeddingModelIdentity, SemanticIndexStorageError
+
+
+def _wait_until(predicate, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.03)
+    raise AssertionError("condition not met before timeout")
+
+
+def _write_models_yaml(path: Path) -> Path:
+    data = {
+        "models": {
+            "deepseek-flash": {
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "base_url": "https://api.deepseek.com",
+                "auth": {"type": "api_key", "env": "DEEPSEEK_API_KEY"},
+            },
+            "custom-api": {
+                "provider": "openai-compatible",
+                "model": "qwen-test",
+                "base_url": "https://api.example.com/v1",
+                "auth": {"type": "api_key", "env": "CUSTOM_API_KEY"},
+            },
+            "gpt-plus": {
+                "selectable": False,
+                "provider": "chatgpt-plan",
+                "model": "gpt-6.1-sol",
+                "auth": {"type": "chatgpt_oauth"},
+            },
+        },
+        "defaults": {"web": "deepseek-flash", "query": "deepseek-flash"},
+        "evaluation": {"agent": "deepseek-flash", "judge": "gpt-plus"},
+    }
+    path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return path
+
+
+@pytest.fixture()
+def admin_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = tmp_path / "trivae.sqlite3"
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    now_ms = int(datetime.now(TIMEZONE).timestamp() * 1000)
+    export = write_export(
+        raw_dir,
+        "技术群(10001).json",
+        [make_message("m1", 1, now_ms - 60_000, "推荐开源项目 https://github.com/example/trivae 很实用")],
+        chat_name="技术群",
+        peer_uid="10001",
+        version="0.1.0",
+    )
+    with SQLiteCanonicalStore(db_path) as store:
+        SharedImporter(store).import_paths((export,))
+
+    models_path = _write_models_yaml(tmp_path / "models.yaml")
+    monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(models_path))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-test")
+    monkeypatch.setenv("CUSTOM_API_KEY", "sk-custom-test")
+    monkeypatch.setenv("TRIVAE_ADMIN_DISABLE_MAIL_ENV_FILES", "1")
+    for key in (
+        "TRIVAE_SMTP_HOST", "TRIVAE_SMTP_PORT", "TRIVAE_SMTP_USERNAME",
+        "TRIVAE_SMTP_PASSWORD", "TRIVAE_MAIL_FROM", "TRIVAE_MAIL_TO",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    app_core = create_application(db_path)
+    web_app = create_web_app(app_core, host="127.0.0.1", admin_password=None)
+    client = TestClient(web_app)
+    try:
+        yield client, db_path, models_path, app_core
+    finally:
+        client.close()
+        app_core.close()
+
+
+def test_digest_schedule_pause_blocks_only_scheduled_runs(admin_env, tmp_path: Path) -> None:
+    client, db_path, _, _ = admin_env
+
+    status = client.get("/api/admin/digests/status")
+    assert status.status_code == 200
+    assert status.json()["schedule_paused"] is False
+    assert not db_path.with_name("trivae.digest.sqlite3").exists()
+
+    assert client.patch("/api/admin/config", json={"digest": {"schedule_paused": "yes"}}).status_code == 400
+    toggled = client.patch("/api/admin/config", json={"digest": {"schedule_paused": True}})
+    assert toggled.status_code == 200
+    assert toggled.json()["config"]["digest"]["schedule_paused"] is True
+
+    overview = client.get("/api/admin/overview")
+    assert overview.status_code == 200
+    assert overview.json()["digest"]["schedule_paused"] is True
+
+    import asyncio
+
+    mail = MailSettings("smtp.example.com", 465, "bot@example.com", "secret", "me@example.com")
+    state_path = db_path.with_name("trivae.digest.sqlite3")
+    skipped = asyncio.run(
+        run_daily_digest(db_path, state_path, tmp_path / "digests", mail, scheduled=True)
+    )
+    assert skipped == {"status": "schedule_paused"}
+    assert not state_path.exists()
+
+
+def test_digest_mail_isolation_never_falls_back_to_alert_env(admin_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _, _, _ = admin_env
+    monkeypatch.delenv("TRIVAE_ADMIN_DISABLE_MAIL_ENV_FILES", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env.alert").write_text(
+        "TRIVAE_SMTP_HOST=smtp.alert.example\nTRIVAE_SMTP_USERNAME=alert@example.com\n"
+        "TRIVAE_SMTP_PASSWORD=pw\nTRIVAE_MAIL_FROM=alert@example.com\nTRIVAE_MAIL_TO=alert-only@example.com\n",
+        encoding="utf-8",
+    )
+    # 仅有 .env.alert 时，日报接口不得误用告警收件人
+    st = client.get("/api/admin/digests/status").json()
+    assert st["mail_configured"] is False
+    assert st["recipient"] is None
+    assert client.post("/api/admin/digests/run", json={}).status_code == 400
+
+    # .env.digest 存在但损坏时显式报错，不回退到 .env.alert
+    (tmp_path / ".env.digest").write_text("INVALID_LINE_WITHOUT_EQUALS\n", encoding="utf-8")
+    st_bad = client.get("/api/admin/digests/status").json()
+    assert st_bad["mail_configured"] is False
+    assert st_bad["mail_error"]
+
+
+def test_digest_preview_isolated_from_formal_lock_and_uses_report_day(admin_env) -> None:
+    client, db_path, _, _ = admin_env
+    state_path = db_path.with_name("trivae.digest.sqlite3")
+
+    assert client.post("/api/admin/digests/preview", json={"date": "not-a-date"}).status_code == 400
+
+    fake_report = {
+        "run_id": "preview-test",
+        "window_start": "2026-12-20T00:00:00+08:00",
+        "window_end": "2026-12-21T00:00:00+08:00",
+        "group_count": 1,
+        "root_message_count": 1,
+        "batch_count": 1,
+        "revision": 1,
+        "items": [{"category": "tools", "title": "开源项目", "summary": "实用", "why_it_matters": "", "action": "", "sources": []}],
+        "sources": {},
+    }
+
+    async def fake_generate(_db: Path, directory: Path, *, run_id: str, **_kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = {**fake_report, "run_id": run_id}
+        (directory / "report.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+    # 正式日报锁被占用时，预览独立执行不阻塞且不报 409；而正式 run 仍正确报 409
+    with digest_lock(state_path):
+        busy_status = client.get("/api/admin/digests/status").json()
+        assert busy_status["job"]["external_running"] is True
+        with patch("trivae.interfaces.web.admin_digest.generate_report", side_effect=fake_generate):
+            resp = client.post("/api/admin/digests/preview", json={"date": "2026-12-20"})
+            assert resp.status_code == 202
+            run_id = resp.json()["job"]["run_id"]
+            _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+
+    st = client.get("/api/admin/digests/status").json()
+    assert st["job"]["last_error"] is None
+    assert st["job"]["last_result"]["status"] == "preview"
+    matched = next(r for r in st["runs"] if r["run_id"] == run_id)
+    assert matched["day"] == "2026-12-20"
+    public_list = client.get("/api/digests").json()["items"]
+    assert any(item["run_id"] == run_id and item["day"] == "2026-12-20" for item in public_list)
+
+
+def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, db_path, _, _ = admin_env
+    # 未配置 SMTP 时正式运行立即 400，不启动后台任务
+    assert client.post("/api/admin/digests/run", json={}).status_code == 400
+
+    monkeypatch.setenv("TRIVAE_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("TRIVAE_SMTP_PORT", "465")
+    monkeypatch.setenv("TRIVAE_SMTP_USERNAME", "bot@example.com")
+    monkeypatch.setenv("TRIVAE_SMTP_PASSWORD", "app-pass")
+    monkeypatch.setenv("TRIVAE_MAIL_FROM", "bot@example.com")
+    monkeypatch.setenv("TRIVAE_MAIL_TO", "owner@example.com")
+
+    state_path = db_path.with_name("trivae.digest.sqlite3")
+    report_dir = db_path.parent / "digests" / "20261222-220000-fail"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    state = SQLiteDigestState(state_path)
+    state.create("20261222-220000-fail", "2026-12-22", 1000, 2000, report_dir, "2026-12-22T22:00:00+08:00")
+    state.update("20261222-220000-fail", "generation_failed", error="HTTP 402")
+
+    ready_dir = db_path.parent / "digests" / "20261221-220000-ready"
+    ready_dir.mkdir(parents=True, exist_ok=True)
+    (ready_dir / "report.json").write_text(
+        json.dumps(
+            {
+                "run_id": "20261221-220000-ready",
+                "delivery_day": "2026-12-21",
+                "window_start": "2026-12-20T22:00:00+08:00",
+                "window_end": "2026-12-21T22:00:00+08:00",
+                "group_count": 1,
+                "root_message_count": 1,
+                "revision": 1,
+                "items": [],
+                "sources": {},
+                "missing_forward_paths": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    state.create("20261221-220000-ready", "2026-12-21", 500, 1000, ready_dir, "2026-12-21T22:00:00+08:00")
+    state.update("20261221-220000-ready", "send_not_submitted", revision=1, error="SMTP timeout")
+    state.close()
+
+    runs = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
+    assert runs["20261222-220000-fail"]["can_resume"] is True
+    assert runs["20261222-220000-fail"]["can_send"] is False
+    assert runs["20261221-220000-ready"]["can_resume"] is False
+    assert runs["20261221-220000-ready"]["can_send"] is True
+
+    # 错误状态拒绝
+    assert client.post("/api/admin/digests/20261221-220000-ready/resume", json={}).status_code == 409
+    assert client.post("/api/admin/digests/20261222-220000-fail/send").status_code == 409
+
+    with patch("trivae.bootstrap.digest.send_digest_mail", return_value="<msg-1@example.com>"):
+        send_resp = client.post("/api/admin/digests/20261221-220000-ready/send")
+        assert send_resp.status_code == 202
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+    assert client.get("/api/admin/digests/status").json()["job"]["last_result"]["status"] == "sent"
+    assert client.post("/api/admin/digests/20261221-220000-ready/send").status_code == 409
+
+    async def fake_resume_gen(_db: Path, directory: Path, *, run_id: str, **_kwargs):
+        return {
+            "run_id": run_id,
+            "window_start": "2026-12-21T22:00:00+08:00",
+            "window_end": "2026-12-22T22:00:00+08:00",
+            "group_count": 1,
+            "root_message_count": 1,
+            "revision": 2,
+            "items": [],
+            "sources": {},
+            "missing_forward_paths": [],
+        }
+
+    with (
+        patch("trivae.bootstrap.digest.generate_report", side_effect=fake_resume_gen),
+        patch("trivae.bootstrap.digest.send_digest_mail", return_value="<msg-2@example.com>"),
+    ):
+        resume_resp = client.post("/api/admin/digests/20261222-220000-fail/resume", json={})
+        assert resume_resp.status_code == 202
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+    assert client.get("/api/admin/digests/status").json()["job"]["last_result"]["status"] == "sent"
+
+
+def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env) -> None:
+    client, db_path, _, _ = admin_env
+    # 非字符串 mode 返回 400，不抛 500 TypeError
+    assert client.post("/api/admin/semantic/update", json={"mode": "invalid"}).status_code == 400
+    assert client.post("/api/admin/semantic/update", json={"mode": ["rebuild"]}).status_code == 400
+
+    semantic_path = db_path.with_name("trivae.semantic.sqlite3")
+
+    class ConcurrentWriteProvider:
+        def __init__(self, target_db: Path) -> None:
+            self._target_db = target_db
+            self.identity = EmbeddingModelIdentity(
+                provider="test",
+                model="fake-embed",
+                dimension=4,
+                pooling="last_token",
+                normalized=True,
+                query_instruction="test",
+            )
+            self.document_batch_size = 8
+            self.mutated = False
+
+        def preload(self) -> None:
+            if not self.mutated:
+                self.mutated = True
+                # 模拟重建过程中 OneBot 并发向主库提交新消息
+                with sqlite3.connect(self._target_db) as conn:
+                    conn.execute(
+                        "UPDATE trivae_derived_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
+                        "WHERE key = 'canonical_revision'"
+                    )
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        def embed_query(self, text: str) -> list[float]:
+            return [1.0, 0.0, 0.0, 0.0]
+
+        def close(self) -> None:
+            pass
+
+    # 外部进程持有向量写锁时，Web 立即拒绝启动并暴露 external_running=True
+    with semantic_write_lock(semantic_path):
+        st_busy = client.get("/api/admin/semantic/update").json()
+        assert st_busy["external_running"] is True
+        r_blocked = client.post("/api/admin/semantic/update", json={"mode": "rebuild"})
+        assert r_blocked.status_code == 200
+        assert r_blocked.json()["started"] is False
+
+    # 真实 SemanticIndexBuilder + read_snapshot 在并发主库 revision 增长下仍可完整重建并通过完整性校验
+    provider = ConcurrentWriteProvider(db_path)
+    orig_create = create_application
+
+    def _patched_create(path: Path, **kwargs):
+        return orig_create(path, semantic_provider=provider, **kwargs)
+
+    with patch("trivae.interfaces.web.admin_ops.create_application", side_effect=_patched_create):
+        r1 = client.post("/api/admin/semantic/update", json={"mode": "rebuild"})
+        assert r1.status_code == 200
+        assert r1.json()["started"] is True
+        assert r1.json()["job"]["mode"] == "rebuild"
+        _wait_until(lambda: not client.get("/api/admin/semantic/update").json()["running"])
+
+    final_st = client.get("/api/admin/semantic/update").json()
+    assert provider.mutated is True
+    assert final_st["last_error"] is None
+    assert final_st["last_result"]["status"] == "completed"
+    assert final_st["last_result"]["integrity_status"] == "valid"
+    assert final_st["last_result"]["embedded_chunks"] >= 1
+    assert final_st["last_result"]["reused_chunks"] == 0
+
+    # 直接调用 builder.rebuild 时若锁已被其他线程/进程持有则抛出 SemanticIndexStorageError
+    import threading
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_external_lock() -> None:
+        with semantic_write_lock(semantic_path):
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_external_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=3.0)
+    try:
+        with orig_create(db_path, semantic_provider=provider) as direct_app:
+            with pytest.raises(SemanticIndexStorageError):
+                direct_app.rebuild_semantic_index()
+    finally:
+        release_lock.set()
+        holder.join(timeout=3.0)
+
+
+def test_model_single_profile_check_and_safe_delete(admin_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _, models_path, _ = admin_env
+    cfg = client.get("/api/admin/config").json()
+    rev = cfg["catalog_revision"]
+
+    # 单模型连接测试：可测非网页模型，拒绝不可选模型
+    with patch("trivae.interfaces.web.admin_models.OpenAIAgentsRuntimeAdapter", autospec=True) as adapter:
+        adapter.return_value.complete_text_with_observation.return_value.content = "OK"
+        ok = client.post("/api/admin/models/check", json={"profile_id": "custom-api"})
+        assert ok.status_code == 200
+        assert ok.json() == {"model": "qwen-test"}
+        assert adapter.call_args.kwargs["settings"].model_name == "qwen-test"
+
+        bad = client.post("/api/admin/models/check", json={"profile_id": "gpt-plus"})
+        assert bad.status_code == 400
+
+    # 旧部署未保存 channels 时，TRIVAE_MODEL_ID 正在使用的模型（即使凭据暂时缺失）也必须受删除保护
+    monkeypatch.setenv("TRIVAE_MODEL_ID", "custom-api")
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+    env_blocked = client.delete(f"/api/admin/models/custom-api?revision={rev}")
+    assert env_blocked.status_code == 400
+    assert "网页对话" in env_blocked.json()["detail"]
+    monkeypatch.setenv("CUSTOM_API_KEY", "sk-custom-test")
+    monkeypatch.delenv("TRIVAE_MODEL_ID", raising=False)
+
+    # 引用保护：内置默认模型、不可选模型、被群规则占用的模型均禁止删除
+    assert client.delete(f"/api/admin/models/deepseek-flash?revision={rev}").status_code == 400
+    assert client.delete(f"/api/admin/models/gpt-plus?revision={rev}").status_code == 400
+
+    client.patch("/api/admin/groups/10001", json={"model_id": "custom-api"})
+    blocked = client.delete(f"/api/admin/models/custom-api?revision={rev}")
+    assert blocked.status_code == 400
+    assert "10001" in blocked.json()["detail"]
+
+    # 新增一个带独立密钥文件的模型，再验证版本冲突与成功删除+密钥清理
+    added = client.post(
+        "/api/admin/models",
+        json={
+            "revision": rev,
+            "edit": False,
+            "profile": {
+                "id": "temp-model",
+                "provider": "openai-compatible",
+                "model": "temp-v1",
+                "base_url": "https://api.temp.example/v1",
+                "api_key": "sk-temp-12345",
+            },
+        },
+    )
+    assert added.status_code == 200
+    new_rev = added.json()["catalog_revision"]
+    keys_dir = models_path.parent / ".trivae-keys"
+    key_files = list(keys_dir.iterdir())
+    assert len(key_files) == 1
+
+    # 旧 revision 报 409
+    assert client.delete(f"/api/admin/models/temp-model?revision={rev}").status_code == 409
+
+    deleted = client.delete(f"/api/admin/models/temp-model?revision={new_rev}")
+    assert deleted.status_code == 200
+    assert all(p["id"] != "temp-model" for p in deleted.json()["model_profiles"])
+    assert list(keys_dir.iterdir()) == []
+
+
+def test_trace_export_and_import_diagnostics_and_auth_gate(admin_env, tmp_path: Path) -> None:
+    client, db_path, _, app_core = admin_env
+    app_core._trace_store.create_trace("trace-export-test", "req-1", "normal", "2026-12-22T12:00:00+08:00")
+    app_core._trace_store.append_event(
+        NormalizedQueryEvent(
+            schema_version=1,
+            event_id="ev-1",
+            trace_id="trace-export-test",
+            request_id="req-1",
+            sequence=1,
+            occurred_at="2026-12-22T12:00:00+08:00",
+            observed_at="2026-12-22T12:00:00+08:00",
+            stage="query",
+            operation="query_run",
+            phase="started",
+            operation_id="op-1",
+            parent_operation_id=None,
+            outcome=None,
+            duration_ms=None,
+            limitations=(),
+            payload={"query": "测试提问"},
+            failure=None,
+        )
+    )
+    app_core._trace_store.mark_terminal("trace-export-test", "completed", "2026-12-22T12:00:02+08:00")
+
+    tr_resp = client.get("/api/admin/traces/trace-export-test/export?view=transcript")
+    assert tr_resp.status_code == 200
+    assert "text/plain" in tr_resp.headers["content-type"]
+    assert "trace-export-test.transcript.log" in tr_resp.headers["content-disposition"]
+    assert "trace_id: trace-export-test" in tr_resp.text
+
+    raw_resp = client.get("/api/admin/traces/trace-export-test/export?view=raw")
+    assert raw_resp.status_code == 200
+    assert "RAW TRACE EVENTS" in raw_resp.text
+    assert client.get("/api/admin/traces/trace-export-test/export?view=raw&context=full").status_code == 400
+    assert client.get("/api/admin/traces/missing-trace/export").status_code == 404
+
+    diag = client.get("/api/admin/imports/diagnostics")
+    assert diag.status_code == 200
+    payload = diag.json()
+    assert payload["total"] >= 1
+    assert payload["batches"][0]["inserted_count"] == 1
+
+    # 密码保护下所有新增管理接口都拒绝未登录访问
+    locked_app = create_application(db_path)
+    try:
+        locked_client = TestClient(create_web_app(locked_app, host="0.0.0.0", admin_password="secret-pw"))
+        assert locked_client.get("/api/admin/digests/status").status_code == 401
+        assert locked_client.post("/api/admin/digests/preview", json={}).status_code == 401
+        assert locked_client.delete("/api/admin/models/custom-api?revision=x").status_code == 401
+        assert locked_client.get("/api/admin/traces/trace-export-test/export").status_code == 401
+        assert locked_client.get("/api/admin/imports/diagnostics").status_code == 401
+        locked_client.close()
+    finally:
+        locked_app.close()

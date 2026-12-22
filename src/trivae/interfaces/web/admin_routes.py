@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
-from typing import Any
+from dataclasses import asdict
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from trivae.bootstrap.application import TrivaeApplication
-from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
+from trivae.capabilities.web_search import is_web_capability_ready
+from trivae.config.models import ModelConfigurationError, load_model_catalog
 from trivae.config.runtime_control import RuntimeControlError
 from trivae.config.settings import SettingsError
 from trivae.digest.mail import MailNotSubmittedError
@@ -20,14 +23,25 @@ from trivae.observability.admin_reader import (
     project_trace_admin_detail,
     summarize_trace_usage,
 )
-from trivae.observability.sqlite import TraceStoreError
+from trivae.observability.sqlite import ImportDiagnosticsError, TraceStoreError
+from trivae.observability.text import TraceTextLogError, format_trace_text
 
 from .admin_auth import AdminAuthGate
 from .admin_chatgpt import mount_admin_chatgpt_routes
+from .admin_digest import digest_overview_summary, mount_admin_digest_routes
 from .admin_import import rebuild_lexical, upload_qce
 from .admin_memory import mount_admin_memory_routes
-from .admin_models import check_web_model, project_config, require_selectable, save_models
+from .admin_models import (
+    check_web_model,
+    delete_model_profile,
+    models_catalog_lock,
+    project_config,
+    require_selectable,
+    save_models,
+)
 from .admin_ops import (
+    VALID_SEMANTIC_MODES,
+    SemanticJobMode,
     SemanticUpdateRunner,
     collect_group_stats,
     collect_groups_dashboard,
@@ -63,6 +77,7 @@ def create_admin_router(
     router = APIRouter(prefix="/admin")
     auth = AdminAuthGate(allow_local=allow_local, password=admin_password)
     semantic_runner = SemanticUpdateRunner(application.store.database_path, application.control_store)
+    digest_runner = mount_admin_digest_routes(router, application, auth)
 
     @router.post("/imports/qce")
     async def import_qce(request: Request) -> dict[str, object]:
@@ -75,6 +90,25 @@ def create_admin_router(
         if request.headers.get("content-type") != "application/json":
             raise HTTPException(415, "需要 JSON 请求")
         return rebuild_lexical(application.store.database_path)
+
+    @router.get("/imports/diagnostics")
+    async def admin_import_diagnostics(
+        request: Request,
+        limit: int = Query(default=30, ge=1, le=100),
+    ) -> dict[str, object]:
+        auth.require(request)
+        try:
+            projection = await asyncio.to_thread(application.read_import_diagnostics)
+        except ImportDiagnosticsError as exc:
+            raise HTTPException(503, detail={"error_code": "IMPORT_DIAGNOSTICS_FAILED", "message": str(exc)}) from exc
+        newest = list(reversed(projection.batches))[:limit]
+        return {
+            "total": len(projection.batches),
+            "batches": [
+                {**asdict(batch), "errors": [asdict(err) for err in batch.errors[:50]]}
+                for batch in newest
+            ],
+        }
 
     @router.get("/auth/status")
     def admin_auth_status(request: Request) -> dict[str, object]:
@@ -116,10 +150,16 @@ def create_admin_router(
         usage = await asyncio.to_thread(summarize_trace_usage, application.store.database_path, days=7)
         notifications = await asyncio.to_thread(collect_notifications_status)
         events = application.control_store.list_events(limit=12)
+        digest_summary = await asyncio.to_thread(digest_overview_summary, application, digest_runner)
         return {
             "system": status_payload,
             **project_config(config),
             "semantic_job": semantic_runner.status(),
+            "digest": digest_summary,
+            "web_search": {
+                "available": is_web_capability_ready(application.capability_registry),
+                "provider": "tinyfish",
+            },
             "notifications": notifications,
             "usage_7d": usage.get("totals", {}),
             "recent_events": events,
@@ -133,9 +173,23 @@ def create_admin_router(
     @router.post("/models/check")
     async def admin_check_model(request: Request) -> dict[str, str]:
         auth.require(request)
-        if request.headers.get("content-type") != "application/json":
+        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if content_type != "application/json":
             raise HTTPException(415, "需要 JSON 请求")
-        return await check_web_model(application.control_store.read_config())
+        raw_body = await request.body()
+        profile_id: str | None = None
+        if raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(400, "请求体必须是合法 JSON") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(400, "请求体必须是 JSON 对象")
+            raw_pid = parsed.get("profile_id")
+            if raw_pid is not None and not isinstance(raw_pid, str):
+                raise HTTPException(400, "profile_id 必须是文本")
+            profile_id = raw_pid
+        return await check_web_model(application.control_store.read_config(), profile_id=profile_id)
 
     @router.post("/models")
     def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
@@ -144,12 +198,29 @@ def create_admin_router(
         application.control_store.record_event(level="info", category="config", message="更新模型目录")
         return project_config(application.control_store.read_config())
 
+    @router.delete("/models/{profile_id}")
+    def admin_delete_model(
+        profile_id: str,
+        request: Request,
+        revision: str = Query(...),
+    ) -> dict[str, object]:
+        auth.require(request)
+        delete_model_profile(application.control_store, profile_id=profile_id, revision=revision)
+        application.control_store.record_event(level="info", category="config", message=f"删除模型配置（{profile_id}）")
+        return project_config(application.control_store.read_config())
+
     @router.patch("/config")
     def admin_patch_config(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         auth.require(request)
         if "models" in payload:
             save_models(application.control_store.read_config(), payload, profile=False)
             message = "更新网页、QQ 与日报模型设置"
+        elif set(payload) == {"digest"}:
+            try:
+                saved = application.control_store.update_config(payload, validate_models=False)
+            except RuntimeControlError as exc:
+                raise HTTPException(400, detail={"error_code": "INVALID_ADMIN_CONFIG", "message": str(exc)}) from exc
+            message = "已暂停放行定时日报" if saved.digest.schedule_paused else "已允许定时日报执行"
         else:
             try:
                 if set(payload) != {"onebot"}:
@@ -207,8 +278,12 @@ def create_admin_router(
             if payload.get("model_id") is not None:
                 if not isinstance(payload["model_id"], str):
                     raise RuntimeControlError("模型 ID 无效")
-                require_selectable(load_model_catalog(models_config_path()), payload["model_id"])
-            saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}}, validate_models=False)
+                # 与模型删除共享目录锁，防止并发删除与分群绑定交叉产生悬空引用。
+                with models_catalog_lock() as catalog_path:
+                    require_selectable(load_model_catalog(catalog_path), payload["model_id"])
+                    saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}}, validate_models=False)
+            else:
+                saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}}, validate_models=False)
         except (RuntimeControlError, ModelConfigurationError, SettingsError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -293,9 +368,22 @@ def create_admin_router(
         return semantic_runner.status()
 
     @router.post("/semantic/update")
-    def admin_trigger_semantic_update(request: Request) -> dict[str, object]:
+    async def admin_trigger_semantic_update(request: Request) -> dict[str, object]:
         auth.require(request)
-        started, job_status = semantic_runner.trigger()
+        raw_body = await request.body()
+        mode: SemanticJobMode = "update"
+        if raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(400, detail={"error_code": "INVALID_SEMANTIC_MODE", "message": "请求体必须是合法 JSON"}) from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(400, detail={"error_code": "INVALID_SEMANTIC_MODE", "message": "请求体必须是 JSON 对象"})
+            raw_mode = parsed.get("mode", "update")
+            if not isinstance(raw_mode, str) or raw_mode not in VALID_SEMANTIC_MODES:
+                raise HTTPException(400, detail={"error_code": "INVALID_SEMANTIC_MODE", "message": f"不支持的索引模式：{raw_mode!r}"})
+            mode = cast(SemanticJobMode, raw_mode)
+        started, job_status = semantic_runner.trigger(mode=mode)
         return {"started": started, "job": job_status}
 
     @router.get("/traces")
@@ -334,6 +422,31 @@ def create_admin_router(
             project_trace_admin_detail,
             stored,
             canonical_database_path=application.store.database_path,
+        )
+
+    @router.get("/traces/{trace_id}/export")
+    async def admin_export_trace(
+        trace_id: str,
+        request: Request,
+        view: Literal["transcript", "raw"] = Query(default="transcript"),
+        context: Literal["delta", "full"] = Query(default="delta"),
+    ) -> Response:
+        auth.require(request)
+        if view == "raw" and context != "delta":
+            raise HTTPException(400, detail={"error_code": "INVALID_EXPORT_OPTIONS", "message": "raw 视图不支持 full 上下文"})
+        try:
+            stored = await asyncio.to_thread(application._trace_store.read_trace, trace_id)
+            content = await asyncio.to_thread(format_trace_text, stored, view=view, context_mode=context)
+        except TraceStoreError as exc:
+            raise HTTPException(404, detail={"error_code": "TRACE_NOT_FOUND", "message": str(exc)}) from exc
+        except (TraceTextLogError, ValueError) as exc:
+            raise HTTPException(400, detail={"error_code": "TRACE_EXPORT_FAILED", "message": str(exc)}) from exc
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", stored.trace_id).strip("_") or "trace"
+        filename = f"{safe_id}.{view}.log"
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
         )
 
     @router.get("/usage")

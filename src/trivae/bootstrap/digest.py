@@ -30,6 +30,24 @@ from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 logger = logging.getLogger(__name__)
 
 
+def probe_digest_lock_busy(state_path: Path) -> bool:
+    """只读探测日报锁文件是否被其他进程持有；不创建新锁文件或状态库。"""
+
+    lock_path = state_path.with_suffix(".lock")
+    if not lock_path.is_file():
+        return False
+    try:
+        with lock_path.open("r+") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(stream, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
 @contextmanager
 def digest_lock(state_path: Path) -> Iterator[None]:
     """独立内核锁防止人工运行与导入触发同时生成或寄送同一期。"""
@@ -148,8 +166,13 @@ def deliver_report(state: SQLiteDigestState, run_id: str, settings: MailSettings
 
 async def run_daily_digest(database: Path, state_path: Path, output: Path, settings: MailSettings,
                            *, now: datetime | None = None, delivery_day: date | None = None,
-                           model_id: str | None = None) -> dict[str, Any]:
+                           model_id: str | None = None, scheduled: bool = False) -> dict[str, Any]:
     """每个北京时间日期只发一期，只有成功邮件决定增量读取的起点。"""
+
+    if scheduled:
+        control_config = read_control_config_readonly(default_control_database_path(database))
+        if control_config is not None and control_config.digest.schedule_paused:
+            return {"status": "schedule_paused"}
 
     current = datetime.now(TIMEZONE) if now is None else now.astimezone(TIMEZONE)
     day = (delivery_day or current.date()).isoformat()
@@ -189,6 +212,61 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             report["delivery_day"] = day
             (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             state.update(run_id, "ready", revision=report["revision"])
+            return deliver_report(state, run_id, settings)
+        finally:
+            state.close()
+
+
+async def resume_and_deliver_report(
+    database: Path,
+    state_path: Path,
+    run_id: str,
+    settings: MailSettings,
+    *,
+    model_id: str | None = None,
+) -> dict[str, Any]:
+    """断点续跑中断的正式日报并投递邮件；CLI 与 Web 后台共用同一契约。"""
+
+    with digest_lock(state_path):
+        state = SQLiteDigestState(state_path)
+        try:
+            run = state.get(run_id)
+            if run["status"] != "sent":
+                if run["status"] not in ("generating", "generation_failed"):
+                    raise ValueError("显式续跑只用于生成中断；已生成正文请检查状态并使用补发邮件")
+                previous = state.last_sent()
+                state.update(run_id, "generating")
+                extra_kwargs: dict[str, Any] = {"model_id": model_id} if model_id is not None else {}
+                try:
+                    report = await generate_report(
+                        database,
+                        Path(run["report_directory"]),
+                        run_id=run_id,
+                        start=run["start_timestamp"],
+                        end=run["end_timestamp"],
+                        after_revision=None if previous is None else previous["through_revision"],
+                        resume=True,
+                        **extra_kwargs,
+                    )
+                except Exception as exc:
+                    state.update(run_id, "generation_failed", error=f"{type(exc).__name__}: {exc}")
+                    raise
+                report["delivery_day"] = run["day"]
+                (Path(run["report_directory"]) / "report.json").write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                state.update(run_id, "ready", revision=report["revision"])
+            return deliver_report(state, run_id, settings)
+        finally:
+            state.close()
+
+
+def deliver_existing_report(state_path: Path, run_id: str, settings: MailSettings) -> dict[str, Any]:
+    """持锁投递已生成但未发送完成的日报；CLI 与 Web 后台共用同一契约。"""
+
+    with digest_lock(state_path):
+        state = SQLiteDigestState(state_path)
+        try:
             return deliver_report(state, run_id, settings)
         finally:
             state.close()

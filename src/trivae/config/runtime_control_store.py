@@ -72,10 +72,13 @@ def _decode_config(row: sqlite3.Row | None) -> RuntimeControlConfig:
 def _merge_config(current: RuntimeControlConfig, patch: Mapping[str, Any]) -> RuntimeControlConfig:
     models = patch.get("models", {})
     onebot = patch.get("onebot", {})
+    digest = patch.get("digest", {})
     if not isinstance(models, Mapping):
         raise RuntimeControlError("models patch must be an object")
     if not isinstance(onebot, Mapping):
         raise RuntimeControlError("onebot patch must be an object")
+    if not isinstance(digest, Mapping):
+        raise RuntimeControlError("digest patch must be an object")
     changes = onebot.get("groups", {})
     if not isinstance(changes, Mapping):
         raise RuntimeControlError("onebot.groups patch must be an object")
@@ -92,6 +95,7 @@ def _merge_config(current: RuntimeControlConfig, patch: Mapping[str, Any]) -> Ru
     return RuntimeControlConfig.from_dict({
         "models": {**current.models.to_dict(), **models},
         "onebot": {**current_onebot, **onebot, "groups": groups},
+        "digest": {**current.digest.to_dict(), **digest},
     })
 
 
@@ -173,7 +177,11 @@ class RuntimeControlStore:
                 if validate_models:
                     validate_model_references(config, environ=environ)
                 payload = json.dumps(
-                    {"models": config.models.to_dict(), "onebot": config.onebot.to_dict()},
+                    {
+                        "models": config.models.to_dict(),
+                        "onebot": config.onebot.to_dict(),
+                        "digest": config.digest.to_dict(),
+                    },
                     ensure_ascii=False,
                     sort_keys=True,
                 )
