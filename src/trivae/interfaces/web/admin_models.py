@@ -8,7 +8,8 @@ import os
 import re
 import tempfile
 import uuid
-from contextlib import aclosing
+from collections.abc import Iterator
+from contextlib import aclosing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -34,21 +35,24 @@ from trivae.config.runtime_control import (
     list_model_profiles_status,
     resolve_effective_model_settings,
 )
+from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.config.settings import SettingsError, load_settings
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
 
-async def check_web_model(config: RuntimeControlConfig) -> dict[str, str]:
+async def check_web_model(config: RuntimeControlConfig, *, profile_id: str | None = None) -> dict[str, str]:
     """Only send a fixed connection probe. No tools, sessions or chat data."""
     try:
-        settings = resolve_effective_model_settings(config, channel="web")
+        override = profile_id.strip() if isinstance(profile_id, str) and profile_id.strip() else None
+        settings = resolve_effective_model_settings(config, channel="web", model_id_override=override)
         async with aclosing(OpenAIAgentsRuntimeAdapter(settings=settings)) as runtime:
             async with asyncio.timeout(30):
                 reply = await runtime.complete_text_with_observation(
                     "Reply with OK.", json_mode=False, max_tokens_override=128,
                 )
     except SettingsError as exc:
-        raise HTTPException(400, "请先保存有效的网页模型和凭据。") from exc
+        msg = "所选模型不可用或缺少有效凭据。" if profile_id else "请先保存有效的网页模型和凭据。"
+        raise HTTPException(400, msg) from exc
     except TimeoutError as exc:
         raise HTTPException(504, "等待模型回复超时，请检查网络和接口地址。") from exc
     except Exception as exc:
@@ -265,13 +269,22 @@ def _write_catalog(path: Path, raw: dict[str, Any], secret: tuple[str, str] | No
             raise
 
 
-def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profile: bool) -> None:
-    path = models_config_path().resolve()
+@contextmanager
+def models_catalog_lock(path: Path | None = None) -> Iterator[Path]:
+    """锁目录 inode，统一序列化 models.yaml 修改与依赖模型的群规则写入。"""
+
+    resolved = (path or models_config_path()).resolve()
+    fd = os.open(resolved.parent, os.O_RDONLY)
     try:
-        # 锁目录 inode，避免原子替换后另一进程仍锁在旧文件上。
-        fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield resolved
+    finally:
+        os.close(fd)
+
+
+def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profile: bool) -> None:
+    try:
+        with models_catalog_lock() as path:
             catalog = load_model_catalog(path)
             if payload.get("revision") != catalog.revision:
                 raise HTTPException(409, "模型文件已更新，请刷新后重试")
@@ -301,11 +314,87 @@ def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profil
             if load_model_catalog(path).revision != catalog.revision:
                 raise HTTPException(409, "模型文件已更新，请刷新后重试")
             _write_catalog(path, raw, secret)
-        finally:
-            os.close(fd)
     except (ModelConfigurationError, SettingsError, RuntimeControlError) as exc:
         raise HTTPException(400, str(exc)) from exc
     except (ValueError, yaml.YAMLError) as exc:
         raise HTTPException(400, "请检查模型文件与服务地址格式") from exc
     except OSError as exc:
         raise HTTPException(500, "无法写入模型配置，请检查文件和目录权限") from exc
+
+
+def delete_model_profile(control_store: RuntimeControlStore, *, profile_id: str, revision: str) -> None:
+    """带目录锁、乐观锁与最新引用保护地删除未占用的可选模型配置，并清理无引用密钥文件。"""
+
+    pid = profile_id.strip()
+    if not pid:
+        raise HTTPException(400, "请指定要删除的模型名称")
+    try:
+        with models_catalog_lock() as path:
+            catalog = load_model_catalog(path)
+            if revision != catalog.revision:
+                raise HTTPException(409, "模型文件已更新，请刷新后重试")
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            models_map = raw.get("models") if isinstance(raw, dict) else None
+            if not isinstance(models_map, dict) or pid not in models_map:
+                raise HTTPException(404, f"模型配置不存在：{pid}")
+            target = models_map[pid]
+            if not isinstance(target, dict) or not target.get("selectable", True):
+                raise ModelConfigurationError("内置或不可选模型不能删除")
+
+            # 在持锁状态下读取最新控制库配置，并沿正式通道解析链路核对旧部署环境变量选择与当前通道占用。
+            fresh_config = control_store.read_config()
+            in_use: list[str] = []
+            defaults = raw.get("defaults") or {}
+            evaluation = raw.get("evaluation") or {}
+            if defaults.get("web") == pid or defaults.get("query") == pid:
+                in_use.append("系统默认模型")
+            if evaluation.get("agent") == pid or evaluation.get("judge") == pid:
+                in_use.append("评测配置")
+            channels = catalog.channels or fresh_config.models
+            env_legacy_override = "TRIVAE_MODEL_PROVIDER" in os.environ or "TRIVAE_MODEL_NAME" in os.environ
+            env_model_id = None if env_legacy_override else (os.environ.get("TRIVAE_MODEL_ID", "").strip() or None)
+            channel_checks: tuple[tuple[str | None, str], ...] = (
+                (channels.web_model_id, "网页对话"),
+                (channels.onebot_model_id or channels.web_model_id, "QQ 机器人"),
+                (channels.digest_model_id or channels.web_model_id, "每日日报"),
+            )
+            for explicit_id, label in channel_checks:
+                active_id = explicit_id
+                if active_id is None and not env_legacy_override:
+                    try:
+                        active_id = catalog.select("web", env_model_id).profile_id
+                    except ModelConfigurationError:
+                        active_id = env_model_id
+                if active_id == pid:
+                    in_use.append(label)
+            used_groups = [gid for gid, rule in sorted(fresh_config.onebot.groups.items()) if rule.model_id == pid]
+            if used_groups:
+                in_use.append(f"QQ 群 {', '.join(used_groups[:3])}")
+            if in_use:
+                raise ModelConfigurationError(f"模型正在被{'、'.join(in_use)}使用，请先切换后再删除")
+
+            removed = models_map.pop(pid)
+            parse_catalog(raw, revision="")
+            if load_model_catalog(path).revision != catalog.revision:
+                raise HTTPException(409, "模型文件已更新，请刷新后重试")
+            _write_catalog(path, raw, None)
+
+            removed_auth = removed.get("auth") if isinstance(removed, dict) else None
+            removed_key_id = removed_auth.get("key_id") if isinstance(removed_auth, dict) else None
+            if isinstance(removed_key_id, str) and re.fullmatch(r"[0-9a-f]{32}", removed_key_id):
+                still_used = any(
+                    isinstance(item, dict)
+                    and isinstance(item.get("auth"), dict)
+                    and item["auth"].get("key_id") == removed_key_id
+                    for item in models_map.values()
+                )
+                if not still_used:
+                    (path.parent / ".trivae-keys" / removed_key_id).unlink(missing_ok=True)
+    except HTTPException:
+        raise
+    except (ModelConfigurationError, SettingsError, RuntimeControlError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(400, "无法解析模型配置文件") from exc
+    except OSError as exc:
+        raise HTTPException(500, "无法更新模型配置，请检查文件和目录权限") from exc

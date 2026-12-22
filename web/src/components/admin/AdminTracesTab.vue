@@ -16,6 +16,7 @@ const selectedId = ref<string | null>(null)
 const detail = ref<AdminTraceDetailDTO | null>(null)
 const detailLoading = ref(false)
 const detailError = ref('')
+const exportingView = ref<'transcript' | 'raw' | null>(null)
 
 const channelLabels: Record<string, string> = {
   web: 'Web',
@@ -105,6 +106,30 @@ async function selectTrace(traceId: string): Promise<void> {
     detailError.value = err instanceof Error ? err.message : String(err)
   } finally {
     if (request === detailRequest) detailLoading.value = false
+  }
+}
+
+async function exportTrace(traceId: string, view: 'transcript' | 'raw'): Promise<void> {
+  if (exportingView.value) return
+  exportingView.value = view
+  detailError.value = ''
+  try {
+    const url = adminApi.traceExportUrl(traceId, view)
+    const response = await fetch(url, { credentials: 'same-origin' })
+    if (!response.ok) throw new Error(`导出失败（${response.status}）`)
+    const blob = await response.blob()
+    const objectUrl = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = `${traceId}.${view}.log`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(objectUrl)
+  } catch (err) {
+    detailError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    exportingView.value = null
   }
 }
 
@@ -205,6 +230,26 @@ onMounted(() => {
                 <span class="admin-mono">{{ detail.trace_id }}</span>
               </div>
               <h3 class="admin-detail-question">{{ detail.query || '（无提问内容）' }}</h3>
+            </div>
+            <div class="admin-actions-row">
+              <button
+                type="button"
+                class="admin-btn secondary small"
+                :disabled="exportingView !== null"
+                data-testid="admin-trace-export-transcript"
+                @click="exportTrace(detail.trace_id, 'transcript')"
+              >
+                {{ exportingView === 'transcript' ? '导出中…' : '导出可读日志' }}
+              </button>
+              <button
+                type="button"
+                class="admin-btn ghost small"
+                :disabled="exportingView !== null"
+                data-testid="admin-trace-export-raw"
+                @click="exportTrace(detail.trace_id, 'raw')"
+              >
+                {{ exportingView === 'raw' ? '导出中…' : '导出原始事件' }}
+              </button>
             </div>
           </div>
 

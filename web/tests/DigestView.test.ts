@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import DigestView from '@/components/digest/DigestView.vue'
 import SourceSidePanel from '@/components/chat/SourceSidePanel.vue'
+import { adminApi } from '@/api/admin'
 import { api } from '@/api/client'
 
 vi.mock('@/api/client', () => ({
@@ -14,12 +15,26 @@ vi.mock('@/api/client', () => ({
   },
 }))
 
+vi.mock('@/api/admin', () => ({
+  adminApi: {
+    authStatus: vi.fn(),
+    digestStatus: vi.fn(),
+    triggerDigestPreview: vi.fn(),
+    triggerDigestRun: vi.fn(),
+    resumeDigestRun: vi.fn(),
+    sendDigestRun: vi.fn(),
+    patchConfig: vi.fn(),
+  },
+}))
+
 const mockedApi = vi.mocked(api)
+const mockedAdminApi = vi.mocked(adminApi)
 
 describe('DigestView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     window.history.replaceState(null, '', '/digests')
+    mockedAdminApi.authStatus.mockResolvedValue({ auth_required: false, authenticated: false, local_only_blocked: false })
   })
 
   it('renders empty state when no digest runs exist', async () => {
@@ -194,6 +209,322 @@ describe('DigestView', () => {
     expect(wrapper.text()).toContain('日报B专属内容')
     expect(pushSpy).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('triggers digest preview, polls until completion, toggles schedule, and supports resume/send actions', async () => {
+    vi.useFakeTimers()
+    try {
+      mockedApi.digests.mockResolvedValue({ items: [] })
+      mockedAdminApi.authStatus.mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+      mockedAdminApi.digestStatus.mockResolvedValue({
+        job: {
+          running: false,
+          external_running: false,
+          action: null,
+          run_id: null,
+          started_at_ms: null,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+        schedule_paused: false,
+        effective_model: { status: 'ready', profile_id: 'deepseek-flash', model: 'deepseek-flash' },
+        mail_configured: true,
+        recipient: 'owner@example.com',
+        mail_error: null,
+        runs: [
+          {
+            run_id: '20261222-fail',
+            kind: 'formal',
+            day: '2026-12-22',
+            status: 'generation_failed',
+            created_at: '2026-12-22T22:00:00+08:00',
+            sent_at: null,
+            last_error: 'HTTP 402',
+            has_report: false,
+            item_count: null,
+            root_message_count: null,
+            can_resume: true,
+            can_send: false,
+          },
+          {
+            run_id: '20261221-ready',
+            kind: 'formal',
+            day: '2026-12-21',
+            status: 'send_not_submitted',
+            created_at: '2026-12-21T22:00:00+08:00',
+            sent_at: null,
+            last_error: 'SMTP timeout',
+            has_report: true,
+            item_count: 2,
+            root_message_count: 30,
+            can_resume: false,
+            can_send: true,
+          },
+        ],
+      })
+      mockedAdminApi.patchConfig.mockResolvedValue({} as never)
+      mockedAdminApi.triggerDigestPreview.mockResolvedValue({
+        started: true,
+        job: {
+          running: true,
+          external_running: false,
+          action: 'preview',
+          run_id: 'preview-new',
+          started_at_ms: 1766400000000,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+      })
+      mockedAdminApi.resumeDigestRun.mockResolvedValue({
+        started: true,
+        job: {
+          running: true,
+          external_running: false,
+          action: 'resume',
+          run_id: '20261222-fail',
+          started_at_ms: 1766400001000,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+      })
+      mockedAdminApi.sendDigestRun.mockResolvedValue({
+        started: true,
+        job: {
+          running: true,
+          external_running: false,
+          action: 'send',
+          run_id: '20261221-ready',
+          started_at_ms: 1766400002000,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+      })
+
+      const wrapper = mount(DigestView)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="digest-ops-bar"]').exists()).toBe(true)
+      // 有待处理记录时自动展开任务记录面板
+      expect(wrapper.find('[data-testid="digest-runs-panel"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="digest-resume-20261222-fail"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="digest-send-20261221-ready"]').exists()).toBe(true)
+
+      // 切换定时日报开关
+      await wrapper.find('[data-testid="digest-toggle-schedule"]').trigger('click')
+      await flushPromises()
+      expect(mockedAdminApi.patchConfig).toHaveBeenCalledWith({ digest: { schedule_paused: true } })
+
+      // 触发指定日期预览并轮询到完成，自动刷新往期日报列表
+      await wrapper.find('[data-testid="digest-date-input"]').setValue('2026-12-22')
+      mockedAdminApi.digestStatus.mockResolvedValueOnce({
+        job: {
+          running: true,
+          external_running: false,
+          action: 'preview',
+          run_id: 'preview-new',
+          started_at_ms: 1766400000000,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+        schedule_paused: true,
+        effective_model: { status: 'ready', profile_id: 'deepseek-flash', model: 'deepseek-flash' },
+        mail_configured: true,
+        recipient: 'owner@example.com',
+        mail_error: null,
+        runs: [],
+      })
+      await wrapper.find('[data-testid="digest-trigger-preview"]').trigger('click')
+      await flushPromises()
+      expect(mockedAdminApi.triggerDigestPreview).toHaveBeenCalledWith({ date: '2026-12-22' })
+      expect(wrapper.find('[data-testid="digest-running-banner"]').exists()).toBe(true)
+
+      mockedAdminApi.digestStatus.mockResolvedValueOnce({
+        job: {
+          running: false,
+          external_running: false,
+          action: 'preview',
+          run_id: 'preview-new',
+          started_at_ms: 1766400000000,
+          finished_at_ms: 1766400005000,
+          last_result: { status: 'preview', run_id: 'preview-new' },
+          last_error: null,
+        },
+        schedule_paused: true,
+        effective_model: { status: 'ready', profile_id: 'deepseek-flash', model: 'deepseek-flash' },
+        mail_configured: true,
+        recipient: 'owner@example.com',
+        mail_error: null,
+        runs: [],
+      })
+      mockedApi.digests.mockResolvedValueOnce({
+        items: [
+          {
+            run_id: 'preview-new',
+            day: '2026-12-22',
+            status: 'preview',
+            item_count: 1,
+            group_count: 1,
+            root_message_count: 10,
+            window_start: '2026-12-22T00:00:00+08:00',
+            window_end: '2026-12-23T00:00:00+08:00',
+            sent_at: null,
+            groups: ['技术群'],
+            preview_titles: ['刚生成的预览话题'],
+          },
+        ],
+      })
+      mockedApi.digestDetail.mockResolvedValueOnce({
+        run_id: 'preview-new',
+        day: '2026-12-22',
+        status: 'preview',
+        sent_at: null,
+        window_start: '2026-12-22T00:00:00+08:00',
+        window_end: '2026-12-23T00:00:00+08:00',
+        group_count: 1,
+        root_message_count: 10,
+        items: [
+          {
+            index: 0,
+            category: 'tools',
+            category_label: '项目与资料',
+            title: '刚生成的预览话题',
+            summary: '预览正文内容',
+            why_it_matters: '',
+            action: '',
+            urls: [],
+            session_ids: [],
+            groups: ['技术群'],
+            sources: [],
+          },
+        ],
+      })
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      expect(wrapper.text()).toContain('刚生成的预览话题')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports real persisted failure when an external digest run finishes with error', async () => {
+    vi.useFakeTimers()
+    try {
+      mockedApi.digests.mockResolvedValue({ items: [] })
+      mockedAdminApi.authStatus.mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+      mockedAdminApi.digestStatus.mockResolvedValueOnce({
+        job: {
+          running: false,
+          external_running: true,
+          action: null,
+          run_id: null,
+          started_at_ms: null,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+        schedule_paused: false,
+        effective_model: { status: 'ready', profile_id: 'deepseek-flash', model: 'deepseek-flash' },
+        mail_configured: true,
+        recipient: 'owner@example.com',
+        mail_error: null,
+        runs: [
+          {
+            run_id: '20261223-today-sent',
+            kind: 'formal',
+            day: '2026-12-23',
+            status: 'sent',
+            created_at: '2026-12-23T22:00:00+08:00',
+            sent_at: '2026-12-23T22:01:00+08:00',
+            last_error: null,
+            has_report: true,
+            item_count: 1,
+            root_message_count: 10,
+            can_resume: false,
+            can_send: false,
+          },
+          {
+            run_id: '20261222-ext-fail',
+            kind: 'formal',
+            day: '2026-12-22',
+            status: 'generating',
+            created_at: '2026-12-22T22:00:00+08:00',
+            sent_at: null,
+            last_error: null,
+            has_report: false,
+            item_count: null,
+            root_message_count: null,
+            can_resume: false,
+            can_send: false,
+          },
+        ],
+      })
+
+      const wrapper = mount(DigestView)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="digest-running-banner"]').exists()).toBe(true)
+
+      mockedAdminApi.digestStatus.mockResolvedValueOnce({
+        job: {
+          running: false,
+          external_running: false,
+          action: null,
+          run_id: null,
+          started_at_ms: null,
+          finished_at_ms: null,
+          last_result: null,
+          last_error: null,
+        },
+        schedule_paused: false,
+        effective_model: { status: 'ready', profile_id: 'deepseek-flash', model: 'deepseek-flash' },
+        mail_configured: true,
+        recipient: 'owner@example.com',
+        mail_error: null,
+        runs: [
+          {
+            run_id: '20261223-today-sent',
+            kind: 'formal',
+            day: '2026-12-23',
+            status: 'sent',
+            created_at: '2026-12-23T22:00:00+08:00',
+            sent_at: '2026-12-23T22:01:00+08:00',
+            last_error: null,
+            has_report: true,
+            item_count: 1,
+            root_message_count: 10,
+            can_resume: false,
+            can_send: false,
+          },
+          {
+            run_id: '20261222-ext-fail',
+            kind: 'formal',
+            day: '2026-12-22',
+            status: 'generation_failed',
+            created_at: '2026-12-22T22:00:00+08:00',
+            sent_at: null,
+            last_error: 'HTTP 402 Insufficient Balance',
+            has_report: false,
+            item_count: null,
+            root_message_count: null,
+            can_resume: true,
+            can_send: false,
+          },
+        ],
+      })
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      // 即使今天 12-23 已成功且排在列表第一条，外部续跑昨天 12-22 失败时必须精准报出 12-22 的真实失败
+      expect(wrapper.text()).toContain('2026-12-22')
+      expect(wrapper.text()).toContain('HTTP 402 Insufficient Balance')
+      expect(wrapper.text()).not.toContain('日报预览已生成')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

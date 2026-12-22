@@ -56,11 +56,16 @@ export interface OneBotControlConfigDTO {
   groups: Record<string, GroupControlRuleDTO>
 }
 
+export interface DigestControlConfigDTO {
+  schedule_paused: boolean
+}
+
 export interface RuntimeControlConfigDTO {
   version: number
   updated_at: string | null
   models: ModelControlConfigDTO
   onebot: OneBotControlConfigDTO
+  digest?: DigestControlConfigDTO
 }
 
 export interface EffectiveModelDTO {
@@ -139,12 +144,82 @@ export interface AdminConfigResponseDTO {
   }
 }
 
+export type SemanticJobMode = 'update' | 'rebuild' | 'resume'
+
 export interface SemanticJobStatusDTO {
   running: boolean
+  external_running?: boolean
+  mode?: SemanticJobMode | null
   last_started_at_ms: number | null
   last_finished_at_ms: number | null
   last_result: Record<string, unknown> | null
   last_error: string | null
+}
+
+export interface DigestJobStatusDTO {
+  running: boolean
+  external_running: boolean
+  action: 'preview' | 'run' | 'resume' | 'send' | null
+  run_id: string | null
+  started_at_ms: number | null
+  finished_at_ms: number | null
+  last_result: Record<string, unknown> | null
+  last_error: string | null
+}
+
+export interface AdminDigestRunDTO {
+  run_id: string
+  kind: 'formal' | 'preview'
+  day: string
+  status: string
+  created_at: string
+  sent_at: string | null
+  last_error: string | null
+  has_report: boolean
+  item_count: number | null
+  root_message_count: number | null
+  can_resume: boolean
+  can_send: boolean
+}
+
+export interface AdminDigestStatusDTO {
+  job: DigestJobStatusDTO
+  schedule_paused: boolean
+  effective_model?: EffectiveModelDTO | null
+  mail_configured: boolean
+  recipient: string | null
+  mail_error: string | null
+  runs: AdminDigestRunDTO[]
+}
+
+export interface ImportErrorDiagnosticDTO {
+  error_id: string
+  error_code: string
+  error_message: string
+  source_record_index: number | null
+  raw_locator: string | null
+}
+
+export interface ImportBatchDiagnosticDTO {
+  batch_id: string
+  source_file: string
+  source_id: string
+  session_id: string | null
+  started_at: string
+  finished_at: string | null
+  received_count: number
+  inserted_count: number
+  duplicate_count: number
+  conflict_count: number
+  error_count: number
+  status: string
+  error_message: string | null
+  errors: ImportErrorDiagnosticDTO[]
+}
+
+export interface AdminImportDiagnosticsDTO {
+  total: number
+  batches: ImportBatchDiagnosticDTO[]
 }
 
 export interface AdminNotificationsDTO {
@@ -184,6 +259,15 @@ export interface AdminOverviewDTO {
     digest?: EffectiveModelDTO
   }
   semantic_job: SemanticJobStatusDTO
+  digest?: {
+    schedule_paused: boolean
+    job: DigestJobStatusDTO
+    latest_run: AdminDigestRunDTO | null
+  }
+  web_search?: {
+    available: boolean
+    provider: string
+  }
   notifications: AdminNotificationsDTO
   usage_7d: AdminUsageTotalsDTO
   recent_events: AdminEventDTO[]

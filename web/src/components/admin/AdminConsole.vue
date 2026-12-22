@@ -14,6 +14,7 @@ import AdminTracesTab from './AdminTracesTab.vue'
 
 const emit = defineEmits<{
   exit: [sessionId?: string]
+  openDigest: []
 }>()
 
 const authStatus = ref<AdminAuthStatusDTO | null>(null)
@@ -158,7 +159,7 @@ onMounted(() => {
       </div>
 
       <template v-else>
-        <AdminOverviewTab v-if="activeTab === 'overview'" @navigate="switchTab" />
+        <AdminOverviewTab v-if="activeTab === 'overview'" @navigate="switchTab" @open-digest="emit('openDigest')" />
         <AdminSetupTab v-else-if="activeTab === 'setup'" @navigate="switchTab" @ask="emit('exit', $event)" />
         <AdminModelsTab v-else-if="activeTab === 'models'" />
         <AdminGroupsTab v-else-if="activeTab === 'groups'" />

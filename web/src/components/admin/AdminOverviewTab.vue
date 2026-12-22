@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
-import type { AdminOverviewDTO, AdminTabId } from '@/types/admin'
+import type { AdminOverviewDTO, AdminTabId, SemanticJobMode } from '@/types/admin'
 
 const emit = defineEmits<{
   navigate: [tab: AdminTabId]
+  openDigest: []
 }>()
 
 const overview = ref<AdminOverviewDTO | null>(null)
@@ -14,8 +15,10 @@ const actionNotice = ref('')
 const actionError = ref('')
 
 const togglingPause = ref(false)
+const togglingDigestSchedule = ref(false)
 const backfilling = ref(false)
 const triggeringSemantic = ref(false)
+const confirmRebuildSemantic = ref(false)
 const testingMail = ref(false)
 
 const QR_VALID_MS = 115_000
@@ -47,6 +50,63 @@ const cacheHitLabel = computed(() => {
   const rate = overview.value?.usage_7d.cache_hit_rate
   return typeof rate === 'number' ? `${Math.round(rate * 100)}%` : '—'
 })
+
+const isSemanticBusy = computed(() =>
+  Boolean(
+    overview.value?.semantic_job.running
+    || overview.value?.semantic_job.external_running
+    || overview.value?.system.semantic?.status === 'building',
+  ),
+)
+
+const semanticRunningLabel = computed(() => {
+  if (!overview.value?.semantic_job.running && isSemanticBusy.value) return '外部构建中…'
+  const mode = overview.value?.semantic_job.mode
+  if (mode === 'rebuild') return '全量重建中…'
+  if (mode === 'resume') return '断点续建中…'
+  return '增量更新中…'
+})
+
+const canResumeSemantic = computed(() => {
+  const st = overview.value?.system.semantic?.status
+  return st === 'partial' || st === 'failed'
+})
+
+const monitorSummary = computed(() => {
+  const state = overview.value?.notifications.monitor_state
+  if (!state || typeof state !== 'object') return null
+  const lastChecked = typeof state.last_checked_at === 'string' ? state.last_checked_at : null
+  const lastStatus = typeof state.last_status === 'string' ? state.last_status : null
+  if (!lastChecked && !lastStatus) return null
+  const statusText = lastStatus === 'online' ? '在线' : lastStatus ? '离线/异常' : '未知'
+  const alerted = state.alert_sent_at ? ' · 已发离线告警' : ''
+  return `${statusText}${alerted}${lastChecked ? `（${formatIsoShort(lastChecked)}）` : ''}`
+})
+
+const digestSummaryText = computed(() => {
+  const d = overview.value?.digest
+  if (!d) return '—'
+  if (d.job.running || d.job.external_running) return '日报任务执行中…'
+  const sched = d.schedule_paused ? '定时任务：已暂停拦截' : '定时任务：允许执行（需外部定时器启用）'
+  if (!d.latest_run) return `${sched} · 暂无历史期数`
+  const labels: Record<string, string> = {
+    sent: '已发邮件',
+    preview: '样稿',
+    ready: '已生成待发',
+    generation_failed: '生成失败',
+    send_failed: '发送失败',
+    send_not_submitted: '待发送',
+    generating: '生成中断',
+  }
+  const st = labels[d.latest_run.status] ?? d.latest_run.status
+  return `${sched} · 最近 ${d.latest_run.day}（${st}）`
+})
+
+function formatIsoShort(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
 
 function formatTime(ms: number | null | undefined): string {
   if (!ms) return '—'
@@ -189,19 +249,44 @@ async function triggerBackfill(): Promise<void> {
   }
 }
 
-async function triggerSemanticUpdate(): Promise<void> {
+async function triggerSemanticUpdate(mode: SemanticJobMode = 'update'): Promise<void> {
   if (triggeringSemantic.value) return
+  confirmRebuildSemantic.value = false
   triggeringSemantic.value = true
   actionNotice.value = ''
   actionError.value = ''
+  const labels: Record<SemanticJobMode, string> = {
+    update: '向量增量更新',
+    rebuild: '向量全量重建',
+    resume: '向量断点续建',
+  }
   try {
-    const res = await adminApi.triggerSemanticUpdate()
-    actionNotice.value = res.started ? '已启动后台向量增量更新，完成后将自动同步状态' : '向量更新任务已在运行中'
+    const res = await adminApi.triggerSemanticUpdate(mode)
+    actionNotice.value = res.started ? `已启动后台${labels[mode]}，完成后将自动同步状态` : '向量索引任务已在运行中'
     await refresh()
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err)
   } finally {
     triggeringSemantic.value = false
+  }
+}
+
+async function toggleDigestSchedule(): Promise<void> {
+  if (!overview.value?.digest || togglingDigestSchedule.value) return
+  togglingDigestSchedule.value = true
+  actionNotice.value = ''
+  actionError.value = ''
+  const nextPaused = !overview.value.digest.schedule_paused
+  try {
+    await adminApi.patchConfig({ digest: { schedule_paused: nextPaused } })
+    overview.value.digest.schedule_paused = nextPaused
+    actionNotice.value = nextPaused
+      ? '已暂停放行定时日报（定时触发时将自动跳过，仍可随时手动生成）'
+      : '已允许定时日报执行（若部署侧定时器已启用，到点将自动运行）'
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    togglingDigestSchedule.value = false
   }
 }
 
@@ -224,7 +309,7 @@ async function sendTestMail(): Promise<void> {
 onMounted(() => {
   void refresh()
   pollTimer = setInterval(() => {
-    if (isOneBotOffline.value || overview.value?.semantic_job.running) {
+    if (isOneBotOffline.value || isSemanticBusy.value) {
       void refresh()
     }
   }, 5000)
@@ -457,9 +542,9 @@ onBeforeUnmount(() => {
 
         <dl class="admin-kv-list">
           <div>
-            <dt>向量增量任务</dt>
+            <dt>向量索引任务</dt>
             <dd>
-              <template v-if="overview.semantic_job.running">后台更新执行中…</template>
+              <template v-if="overview.semantic_job.running">{{ semanticRunningLabel }}</template>
               <template v-else-if="overview.system.semantic?.status === 'building'">
                 外部构建执行中（最近进度 {{ formatTime(overview.system.semantic.updated_at) }}）
               </template>
@@ -478,6 +563,10 @@ onBeforeUnmount(() => {
               <template v-else>空闲（由定时任务或手动触发）</template>
             </dd>
           </div>
+          <div v-if="overview.digest">
+            <dt>每日精选日报</dt>
+            <dd>{{ digestSummaryText }}</dd>
+          </div>
           <div>
             <dt>SMTP 告警/晚报</dt>
             <dd>
@@ -487,18 +576,64 @@ onBeforeUnmount(() => {
               <template v-else>未配置（{{ overview.notifications.mail_error || '缺少 .env.alert / .env.digest' }}）</template>
             </dd>
           </div>
+          <div v-if="monitorSummary">
+            <dt>掉线巡检</dt>
+            <dd>{{ monitorSummary }}</dd>
+          </div>
+          <div v-if="overview.web_search">
+            <dt>联网检索</dt>
+            <dd>{{ overview.web_search.available ? 'TinyFish 已就绪' : '未配置（需配置 TINYFISH_API_KEY）' }}</dd>
+          </div>
         </dl>
 
         <div class="admin-actions-row">
           <button
             type="button"
             class="admin-btn secondary"
-            :disabled="triggeringSemantic || overview.semantic_job.running"
+            :disabled="triggeringSemantic || isSemanticBusy"
             data-testid="admin-trigger-semantic"
-            @click="triggerSemanticUpdate"
+            @click="triggerSemanticUpdate('update')"
           >
-            {{ overview.semantic_job.running ? '索引更新中…' : '立即增量更新向量索引' }}
+            {{ isSemanticBusy ? semanticRunningLabel : '立即增量更新向量索引' }}
           </button>
+          <button
+            v-if="canResumeSemantic"
+            type="button"
+            class="admin-btn secondary"
+            :disabled="triggeringSemantic || isSemanticBusy"
+            data-testid="admin-trigger-semantic-resume"
+            @click="triggerSemanticUpdate('resume')"
+          >
+            断点续建
+          </button>
+          <button
+            v-if="!confirmRebuildSemantic"
+            type="button"
+            class="admin-btn ghost"
+            :disabled="triggeringSemantic || isSemanticBusy"
+            data-testid="admin-trigger-semantic-rebuild"
+            @click="confirmRebuildSemantic = true"
+          >
+            全量重建索引
+          </button>
+          <template v-else>
+            <button
+              type="button"
+              class="admin-btn danger-outline"
+              :disabled="triggeringSemantic || isSemanticBusy"
+              data-testid="admin-confirm-semantic-rebuild"
+              @click="triggerSemanticUpdate('rebuild')"
+            >
+              确认全量重建
+            </button>
+            <button
+              type="button"
+              class="admin-btn ghost"
+              @click="confirmRebuildSemantic = false"
+            >
+              取消
+            </button>
+          </template>
           <button
             type="button"
             class="admin-btn secondary"
@@ -507,6 +642,27 @@ onBeforeUnmount(() => {
             @click="sendTestMail"
           >
             {{ testingMail ? '发送中…' : '发送测试告警邮件' }}
+          </button>
+        </div>
+
+        <div v-if="overview.digest" class="admin-actions-row">
+          <button
+            type="button"
+            class="admin-btn secondary"
+            data-testid="admin-open-digest"
+            @click="emit('openDigest')"
+          >
+            前往日报（手动生成 / 续跑）→
+          </button>
+          <button
+            type="button"
+            class="admin-btn ghost"
+            :disabled="togglingDigestSchedule"
+            title="控制应用层是否放行定时触发；自动运行还需部署侧定时器已启用"
+            data-testid="admin-toggle-digest-schedule"
+            @click="toggleDigestSchedule"
+          >
+            {{ overview.digest.schedule_paused ? '恢复定时放行' : '暂停定时放行' }}
           </button>
         </div>
 

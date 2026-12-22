@@ -1,11 +1,13 @@
 <script setup lang="ts">
 /**
- * 每日精选日报前台视图：按日期浏览各群高价值项目、实操经验与面经，
- * 置顶展示原始资源链接，支持一键展开原话与顺着话题继续问 Trivae。
+ * 每日精选日报视图：支持浏览往期日报、置顶资源链接、展开原话与一键追问，
+ * 同时集成后台日报控制栏（立即生成预览、正式生成并发送、每晚自动开关、运行进度与断点续跑/补发邮件）。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useEventListener } from '@vueuse/core'
+import { adminApi } from '@/api/admin'
 import { api } from '@/api/client'
+import type { AdminDigestRunDTO, AdminDigestStatusDTO } from '@/types/admin'
 import type { DigestDetailDTO, DigestSummaryDTO, DigestTopicItemDTO } from '@/types/contracts'
 import { isDigestUrl, readDigestIdFromUrl, writeDigestUrl } from '@/utils/url'
 import { splitParagraphsWithSpeakers, splitSpeakerMentions } from '@/utils/markdown'
@@ -13,6 +15,7 @@ import { splitParagraphsWithSpeakers, splitSpeakerMentions } from '@/utils/markd
 const emit = defineEmits<{
   exit: []
   ask: [payload: { sessionId: string | null; prompt: string }]
+  openAdmin: [tab?: 'overview' | 'models']
 }>()
 
 const summaries = ref<DigestSummaryDTO[]>([])
@@ -26,6 +29,30 @@ const detailError = ref('')
 const activeCategory = ref<string>('all')
 const searchQuery = ref('')
 
+// 日报任务控制面状态（仅管理员已鉴权时启用）
+const opsAllowed = ref(false)
+const opsNeedsLogin = ref(false)
+const opsStatus = ref<AdminDigestStatusDTO | null>(null)
+const opsBusy = ref(false)
+const opsNotice = ref('')
+const opsError = ref('')
+const targetDate = ref('')
+const showRunsPanel = ref(false)
+const togglingSchedule = ref(false)
+
+let detailSeq = 0
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let runningSource: 'local' | 'external' | null = null
+let externalRunSnapshots: Map<string, string> | null = null
+
+function snapshotFormalRuns(runs: AdminDigestRunDTO[]): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const r of runs) {
+    if (r.kind === 'formal') map.set(r.run_id, `${r.status}|${r.last_error ?? ''}|${r.sent_at ?? ''}`)
+  }
+  return map
+}
+
 const categoryOptions = [
   { id: 'all', label: '全部' },
   { id: 'tools', label: '项目与资料' },
@@ -33,6 +60,37 @@ const categoryOptions = [
   { id: 'career', label: '招聘与面试' },
   { id: 'discussion', label: '方法讨论' },
 ]
+
+const isLocalJobBusy = computed(() => Boolean(opsStatus.value?.job.running))
+
+const isJobBusy = computed(() =>
+  Boolean(opsStatus.value?.job.running || opsStatus.value?.job.external_running),
+)
+
+const actionableRuns = computed<AdminDigestRunDTO[]>(() =>
+  (opsStatus.value?.runs ?? []).filter((r) => r.can_resume || r.can_send || r.status.includes('failed')),
+)
+
+const effectiveModelLabel = computed(() => {
+  const eff = opsStatus.value?.effective_model
+  if (!eff || eff.status !== 'ready') return '未配置可用模型'
+  return eff.profile_id && eff.model && eff.profile_id !== eff.model
+    ? `${eff.profile_id} (${eff.model})`
+    : (eff.model || eff.profile_id || '已就绪')
+})
+
+const runningBannerText = computed(() => {
+  const job = opsStatus.value?.job
+  if (!job) return ''
+  if (job.external_running) return '检测到外部定时任务或命令行正在运行日报，完成后将自动同步列表…'
+  const labels: Record<string, string> = {
+    preview: '正在后台生成日报预览（不发送邮件）',
+    run: '正在后台生成正式日报并准备推送邮件',
+    resume: '正在断点续跑未完成的日报并准备推送邮件',
+    send: '正在补发日报邮件',
+  }
+  return `${labels[job.action ?? ''] ?? '日报任务执行中'}，请稍候（页面每 3 秒自动刷新状态）…`
+})
 
 const filteredItems = computed<DigestTopicItemDTO[]>(() => {
   const items = detail.value?.items ?? []
@@ -55,16 +113,29 @@ const filteredItems = computed<DigestTopicItemDTO[]>(() => {
   })
 })
 
-let detailSeq = 0
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
 
-async function loadList(): Promise<void> {
+function startPolling(): void {
+  if (pollTimer !== null) return
+  pollTimer = setInterval(() => {
+    void refreshOpsStatus({ fromPoll: true })
+  }, 3000)
+}
+
+async function loadList(preferredRunId?: string | null): Promise<void> {
   loadingList.value = true
   listError.value = ''
   try {
     const res = await api.digests()
     summaries.value = res.items
+    const candidate = preferredRunId ?? selectedRunId.value
     const preferred =
-      res.items.find((entry) => entry.run_id === selectedRunId.value)?.run_id ?? res.items[0]?.run_id ?? null
+      res.items.find((entry) => entry.run_id === candidate)?.run_id ?? res.items[0]?.run_id ?? null
     if (preferred) {
       await selectRun(preferred, { replaceUrl: true })
     } else {
@@ -100,16 +171,202 @@ async function selectRun(runId: string, options?: { replaceUrl?: boolean; skipUr
   }
 }
 
+async function initOpsAccess(): Promise<void> {
+  if (typeof adminApi.authStatus !== 'function') return
+  try {
+    const auth = await adminApi.authStatus()
+    if (!auth) return
+    if (auth.authenticated) {
+      opsAllowed.value = true
+      opsNeedsLogin.value = false
+      await refreshOpsStatus()
+    } else if (auth.auth_required && !auth.local_only_blocked) {
+      opsAllowed.value = false
+      opsNeedsLogin.value = true
+    }
+  } catch {
+    // 非管理员环境或单测未 mock adminApi 时静默退化为只读视图
+  }
+}
+
+async function refreshOpsStatus(options?: { fromPoll?: boolean }): Promise<void> {
+  if (!opsAllowed.value || typeof adminApi.digestStatus !== 'function') return
+  try {
+    const status = await adminApi.digestStatus()
+    opsStatus.value = status
+    if (status.job.running) {
+      runningSource = 'local'
+      externalRunSnapshots = null
+      startPolling()
+      return
+    }
+    if (status.job.external_running) {
+      if (runningSource !== 'external') {
+        externalRunSnapshots = snapshotFormalRuns(status.runs)
+      }
+      runningSource = 'external'
+      startPolling()
+      return
+    }
+    stopPolling()
+    if (runningSource === 'local' && options?.fromPoll) {
+      runningSource = null
+      if (status.job.last_error) {
+        opsError.value = `日报任务未完成：${status.job.last_error}`
+        opsNotice.value = ''
+        showRunsPanel.value = true
+      } else {
+        opsError.value = ''
+        const res = status.job.last_result ?? {}
+        const resultStatus = String(res.status ?? '')
+        const finishedId = typeof status.job.run_id === 'string' ? status.job.run_id : null
+        if (resultStatus === 'already_sent') {
+          opsNotice.value = '该日期的正式日报已推送过邮件，已为你定位到对应期数。'
+        } else if (resultStatus === 'sent') {
+          opsNotice.value = '正式日报已生成并推送至邮箱。'
+        } else {
+          opsNotice.value = '日报预览已生成，已为你自动刷新列表。'
+        }
+        await loadList(finishedId)
+      }
+    } else if (runningSource === 'external' && options?.fromPoll) {
+      const before = externalRunSnapshots
+      runningSource = null
+      externalRunSnapshots = null
+      const formalRuns = status.runs.filter((r) => r.kind === 'formal')
+      const changed = before
+        ? formalRuns.filter((r) => before.get(r.run_id) !== `${r.status}|${r.last_error ?? ''}|${r.sent_at ?? ''}`)
+        : []
+      const target = changed.length === 1 ? changed[0]! : null
+      if (target && (target.last_error || target.status.includes('failed'))) {
+        opsError.value = `外部日报任务未完成（${target.day}）：${target.last_error || statusLabel(target.status)}`
+        opsNotice.value = ''
+        showRunsPanel.value = true
+      } else if (target) {
+        opsError.value = ''
+        opsNotice.value = target.status === 'sent'
+          ? `外部日报任务已完成（${target.day} 已推送邮件），已刷新列表。`
+          : `外部日报任务已结束（${target.day}），已刷新列表。`
+      } else {
+        opsError.value = ''
+        opsNotice.value = '外部日报任务已结束，请核对下方最新运行记录。'
+        if (formalRuns.some((r) => r.can_resume || r.can_send || r.status.includes('failed'))) {
+          showRunsPanel.value = true
+        }
+      }
+      await loadList(target?.has_report ? target.run_id : undefined)
+    } else if (!options?.fromPoll && status.runs.some((r) => r.can_resume || r.can_send)) {
+      showRunsPanel.value = true
+    }
+  } catch (err) {
+    if (!options?.fromPoll) {
+      opsError.value = err instanceof Error ? err.message : String(err)
+    } else {
+      stopPolling()
+    }
+  }
+}
+
+async function runOpsAction(action: () => Promise<void>, opts?: { allowDuringExternal?: boolean }): Promise<void> {
+  const blocked = opts?.allowDuringExternal ? isLocalJobBusy.value : isJobBusy.value
+  if (opsBusy.value || blocked) return
+  opsBusy.value = true
+  opsError.value = ''
+  opsNotice.value = ''
+  try {
+    await action()
+  } catch (err) {
+    opsError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    opsBusy.value = false
+  }
+}
+
+function triggerPreview(): void {
+  void runOpsAction(async () => {
+    const dateVal = targetDate.value.trim() || null
+    await adminApi.triggerDigestPreview({ date: dateVal })
+    runningSource = 'local'
+    opsNotice.value = dateVal ? `已启动 ${dateVal} 日报预览生成…` : '已启动近 24 小时日报预览生成…'
+    await refreshOpsStatus()
+    startPolling()
+  }, { allowDuringExternal: true })
+}
+
+function triggerFormalRun(): void {
+  void runOpsAction(async () => {
+    const dayVal = targetDate.value.trim() || null
+    await adminApi.triggerDigestRun({ delivery_day: dayVal })
+    runningSource = 'local'
+    opsNotice.value = dayVal ? `已启动 ${dayVal} 正式日报生成与邮件推送…` : '已启动今日增量正式日报生成与邮件推送…'
+    await refreshOpsStatus()
+    startPolling()
+  })
+}
+
+function resumeRun(runId: string): void {
+  void runOpsAction(async () => {
+    await adminApi.resumeDigestRun(runId)
+    runningSource = 'local'
+    opsNotice.value = `已启动断点续跑（${runId}）…`
+    await refreshOpsStatus()
+    startPolling()
+  })
+}
+
+function sendRun(runId: string): void {
+  void runOpsAction(async () => {
+    await adminApi.sendDigestRun(runId)
+    runningSource = 'local'
+    opsNotice.value = `已发起补发邮件（${runId}）…`
+    await refreshOpsStatus()
+    startPolling()
+  })
+}
+
+async function toggleSchedulePaused(): Promise<void> {
+  if (!opsStatus.value || togglingSchedule.value) return
+  togglingSchedule.value = true
+  opsError.value = ''
+  opsNotice.value = ''
+  const nextPaused = !opsStatus.value.schedule_paused
+  try {
+    await adminApi.patchConfig({ digest: { schedule_paused: nextPaused } })
+    opsStatus.value.schedule_paused = nextPaused
+    opsNotice.value = nextPaused
+      ? '已暂停放行定时日报（定时触发时将自动跳过，仍可随时在此手动触发）。'
+      : '已允许定时日报执行（若部署侧定时器已启用，到点将自动运行）。'
+  } catch (err) {
+    opsError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    togglingSchedule.value = false
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  await Promise.all([loadList(), opsAllowed.value ? refreshOpsStatus() : Promise.resolve()])
+}
+
 function statusLabel(status: string): string {
   return (
     ({
       sent: '已推送邮件',
-      ready: '已生成',
+      ready: '已生成待发',
       preview: '样稿',
+      generating: '生成中断/进行中',
+      generation_failed: '生成失败',
+      sending: '发送未确认',
       send_not_submitted: '待发送',
       send_failed: '发送失败',
     } as Record<string, string>)[status] ?? status
   )
+}
+
+function formatIsoShort(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 function itemSpeakersOf(item: DigestTopicItemDTO): string[] {
@@ -143,7 +400,10 @@ useEventListener(window, 'popstate', () => {
 
 onMounted(() => {
   void loadList()
+  void initOpsAccess()
 })
+
+onBeforeUnmount(stopPolling)
 </script>
 
 <template>
@@ -156,20 +416,176 @@ onMounted(() => {
         <h1>每日精选日报</h1>
         <span class="digest-tagline">优先筛选项目链接、实操踩坑与面经，跳过闲聊流水账</span>
       </div>
-      <button type="button" class="digest-refresh-btn" :disabled="loadingList" @click="loadList">
-        {{ loadingList ? '刷新中…' : '刷新' }}
-      </button>
+      <div class="digest-topbar-actions">
+        <button
+          v-if="opsNeedsLogin"
+          type="button"
+          class="digest-refresh-btn"
+          data-testid="digest-admin-login-btn"
+          @click="emit('openAdmin', 'overview')"
+        >
+          登录后台以生成
+        </button>
+        <button type="button" class="digest-refresh-btn" :disabled="loadingList" @click="refreshAll">
+          {{ loadingList ? '刷新中…' : '刷新' }}
+        </button>
+      </div>
     </header>
+
+    <!-- 日报操作与任务控制栏（已通过后台鉴权时展示） -->
+    <section v-if="opsAllowed && opsStatus" class="digest-ops-bar" data-testid="digest-ops-bar">
+      <div class="digest-ops-row">
+        <div class="digest-ops-controls">
+          <label class="digest-date-field">
+            <span>日期</span>
+            <input
+              v-model="targetDate"
+              type="date"
+              class="digest-date-input"
+              :disabled="opsBusy || isJobBusy"
+              aria-label="选择日报日期（留空默认近 24 小时或今日增量）"
+              data-testid="digest-date-input"
+            />
+          </label>
+          <button
+            type="button"
+            class="digest-action-btn primary"
+            :disabled="opsBusy || isLocalJobBusy"
+            data-testid="digest-trigger-preview"
+            @click="triggerPreview"
+          >
+            {{ isLocalJobBusy && opsStatus.job.action === 'preview' ? '正在生成预览…' : '立即生成预览' }}
+          </button>
+          <button
+            type="button"
+            class="digest-action-btn secondary"
+            :disabled="opsBusy || isJobBusy || !opsStatus.mail_configured"
+            :title="opsStatus.mail_configured ? `将发送至 ${opsStatus.recipient}` : (opsStatus.mail_error || '未配置日报邮件发件（.env.digest）')"
+            data-testid="digest-trigger-run"
+            @click="triggerFormalRun"
+          >
+            {{ isLocalJobBusy && opsStatus.job.action === 'run' ? '正在生成并发送…' : '正式生成并发送邮件' }}
+          </button>
+          <button
+            type="button"
+            class="digest-action-btn ghost"
+            :disabled="togglingSchedule"
+            title="仅控制应用层是否放行定时触发；自动运行还需部署侧定时器已启用"
+            data-testid="digest-toggle-schedule"
+            @click="toggleSchedulePaused"
+          >
+            {{ opsStatus.schedule_paused ? '定时任务：已暂停拦截（点击放行）' : '定时任务：允许执行（点击暂停）' }}
+          </button>
+        </div>
+        <div class="digest-ops-meta">
+          <span class="digest-ops-chip" title="可在管理后台「模型配置」中修改日报模型">
+            模型：{{ effectiveModelLabel }}
+          </span>
+          <button
+            type="button"
+            class="digest-ops-link"
+            @click="emit('openAdmin', 'models')"
+          >
+            切换模型
+          </button>
+          <button
+            type="button"
+            class="digest-ops-link"
+            data-testid="digest-toggle-runs"
+            @click="showRunsPanel = !showRunsPanel"
+          >
+            {{ showRunsPanel ? '收起任务记录' : `任务记录（${opsStatus.runs.length}）` }}
+            <span v-if="actionableRuns.length" class="digest-alert-badge">{{ actionableRuns.length }} 待处理</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="isJobBusy" class="digest-banner info" role="status" data-testid="digest-running-banner">
+        {{ runningBannerText }}
+      </div>
+      <div v-if="opsNotice" class="digest-banner success" role="status">{{ opsNotice }}</div>
+      <div v-if="opsError" class="digest-banner error" role="alert">{{ opsError }}</div>
+
+      <div v-if="showRunsPanel" class="digest-runs-panel" data-testid="digest-runs-panel">
+        <div v-if="!opsStatus.runs.length" class="digest-runs-empty">暂无日报运行记录。</div>
+        <div v-else class="digest-runs-table">
+          <div
+            v-for="run in opsStatus.runs"
+            :key="run.run_id"
+            class="digest-run-record"
+            :data-testid="`digest-ops-run-${run.run_id}`"
+          >
+            <div class="digest-run-record-main">
+              <div class="digest-run-record-head">
+                <strong>{{ run.day }}</strong>
+                <span
+                  class="digest-status-pill"
+                  :class="{ 'is-sent': run.status === 'sent', 'is-error': run.status.includes('failed') }"
+                >
+                  {{ statusLabel(run.status) }}
+                </span>
+                <span class="digest-run-record-id">{{ run.run_id }}</span>
+                <span class="digest-run-record-time">{{ formatIsoShort(run.created_at) }}</span>
+              </div>
+              <p v-if="run.last_error" class="digest-run-record-error">{{ run.last_error }}</p>
+            </div>
+            <div class="digest-run-record-actions">
+              <button
+                v-if="run.can_resume"
+                type="button"
+                class="digest-action-btn primary small"
+                :disabled="opsBusy || isJobBusy"
+                :data-testid="`digest-resume-${run.run_id}`"
+                @click="resumeRun(run.run_id)"
+              >
+                继续生成
+              </button>
+              <button
+                v-if="run.can_send"
+                type="button"
+                class="digest-action-btn secondary small"
+                :disabled="opsBusy || isJobBusy || !opsStatus.mail_configured"
+                :data-testid="`digest-send-${run.run_id}`"
+                @click="sendRun(run.run_id)"
+              >
+                补发邮件
+              </button>
+              <button
+                v-if="run.has_report"
+                type="button"
+                class="digest-action-btn ghost small"
+                @click="selectRun(run.run_id)"
+              >
+                查看正文
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <div v-if="listError" class="digest-banner error" role="alert">{{ listError }}</div>
 
     <div v-if="!loadingList && !summaries.length" class="digest-empty-stage" data-testid="digest-empty">
       <h2>还没有已生成的日报</h2>
-      <p>
-        云端每日精选日报会在设定时间自动整理新增群聊并推送到你的邮箱，也可以在终端运行
-        <code>trivae digest preview</code> 立即生成一期预览。
+      <p v-if="opsAllowed">
+        直接点击下方按钮即可立即生成一篇群聊精选预览（不发邮件），或触发正式增量日报并推送到邮箱。
       </p>
-      <button type="button" class="welcome-start" @click="emit('exit')">先去对话里检索群聊</button>
+      <p v-else>
+        云端每日精选日报会在设定时间自动整理新增群聊并推送到你的邮箱，登录后也可在网页直接手动生成。
+      </p>
+      <div class="digest-empty-actions">
+        <button
+          v-if="opsAllowed"
+          type="button"
+          class="welcome-start"
+          :disabled="opsBusy || isJobBusy"
+          @click="triggerPreview"
+        >
+          {{ isJobBusy ? '正在生成日报…' : '立即生成一期预览' }}
+        </button>
+        <button type="button" class="digest-action-btn secondary" @click="emit('exit')">返回对话检索群聊</button>
+      </div>
     </div>
 
     <div v-else class="digest-layout">

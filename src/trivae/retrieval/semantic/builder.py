@@ -25,9 +25,12 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexStore,
     SemanticMessage,
 )
+from trivae.retrieval.semantic.lock import probe_semantic_lock_busy, semantic_write_lock
 from trivae.retrieval.structured import CanonicalReadRepository, MessageQuery, ScopeFilters
 
 _LONG_INPUT_ISOLATION_CHARS = 2048
+
+__all__ = ["SemanticIndexBuilder", "probe_semantic_lock_busy", "semantic_write_lock"]
 
 
 @dataclass
@@ -91,6 +94,10 @@ class SemanticIndexBuilder:
     def update(self) -> SemanticBuildStats:
         """按持久变更位置重放安全段，并在单次 WAL 只读快照上原子推进索引水位。"""
 
+        with semantic_write_lock(getattr(self.store, "database_path", None)):
+            return self._update_locked()
+
+    def _update_locked(self) -> SemanticBuildStats:
         started = perf_counter()
         state = self.store.state()
         identity = self.identity
@@ -258,6 +265,10 @@ class SemanticIndexBuilder:
     def rebuild(self, *, resume: bool = False) -> SemanticBuildStats:
         """显式重建或续建；续建只复用同一源快照与 identity 的完整持久块。"""
 
+        with semantic_write_lock(getattr(self.store, "database_path", None)):
+            return self._rebuild_locked(resume=resume)
+
+    def _rebuild_locked(self, *, resume: bool = False) -> SemanticBuildStats:
         started = perf_counter()
         identity = self.identity
         # 先捕获 revision，构建期间有写入时不能把混合快照宣布为完成。

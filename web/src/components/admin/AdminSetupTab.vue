@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
-import type { AdminConfigResponseDTO, AdminTabId, ImportResultDTO } from '@/types/admin'
+import type { AdminConfigResponseDTO, AdminTabId, ImportBatchDiagnosticDTO, ImportResultDTO } from '@/types/admin'
 import AdminModelsTab from './AdminModelsTab.vue'
 
 const emit = defineEmits<{ navigate: [tab: AdminTabId]; ask: [sessionId: string] }>()
@@ -13,6 +13,11 @@ const result = ref<ImportResultDTO | null>(null)
 const busy = ref('')
 const error = ref('')
 const notice = ref('')
+const diagnosticsOpen = ref(false)
+const diagnosticsLoading = ref(false)
+const diagnosticsError = ref('')
+const diagnosticsTotal = ref(0)
+const diagnosticsBatches = ref<ImportBatchDiagnosticDTO[]>([])
 
 function selected(config: AdminConfigResponseDTO) {
   const web = config.effective_models.web
@@ -90,6 +95,26 @@ function nextFile() {
   step.value = 2
   result.value = null
   notice.value = error.value = ''
+}
+
+async function loadDiagnostics() {
+  if (diagnosticsLoading.value || typeof adminApi.importDiagnostics !== 'function') return
+  diagnosticsLoading.value = true
+  diagnosticsError.value = ''
+  try {
+    const res = await adminApi.importDiagnostics(20)
+    diagnosticsTotal.value = res.total
+    diagnosticsBatches.value = res.batches
+  } catch (err) {
+    diagnosticsError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    diagnosticsLoading.value = false
+  }
+}
+
+function toggleDiagnostics() {
+  diagnosticsOpen.value = !diagnosticsOpen.value
+  if (diagnosticsOpen.value) void loadDiagnostics()
 }
 </script>
 
@@ -170,6 +195,50 @@ function nextFile() {
         <button class="admin-btn secondary" :disabled="!!busy" @click="nextFile">继续导入</button>
       </div>
     </article>
+
+    <article class="admin-card import-sheet" data-testid="admin-import-diagnostics">
+      <div class="admin-card-head">
+        <h3>历史导入记录与诊断</h3>
+        <div class="admin-actions-row">
+          <button v-if="diagnosticsOpen" type="button" class="admin-btn ghost small" :disabled="diagnosticsLoading" @click="loadDiagnostics">
+            {{ diagnosticsLoading ? '刷新中…' : '刷新' }}
+          </button>
+          <button type="button" class="admin-btn secondary small" data-testid="admin-toggle-import-diagnostics" @click="toggleDiagnostics">
+            {{ diagnosticsOpen ? '收起记录' : '查看导入记录' }}
+          </button>
+        </div>
+      </div>
+      <template v-if="diagnosticsOpen">
+        <div v-if="diagnosticsError" class="admin-banner error" role="alert">{{ diagnosticsError }}</div>
+        <p v-else-if="diagnosticsLoading && !diagnosticsBatches.length" class="admin-muted">正在读取导入批次诊断…</p>
+        <p v-else-if="!diagnosticsBatches.length" class="admin-muted">暂无历史导入记录。</p>
+        <div v-else class="admin-steps-list">
+          <p class="admin-muted">共 {{ diagnosticsTotal }} 个导入批次（展示最近 {{ diagnosticsBatches.length }} 条）</p>
+          <div v-for="batch in diagnosticsBatches" :key="batch.batch_id" class="admin-step-card">
+            <div class="admin-step-head">
+              <strong>{{ batch.source_file }}</strong>
+              <span class="admin-pill" :class="batch.error_count > 0 || batch.status !== 'completed' ? 'danger' : 'accent'">
+                {{ batch.status }}
+              </span>
+              <span class="admin-mono ml-auto">{{ batch.started_at }}</span>
+            </div>
+            <p class="admin-muted">
+              共 {{ batch.received_count }} 条 · 新增 {{ batch.inserted_count }} · 重复 {{ batch.duplicate_count }} · 冲突 {{ batch.conflict_count }} · 错误 {{ batch.error_count }}
+            </p>
+            <p v-if="batch.error_message" class="admin-profile-err">{{ batch.error_message }}</p>
+            <details v-if="batch.errors.length">
+              <summary>查看 {{ batch.errors.length }} 条解析报错明细</summary>
+              <ul class="admin-diag-errors">
+                <li v-for="err in batch.errors" :key="err.error_id">
+                  <code>{{ err.error_code }}</code>：{{ err.error_message }}
+                  <span v-if="err.raw_locator" class="admin-mono">（{{ err.raw_locator }}）</span>
+                </li>
+              </ul>
+            </details>
+          </div>
+        </div>
+      </template>
+    </article>
   </section>
 </template>
 
@@ -197,6 +266,7 @@ function nextFile() {
 .import-sheet details { border-top: 1px solid var(--border-subtle); padding-top: 14px; }
 .import-sheet details p { margin: 10px 0; }
 .import-sheet blockquote { padding: 16px; border-left: 3px solid var(--accent); background: var(--accent-soft); }
+.admin-diag-errors { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--danger); display: flex; flex-direction: column; gap: 4px; }
 @media (max-width: 560px) {
   .steps, .steps li { gap: 4px; justify-content: space-between; }
   .steps button { flex-direction: column; font-size: 12px; }

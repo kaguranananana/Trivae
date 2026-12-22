@@ -544,8 +544,8 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
 </script>
 
 <template>
-  <AdminConsole v-if="isAdminMode" @exit="exitAdminConsole" />
-  <DigestView v-else-if="isDigestMode" @exit="exitDigestView" @ask="handleDigestAsk" />
+  <AdminConsole v-if="isAdminMode" @exit="exitAdminConsole" @open-digest="openDigestView" />
+  <DigestView v-else-if="isDigestMode" @exit="exitDigestView" @ask="handleDigestAsk" @open-admin="openAdminConsole($event)" />
   <div v-if="chatMounted" v-show="!isAdminMode && !isDigestMode" class="chat-shell" :class="{ 'sidebar-collapsed': effectiveSidebarCollapsed, 'sidebar-open': sidebarOpen, 'source-pane-open': activeSourcePanel !== null }">
     <button v-if="sidebarOpen" type="button" class="sidebar-backdrop" tabindex="-1" aria-label="关闭导航" @click="closeSidebar" />
 
