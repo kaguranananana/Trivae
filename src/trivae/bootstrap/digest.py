@@ -124,22 +124,22 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         return runtime
 
     async def batch_completion(prompt: str) -> Any:
-        """多批首轮阅读使用轻量思考策略，避免每批消耗大量思考 Token。"""
+        """多批首轮阅读省略人为 max_tokens 上限，避免长思考模型在综合/大群批次被 16k 截断。"""
 
         active = get_runtime()
         return await active.complete_text_with_observation(
             prompt,
             reasoning_effort_override=active.fast_completion_reasoning_effort(),
-            max_tokens_override=active.max_output_tokens,
+            max_tokens_override="omit",
         )
 
     async def synthesis_completion(prompt: str) -> Any:
-        """最终综合、单批终稿及校验重试保留模型默认思考档位以保证成稿质量。"""
+        """最终综合、单批终稿及校验重试交由模型原生输出上限控制，保留默认思考档位。"""
 
         active = get_runtime()
         return await active.complete_text_with_observation(
             prompt,
-            max_tokens_override=active.max_output_tokens,
+            max_tokens_override="omit",
         )
 
     try:

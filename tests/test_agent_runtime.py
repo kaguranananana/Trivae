@@ -389,6 +389,14 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertNotIn("reasoning_effort", completions.kwargs)
         self.assertNotIn("reasoning_effort", runtime.completion_request_projection(json_mode=False))
 
+        # max_tokens_override="omit" 时不向第三方网关发送人为 max_tokens 上限。
+        omitted = asyncio.run(
+            runtime.complete_text_with_observation("Reply with OK.", json_mode=False, max_tokens_override="omit")
+        )
+        self.assertEqual(omitted.content, "OK")
+        self.assertNotIn("max_tokens", completions.kwargs)
+        self.assertNotIn("max_tokens", runtime.completion_request_projection(json_mode=False, max_tokens_override="omit"))
+
     def test_official_openai_completion_requests_stream_usage_and_midstream_drop_reports_transport(self) -> None:
         """官方 OpenAI 流式补全附加 include_usage；中途断流必须关闭流并上报脱敏 transport。"""
         from unittest.mock import AsyncMock

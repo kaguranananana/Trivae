@@ -797,8 +797,8 @@ def test_explicit_mail_proxy_avoids_failed_local_dns_and_preserves_tls(
             thread.join()
 
 
-def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """日报调用模型时显式传入 max_output_tokens，避免落回短 completion 上限被思考过程吃光。"""
+def test_generate_report_omits_max_tokens_for_provider_native_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """日报调用模型时省略人为 max_tokens 上限，避免思考模型在 2k/16k 被吃光截断。"""
 
     database = tmp_path / "canonical.sqlite3"
     stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
@@ -819,7 +819,7 @@ def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypa
             prompt: str,
             *,
             reasoning_effort_override: str | None = None,
-            max_tokens_override: int | None = None,
+            max_tokens_override: int | str | None = None,
         ) -> CompletionResult:
             observed_calls.append({
                 "prompt_len": len(prompt),
@@ -845,7 +845,7 @@ def test_generate_report_uses_runtime_max_output_tokens(tmp_path: Path, monkeypa
     )
     assert report["items"] == []
     assert len(observed_calls) == 1
-    assert observed_calls[0]["max_tokens_override"] == 12_345
+    assert observed_calls[0]["max_tokens_override"] == "omit"
     assert observed_calls[0]["reasoning_effort_override"] is None
     assert closed == [True]
 
@@ -1092,7 +1092,7 @@ def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_fo
             prompt: str,
             *,
             reasoning_effort_override: str | None = None,
-            max_tokens_override: int | None = None,
+            max_tokens_override: int | str | None = None,
         ) -> CompletionResult:
             call_idx = len(observed)
             observed.append({
@@ -1129,7 +1129,7 @@ def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_fo
     assert len(report["items"]) == 1
     assert [entry["reasoning_effort_override"] for entry in observed] == ["none", None, "none", None]
     assert [entry["is_synthesis"] for entry in observed] == [False, False, False, True]
-    assert all(entry["max_tokens_override"] == 8192 for entry in observed)
+    assert all(entry["max_tokens_override"] == "omit" for entry in observed)
 
 
 def test_forward_container_reply_keys_do_not_collide_across_forwards(tmp_path: Path) -> None:

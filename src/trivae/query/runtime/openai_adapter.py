@@ -790,7 +790,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         self,
         *,
         reasoning_effort_override: ReasoningEffort | Literal["none"] | None = None,
-        max_tokens_override: int | None = None,
+        max_tokens_override: int | Literal["omit"] | None = None,
         json_mode: bool = True,
     ) -> dict[str, object]:
         """返回 Router/Planner/Calibration completion 的 provider-facing 安全请求投影。"""
@@ -800,11 +800,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         # 这些字段是实际发送给 Chat Completions 的非敏感参数，不包含 API key/header。
         # override 只用于已验证的 Planner treatment；默认 Router 仍使用模型 registry 档位。
         effort = self._resolved_reasoning_effort() if reasoning_effort_override is None else reasoning_effort_override
-        max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
         projection: dict[str, object] = {
             "provider": self._provider_name, "model": self._model_name,
-            "temperature": 0, "max_tokens": max_tokens, "json_mode": json_mode, "stream": True,
+            "temperature": 0, "json_mode": json_mode, "stream": True,
         }
+        if max_tokens_override != "omit":
+            projection["max_tokens"] = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
         if effort is not None:
             projection["reasoning_effort"] = effort
         if json_mode:
@@ -866,7 +867,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         prompt: str,
         *,
         reasoning_effort_override: ReasoningEffort | Literal["none"] | None = None,
-        max_tokens_override: int | None = None,
+        max_tokens_override: int | Literal["omit"] | None = None,
         json_mode: bool = True,
     ) -> CompletionResult:
         """执行一次无工具 completion，并返回安全的 request/response/usage/finish 投影。"""
