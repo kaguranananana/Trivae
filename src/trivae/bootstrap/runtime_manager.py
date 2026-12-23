@@ -7,6 +7,7 @@ import inspect
 import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 
 from trivae.auth import chatgpt_auth_epoch
@@ -60,11 +61,13 @@ class DynamicRuntimeManager:
         control_store_getter: Callable[[], RuntimeControlStore | None] | None = None,
         channel: Literal["web", "onebot"] = "web",
         pinned_runtime: AgentRuntime | None = None,
+        database_path: Path | None = None,
     ) -> None:
         self._capability_registry = capability_registry
         self._control_store = control_store
         self._control_store_getter = control_store_getter
         self._channel = channel
+        self._database_path = database_path
         self._pinned_runtime = pinned_runtime
         self._pinned_orchestrator: QueryOrchestrator | None = None
         self._lock = threading.RLock()
@@ -212,6 +215,7 @@ class DynamicRuntimeManager:
             config,
             channel=self._channel,
             group_id=group_id,
+            database_path=self._database_path,
             model_id_override=model_profile_id,
             reasoning_effort_override=reasoning_effort,
         )

@@ -9,11 +9,10 @@ import re
 import tempfile
 import uuid
 from collections.abc import Iterator
-from contextlib import aclosing, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
 from fastapi import HTTPException
@@ -23,6 +22,7 @@ from trivae.bootstrap.status import ProviderReadiness
 from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
 from trivae.config.model_capabilities import resolve_reasoning_effort
 from trivae.config.models import (
+    DEFAULT_MODELS_PATH,
     ModelCatalog,
     ModelConfigurationError,
     load_model_catalog,
@@ -39,28 +39,40 @@ from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.config.settings import SettingsError, load_settings
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
+from .admin_model_probe import (
+    build_draft_model_settings,
+    generate_profile_id,
+    probe_model_connection,
+    validate_api_base_url,
+    validate_api_key,
+)
 
-async def check_web_model(config: RuntimeControlConfig, *, profile_id: str | None = None) -> dict[str, str]:
+
+async def check_web_model(
+    config: RuntimeControlConfig,
+    *,
+    profile_id: str | None = None,
+    draft: dict[str, Any] | None = None,
+    database_path: Path | None = None,
+) -> dict[str, str]:
     """Only send a fixed connection probe. No tools, sessions or chat data."""
     try:
-        override = profile_id.strip() if isinstance(profile_id, str) and profile_id.strip() else None
-        settings = resolve_effective_model_settings(config, channel="web", model_id_override=override)
-        async with aclosing(OpenAIAgentsRuntimeAdapter(settings=settings)) as runtime:
-            async with asyncio.timeout(30):
-                reply = await runtime.complete_text_with_observation(
-                    "Reply with OK.", json_mode=False, max_tokens_override=128,
-                )
-    except SettingsError as exc:
+        if draft is not None:
+            settings = build_draft_model_settings(draft, database_path=database_path)
+        else:
+            override = profile_id.strip() if isinstance(profile_id, str) and profile_id.strip() else None
+            settings = resolve_effective_model_settings(
+                config,
+                channel="web",
+                database_path=database_path,
+                model_id_override=override,
+            )
+    except (ModelConfigurationError, SettingsError) as exc:
+        if draft is not None:
+            raise HTTPException(400, str(exc)) from exc
         msg = "所选模型不可用或缺少有效凭据。" if profile_id else "请先保存有效的网页模型和凭据。"
         raise HTTPException(400, msg) from exc
-    except TimeoutError as exc:
-        raise HTTPException(504, "等待模型回复超时，请检查网络和接口地址。") from exc
-    except Exception as exc:
-        # Provider errors may contain endpoint credentials or response text.
-        raise HTTPException(502, "连接失败，请检查模型 ID、接口地址、凭据和账户额度。") from exc
-    if not reply.content or not reply.content.strip():
-        raise HTTPException(502, "模型返回了空文本，请检查模型配置。")
-    return {"model": settings.model_name}
+    return await probe_model_connection(settings, runtime_cls=OpenAIAgentsRuntimeAdapter)
 
 
 def _effective_reasoning_effort(settings: Any) -> str | None:
@@ -88,9 +100,13 @@ def _effective(
     config: RuntimeControlConfig,
     channel: Literal["web", "onebot", "digest"],
     catalog: ModelCatalog,
+    *,
+    database_path: Path | None = None,
 ) -> dict[str, object]:
     try:
-        settings = resolve_effective_model_settings(config, channel=channel, catalog=catalog)
+        settings = resolve_effective_model_settings(
+            config, channel=channel, catalog=catalog, database_path=database_path
+        )
         status = ProviderReadiness.from_settings(settings)
         return {
             "status": status.status,
@@ -107,11 +123,11 @@ def _effective(
         return {"status": "not_configured", "error": str(exc)}
 
 
-def project_chat_models(config: RuntimeControlConfig) -> dict[str, object]:
+def project_chat_models(config: RuntimeControlConfig, *, database_path: Path | None = None) -> dict[str, object]:
     """返回对话界面内联模型选择器所需的非敏感模型目录与当前生效配置。"""
 
     try:
-        catalog = load_model_catalog(models_config_path())
+        catalog = load_model_catalog(models_config_path(database_path=database_path))
     except ModelConfigurationError as exc:
         return {
             "status": "not_configured",
@@ -122,7 +138,7 @@ def project_chat_models(config: RuntimeControlConfig) -> dict[str, object]:
             "active_reasoning_effort": None,
             "profiles": [],
         }
-    effective = _effective(config, "web", catalog)
+    effective = _effective(config, "web", catalog, database_path=database_path)
     profiles = [
         {
             "id": item["id"],
@@ -147,10 +163,10 @@ def project_chat_models(config: RuntimeControlConfig) -> dict[str, object]:
     }
 
 
-def project_config(config: RuntimeControlConfig) -> dict[str, object]:
+def project_config(config: RuntimeControlConfig, *, database_path: Path | None = None) -> dict[str, object]:
     defaults = _service_defaults()
     try:
-        catalog = load_model_catalog(models_config_path())
+        catalog = load_model_catalog(models_config_path(database_path=database_path))
     except ModelConfigurationError as exc:
         return {
             "config": config.to_dict(), "model_profiles": [], "catalog_revision": None,
@@ -164,9 +180,9 @@ def project_config(config: RuntimeControlConfig) -> dict[str, object]:
         "service_defaults": defaults,
         "model_profiles": list_model_profiles_status(catalog),
         "effective_models": {
-            "web": _effective(config, "web", catalog),
-            "onebot": _effective(config, "onebot", catalog),
-            "digest": _effective(config, "digest", catalog),
+            "web": _effective(config, "web", catalog, database_path=database_path),
+            "onebot": _effective(config, "onebot", catalog, database_path=database_path),
+            "digest": _effective(config, "digest", catalog, database_path=database_path),
         },
     }
 
@@ -183,7 +199,7 @@ async def _verify_subscription(model: str) -> None:
         await manager.aclose()
 
 
-def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, str] | None:
+def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, tuple[str, str] | None]:
     if not isinstance(spec, dict) or set(spec) - {"id", "model", "provider", "base_url", "api_key"}:
         raise ModelConfigurationError("模型字段不正确")
     if not all(isinstance(v, str) for v in spec.values()):
@@ -191,7 +207,15 @@ def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, str] 
     pid = spec.get("id", "").strip()
     model = spec.get("model", "").strip()
     provider = spec.get("provider")
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", pid) or not model or len(model) > 200:
+    key = spec.get("api_key", "").strip()
+    base = spec.get("base_url", "").strip()
+    if not model or len(model) > 200:
+        raise ModelConfigurationError("请填写有效的模型 ID")
+    if not pid:
+        if edit:
+            raise ModelConfigurationError("请填写有效的配置名称和模型 ID")
+        pid = generate_profile_id(model, base, raw["models"])
+    elif not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", pid):
         raise ModelConfigurationError("请填写有效的配置名称和模型 ID")
     old = raw["models"].get(pid)
     if bool(old) != edit or (old and not old.get("selectable", True)):
@@ -200,8 +224,6 @@ def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, str] 
         raise ModelConfigurationError("请新增配置来更换服务类型")
     entry = dict(old or {}, provider=provider, model=model)
     raw["models"][pid] = entry
-    key = spec.get("api_key", "").strip()
-    base = spec.get("base_url", "").strip()
     if provider == "chatgpt-plan":
         if key or base:
             raise ModelConfigurationError("订阅模型仅使用官方地址和本机授权")
@@ -209,28 +231,21 @@ def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, str] 
             asyncio.run(_verify_subscription(model))
             entry.pop("parameters", None)
         entry["auth"] = {"type": "chatgpt_oauth"}
-        return None
+        return pid, None
     if provider not in {"deepseek", "openai-compatible"}:
         raise ModelConfigurationError("不支持的服务类型")
     if old and old["model"] != model:
         entry.pop("parameters", None)
-    url = urlsplit(base)
-    if not url.hostname or (url.scheme != "https" and not (
-        url.scheme == "http" and url.hostname in {"localhost", "::1", "127.0.0.1"}
-    )):
-        raise ModelConfigurationError("服务地址须使用 HTTPS，本机可用 HTTP")
-    if url.port == 0:
-        raise ModelConfigurationError("服务端口无效")
-    entry["base_url"] = base
+    validated_base = validate_api_base_url(base)
+    entry["base_url"] = validated_base
     if not key:
-        if old and old["base_url"] == base:
-            return None
+        if old and old["base_url"] == validated_base:
+            return pid, None
         raise ModelConfigurationError("新增配置或修改服务地址时必须填写 API Key")
-    if not key.isascii() or not key.isprintable() or len(key) > 8192:
-        raise ModelConfigurationError("API Key 格式错误")
+    validated_key = validate_api_key(key)
     key_id = uuid.uuid4().hex
     entry["auth"] = {"type": "api_key", "key_id": key_id}
-    return key_id, key
+    return pid, (key_id, validated_key)
 
 
 def require_selectable(catalog: ModelCatalog, pid: str) -> None:
@@ -242,56 +257,112 @@ def require_selectable(catalog: ModelCatalog, pid: str) -> None:
         raise ModelConfigurationError("模型凭据未配置，请先完成授权")
 
 
-def _write_catalog(path: Path, raw: dict[str, Any], secret: tuple[str, str] | None) -> None:
-    new_key = None
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as out:
+def _resolve_writable_target(database_path: Path | None) -> Path:
+    """解析真实写入目标路径（沿软链接定位到目标文件）；未显式指定 TRIVAE_MODELS_CONFIG 时拒绝覆盖受 Git 跟踪的模板。"""
+
+    resolved = models_config_path(database_path=database_path, for_write=True).resolve()
+    if not os.environ.get("TRIVAE_MODELS_CONFIG", "").strip():
+        if resolved == DEFAULT_MODELS_PATH.resolve():
+            raise ModelConfigurationError("默认模型写入路径不能指向仓库模板 config/models.yaml，请将数据库放到独立数据目录或设置 TRIVAE_MODELS_CONFIG")
+    return resolved
+
+
+def _write_key_file(keys_dir: Path, key_id: str, key_text: str) -> Path:
+    keys_dir.mkdir(mode=0o700, exist_ok=True)
+    target = keys_dir / key_id
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with open(fd, "w", encoding="utf-8") as key_file:
+            fd = -1
+            key_file.write(key_text)
+            key_file.flush()
+            os.fsync(key_file.fileno())
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        target.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _write_catalog(
+    read_path: Path,
+    write_target: Path,
+    raw: dict[str, Any],
+    secret: tuple[str, str] | None,
+) -> None:
+    created_keys: list[Path] = []
+    write_target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=write_target.parent, delete=False, mode="w", encoding="utf-8") as out:
         temp = Path(out.name)
         try:
             yaml.safe_dump(raw, out, allow_unicode=True, sort_keys=False)
             out.flush()
             os.fsync(out.fileno())
-            os.fchmod(out.fileno(), path.stat().st_mode & 0o777)
+            os.fchmod(out.fileno(), read_path.stat().st_mode & 0o777)
+            dst_keys_dir = write_target.parent / ".trivae-keys"
+            # 首次由只读模板落盘到数据目录时，一并迁移最终 YAML 仍引用的已有本机密钥；任一步失败全量回滚。
+            if read_path.resolve() != write_target.resolve():
+                src_keys_dir = read_path.parent / ".trivae-keys"
+                models_map = raw.get("models") if isinstance(raw, dict) else None
+                new_key_id = secret[0] if secret else None
+                if isinstance(models_map, dict):
+                    for item in models_map.values():
+                        auth = item.get("auth") if isinstance(item, dict) else None
+                        key_id = auth.get("key_id") if isinstance(auth, dict) else None
+                        if not isinstance(key_id, str) or key_id == new_key_id or not re.fullmatch(r"[0-9a-f]{32}", key_id):
+                            continue
+                        src_key = src_keys_dir / key_id
+                        if src_key.is_file() and not (dst_keys_dir / key_id).exists():
+                            created_keys.append(_write_key_file(dst_keys_dir, key_id, src_key.read_text(encoding="utf-8")))
             if secret:
-                key_id, key = secret
-                directory = path.parent / ".trivae-keys"
-                directory.mkdir(mode=0o700, exist_ok=True)
-                target = directory / key_id
-                with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as key_file:
-                    new_key = target
-                    key_file.write(key)
-                    key_file.flush()
-                    os.fsync(key_file.fileno())
-            temp.replace(path)
+                created_keys.append(_write_key_file(dst_keys_dir, secret[0], secret[1]))
+            temp.replace(write_target)
         except BaseException:
             temp.unlink(missing_ok=True)
-            if new_key:
-                new_key.unlink(missing_ok=True)
+            for key_path in created_keys:
+                key_path.unlink(missing_ok=True)
             raise
 
 
 @contextmanager
-def models_catalog_lock(path: Path | None = None) -> Iterator[Path]:
-    """锁目录 inode，统一序列化 models.yaml 修改与依赖模型的群规则写入。"""
+def models_catalog_lock(
+    path: Path | None = None,
+    *,
+    database_path: Path | None = None,
+) -> Iterator[Path]:
+    """锁目标模型目录 inode，统一序列化写入与分群绑定；严格复用 models_config_path 解析读路径。"""
 
-    resolved = (path or models_config_path()).resolve()
-    fd = os.open(resolved.parent, os.O_RDONLY)
+    lock_target = (path or models_config_path(database_path=database_path, for_write=True)).resolve()
+    lock_dir = lock_target.parent
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_dir, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield resolved
+        read_path = path if path is not None else models_config_path(database_path=database_path)
+        yield read_path.resolve()
     finally:
         os.close(fd)
 
 
-def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profile: bool) -> None:
+def save_models(
+    config: RuntimeControlConfig,
+    payload: dict[str, Any],
+    *,
+    profile: bool,
+    database_path: Path | None = None,
+) -> str | None:
     try:
-        with models_catalog_lock() as path:
-            catalog = load_model_catalog(path)
+        write_target = _resolve_writable_target(database_path)
+        with models_catalog_lock(database_path=database_path) as read_path:
+            catalog = load_model_catalog(read_path)
             if payload.get("revision") != catalog.revision:
                 raise HTTPException(409, "模型文件已更新，请刷新后重试")
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(read_path.read_text(encoding="utf-8"))
             secret = None
+            saved_pid: str | None = None
             if profile:
-                secret = _put_profile(raw, payload.get("profile"), payload.get("edit") is True)
+                saved_pid, secret = _put_profile(raw, payload.get("profile"), payload.get("edit") is True)
             else:
                 changes = payload.get("models")
                 if not isinstance(changes, dict) or set(payload) - {"models", "revision"}:
@@ -302,7 +373,7 @@ def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profil
                 if merged_channels.get("digest_model_id") is None:
                     merged_channels.pop("digest_model_id", None)
                 raw["channels"] = merged_channels
-            updated = parse_catalog(raw, revision="")
+            updated = parse_catalog(raw, revision="", source_path=read_path)
             if not profile and updated.channels:
                 for pid in (
                     updated.channels.web_model_id,
@@ -311,9 +382,10 @@ def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profil
                 ):
                     if pid:
                         require_selectable(updated, pid)
-            if load_model_catalog(path).revision != catalog.revision:
+            if load_model_catalog(read_path).revision != catalog.revision:
                 raise HTTPException(409, "模型文件已更新，请刷新后重试")
-            _write_catalog(path, raw, secret)
+            _write_catalog(read_path, write_target, raw, secret)
+            return saved_pid
     except (ModelConfigurationError, SettingsError, RuntimeControlError) as exc:
         raise HTTPException(400, str(exc)) from exc
     except (ValueError, yaml.YAMLError) as exc:
@@ -322,18 +394,25 @@ def save_models(config: RuntimeControlConfig, payload: dict[str, Any], *, profil
         raise HTTPException(500, "无法写入模型配置，请检查文件和目录权限") from exc
 
 
-def delete_model_profile(control_store: RuntimeControlStore, *, profile_id: str, revision: str) -> None:
+def delete_model_profile(
+    control_store: RuntimeControlStore,
+    *,
+    profile_id: str,
+    revision: str,
+    database_path: Path | None = None,
+) -> None:
     """带目录锁、乐观锁与最新引用保护地删除未占用的可选模型配置，并清理无引用密钥文件。"""
 
     pid = profile_id.strip()
     if not pid:
         raise HTTPException(400, "请指定要删除的模型名称")
     try:
-        with models_catalog_lock() as path:
-            catalog = load_model_catalog(path)
+        write_target = _resolve_writable_target(database_path)
+        with models_catalog_lock(database_path=database_path) as read_path:
+            catalog = load_model_catalog(read_path)
             if revision != catalog.revision:
                 raise HTTPException(409, "模型文件已更新，请刷新后重试")
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(read_path.read_text(encoding="utf-8"))
             models_map = raw.get("models") if isinstance(raw, dict) else None
             if not isinstance(models_map, dict) or pid not in models_map:
                 raise HTTPException(404, f"模型配置不存在：{pid}")
@@ -374,10 +453,10 @@ def delete_model_profile(control_store: RuntimeControlStore, *, profile_id: str,
                 raise ModelConfigurationError(f"模型正在被{'、'.join(in_use)}使用，请先切换后再删除")
 
             removed = models_map.pop(pid)
-            parse_catalog(raw, revision="")
-            if load_model_catalog(path).revision != catalog.revision:
+            parse_catalog(raw, revision="", source_path=read_path)
+            if load_model_catalog(read_path).revision != catalog.revision:
                 raise HTTPException(409, "模型文件已更新，请刷新后重试")
-            _write_catalog(path, raw, None)
+            _write_catalog(read_path, write_target, raw, None)
 
             removed_auth = removed.get("auth") if isinstance(removed, dict) else None
             removed_key_id = removed_auth.get("key_id") if isinstance(removed_auth, dict) else None
@@ -389,7 +468,7 @@ def delete_model_profile(control_store: RuntimeControlStore, *, profile_id: str,
                     for item in models_map.values()
                 )
                 if not still_used:
-                    (path.parent / ".trivae-keys" / removed_key_id).unlink(missing_ok=True)
+                    (write_target.parent / ".trivae-keys" / removed_key_id).unlink(missing_ok=True)
     except HTTPException:
         raise
     except (ModelConfigurationError, SettingsError, RuntimeControlError) as exc:

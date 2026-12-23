@@ -60,14 +60,14 @@ def _parse_optional_iso_date(raw: Any, *, field_name: str) -> date | None:
         raise HTTPException(400, detail={"error_code": "INVALID_DATE", "message": f"日期格式无效：{raw!r}，应为 YYYY-MM-DD"}) from exc
 
 
-def _validate_optional_model_id(raw: Any) -> str | None:
+def _validate_optional_model_id(raw: Any, *, database_path: Path | None = None) -> str | None:
     if raw is None or raw == "":
         return None
     if not isinstance(raw, str) or not raw.strip():
         raise HTTPException(400, detail={"error_code": "INVALID_MODEL_ID", "message": "model_id 必须是非空文本"})
     profile_id = raw.strip()
     try:
-        require_selectable(load_model_catalog(models_config_path()), profile_id)
+        require_selectable(load_model_catalog(models_config_path(database_path=database_path)), profile_id)
     except (ModelConfigurationError, ValueError) as exc:
         raise HTTPException(400, detail={"error_code": "INVALID_MODEL_ID", "message": str(exc)}) from exc
     return profile_id
@@ -374,7 +374,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         job = runner.status()
         busy = bool(job["running"] or job["external_running"])
         config = application.control_store.read_config()
-        effective = project_config(config).get("effective_models", {})
+        effective = project_config(config, database_path=application.store.database_path).get("effective_models", {})
         digest_model = effective.get("digest") if isinstance(effective, dict) else None
 
         mail_configured, recipient, mail_error = False, None, None
@@ -408,7 +408,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         auth.require(request)
         job = runner.trigger_preview(
             target_date=_parse_optional_iso_date(payload.get("date"), field_name="date"),
-            model_id=_validate_optional_model_id(payload.get("model_id")),
+            model_id=_validate_optional_model_id(payload.get("model_id"), database_path=application.store.database_path),
         )
         return {"started": True, "job": job}
 
@@ -418,7 +418,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         job = runner.trigger_run(
             settings=_require_digest_mail_settings(),
             delivery_day=_parse_optional_iso_date(payload.get("delivery_day"), field_name="delivery_day"),
-            model_id=_validate_optional_model_id(payload.get("model_id")),
+            model_id=_validate_optional_model_id(payload.get("model_id"), database_path=application.store.database_path),
         )
         return {"started": True, "job": job}
 
@@ -426,7 +426,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
     def admin_resume_digest_run(run_id: str, request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         auth.require(request)
         validated_id = _validate_run_id(run_id)
-        model_id = _validate_optional_model_id(payload.get("model_id"))
+        model_id = _validate_optional_model_id(payload.get("model_id"), database_path=application.store.database_path)
         if validated_id.startswith("preview-"):
             job = runner.trigger_resume_preview(run_id=validated_id, model_id=model_id)
         else:

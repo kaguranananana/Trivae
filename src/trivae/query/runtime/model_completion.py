@@ -128,8 +128,9 @@ async def _complete_api_key(
         "response_format": {"type": "json_object"},
         "temperature": 0,
         "max_tokens": settings.max_output_tokens,
-        "reasoning_effort": reasoning_effort,
     }
+    if reasoning_effort is not None:
+        request["reasoning_effort"] = reasoning_effort
     started = perf_counter()
     async with AsyncOpenAI(
         api_key=settings.api_key,
@@ -137,17 +138,19 @@ async def _complete_api_key(
         max_retries=0,
     ) as client:
         try:
-            response = await client.chat.completions.create(
-                model=settings.model_name,
-                messages=[
+            create_kwargs: dict[str, Any] = {
+                "model": settings.model_name,
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                response_format={"type": "json_object"},
-                temperature=0,
-                max_tokens=settings.max_output_tokens,
-                reasoning_effort=reasoning_effort,
-            )
+                "response_format": {"type": "json_object"},
+                "temperature": 0,
+                "max_tokens": settings.max_output_tokens,
+            }
+            if reasoning_effort is not None:
+                create_kwargs["reasoning_effort"] = reasoning_effort
+            response = await client.chat.completions.create(**create_kwargs)
         except OpenAIError as exc:
             message = str(exc)
             if settings.api_key:

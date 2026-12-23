@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AdminConsole from '@/components/admin/AdminConsole.vue'
 import { adminApi } from '@/api/admin'
+import type { AdminConfigResponseDTO } from '@/types/admin'
 
 vi.mock('@/api/admin', () => ({
   adminApi: {
@@ -18,6 +19,7 @@ vi.mock('@/api/admin', () => ({
     saveProfile: vi.fn(),
     deleteProfile: vi.fn(),
     checkWebModel: vi.fn(),
+    discoverModels: vi.fn(),
     chatgptAccounts: vi.fn(),
     selectChatGPTAccount: vi.fn(),
     loginChatGPTAccount: vi.fn(),
@@ -1016,6 +1018,130 @@ describe('AdminConsole', () => {
     fetchSpy.mockRestore()
     createObjSpy.mockRestore()
     revokeSpy.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('discovers provider models, tests draft before saving, and supports auto-generated profile id', async () => {
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    vi.mocked(adminApi.discoverModels).mockResolvedValue({
+      models: ['deepseek-chat', 'deepseek-reasoner'],
+      total: 2,
+    })
+    vi.mocked(adminApi.checkWebModel).mockResolvedValue({ model: 'deepseek-chat' })
+    const savedRes: AdminConfigResponseDTO = {
+      ...structuredClone(mockConfig),
+      catalog_revision: 'rev-after-save',
+      saved_profile_id: 'deepseek-chat',
+    }
+    savedRes.model_profiles.push({
+      id: 'deepseek-chat',
+      provider: 'openai-compatible',
+      model: 'deepseek-chat',
+      base_url: 'https://api.megaseek.dev/v1',
+      auth_type: 'api_key',
+      auth_env: null,
+      default_reasoning_effort: null,
+      supported_reasoning_efforts: [],
+      is_catalog_default: false,
+      ready: true,
+      error_code: null,
+      message: null,
+    })
+    vi.mocked(adminApi.saveProfile).mockResolvedValue(savedRes)
+
+    const wrapper = mount(AdminConsole, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-nav-models"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-add-model"]').trigger('click')
+
+    const urlInput = wrapper.get('input[type="url"]')
+    const keyInput = wrapper.get('input[type="password"]')
+    await urlInput.setValue('https://api.megaseek.dev/v1')
+    await keyInput.setValue('sk-megaseek-test')
+
+    await wrapper.get('[data-testid="admin-fetch-models"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.discoverModels).toHaveBeenCalledWith({
+      provider: 'openai-compatible',
+      base_url: 'https://api.megaseek.dev/v1',
+      api_key: 'sk-megaseek-test',
+      profile_id: undefined,
+    })
+    expect(wrapper.get('[data-testid="admin-discovered-models"]').text()).toContain('deepseek-chat')
+
+    await wrapper.get('[data-testid="admin-discovered-model-deepseek-chat"]').trigger('click')
+    expect((wrapper.get('#admin-editor-model-id').element as HTMLInputElement).value).toBe('deepseek-chat')
+
+    await wrapper.get('[data-testid="admin-test-draft"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.checkWebModel).toHaveBeenCalledWith({
+      draft: {
+        id: '',
+        provider: 'openai-compatible',
+        model: 'deepseek-chat',
+        base_url: 'https://api.megaseek.dev/v1',
+        api_key: 'sk-megaseek-test',
+      },
+    })
+    expect(wrapper.get('[data-testid="admin-draft-check-notice"]').text()).toContain('deepseek-chat')
+
+    // 留空配置名称直接保存
+    await wrapper.findAll('form')[1]!.trigger('submit')
+    await flushPromises()
+    expect(adminApi.saveProfile).toHaveBeenCalledWith(
+      {
+        id: '',
+        provider: 'openai-compatible',
+        model: 'deepseek-chat',
+        base_url: 'https://api.megaseek.dev/v1',
+        api_key: 'sk-megaseek-test',
+      },
+      false,
+      'sample',
+    )
+    expect(wrapper.text()).toContain('deepseek-chat 已保存')
+    expect(wrapper.text()).toContain('api.megaseek.dev')
+    wrapper.unmount()
+  })
+
+  it('invalidates stale model discovery and draft check results when editor credentials change', async () => {
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    let resolveStaleDiscover!: (value: { models: string[]; total: number }) => void
+    vi.mocked(adminApi.discoverModels).mockReturnValueOnce(
+      new Promise(resolve => { resolveStaleDiscover = resolve }),
+    )
+    vi.mocked(adminApi.checkWebModel).mockResolvedValue({ model: 'deepseek-chat' })
+
+    const wrapper = mount(AdminConsole, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-nav-models"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-add-model"]').trigger('click')
+
+    const urlInput = wrapper.get('input[type="url"]')
+    const keyInput = wrapper.get('input[type="password"]')
+    const modelInput = wrapper.get('#admin-editor-model-id')
+    await urlInput.setValue('https://old.example.test/v1')
+    await keyInput.setValue('sk-old-key')
+
+    // 发起旧接口模型拉取后立即改换接口地址；旧响应延迟返回时必须被丢弃且不自动回填模型
+    await wrapper.get('[data-testid="admin-fetch-models"]').trigger('click')
+    await urlInput.setValue('https://new.example.test/v1')
+    resolveStaleDiscover({ models: ['stale-only-model'], total: 1 })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-discovered-models"]').exists()).toBe(false)
+    expect((modelInput.element as HTMLInputElement).value).toBe('')
+
+    // 草稿测试成功后修改 API Key 或模型 ID，必须立即清除成功提示
+    await modelInput.setValue('deepseek-chat')
+    await wrapper.get('[data-testid="admin-test-draft"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-draft-check-notice"]').exists()).toBe(true)
+
+    await keyInput.setValue('sk-changed-key')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-draft-check-notice"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

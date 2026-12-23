@@ -167,7 +167,11 @@ def load_settings(
     if model_id is None and environ is not None and role != "web":
         return _load_environment_settings(values)
 
-    configured_path = config_path or models_config_path(values)
+    configured_path = (
+        config_path
+        or (catalog.source_path if catalog is not None and catalog.source_path is not None else None)
+        or models_config_path(values)
+    )
     try:
         catalog = catalog or load_model_catalog(configured_path)
         selected_id = model_id

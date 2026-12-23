@@ -88,10 +88,10 @@ uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 | 你现有的凭据 | 怎么填 |
 | --- | --- |
 | DeepSeek API Key | 编辑预置的 `deepseek-flash`，核对账号可用的模型 ID，填入 API Key。也可以在启动前将密钥填进 `.env` 的 `DEEPSEEK_API_KEY` |
-| OpenAI 兼容服务 | 点「添加模型」，自取配置名称（如 `my-model`）。选「OpenAI 兼容接口」，按服务商文档填写模型 ID、接口根地址（如 `https://api.example.com/v1`）和 API Key。服务需支持 Chat Completions 和工具调用 |
-| ChatGPT 订阅 | 另开终端执行 `uv run trivae auth login --provider chatgpt`，按[订阅配置说明](docs/guides/configuration.md)登录。添加模型时选「ChatGPT 订阅」，填当前账号可用的模型 ID |
+| OpenAI 兼容服务 | 点「添加模型」，选「OpenAI 兼容接口」，填写接口根地址（如 `https://api.example.com/v1`）和 API Key，点「获取模型」拉取可用型号勾选（也可手动填写模型 ID），支持保存前「测试连接」，配置名称留空会自动按模型名生成。服务需支持 Chat Completions 和工具调用 |
+| ChatGPT 订阅 | 另开终端执行 `uv run trivae auth login --provider chatgpt`，按[订阅配置说明](docs/guides/configuration.md)登录。添加模型时选「ChatGPT 订阅」，可点「获取模型」选择当前账号可用型号 |
 
-**编辑或添加后点「保存模型」**，再到「对话使用的模型」选定「网页对话」，「QQ 机器人」可选「与网页相同」，点 **「保存对话设置」**。配置保存在受 Git 跟踪的 [config/models.yaml](config/models.yaml)，后台输入的密钥另存于同级 `.trivae-keys/`。提交代码前检查 YAML 中有没有私人端点和配置。
+**编辑或添加后点「保存模型」**，再到「模型分配与参数」选定「网页对话」，「QQ 机器人」与「每日日报」可选「跟随网页」，点 **「保存模型设置」**。未显式设置 `TRIVAE_MODELS_CONFIG` 时，首次保存会把只读模板 [config/models.yaml](config/models.yaml) 复制到数据库同级的 `data/models.yaml`（密钥另存于同级 `.trivae-keys/`），不修改受 Git 跟踪的模板文件。
 
 ### 4. 核对第一条回答
 

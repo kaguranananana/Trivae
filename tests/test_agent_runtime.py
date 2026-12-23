@@ -283,6 +283,42 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(cal_result.observation.request["reasoning_effort"], "none")
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
 
+    def test_openai_compatible_completion_omits_unset_reasoning_effort(self) -> None:
+        """第三方 OpenAI 兼容模型未登记推理档位时，不得发送 reasoning_effort=None。"""
+
+        class RecordingCompletions:
+            def __init__(self) -> None:
+                self.kwargs: dict[str, object] | None = None
+
+            async def create(self, **kwargs: object) -> object:
+                self.kwargs = kwargs
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]
+                )
+
+        completions = RecordingCompletions()
+        settings = ModelSettings(
+            api_key="fixture-key",
+            base_url="https://api.megaseek.dev/v1",
+            provider="openai-compatible",
+            model_name="deepseek-chat",
+            max_turns=1,
+        )
+        runtime = OpenAIAgentsRuntimeAdapter(
+            self.registry,
+            model=ScriptedModel([]),
+            settings=settings,
+        )
+        runtime._provider_client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+        result = asyncio.run(
+            runtime.complete_text_with_observation("Reply with OK.", json_mode=False, max_tokens_override=128)
+        )
+        self.assertEqual(result.content, "OK")
+        assert completions.kwargs is not None
+        self.assertNotIn("reasoning_effort", completions.kwargs)
+        self.assertNotIn("reasoning_effort", runtime.completion_request_projection(json_mode=False))
+
     def test_deepseek_tool_turn_replays_reasoning_content_for_next_request(self) -> None:
         """锁定 Agents SDK 的 DeepSeek reasoning_content 回放，防止多轮工具请求 400。"""
 

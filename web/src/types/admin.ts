@@ -91,6 +91,18 @@ export interface ModelProfileInput {
   api_key: string
 }
 
+export interface DiscoverModelsRequestDTO {
+  provider: string
+  base_url?: string
+  api_key?: string
+  profile_id?: string
+}
+
+export interface DiscoverModelsResponseDTO {
+  models: string[]
+  total: number
+}
+
 export interface ModelProfileStatusDTO {
   base_url: string
   id: string
@@ -134,6 +146,7 @@ export interface ChatGPTAccountsStatusDTO {
 
 export interface AdminConfigResponseDTO {
   catalog_revision: string | null
+  saved_profile_id?: string | null
   config: RuntimeControlConfigDTO
   service_defaults?: {
     answer_calibration_enabled: boolean

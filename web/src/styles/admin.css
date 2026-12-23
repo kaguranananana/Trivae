@@ -435,11 +435,85 @@
 .admin-profile-meta {
   font-size: 12.5px;
   color: var(--ink-secondary);
+  overflow-wrap: anywhere;
 }
 
 .admin-profile-err {
   font-size: 12px;
   color: var(--danger);
+}
+
+.admin-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.admin-field-label-row label {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.admin-discovered-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--paper-canvas);
+}
+
+.admin-discovered-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.admin-discovered-filter {
+  width: 150px !important;
+  max-width: 100%;
+  padding: 4px 8px !important;
+  font-size: 12px !important;
+}
+
+.admin-discovered-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 176px;
+  overflow-y: auto;
+}
+
+.admin-discovered-item {
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--paper-surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.admin-discovered-item:hover {
+  border-color: var(--border-strong);
+  background: var(--paper-hover);
+}
+
+.admin-discovered-item.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .admin-account-title {

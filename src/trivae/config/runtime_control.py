@@ -341,10 +341,11 @@ class RuntimeControlConfig:
         )
 
 
-def validate_model_references(config: RuntimeControlConfig, *, environ: Mapping[str, str] | None = None) -> None:
-    """校验配置中引用的模型 profile ID 是否登记在 models.yaml 中。"""
-
-    catalog = load_model_catalog(models_config_path(environ))
+def validate_model_references(
+    config: RuntimeControlConfig, *, environ: Mapping[str, str] | None = None, database_path: Path | None = None,
+) -> None:
+    """校验配置中引用的模型 profile ID 是否登记在模型目录中。"""
+    catalog = load_model_catalog(models_config_path(environ, database_path=database_path))
     refs: list[tuple[str, str | None]] = [
         ("models.web_model_id", config.models.web_model_id),
         ("models.onebot_model_id", config.models.onebot_model_id),
@@ -365,13 +366,14 @@ def resolve_effective_model_settings(
     group_id: str | None = None,
     environ: Mapping[str, str] | None = None,
     catalog: ModelCatalog | None = None,
+    database_path: Path | None = None,
     model_id_override: str | None = None,
     reasoning_effort_override: str | None = None,
 ) -> ModelSettings:
     """解析给定通道的实际生效 ModelSettings，并应用动态运行参数或单次对话覆盖。"""
 
     try:
-        catalog = catalog or load_model_catalog(models_config_path(environ))
+        catalog = catalog or load_model_catalog(models_config_path(environ, database_path=database_path))
     except ModelConfigurationError as exc:
         raise SettingsError(str(exc)) from exc
     models = catalog.channels or config.models

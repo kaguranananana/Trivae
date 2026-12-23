@@ -67,7 +67,11 @@ def create_api_router(
 
     @router.get("/models")
     async def chat_models() -> dict[str, object]:
-        return await asyncio.to_thread(project_chat_models, application.control_store.read_config())
+        return await asyncio.to_thread(
+            project_chat_models,
+            application.control_store.read_config(),
+            database_path=application.store.database_path,
+        )
 
     @router.get("/system/status")
     async def system_status() -> dict[str, object]:
