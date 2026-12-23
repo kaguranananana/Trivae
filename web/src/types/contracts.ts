@@ -52,6 +52,8 @@ export interface DigestTopicItemDTO {
   index: number
   category: string
   category_label: string
+  merged?: boolean
+  is_priority?: boolean
   title: string
   summary: string
   why_it_matters: string

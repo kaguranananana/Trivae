@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · 日报体验与筛选升级（可编辑阅读偏好、两档群优先级、跨群汇总速递、预览续跑与顶部降噪）
+
+- **需求与根因**：此前日报存在 4 类体验痛点：(1) 缺少可编辑阅读偏好与负面清单，普通群冷门软件/游戏个案排查与求职焦虑吐槽容易混入；(2) 全链路按 QQ 群号排序，无法将高干货群置顶并分级筛选；(3) 通知型入口（如多家公司内推链接）被迫逐条单卡展示，无法跨群合卡；(4) 预览失败缺少前端续跑入口，且 `/digests` 加载时默认展开全部历史报错记录。
+- **落地内容**：
+  - **控制面与两档优先级**：[runtime_control.py](../src/trivae/config/runtime_control.py)、[admin_routes.py](../src/trivae/interfaces/web/admin_routes.py) 与 [admin_ops.py](../src/trivae/interfaces/web/admin_ops.py) 新增 `digest.preferences`（纯文本阅读偏好，上限 4000 字）与分群两档 `onebot.groups[*].digest_priority`（`priority` / `normal`），并提供 `priority_digest_session_ids()`；后台 [AdminGroupsTab.vue](../web/src/components/admin/AdminGroupsTab.vue) / [AdminGroupRow.vue](../web/src/components/admin/AdminGroupRow.vue) 新增对齐的「重点关注」热更新切换列。
+  - **日报引擎与通用合卡**：抽出 [prompts.py](../src/trivae/digest/prompts.py)、[validation.py](../src/trivae/digest/validation.py) 与共享分类函数 `classify_digest_item`（[contracts.py](../src/trivae/digest/contracts.py)）。重点关注群优先分批精读，普通群始终按严审门槛过滤，并支持在综合阶段将同类通知/入口清单跨群合并为单张紧凑汇总卡（显式 `merged=true`，普通条目仍严禁跨群，所有条目均强制原文连续摘录核验）；[generator.py](../src/trivae/digest/generator.py) 与 [render.py](../src/trivae/digest/render.py) 按「重点关注群 → 跨群汇总速递 → 普通群」确定性排序，且 `report.json` 仅保留实际被引用的重点群、公开只读接口 [digest_routes.py](../src/trivae/interfaces/web/digest_routes.py) 不暴露完整重点群配置集合。
+  - **预览续跑、进度统计与页面降噪**：[sqlite_digest.py](../src/trivae/data/storage/sqlite_digest.py)、[admin_digest.py](../src/trivae/interfaces/web/admin_digest.py) 与 [validation.py](../src/trivae/digest/validation.py) 补齐 `preview_meta.json` 持久化、无需 SMTP/正式锁的预览断点续跑、与续跑共用校验真源的已完成批次数统计（含 `stage_verified` 标记与旧版批内作用域复验）及 `POST /api/admin/digests/{run_id}/dismiss` 忽略失败任务；[DigestView.vue](../web/src/components/digest/DigestView.vue) 默认收起历史任务报错面板改为单行待处理提示条、新增内联「阅读偏好」编辑区、`white-space: pre-line` 清单换行与跨群合卡全群追问。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep` 两轮审查（第 1 轮 4 项 Important + 2 项 Nit 全部根因修复；第 2 轮发现 `count_completed_batches` 在旧版续跑与首批跨批引用失败两类边界偏差，已按批内作用域复验修复并补回归）。最终复验通过：`ruff check src tests`、`mypy`（200 文件）、全量 `pytest -q`（**1,147 passed, 1 skipped**）、`pnpm -C web lint && test && build`（**116 passed**）、`.agents/skills/verify-trivae/verify-web.sh --only admin-groups`（桌面/移动 2 张截图目检无偏移溢出）与隔离 `/digests` 桌面/移动端 3 态截图目检（`overflow=0`）。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端旧版应用文件与 `web/dist` 备份。
+
 ## 2026-12-23 · 修复 `chatgpt-plan` 长流式 `keepalive` 报错与日报断点续跑修订漂移/过时任务守卫
 
 - **根因排查（云端日报连续失败）**：

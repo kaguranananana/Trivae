@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -78,3 +79,25 @@ def normalize_speaker_name(raw: str | None) -> str:
         return "未知发言人"
     cleaned = " ".join(raw.split())
     return cleaned or "未知发言人"
+
+
+def classify_digest_item(
+    session_ids: Collection[str],
+    *,
+    merged: bool,
+    priority_session_ids: Collection[str],
+) -> tuple[bool, bool, int]:
+    """单一真源判定条目归属：(is_cross_group_merged, is_priority_group_item, sort_rank)。"""
+
+    unique_sessions = tuple(dict.fromkeys(sid for sid in session_ids if sid))
+    is_cross_group = bool(merged) and len(unique_sessions) > 1
+    priority_set = (
+        priority_session_ids
+        if isinstance(priority_session_ids, (set, frozenset))
+        else set(priority_session_ids)
+    )
+    is_priority = (not is_cross_group) and bool(unique_sessions) and all(
+        sid in priority_set for sid in unique_sessions
+    )
+    rank = 0 if is_priority else (1 if is_cross_group else 2)
+    return is_cross_group, is_priority, rank

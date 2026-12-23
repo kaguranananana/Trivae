@@ -220,7 +220,12 @@ def create_admin_router(
                 saved = application.control_store.update_config(payload, validate_models=False)
             except RuntimeControlError as exc:
                 raise HTTPException(400, detail={"error_code": "INVALID_ADMIN_CONFIG", "message": str(exc)}) from exc
-            message = "已暂停放行定时日报" if saved.digest.schedule_paused else "已允许定时日报执行"
+            raw_digest = payload.get("digest")
+            digest_patch: dict[str, Any] = raw_digest if isinstance(raw_digest, dict) else {}
+            if "preferences" in digest_patch and "schedule_paused" not in digest_patch:
+                message = "更新日报阅读偏好"
+            else:
+                message = "已暂停放行定时日报" if saved.digest.schedule_paused else "已允许定时日报执行"
         else:
             try:
                 if set(payload) != {"onebot"}:
@@ -292,6 +297,8 @@ def create_admin_router(
         rule = saved.onebot.groups.get(gid)
         ingest_label = "继承默认" if (rule is None or rule.ingest_enabled is None) else ("开" if rule.ingest_enabled else "关")
         digest_label = "默认开" if (rule is None or rule.digest_enabled is None) else ("开" if rule.digest_enabled else "关")
+        if rule is not None and rule.should_digest() and rule.effective_digest_priority() == "priority":
+            digest_label += "/重点"
         application.control_store.record_event(
             level="info",
             category="group_policy",

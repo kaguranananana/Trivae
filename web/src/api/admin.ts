@@ -168,6 +168,12 @@ export const adminApi = {
       { method: 'POST' },
     ),
 
+  dismissDigestRun: (runId: string) =>
+    adminRequest<{ status: string; run_id: string }>(
+      `/api/admin/digests/${encodeURIComponent(runId)}/dismiss`,
+      { method: 'POST' },
+    ),
+
   traceExportUrl: (traceId: string, view: 'transcript' | 'raw' = 'transcript', context: 'delta' | 'full' = 'delta') => {
     const qs = new URLSearchParams({ view })
     if (view === 'transcript' && context !== 'delta') qs.set('context', context)

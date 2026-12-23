@@ -15,7 +15,7 @@ import { splitParagraphsWithSpeakers, splitSpeakerMentions } from '@/utils/markd
 const emit = defineEmits<{
   exit: []
   ask: [payload: { sessionId: string | null; prompt: string }]
-  openAdmin: [tab?: 'overview' | 'models']
+  openAdmin: [tab?: 'overview' | 'models' | 'groups']
 }>()
 
 const summaries = ref<DigestSummaryDTO[]>([])
@@ -38,6 +38,10 @@ const opsNotice = ref('')
 const opsError = ref('')
 const targetDate = ref('')
 const showRunsPanel = ref(false)
+const showPrefsPanel = ref(false)
+const prefsDraft = ref('')
+const savedPreferences = ref('')
+const savingPrefs = ref(false)
 const togglingSchedule = ref(false)
 
 let detailSeq = 0
@@ -70,6 +74,11 @@ const isJobBusy = computed(() =>
 const actionableRuns = computed<AdminDigestRunDTO[]>(() =>
   (opsStatus.value?.runs ?? []).filter((r) => r.can_resume || r.can_send),
 )
+
+const latestActionableRun = computed<AdminDigestRunDTO | null>(() => actionableRuns.value[0] ?? null)
+
+const hasCustomPrefs = computed(() => savedPreferences.value.trim().length > 0)
+const prefsDirty = computed(() => prefsDraft.value.trim() !== savedPreferences.value.trim())
 
 const effectiveModelLabel = computed(() => {
   const eff = opsStatus.value?.effective_model
@@ -194,6 +203,10 @@ async function refreshOpsStatus(options?: { fromPoll?: boolean }): Promise<void>
   try {
     const status = await adminApi.digestStatus()
     opsStatus.value = status
+    if (typeof status.preferences === 'string' && !prefsDirty.value) {
+      savedPreferences.value = status.preferences
+      prefsDraft.value = status.preferences
+    }
     if (status.job.running) {
       runningSource = 'local'
       externalRunSnapshots = null
@@ -255,8 +268,6 @@ async function refreshOpsStatus(options?: { fromPoll?: boolean }): Promise<void>
         }
       }
       await loadList(target?.has_report ? target.run_id : undefined)
-    } else if (!options?.fromPoll && status.runs.some((r) => r.can_resume || r.can_send)) {
-      showRunsPanel.value = true
     }
   } catch (err) {
     if (!options?.fromPoll) {
@@ -305,13 +316,14 @@ function triggerFormalRun(): void {
 }
 
 function resumeRun(runId: string): void {
+  const isPreview = runId.startsWith('preview-')
   void runOpsAction(async () => {
     await adminApi.resumeDigestRun(runId)
     runningSource = 'local'
-    opsNotice.value = `已启动断点续跑（${runId}）…`
+    opsNotice.value = isPreview ? `已启动预览断点续跑（${runId}）…` : `已启动断点续跑（${runId}）…`
     await refreshOpsStatus()
     startPolling()
-  })
+  }, { allowDuringExternal: isPreview })
 }
 
 function sendRun(runId: string): void {
@@ -322,6 +334,47 @@ function sendRun(runId: string): void {
     await refreshOpsStatus()
     startPolling()
   })
+}
+
+function dismissRun(runId: string): void {
+  const isPreview = runId.startsWith('preview-')
+  void runOpsAction(async () => {
+    await adminApi.dismissDigestRun(runId)
+    opsNotice.value = `已忽略未完成任务（${runId}）。`
+    await refreshOpsStatus()
+  }, { allowDuringExternal: isPreview })
+}
+
+async function savePreferences(): Promise<void> {
+  if (savingPrefs.value) return
+  savingPrefs.value = true
+  opsError.value = ''
+  opsNotice.value = ''
+  const next = prefsDraft.value.trim()
+  try {
+    await adminApi.patchConfig({ digest: { preferences: next } })
+    savedPreferences.value = next
+    prefsDraft.value = next
+    if (opsStatus.value) opsStatus.value.preferences = next
+    opsNotice.value = next ? '已保存阅读偏好，后续生成日报时自动生效。' : '已清空自定义偏好，恢复默认通用筛选规则。'
+  } catch (err) {
+    opsError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    savingPrefs.value = false
+  }
+}
+
+function clearPreferences(): void {
+  prefsDraft.value = ''
+  void savePreferences()
+}
+
+function actionableStripText(run: AdminDigestRunDTO): string {
+  const kindLabel = run.kind === 'preview' ? '预览' : '正式日报'
+  const progress = run.completed_batches && run.completed_batches > 0
+    ? `，已保留 ${run.completed_batches} 批进度`
+    : ''
+  return `有待处理任务：${run.day} ${kindLabel}（${statusLabel(run.status)}${progress}）`
 }
 
 async function toggleSchedulePaused(): Promise<void> {
@@ -380,9 +433,13 @@ function itemSpeakersOf(item: DigestTopicItemDTO): string[] {
 }
 
 function askFollowUp(item: DigestTopicItemDTO): void {
-  const sessionId = item.session_ids[0] ?? null
+  // 单群话题锁定该群；跨群汇总速递卡覆盖多个群时切到全群范围并在提问中点明来源群，避免漏检其他群。
+  const sessionId = item.session_ids.length === 1 ? (item.session_ids[0] ?? null) : null
+  const groupHint = item.session_ids.length > 1 && item.groups.length > 1
+    ? `（涉及群聊：${item.groups.join('、')}）`
+    : ''
   const linkHint = item.urls[0] ? `（相关链接：${item.urls[0]}）` : ''
-  const prompt = `关于日报里的「${item.title}」${linkHint}，帮我结合群聊原讨论和最新公网资料再深入展开讲讲，顺便说明有没有最新进展或避坑点。`
+  const prompt = `关于日报里的「${item.title}」${groupHint}${linkHint}，帮我结合群聊原讨论和最新公网资料再深入展开讲讲，顺便说明有没有最新进展或避坑点。`
   emit('ask', { sessionId, prompt })
 }
 
@@ -484,6 +541,23 @@ onBeforeUnmount(stopPolling)
           <button
             type="button"
             class="digest-ops-link"
+            data-testid="digest-toggle-prefs"
+            @click="showPrefsPanel = !showPrefsPanel"
+          >
+            {{ showPrefsPanel ? '收起偏好' : '阅读偏好' }}
+            <span v-if="hasCustomPrefs" class="digest-pref-badge">已设置</span>
+          </button>
+          <button
+            type="button"
+            class="digest-ops-link"
+            data-testid="digest-open-groups"
+            @click="emit('openAdmin', 'groups')"
+          >
+            重点关注群
+          </button>
+          <button
+            type="button"
+            class="digest-ops-link"
             @click="emit('openAdmin', 'models')"
           >
             切换模型
@@ -506,6 +580,107 @@ onBeforeUnmount(stopPolling)
       <div v-if="opsNotice" class="digest-banner success" role="status">{{ opsNotice }}</div>
       <div v-if="opsError" class="digest-banner error" role="alert">{{ opsError }}</div>
 
+      <!-- 轻量待恢复提示条：默认不展开历史报错列表，只安静提示最新 1 条可续跑/待补发任务 -->
+      <div
+        v-if="latestActionableRun && !showRunsPanel && !isJobBusy"
+        class="digest-actionable-strip"
+        data-testid="digest-actionable-strip"
+      >
+        <span class="digest-actionable-text">{{ actionableStripText(latestActionableRun) }}</span>
+        <div class="digest-actionable-actions">
+          <button
+            v-if="latestActionableRun.can_resume"
+            type="button"
+            class="digest-action-btn primary small"
+            :disabled="opsBusy || (latestActionableRun.kind === 'preview' ? isLocalJobBusy : isJobBusy)"
+            :data-testid="`digest-strip-resume-${latestActionableRun.run_id}`"
+            @click="resumeRun(latestActionableRun.run_id)"
+          >
+            继续生成
+          </button>
+          <button
+            v-if="latestActionableRun.can_send"
+            type="button"
+            class="digest-action-btn secondary small"
+            :disabled="opsBusy || isJobBusy || !opsStatus.mail_configured"
+            :data-testid="`digest-strip-send-${latestActionableRun.run_id}`"
+            @click="sendRun(latestActionableRun.run_id)"
+          >
+            补发邮件
+          </button>
+          <button
+            v-if="latestActionableRun.can_dismiss"
+            type="button"
+            class="digest-action-btn ghost small"
+            :disabled="opsBusy || isLocalJobBusy"
+            :data-testid="`digest-strip-dismiss-${latestActionableRun.run_id}`"
+            @click="dismissRun(latestActionableRun.run_id)"
+          >
+            忽略
+          </button>
+          <button
+            v-if="actionableRuns.length > 1"
+            type="button"
+            class="digest-ops-link"
+            @click="showRunsPanel = true"
+          >
+            查看全部（{{ actionableRuns.length }}）
+          </button>
+        </div>
+      </div>
+
+      <!-- 可编辑阅读偏好面板 -->
+      <div v-if="showPrefsPanel" class="digest-prefs-panel" data-testid="digest-prefs-panel">
+        <div class="digest-prefs-head">
+          <div>
+            <strong>自定义阅读偏好</strong>
+            <p class="digest-prefs-hint">
+              填写你最想看的内容、明确想跳过的话题，以及希望合并成一张清单卡的同类信息（留空则按默认通用标准筛选）。
+            </p>
+          </div>
+          <button
+            type="button"
+            class="digest-ops-link"
+            @click="emit('openAdmin', 'groups')"
+          >
+            去设置重点关注群 →
+          </button>
+        </div>
+        <textarea
+          v-model="prefsDraft"
+          rows="4"
+          maxlength="4000"
+          class="digest-prefs-textarea"
+          :disabled="savingPrefs"
+          placeholder="例如：重点关注开源工具、实用资源链接与工程实操；跳过游戏排障和纯求职焦虑吐槽；把所有群里的招聘/内推链接与内推码合并成一张速递卡。"
+          data-testid="digest-prefs-input"
+        />
+        <div class="digest-prefs-footer">
+          <span class="digest-prefs-count">{{ prefsDraft.length }} / 4000</span>
+          <div class="digest-prefs-actions">
+            <button
+              v-if="hasCustomPrefs || prefsDraft.trim()"
+              type="button"
+              class="digest-action-btn ghost small"
+              :disabled="savingPrefs"
+              data-testid="digest-prefs-clear"
+              @click="clearPreferences"
+            >
+              清空恢复默认
+            </button>
+            <button
+              type="button"
+              class="digest-action-btn primary small"
+              :disabled="savingPrefs || !prefsDirty"
+              data-testid="digest-prefs-save"
+              @click="savePreferences"
+            >
+              {{ savingPrefs ? '保存中…' : '保存偏好' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div v-if="showRunsPanel" class="digest-runs-panel" data-testid="digest-runs-panel">
         <div v-if="!opsStatus.runs.length" class="digest-runs-empty">暂无日报运行记录。</div>
         <div v-else class="digest-runs-table">
@@ -524,17 +699,21 @@ onBeforeUnmount(stopPolling)
                 >
                   {{ statusLabel(run.status) }}
                 </span>
+                <span v-if="run.kind === 'preview'" class="digest-status-pill">预览</span>
+                <span v-if="run.completed_batches && run.completed_batches > 0" class="digest-status-pill is-sent">
+                  已保留 {{ run.completed_batches }} 批
+                </span>
                 <span class="digest-run-record-id">{{ run.run_id }}</span>
                 <span class="digest-run-record-time">{{ formatIsoShort(run.created_at) }}</span>
               </div>
-              <p v-if="run.last_error" class="digest-run-record-error">{{ run.last_error }}</p>
+              <p v-if="run.last_error" class="digest-run-record-error" :title="run.last_error">{{ run.last_error }}</p>
             </div>
             <div class="digest-run-record-actions">
               <button
                 v-if="run.can_resume"
                 type="button"
                 class="digest-action-btn primary small"
-                :disabled="opsBusy || isJobBusy"
+                :disabled="opsBusy || (run.kind === 'preview' ? isLocalJobBusy : isJobBusy)"
                 :data-testid="`digest-resume-${run.run_id}`"
                 @click="resumeRun(run.run_id)"
               >
@@ -549,6 +728,16 @@ onBeforeUnmount(stopPolling)
                 @click="sendRun(run.run_id)"
               >
                 补发邮件
+              </button>
+              <button
+                v-if="run.can_dismiss"
+                type="button"
+                class="digest-action-btn ghost small"
+                :disabled="opsBusy || isLocalJobBusy"
+                :data-testid="`digest-dismiss-${run.run_id}`"
+                @click="dismissRun(run.run_id)"
+              >
+                忽略
               </button>
               <button
                 v-if="run.has_report"
@@ -674,6 +863,8 @@ onBeforeUnmount(stopPolling)
               :data-testid="`digest-card-${item.index}`"
             >
               <div class="digest-card-meta">
+                <span v-if="item.is_priority" class="digest-priority-tag">★ 重点关注</span>
+                <span v-if="item.merged" class="digest-merged-tag">汇总速递</span>
                 <span class="digest-cat-tag">{{ item.category_label }}</span>
                 <span v-for="group in item.groups" :key="group" class="digest-group-tag">{{ group }}</span>
                 <span

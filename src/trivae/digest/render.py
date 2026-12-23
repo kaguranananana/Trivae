@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from trivae.digest.contracts import CATEGORIES, normalize_speaker_name
+from trivae.digest.contracts import CATEGORIES, classify_digest_item, normalize_speaker_name
 
 # 裸网址的域名或 IP、端口与后接中文分开识别，路径和查询仍保留原文字面内容。
 _RESOURCE_URL = re.compile(r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:[/?#][^\s<>\"'\]\)。，；、！？：）】]*)?")
@@ -25,16 +25,30 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
     lines = [f"# {subject}", "", f"本期读取范围：{report['window_start']} 至 {report['window_end']}",
              f"新增或补齐 {report['root_message_count']} 条群消息，涉及 {report['group_count']} 个群。",
              "内容来自已入库的 QCE 记录，晚于本轮导出的聊天将在后续入库后纳入。", ""]
-    # 群名与分组完全沿用实际引用；历史产物即使引用多个群，也会同时标明归属。
+    # 群名与分组完全沿用实际引用；复用统一分类规则确定重点关注群置顶与跨群汇总分区。
+    priority_sessions = set(report.get("priority_session_ids") or ())
     group_names = {source["session_id"]: source["group"] for source in report["sources"].values()}
     grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    section_meta: dict[tuple[str, ...], tuple[bool, bool, int]] = {}
     for item in report["items"]:
         sessions = tuple(dict.fromkeys(report["sources"][ref["id"]]["session_id"] for ref in item["sources"]))
-        grouped.setdefault(sessions, []).append(item)
+        is_cross_group, is_priority, rank = classify_digest_item(
+            sessions, merged=bool(item.get("merged")), priority_session_ids=priority_sessions,
+        )
+        key = ("__merged__",) if is_cross_group else sessions
+        grouped.setdefault(key, []).append(item)
+        section_meta.setdefault(key, (is_cross_group, is_priority, rank))
+
     sections: list[str] = []
-    for sessions, items in grouped.items():
-        group_label = "、".join(group_names[session] for session in sessions)
-        lines.extend((f"## 群聊：{group_label}", ""))
+    for sessions, items in sorted(grouped.items(), key=lambda entry: section_meta[entry[0]][2]):
+        is_cross_group, is_priority, _ = section_meta[sessions]
+        if is_cross_group:
+            section_heading = "跨群汇总速递"
+        else:
+            group_label = "、".join(group_names[session] for session in sessions)
+            priority_suffix = " · 重点关注" if is_priority else ""
+            section_heading = f"群聊：{group_label}{priority_suffix}"
+        lines.extend((f"## {section_heading}", ""))
         topics: list[str] = []
         for item in items:
             item_speakers = list(dict.fromkeys(
@@ -44,8 +58,13 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
                 )
                 if spk != "未知发言人"
             ))
+            item_groups = list(dict.fromkeys(
+                group_names[report["sources"][ref["id"]]["session_id"]] for ref in item["sources"]
+            ))
+            merged_tag = " · 汇总速递" if item.get("merged") else ""
+            group_meta = (" · 来源群：" + "、".join(item_groups)) if (sessions == ("__merged__",) and item_groups) else ""
             speaker_meta = (" · 发言人：" + "、".join(f"@{s}" for s in item_speakers)) if item_speakers else ""
-            lines.extend((f"### {item['title']}", f"方向：{CATEGORIES[item['category']]}{speaker_meta}", ""))
+            lines.extend((f"### {item['title']}", f"方向：{CATEGORIES[item['category']]}{merged_tag}{group_meta}{speaker_meta}", ""))
             # 只展示该话题明确选中的原文链接，避免夹带同一长消息中其他主题的网址。
             urls = [url.rstrip(".,;，。；、") for reference in item["sources"]
                     for url in _RESOURCE_URL.findall(reference["quote"])]
@@ -87,14 +106,20 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
                         "<summary style='cursor:pointer;min-height:44px;line-height:44px;font-size:13px'>"
                         f"展开原始发言（{len(item['sources'])} 条引用）</summary>" + "".join(quotes) + "</details>")
             speaker_badges = "".join(f" {_speaker_pill_html(s)}" for s in item_speakers)
+            merged_badge = (
+                " <span style='display:inline-block;padding:0 5px;border-radius:4px;background:#eef4f2;"
+                "color:#176b5b;font-weight:600;font-size:0.9em'>汇总速递</span>"
+                if item.get("merged")
+                else ""
+            )
             topics.append("<article style='padding:24px 0;border-bottom:1px solid #dbe6e2'>"
                           f"<h3 style='font-size:21px;line-height:1.5;margin:0 0 6px'>{_escape(item['title'])}</h3>"
-                          f"<p style='font-size:12px;color:#61736d;margin:0 0 14px'>{CATEGORIES[item['category']]}{speaker_badges}</p>"
+                          f"<p style='font-size:12px;color:#61736d;margin:0 0 14px'>{CATEGORIES[item['category']]}{merged_badge}{_escape(group_meta)}{speaker_badges}</p>"
                           + links + "".join(paragraphs) + evidence + "</article>")
             lines.extend(("原始发言可在 HTML 版该话题末尾按需展开。", ""))
         sections.append("<section style='margin:32px 0;background:#fff;padding:20px 24px'>"
                         "<header style='border-left:4px solid #176b5b;padding-left:14px'>"
-                        f"<h2 style='font-size:23px;line-height:1.5;margin:0'>{_escape('群聊：' + group_label)}</h2>"
+                        f"<h2 style='font-size:23px;line-height:1.5;margin:0'>{_escape(section_heading)}</h2>"
                         f"<p style='font-size:13px;color:#61736d;margin:6px 0 0'>{len(items)} 个话题</p></header>"
                         + "".join(topics) + "</section>")
         lines.append("")
