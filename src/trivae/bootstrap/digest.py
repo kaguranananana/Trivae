@@ -28,7 +28,7 @@ from trivae.data.storage.sqlite_digest import (
     read_saved_inventory_bounds,
 )
 from trivae.digest.contracts import TIMEZONE
-from trivae.digest.generator import DigestGenerator
+from trivae.digest.generator import DigestGenerator, DigestProgressCallback
 from trivae.digest.mail import MailNotSubmittedError, MailSettings, send_digest_mail
 from trivae.digest.render import write_digest_files
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
@@ -84,9 +84,12 @@ def _resolve_digest_settings(
 
 async def generate_report(database: Path, directory: Path, *, run_id: str, start: int, end: int,
                           after_revision: int | None = None, resume: bool = False,
-                          model_id: str | None = None) -> dict[str, Any]:
+                          model_id: str | None = None,
+                          on_progress: DigestProgressCallback | None = None) -> dict[str, Any]:
     """先读完一致性快照，再惰性创建模型；不加载语义向量或另一套检索服务。"""
 
+    if on_progress is not None:
+        on_progress({"phase": "loading", "completed": 0, "total": 0, "message": "正在读取群聊消息快照…"})
     control_config = read_control_config_readonly(default_control_database_path(database))
     excluded_sessions = excluded_digest_session_ids(control_config)
     priority_sessions = priority_digest_session_ids(control_config)
@@ -144,6 +147,7 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
             resume=resume,
             priority_session_ids=priority_sessions,
             preferences=preferences,
+            on_progress=on_progress,
         )
         write_digest_files(report, directory)
         return report
@@ -159,12 +163,20 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
             await runtime.aclose()
 
 
-def deliver_report(state: SQLiteDigestState, run_id: str, settings: MailSettings) -> dict[str, Any]:
+def deliver_report(
+    state: SQLiteDigestState,
+    run_id: str,
+    settings: MailSettings,
+    *,
+    on_progress: DigestProgressCallback | None = None,
+) -> dict[str, Any]:
     """复用已落盘正文发送，失败不推进水位；再次发送必须显式选择 run_id。"""
 
     run = state.get(run_id)
     if run["status"] == "sent":
         return {"status": "already_sent", "run_id": run_id}
+    if on_progress is not None:
+        on_progress({"phase": "sending", "completed": 1, "total": 1, "message": "正文已就绪，正在推送邮件…"})
     directory = Path(run["report_directory"])
     report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
     subject, text, document = write_digest_files(report, directory)
@@ -185,7 +197,8 @@ def deliver_report(state: SQLiteDigestState, run_id: str, settings: MailSettings
 
 async def run_daily_digest(database: Path, state_path: Path, output: Path, settings: MailSettings,
                            *, now: datetime | None = None, delivery_day: date | None = None,
-                           model_id: str | None = None, scheduled: bool = False) -> dict[str, Any]:
+                           model_id: str | None = None, scheduled: bool = False,
+                           on_progress: DigestProgressCallback | None = None) -> dict[str, Any]:
     """每个北京时间日期只发一期，只有成功邮件决定增量读取的起点。"""
 
     if scheduled:
@@ -206,7 +219,7 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
                 if pending["status"] not in ("ready", "send_not_submitted"):
                     raise RuntimeError(f"已有待确认的日报 {pending['run_id']}，请查看 digest status 并显式使用 digest send")
                 # 只有确定未提交的邮件才恢复；发送中断、结果不明仍须显式核对。
-                recovered = deliver_report(state, pending["run_id"], settings)
+                recovered = deliver_report(state, pending["run_id"], settings, on_progress=on_progress)
                 if pending["day"] == day:
                     return recovered
             previous = state.last_sent()
@@ -221,7 +234,11 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             directory = output / run_id
             state.create(run_id, day, start, end, directory, current.isoformat())
             try:
-                extra_kwargs: dict[str, Any] = {"model_id": model_id} if model_id is not None else {}
+                extra_kwargs: dict[str, Any] = {}
+                if model_id is not None:
+                    extra_kwargs["model_id"] = model_id
+                if on_progress is not None:
+                    extra_kwargs["on_progress"] = on_progress
                 report = await generate_report(database, directory, run_id=run_id, start=start, end=end,
                                                after_revision=after_revision, **extra_kwargs)
             except Exception as exc:
@@ -231,7 +248,7 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             report["delivery_day"] = day
             (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             state.update(run_id, "ready", revision=report["revision"])
-            return deliver_report(state, run_id, settings)
+            return deliver_report(state, run_id, settings, on_progress=on_progress)
         finally:
             state.close()
 
@@ -243,6 +260,7 @@ async def resume_and_deliver_report(
     settings: MailSettings,
     *,
     model_id: str | None = None,
+    on_progress: DigestProgressCallback | None = None,
 ) -> dict[str, Any]:
     """断点续跑中断的正式日报并投递邮件；CLI 与 Web 后台共用同一契约。"""
 
@@ -256,7 +274,11 @@ async def resume_and_deliver_report(
                     raise ValueError(reason)
                 previous = state.last_sent()
                 state.update(run_id, "generating")
-                extra_kwargs: dict[str, Any] = {"model_id": model_id} if model_id is not None else {}
+                extra_kwargs: dict[str, Any] = {}
+                if model_id is not None:
+                    extra_kwargs["model_id"] = model_id
+                if on_progress is not None:
+                    extra_kwargs["on_progress"] = on_progress
                 try:
                     report = await generate_report(
                         database,
@@ -276,17 +298,23 @@ async def resume_and_deliver_report(
                     json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
                 state.update(run_id, "ready", revision=report["revision"])
-            return deliver_report(state, run_id, settings)
+            return deliver_report(state, run_id, settings, on_progress=on_progress)
         finally:
             state.close()
 
 
-def deliver_existing_report(state_path: Path, run_id: str, settings: MailSettings) -> dict[str, Any]:
+def deliver_existing_report(
+    state_path: Path,
+    run_id: str,
+    settings: MailSettings,
+    *,
+    on_progress: DigestProgressCallback | None = None,
+) -> dict[str, Any]:
     """持锁投递已生成但未发送完成的日报；CLI 与 Web 后台共用同一契约。"""
 
     with digest_lock(state_path):
         state = SQLiteDigestState(state_path)
         try:
-            return deliver_report(state, run_id, settings)
+            return deliver_report(state, run_id, settings, on_progress=on_progress)
         finally:
             state.close()

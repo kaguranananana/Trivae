@@ -1681,3 +1681,46 @@ def test_normal_group_keeps_strict_tier_without_priority_groups_and_hides_unrefe
     )
     assert len(seen_prompts) == 3
     assert report["priority_session_ids"] == []
+
+
+def test_generator_emits_structured_progress_including_synthesis_and_reused_batches(tmp_path: Path) -> None:
+    """分批与综合阶段持续上报进度，续跑准确统计复用批次数。"""
+
+    database = tmp_path / "progress-cb.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "甲群项目经验")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("b", 2, 2000, "乙群实操经验")], group="222", name="乙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+
+    first_events: list[dict[str, object]] = []
+    calls = 0
+
+    def fail_on_second(prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return json.dumps({"items": [_item("m1", "甲群项目经验")]}, ensure_ascii=False)
+        raise CompletionProviderError("HTTP 520 on batch-2")
+
+    out_dir = tmp_path / "prog-run"
+    with pytest.raises(CompletionProviderError):
+        asyncio.run(DigestGenerator(fail_on_second).generate(snapshot, out_dir, run_id="prog", on_progress=first_events.append))
+    assert any(e["phase"] == "batch" and e["batch_index"] == 1 and e["group"] == "甲群" and e["total"] == 3 for e in first_events)
+    assert any(e["phase"] == "batch" and e["completed"] == 1 and e["total"] == 3 for e in first_events)
+
+    resume_events: list[dict[str, object]] = []
+    resume_calls = 0
+
+    def complete_resume(prompt: str) -> str:
+        nonlocal resume_calls
+        resume_calls += 1
+        if resume_calls == 1:
+            return json.dumps({"items": [_item("m2", "乙群实操经验")]}, ensure_ascii=False)
+        return json.dumps({"items": [{**_item("m1", "甲群项目经验"), "sources": ["r1"]}]}, ensure_ascii=False)
+
+    asyncio.run(
+        DigestGenerator(complete_resume).generate(
+            snapshot, out_dir, run_id="prog", resume=True, on_progress=resume_events.append
+        )
+    )
+    assert any(e["phase"] == "synthesis" and e["completed"] == 2 and e["total"] == 3 and e["reused_batches"] == 1 for e in resume_events)
+    assert resume_events[-1]["phase"] == "finalizing" and resume_events[-1]["completed"] == 3 and resume_events[-1]["total"] == 3

@@ -285,6 +285,16 @@ describe('DigestView', () => {
           finished_at_ms: null,
           last_result: null,
           last_error: null,
+          progress: {
+            phase: 'batch',
+            completed: 3,
+            total: 6,
+            batch_index: 4,
+            batch_count: 5,
+            group: '快乐的小奶龙',
+            reused_batches: 2,
+            message: '正在阅读第 4/5 批：快乐的小奶龙',
+          },
         },
       })
       mockedAdminApi.resumeDigestRun.mockResolvedValue({
@@ -359,6 +369,16 @@ describe('DigestView', () => {
           finished_at_ms: null,
           last_result: null,
           last_error: null,
+          progress: {
+            phase: 'batch',
+            completed: 3,
+            total: 6,
+            batch_index: 4,
+            batch_count: 5,
+            group: '快乐的小奶龙',
+            reused_batches: 2,
+            message: '正在阅读第 4/5 批：快乐的小奶龙',
+          },
         },
         schedule_paused: true,
         effective_model: { status: 'ready', profile_id: 'deepseek-flash', model: 'deepseek-flash' },
@@ -371,6 +391,10 @@ describe('DigestView', () => {
       await flushPromises()
       expect(mockedAdminApi.triggerDigestPreview).toHaveBeenCalledWith({ date: '2026-12-22' })
       expect(wrapper.find('[data-testid="digest-running-banner"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="digest-progress-pct"]').text()).toBe('50%')
+      expect(wrapper.find('[data-testid="digest-running-banner"]').text()).toContain('正在阅读第 4/5 批：快乐的小奶龙')
+      expect(wrapper.find('[data-testid="digest-running-banner"]').text()).toContain('已复用 2 批')
+      expect(wrapper.find('[data-testid="digest-progress-fill"]').attributes('style')).toContain('width: 50%')
 
       mockedAdminApi.digestStatus.mockResolvedValueOnce({
         job: {

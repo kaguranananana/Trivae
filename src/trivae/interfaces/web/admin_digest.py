@@ -96,6 +96,11 @@ class DigestJobRunner:
         self._finished_at_ms: int | None = None
         self._last_result: dict[str, object] | None = None
         self._last_error: str | None = None
+        self._progress: dict[str, object] | None = None
+
+    def _update_progress(self, progress: dict[str, object]) -> None:
+        with self._lock:
+            self._progress = dict(progress)
 
     def status(self) -> dict[str, object]:
         with self._lock:
@@ -108,6 +113,7 @@ class DigestJobRunner:
                 "finished_at_ms": self._finished_at_ms,
                 "last_result": self._last_result,
                 "last_error": self._last_error,
+                "progress": None if not self._running else (None if self._progress is None else dict(self._progress)),
             }
 
     def _start_job(
@@ -130,6 +136,7 @@ class DigestJobRunner:
             self._run_id = initial_run_id
             self._started_at_ms = int(time.time() * 1000)
             self._last_error = None
+            self._progress = {"phase": "starting", "completed": 0, "total": 0, "message": "正在启动日报任务…"}
             snapshot = self.status()
 
         def _worker() -> None:
@@ -141,6 +148,7 @@ class DigestJobRunner:
                     self._run_id = str(resolved_run_id) if resolved_run_id else self._run_id
                     self._last_result = result if isinstance(result, dict) else {"result": result}
                     self._finished_at_ms = int(time.time() * 1000)
+                    self._progress = None
                     self._running = False
                 self._control_store.record_event(
                     level="info",
@@ -153,6 +161,7 @@ class DigestJobRunner:
                 with self._lock:
                     self._last_error = err_msg
                     self._finished_at_ms = int(time.time() * 1000)
+                    self._progress = None
                     self._running = False
                 self._control_store.record_event(
                     level="error",
@@ -189,6 +198,7 @@ class DigestJobRunner:
                     generate_report(
                         self._database_path, directory, run_id=run_id,
                         start=meta["start_timestamp"], end=meta["end_timestamp"], model_id=model_id,
+                        on_progress=self._update_progress,
                     )
                 )
             except Exception as exc:
@@ -212,7 +222,7 @@ class DigestJobRunner:
             return asyncio.run(
                 run_daily_digest(
                     self._database_path, self._state_path, self._output_dir, settings,
-                    delivery_day=delivery_day, model_id=model_id,
+                    delivery_day=delivery_day, model_id=model_id, on_progress=self._update_progress,
                 )
             )
 
@@ -240,7 +250,7 @@ class DigestJobRunner:
                     generate_report(
                         self._database_path, directory, run_id=run_id,
                         start=int(meta["start_timestamp"]), end=int(meta["end_timestamp"]),
-                        resume=True, model_id=model_id,
+                        resume=True, model_id=model_id, on_progress=self._update_progress,
                     )
                 )
             except Exception as exc:
@@ -301,7 +311,12 @@ class DigestJobRunner:
             raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": reason})
 
         def _exec() -> dict[str, object]:
-            return asyncio.run(resume_and_deliver_report(self._database_path, self._state_path, run_id, settings, model_id=model_id))
+            return asyncio.run(
+                resume_and_deliver_report(
+                    self._database_path, self._state_path, run_id, settings,
+                    model_id=model_id, on_progress=self._update_progress,
+                )
+            )
 
         return self._start_job(action="resume", initial_run_id=run_id, start_event=f"后台手动续跑日报（{run_id}）", fn=_exec)
 
@@ -319,7 +334,7 @@ class DigestJobRunner:
             raise HTTPException(409, detail={"error_code": "DIGEST_REPORT_MISSING", "message": "未找到已落盘的日报正文文件"})
 
         def _exec() -> dict[str, object]:
-            return deliver_existing_report(self._state_path, run_id, settings)
+            return deliver_existing_report(self._state_path, run_id, settings, on_progress=self._update_progress)
 
         return self._start_job(action="send", initial_run_id=run_id, start_event=f"后台手动补发日报邮件（{run_id}）", fn=_exec)
 
