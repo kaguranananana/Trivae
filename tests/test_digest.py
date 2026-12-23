@@ -662,7 +662,7 @@ def test_explicit_resume_reuses_successful_batches_and_only_calls_failed_synthes
 
     directory = tmp_path / "report"
     with pytest.raises(CompletionProviderError):
-        asyncio.run(DigestGenerator(complete).generate(snapshot, directory, run_id="one"))
+        asyncio.run(DigestGenerator(complete, retry_delays=()).generate(snapshot, directory, run_id="one"))
     resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "实际使用体验"), "sources": ["r1"]}]}))
     report = asyncio.run(DigestGenerator(resumed).generate(snapshot, directory, run_id="one", resume=True))
     assert resumed.call_count == 1 and report["batch_count"] == 2
@@ -1369,6 +1369,7 @@ def test_resume_succeeds_after_live_messages_outside_window_and_preserves_waterm
 
     monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", lambda **_kwargs: FakeRuntime())
     monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda *_args, **_kwargs: Mock())
+    monkeypatch.setattr("trivae.digest.generator.TRANSIENT_RETRY_DELAYS", ())
 
     directory = tmp_path / "run-live"
     with pytest.raises(CompletionProviderError):
@@ -1432,6 +1433,7 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
 
     monkeypatch.setattr(bootstrap, "OpenAIAgentsRuntimeAdapter", lambda **_kwargs: FakeRuntime())
     monkeypatch.setattr(bootstrap, "_resolve_digest_settings", lambda *_args, **_kwargs: Mock())
+    monkeypatch.setattr("trivae.digest.generator.TRANSIENT_RETRY_DELAYS", ())
     monkeypatch.setattr(bootstrap, "send_digest_mail", Mock(return_value="<msg@example.com>"))
 
     # Day 1 正常发送建立初始水位
@@ -1724,3 +1726,122 @@ def test_generator_emits_structured_progress_including_synthesis_and_reused_batc
     )
     assert any(e["phase"] == "synthesis" and e["completed"] == 2 and e["total"] == 3 and e["reused_batches"] == 1 for e in resume_events)
     assert resume_events[-1]["phase"] == "finalizing" and resume_events[-1]["completed"] == 3 and resume_events[-1]["total"] == 3
+
+
+def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429 限流、5xx 与中途断流自动退避重试并上报进度；402/401/quota/stops_inference 立即失败。"""
+    import httpx
+    from openai import APIStatusError
+
+    database = tmp_path / "chat.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "甲群有效经验")], group="111", name="甲群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
+
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr("trivae.digest.generator.asyncio.sleep", fake_sleep)
+
+    # 1) 第 1 次 429（带 Retry-After: 7）、第 2 次中途断流（status=200, stream_completed=False）、第 3 次成功
+    attempts = 0
+    progress: list[dict[str, object]] = []
+
+    def flaky(_prompt: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            err = CompletionProviderError(
+                "provider completion failed (HTTP 429)",
+                CompletionObservation(transport={"status_code": 429, "error_type": "api_error", "stream_completed": False}),
+            )
+            err.__cause__ = APIStatusError(
+                "rate limit",
+                response=httpx.Response(
+                    429, headers={"retry-after": "7"},
+                    request=httpx.Request("POST", "https://api.megaseek.dev/v1/chat/completions"),
+                ),
+                body={"error": {"message": "Too many requests"}},
+            )
+            raise err
+        if attempts == 2:
+            raise CompletionProviderError(
+                "provider stream failed (APIError)",
+                CompletionObservation(transport={"status_code": 200, "error_type": "api_error", "stream_completed": False}),
+            )
+        return json.dumps({"items": [_item("m1", "甲群有效经验")]}, ensure_ascii=False)
+
+    out_ok = tmp_path / "retry-ok"
+    report = asyncio.run(
+        DigestGenerator(flaky, retry_delays=(5.0, 15.0, 30.0)).generate(
+            snapshot, out_ok, run_id="retry-ok", on_progress=progress.append
+        )
+    )
+    assert attempts == 3
+    assert len(report["items"]) == 1
+    assert slept == [7.0, 15.0]
+    assert any("7 秒后重试（1/3）" in str(e.get("message", "")) for e in progress)
+    assert any("15 秒后重试（2/3）" in str(e.get("message", "")) for e in progress)
+    trace_events = [json.loads(line) for line in (out_ok / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+    retry_errors = [e for e in trace_events if e["event"] == "provider_error"]
+    assert len(retry_errors) == 2 and [e["retry"] for e in retry_errors] == [1, 2]
+
+    # 2) 不可重试错误（HTTP 402 余额不足、429 insufficient_quota/usage_limit_reached、stops_inference=True）零等待直接抛出
+    terminal_cases = [
+        CompletionProviderError("HTTP 402", CompletionObservation(transport={"status_code": 402, "error_code": "insufficient_balance_error"})),
+        CompletionProviderError("HTTP 429 quota", CompletionObservation(transport={"status_code": 429, "error_code": "insufficient_quota"})),
+        CompletionProviderError("HTTP 429 usage limit", CompletionObservation(transport={"status_code": 429, "error_code": "usage_limit_reached"})),
+        CompletionProviderError("auth", CompletionObservation(transport={"status_code": 503}), stops_inference=True),
+    ]
+    for idx, terminal_err in enumerate(terminal_cases):
+        slept.clear()
+        calls = 0
+
+        def fail_terminal(_prompt: str, *, err: CompletionProviderError = terminal_err) -> str:
+            nonlocal calls
+            calls += 1
+            raise err
+
+        with pytest.raises(CompletionProviderError):
+            asyncio.run(DigestGenerator(fail_terminal, retry_delays=(5.0, 15.0)).generate(
+                snapshot, tmp_path / f"term-{idx}", run_id=f"term-{idx}"
+            ))
+        assert calls == 1 and slept == []
+
+    # 3) 多批综合阶段连续 503 耗尽重试预算：共调用 4 次、退避 [5, 15, 30]、上报综合重试进度，且已完成批次可续跑复用
+    db2 = tmp_path / "multi.sqlite3"
+    _import(db2, tmp_path, [make_message("g1", 1, 1000, "甲群有效实践")], group="111", name="甲群")
+    _import(db2, tmp_path, [make_message("g2", 2, 1500, "乙群有效实践")], group="222", name="乙群")
+    snap2 = read_digest_snapshot(db2, start_timestamp=0, end_timestamp=2000)
+    slept.clear()
+    synth_calls = 0
+    synth_progress: list[dict[str, object]] = []
+    batch_responses = iter([{"items": [_item("m1", "甲群有效实践")]}, {"items": [_item("m2", "乙群有效实践")]}])
+
+    def fail_synthesis(prompt: str) -> str:
+        nonlocal synth_calls
+        if "以下是完整分批阅读" in prompt:
+            synth_calls += 1
+            raise CompletionProviderError(
+                "provider completion failed (HTTP 503)",
+                CompletionObservation(transport={"status_code": 503, "stream_completed": False}),
+            )
+        return json.dumps(next(batch_responses), ensure_ascii=False)
+
+    out_synth = tmp_path / "synth-exhaust"
+    with pytest.raises(CompletionProviderError, match="HTTP 503"):
+        asyncio.run(
+            DigestGenerator(fail_synthesis, retry_delays=(5.0, 15.0, 30.0)).generate(
+                snap2, out_synth, run_id="synth-exhaust", on_progress=synth_progress.append
+            )
+        )
+    assert synth_calls == 4
+    assert slept == [5.0, 15.0, 30.0]
+    assert any(e.get("phase") == "synthesis" and "重试（3/3）" in str(e.get("message", "")) for e in synth_progress)
+    # 续跑只执行综合阶段，复用前两批
+    resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "甲群有效实践"), "sources": ["r1"]}]}, ensure_ascii=False))
+    final_report = asyncio.run(DigestGenerator(resumed).generate(snap2, out_synth, run_id="synth-exhaust", resume=True))
+    assert resumed.call_count == 1 and len(final_report["items"]) == 1

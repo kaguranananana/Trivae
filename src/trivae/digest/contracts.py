@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from trivae.query.completion import QUOTA_TERMINAL_ERROR_CODES, CompletionProviderError
 from trivae.retrieval.structured import MessageProjection
 
 TIMEZONE = ZoneInfo("Asia/Shanghai")
@@ -101,3 +102,46 @@ def classify_digest_item(
     )
     rank = 0 if is_priority else (1 if is_cross_group else 2)
     return is_cross_group, is_priority, rank
+
+
+TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0)
+_NON_RETRYABLE_ERROR_CODES = QUOTA_TERMINAL_ERROR_CODES | frozenset({
+    "invalid_api_key", "model_not_found", "context_length_exceeded",
+})
+
+
+def is_retryable_provider_error(exc: CompletionProviderError) -> bool:
+    """区分可自动退避重试的上游临时限流/5xx/中途断流与不可恢复的鉴权/余额/参数错误。"""
+
+    if exc.stops_inference:
+        return False
+    obs = exc.completion_observation
+    transport = obs.transport if obs is not None and isinstance(obs.transport, Mapping) else None
+    if transport is None:
+        return False
+    for key in ("error_code", "error_type"):
+        value = transport.get(key)
+        if isinstance(value, str) and value.strip().casefold() in _NON_RETRYABLE_ERROR_CODES:
+            return False
+    status_code = transport.get("status_code")
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        if status_code == 429 or status_code >= 500:
+            return True
+        if 400 <= status_code < 500:
+            return False
+    return transport.get("stream_completed") is False
+
+
+def retry_after_seconds(exc: CompletionProviderError) -> float | None:
+    """读取上游 HTTP Retry-After 数值秒数并限制在安全退避区间内。"""
+
+    response = getattr(exc.__cause__, "response", None)
+    headers = getattr(response, "headers", None)
+    raw = headers.get("retry-after") if isinstance(headers, Mapping) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    return min(max(seconds, 1.0), 60.0) if seconds > 0 else None

@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 from trivae.auth import ChatGPTAuthError
 from trivae.auth.chatgpt import TERMINAL_REFRESH_ERRORS
 from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
-from trivae.query.completion import CompletionProviderError
+from trivae.query.completion import QUOTA_TERMINAL_ERROR_CODES, CompletionProviderError
 
 RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses"
 _EVENT_ADAPTER: TypeAdapter[Any] = TypeAdapter(Annotated[ResponseStreamEvent, Field(discriminator="type")])
@@ -96,11 +96,9 @@ class ChatGPTResponsesError(CompletionProviderError):
         # 官方额度/资格/权限错误需要暂停新推理，不能让 Router/Planner 继续调用 Runtime。
         stops = (
             observation.get("status_code") in {401, 403, 429}
+            or code in QUOTA_TERMINAL_ERROR_CODES
             or code
             in {
-                "quota_exceeded",
-                "insufficient_quota",
-                "usage_limit_reached",
                 "not_eligible",
                 "eligibility_error",
                 "subscription_required",

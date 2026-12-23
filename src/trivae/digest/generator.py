@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable, Collection
@@ -10,7 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from trivae.data.model import strip_media_placeholders
-from trivae.digest.contracts import DigestExcerpt, DigestSnapshot, classify_digest_item, local_time
+from trivae.digest.contracts import (
+    TRANSIENT_RETRY_DELAYS,
+    DigestExcerpt,
+    DigestSnapshot,
+    classify_digest_item,
+    is_retryable_provider_error,
+    local_time,
+    retry_after_seconds,
+)
 from trivae.digest.prompts import build_batch_prompt, build_synthesis_prompt
 from trivae.digest.validation import count_completed_batches, parse_items, parse_synthesis
 from trivae.query.completion import CompletionCallback, CompletionProviderError, invoke_completion
@@ -212,10 +221,12 @@ class DigestGenerator:
         *,
         batch_chars: int = 60000,
         synthesis_completion: CompletionCallback | None = None,
+        retry_delays: tuple[float, ...] | None = None,
     ) -> None:
         self.completion = completion
         self.synthesis_completion = synthesis_completion or completion
         self.batch_chars = batch_chars
+        self.retry_delays = TRANSIENT_RETRY_DELAYS if retry_delays is None else retry_delays
         self.completed: dict[str, tuple[str, str | None]] = {}
         self.reused_stages: set[str] = set()
 
@@ -296,9 +307,20 @@ class DigestGenerator:
                 is_priority=session_id in priority_sessions,
                 preferences=cleaned_preferences,
             )
+            def _on_batch_retry(
+                retry_idx: int, total_retries: int, delay: float, reason: str,
+                *, idx: int = index, grp: str = group_name,
+            ) -> None:
+                _emit({
+                    "phase": "batch", "completed": idx, "total": total_steps,
+                    "batch_index": idx + 1, "batch_count": len(batches), "group": grp,
+                    "reused_batches": len(self.reused_stages),
+                    "message": f"第 {idx + 1}/{len(batches)} 批上游临时波动（{reason}），{int(round(delay))} 秒后重试（{retry_idx}/{total_retries}）…",
+                })
+
             candidates.extend(await self._complete(prompt, {item.handle: item for item in batch},
                                                    directory, stage=f"batch-{index + 1}",
-                                                   use_reasoning=single_batch))
+                                                   use_reasoning=single_batch, on_retry=_on_batch_retry))
             _emit({
                 "phase": "batch", "completed": index + 1, "total": total_steps,
                 "batch_index": index + 1, "batch_count": len(batches), "group": group_name,
@@ -314,9 +336,19 @@ class DigestGenerator:
                 "reused_batches": len(self.reused_stages), "candidate_count": len(candidates),
                 "message": f"全部分批完成，正在综合整理 {len(candidates)} 个候选话题…",
             })
+
+            def _on_synth_retry(retry_idx: int, total_retries: int, delay: float, reason: str) -> None:
+                _emit({
+                    "phase": "synthesis", "completed": len(batches), "total": total_steps,
+                    "batch_index": len(batches), "batch_count": len(batches), "group": None,
+                    "reused_batches": len(self.reused_stages), "candidate_count": len(candidates),
+                    "message": f"综合整理上游临时波动（{reason}），{int(round(delay))} 秒后重试（{retry_idx}/{total_retries}）…",
+                })
+
             items = await self.synthesize_candidates(
                 candidates, source_map, directory,
                 priority_sessions=priority_sessions, preferences=cleaned_preferences,
+                on_retry=_on_synth_retry,
             )
         items = _sort_digest_items(items, source_map, priority_sessions)
         _emit({
@@ -342,6 +374,7 @@ class DigestGenerator:
     async def synthesize_candidates(
         self, candidates: list[dict[str, Any]], source_map: dict[str, DigestExcerpt], directory: Path,
         *, priority_sessions: frozenset[str] = frozenset(), preferences: str = "",
+        on_retry: Callable[[int, int, float, str], None] | None = None,
     ) -> list[dict[str, Any]]:
         """综合已核验候选与对应原文；正式生成和人工改版使用相同的编辑契约。"""
 
@@ -375,12 +408,13 @@ class DigestGenerator:
             preferences=preferences,
         )
         return await self._complete(prompt, source_map, directory, stage="synthesis",
-                                    references=references, use_reasoning=True)
+                                    references=references, use_reasoning=True, on_retry=on_retry)
 
     async def _complete(self, prompt: str, sources: dict[str, DigestExcerpt],
                         directory: Path, *, stage: str,
                         references: dict[str, dict[str, str]] | None = None,
-                        use_reasoning: bool = False) -> list[dict[str, Any]]:
+                        use_reasoning: bool = False,
+                        on_retry: Callable[[int, int, float, str], None] | None = None) -> list[dict[str, Any]]:
         """请求前先落输入，响应先落原文再解析；仅在校验失败时带原因纠错重试一次。"""
 
         trace = directory / "trace.jsonl"
@@ -405,18 +439,36 @@ class DigestGenerator:
                 request_entry["attempt"] = attempt
             with trace.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(request_entry, ensure_ascii=False) + "\n")
-            try:
-                # 综合阶段、单批终稿及校验失败重试开启默认思考保质量；多批首轮阅读走轻量无思考省成本。
-                callback = self.synthesis_completion if (use_reasoning or attempt > 1) else self.completion
-                result = await invoke_completion(callback, current_prompt)
-            except CompletionProviderError as exc:
-                # 流中断也要保留Provider已有的安全诊断，不只留下没有传输事实的异常字符串。
-                observation = exc.completion_observation
-                with trace.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps({"stage": stage, "event": "provider_error", "error": str(exc),
-                                             "observation": None if observation is None else asdict(observation)},
-                                            ensure_ascii=False) + "\n")
-                raise
+            callback = self.synthesis_completion if (use_reasoning or attempt > 1) else self.completion
+            result = None
+            for transient_try in range(len(self.retry_delays) + 1):
+                try:
+                    result = await invoke_completion(callback, current_prompt)
+                    break
+                except CompletionProviderError as exc:
+                    can_retry = transient_try < len(self.retry_delays) and is_retryable_provider_error(exc)
+                    delay = (retry_after_seconds(exc) or self.retry_delays[transient_try]) if can_retry else None
+                    observation = exc.completion_observation
+                    err_entry: dict[str, Any] = {
+                        "stage": stage, "event": "provider_error", "error": str(exc),
+                        "observation": None if observation is None else asdict(observation),
+                    }
+                    if can_retry and delay is not None:
+                        err_entry["retry"] = transient_try + 1
+                        err_entry["retry_delay_seconds"] = delay
+                    with trace.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(err_entry, ensure_ascii=False) + "\n")
+                    if not can_retry or delay is None:
+                        raise
+                    logger.warning(
+                        "日报阶段 %s 上游临时错误（%s），%.1fs 后第 %s/%s 次重试",
+                        stage, exc, delay, transient_try + 1, len(self.retry_delays),
+                    )
+                    if on_retry is not None:
+                        on_retry(transient_try + 1, len(self.retry_delays), delay, str(exc))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+            assert result is not None
             response_entry: dict[str, Any] = {
                 "stage": stage, "event": "response", "content": result.content,
                 "observation": None if result.observation is None else asdict(result.observation),

@@ -7,6 +7,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+# 跨 Provider 共享的不可重试配额/余额终态错误码（Responses 与 Chat Completions 单一真源）。
+QUOTA_TERMINAL_ERROR_CODES = frozenset({
+    "quota_exceeded",
+    "insufficient_quota",
+    "usage_limit_reached",
+    "insufficient_balance_error",
+    "billing_not_active",
+})
+
 
 def abort_is_set(abort_event: object | None) -> bool:
     if abort_event is None:
