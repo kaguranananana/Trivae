@@ -4,11 +4,11 @@
 
 ## 打开和退出
 
-双击本机的「Trivae 云端」应用。Chrome 打开对话页后，可直接进入后台。重新启动云端 Web 后，刷新即可。若整台服务器正在重启，等 SSH 与 Web 恢复后再刷新。退出后台会同时注销本机入口，重新打开应用即可再次进入。原公网地址的浏览器本地偏好和草稿不会迁移。
+首次在某个浏览器中使用时，双击本机的「Trivae 云端」应用（会用系统默认浏览器打开一次激活链接），或在终端执行 `curl --noproxy '*' -fsS --unix-socket ~/.config/trivae/cloud/open.sock http://localhost/` 复制一次性链接到目标浏览器打开。激活完成后，即可直接收藏、固定标签页或添加到程序坞访问 `http://trivae.localhost:18710`（包括 `/admin`、`/digests`），关闭标签页、重启浏览器或重启 Mac 后均无需再次通过应用启动。重新启动云端 Web 后直接刷新即可；若整台服务器正在重启，等 SSH 与 Web 恢复后再刷新。在后台点击「退出后台登录」会清除当前浏览器的本机授权并重新加载页面（销毁已加载的对话状态，并同步退出同浏览器其他标签页），重新激活一次即可再次进入。原公网地址的浏览器本地偏好和草稿不会迁移。
 
-[入口脚本](../../scripts/macos/cloud.mjs)由用户级 LaunchAgent 运行，使用 Node 26 和系统 SSH。只在 IPv4 回环监听，身份由用户私有目录中的 Unix 套接字签发。应用从 `~/.config/trivae/cloud/open.sock` 取一次性链接，60 秒内在 Chrome 打开。不要分享链接。一次只保留一个浏览器会话。关掉浏览器后如需重新授权，双击应用即可。
+[入口脚本](../../scripts/macos/cloud.mjs)由用户级 LaunchAgent 运行，使用 Node 26 和系统 SSH。只在 IPv4 回环监听，首次激活身份由用户私有目录中的 Unix 套接字（`~/.config/trivae/cloud/open.sock`）签发 60 秒一次性链接，请勿分享链接。激活后服务端将授权会话及 1 年过期时间持久化保存在 `0600` 权限的 `~/.config/trivae/cloud/sessions.json`（最多保留 16 个浏览器会话），浏览器侧保存在 `http://trivae.localhost:18710` 来源绑定的 `localStorage` 中，仅通过 `X-Trivae-Session` 请求头向同一来源（含端口 `18710`）发送，其他端口不会收到；同时校验 `Host`、`Origin` 与 `Sec-Fetch-Site` 拦截跨站及本机其他端口（`same-site`）请求。
 
-云端 Web 监听回环 8000 端口，工作目录为 `/opt/trivae`。云端进程读取现有 `.env.admin`，通过本机登录接口为管理请求换取 Cookie，经 SSH 传给本机代理。密码留在服务器，浏览器把本机会话保存在当前标签页的 sessionStorage 内，只向同一来源的请求附加，其他端口不会收到。入口不重放已提交的写请求。若停用，在终端执行 `launchctl bootout gui/$(id -u)/local.trivae.cloud`，移走 `~/Library/LaunchAgents/local.trivae.cloud.plist` 和应用。撤销服务器上的 SSH 授权可阻止再次连接。
+云端 Web 监听回环 8000 端口，工作目录为 `/opt/trivae`。云端进程读取现有 `.env.admin`，通过本机登录接口为管理请求换取 Cookie，经 SSH 传给本机代理。密码留在服务器，本机授权请求头不会透传给云端，云端响应 `Set-Cookie` 也不会返回浏览器。入口不重放已提交的写请求。若停用，在终端执行 `launchctl bootout gui/$(id -u)/local.trivae.cloud`，移走 `~/Library/LaunchAgents/local.trivae.cloud.plist`、应用和 `~/.config/trivae/cloud/sessions.json`。撤销服务器上的 SSH 授权可阻止再次连接。
 
 ## Mac 反向桥接 ChatGPT 订阅模型
 

@@ -22,6 +22,7 @@ const authLoading = ref(true)
 const passwordInput = ref('')
 const loginLoading = ref(false)
 const loginError = ref('')
+const logoutError = ref('')
 
 const activeTab = ref<AdminTabId>(readAdminTabFromUrl())
 
@@ -52,6 +53,7 @@ async function checkAuth(): Promise<void> {
   try {
     authStatus.value = await adminApi.authStatus()
   } catch (err) {
+    authStatus.value = null
     loginError.value = err instanceof Error ? err.message : String(err)
   } finally {
     authLoading.value = false
@@ -78,7 +80,13 @@ async function submitLogin(): Promise<void> {
 }
 
 async function handleLogout(): Promise<void> {
-  await adminApi.logout()
+  logoutError.value = ''
+  try {
+    await adminApi.logout()
+  } catch (err) {
+    logoutError.value = err instanceof Error ? err.message : String(err)
+    return
+  }
   await checkAuth()
 }
 
@@ -117,6 +125,7 @@ onMounted(() => {
       </nav>
 
       <div v-if="authStatus?.auth_required && authStatus.authenticated" class="admin-sidebar-foot">
+        <p v-if="logoutError" class="admin-banner error" role="alert" data-testid="admin-logout-error">{{ logoutError }}</p>
         <button type="button" class="admin-btn ghost small" @click="handleLogout">退出后台登录</button>
       </div>
     </aside>

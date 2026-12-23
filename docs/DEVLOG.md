@@ -4,6 +4,13 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · Mac 云端入口支持一次激活后浏览器持久化免密直开
+
+- **需求与改动**：
+  - [cloud.mjs](../scripts/macos/cloud.mjs)：保留 `http://trivae.localhost:18710` 严格来源+端口隔离（`localStorage` + `X-Trivae-Session`，永不写入/接受本地 Cookie）及 `Host` / `Origin` / `Sec-Fetch-Site` 校验，将单次内存会话升级为 `0600` 原子落盘的 `~/.config/trivae/cloud/sessions.json`（含 365 天服务端过期校验、最多 16 个浏览器会话、多标签与 `/digests` 直开支持、登出仅撤销当前浏览器并跨标签 `storage` 同步重载销毁内存对话状态，落盘失败返回 503 JSON 并保留原会话）。
+  - [AdminConsole.vue](../web/src/components/admin/AdminConsole.vue)：`checkAuth()` 失败时清空旧 `authStatus`、`handleLogout()` 捕获登出失败并展示错误提示而不丢失当前登录态；同步更新 [cloud.test.mjs](../scripts/macos/cloud.test.mjs)、[AdminConsole.test.ts](../web/tests/AdminConsole.test.ts) 与 [cloud-access.md](guides/cloud-access.md)，并将本机 `Trivae 云端.app` 改为打开系统默认浏览器而非写死 Chrome。
+- **审查与验证**：经 Medium 级 `~/.agents/skills/codex-review/run-review.sh` 两轮独立审查（第 1 轮 2 项 Important + 2 项 Nit 均逐一根因修复，第 2 轮 `No issues found.`）。复验通过：`node --test scripts/macos/cloud.test.mjs`、真实 Chrome 跨端口隔离与双标签登出集成验证（`REAL_CHROME_CLOUD_GATEWAY_PASS`）、`pnpm -C web lint && test && build`（**119 passed**）、`uv run pytest -q tests/test_repo_guardrails.py`（3 passed）与 `.agents/skills/verify-trivae/verify-web.sh --only admin-overview`（`BROWSER_E2E_PASS`，桌面截图目检通过）。无数据库结构变更；回滚方式：`git revert` 本提交，恢复 Mac 侧 `~/.config/trivae/cloud/cloud.mjs` 备份、清理 `sessions.json` 并重载 LaunchAgent，同时恢复云端 `web/dist` 备份。
+
 ## 2026-12-23 · 第三方 OpenAI 兼容模型配置升级（解耦 `data/models.yaml`、`/models` 自动拉取、保存前测试与 `reasoning_effort=null` 修复）
 
 - **需求与改动**：

@@ -1,15 +1,22 @@
-// Private Mac launcher. Only the local user's Unix socket can issue browser tickets.
+// Private Mac launcher. Only the local user's Unix socket can issue browser activation tickets.
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
+import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const dir = homedir() + '/.config/trivae/cloud'
 const socketPath = dir + '/web.sock'
 const bridgeSocketPath = dir + '/chatgpt-bridge.sock'
-const origin = 'http://trivae.localhost:18710'
+const defaultSessionFile = dir + '/sessions.json'
+const defaultOrigin = 'http://trivae.localhost:18710'
+const sessionTtlMs = 365 * 24 * 60 * 60 * 1000
+const ticketTtlMs = 60_000
+const maxSessions = 16
+const maxTickets = 16
+const tokenPattern = /^[a-f0-9]{64}$/
 const random = () => randomBytes(32).toString('hex')
 
 // Exchange the server-side password for a short-lived upstream cookie over SSH.
@@ -62,82 +69,244 @@ function connect(target) {
 }
 
 const bootstrap = `<!doctype html><meta charset=utf-8><title>Trivae</title>
+<body>正在激活 Trivae 浏览器会话…</body>
 <script>
 const ticket = location.hash.slice(1)
 history.replaceState(null, '', '/')
-fetch('/_session', {method:'POST',headers:{'X-Ticket':ticket}}).then(r=>{
-  if (r.ok) r.text().then(key => {
-    sessionStorage.setItem('trivae', key)
-    location.replace('/')
+if (!ticket) {
+  document.body.textContent = '激活链接无效，请重新从本机打开 Trivae 云端。'
+} else {
+  const headers = { 'X-Ticket': ticket }
+  const previous = localStorage.getItem('trivae')
+  if (previous) headers['X-Trivae-Session'] = previous
+  fetch('/_session', { method: 'POST', headers }).then(async r => {
+    if (r.ok) {
+      localStorage.setItem('trivae', await r.text())
+      location.replace('/')
+    } else {
+      document.body.textContent = '激活链接已过期，请重新从本机打开 Trivae 云端。'
+    }
+  }).catch(() => {
+    document.body.textContent = '无法连接本机代理，请稍后重试。'
   })
-  else document.body.textContent='入口已过期，请重新打开 Trivae 云端。'
-})
-</script><body>正在连接 Trivae…</body>`
-
-// Browser storage and the session header are origin-bound, including the port.
-const shell = `<!doctype html><meta charset=utf-8><title>Trivae</title>
-<body>正在连接 Trivae…<script>
-const transport = window.fetch.bind(window)
-window.fetch = async (input, options) => {
-  const request = new Request(input, options)
-  const url = new URL(request.url)
-  if (url.origin !== location.origin) return transport(request)
-  request.headers.set('X-Trivae-Session', sessionStorage.getItem('trivae') || '')
-  const response = await transport(request, {redirect:'error'})
-  if (url.pathname === '/api/admin/auth/logout' && response.ok) {
-    sessionStorage.removeItem('trivae')
-    location.replace('/')
-  }
-  return response
 }
-fetch('/index.html').then(async response => {
-  if (!response.ok) {
-    document.body.textContent = await response.text()
-    return
-  }
-  const html = await response.text()
-  document.open()
-  document.write(html)
-  document.close()
-})
 </script>`
 
-export function gateway(upstream) {
-  let ticket, expires, session
-  function issue() {
-    ticket = random()
-    expires = Date.now() + 60000
-    return origin + '/_open#' + ticket
+function renderShell(origin) {
+  const unauthenticatedBody = `<main style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:460px;margin:14vh auto;padding:0 20px;color:#1f2328;line-height:1.6">
+<h1 style="font-size:18px;margin:0 0 8px">当前浏览器尚未授权访问 Trivae</h1>
+<p style="margin:0;color:#57606a;font-size:14px">双击一次本机「Trivae 云端」应用完成授权后，即可直接收藏或打开 <code style="background:#f6f8fa;padding:2px 6px;border-radius:4px;font-size:12px">${origin}</code>，无需再次通过应用启动。</p>
+</main>`
+
+  // Browser storage and the X-Trivae-Session header are strictly origin-bound (including port).
+  return `<!doctype html><meta charset=utf-8><title>Trivae</title>
+<body>正在连接 Trivae…</body>
+<script>
+const unauthHtml = ${JSON.stringify(unauthenticatedBody)}
+const initialKey = localStorage.getItem('trivae')
+if (!initialKey) {
+  document.body.innerHTML = unauthHtml
+} else {
+  const transport = window.fetch.bind(window)
+  const onLogoutSync = e => {
+    if (e.key === 'trivae' && !e.newValue) location.replace('/')
   }
+  window.fetch = async (input, options) => {
+    const request = new Request(input, options)
+    const url = new URL(request.url)
+    if (url.origin !== location.origin) return transport(request)
+    request.headers.set('X-Trivae-Session', localStorage.getItem('trivae') || '')
+    const response = await transport(request, { redirect: 'error' })
+    if (request.method === 'POST' && url.pathname === '/api/admin/auth/logout' && response.ok) {
+      localStorage.removeItem('trivae')
+      location.replace('/')
+    }
+    return response
+  }
+  fetch('/index.html').then(async response => {
+    if (response.status === 403) {
+      localStorage.removeItem('trivae')
+      document.body.innerHTML = unauthHtml
+      return
+    }
+    if (!response.ok) {
+      document.body.textContent = await response.text()
+      return
+    }
+    const html = await response.text()
+    document.open()
+    document.write(html)
+    document.close()
+    // document.open() 会清空已有事件监听，必须在 document.close() 后绑定跨标签登出同步。
+    window.addEventListener('storage', onLogoutSync)
+  }).catch(() => {
+    document.body.textContent = '云端暂时不可用，请稍后刷新。'
+  })
+}
+</script>`
+}
+
+function matchToken(candidate, tokens) {
+  if (typeof candidate !== 'string' || !tokenPattern.test(candidate)) return null
+  const candidateBuf = Buffer.from(candidate, 'hex')
+  let matched = null
+  for (const token of tokens) {
+    if (!tokenPattern.test(token)) continue
+    if (timingSafeEqual(candidateBuf, Buffer.from(token, 'hex'))) matched = token
+  }
+  return matched
+}
+
+function loadSessions(sessionFile, currentNow) {
+  if (!sessionFile || !existsSync(sessionFile)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    const raw = Array.isArray(parsed?.sessions) ? parsed.sessions : []
+    const seen = new Set()
+    const valid = []
+    for (const item of raw) {
+      if (
+        !item
+        || typeof item !== 'object'
+        || typeof item.token !== 'string'
+        || !tokenPattern.test(item.token)
+        || typeof item.expiresAt !== 'number'
+        || !Number.isFinite(item.expiresAt)
+        || item.expiresAt <= currentNow
+        || seen.has(item.token)
+      ) continue
+      seen.add(item.token)
+      valid.push({ token: item.token, expiresAt: item.expiresAt })
+    }
+    return valid.slice(-maxSessions)
+  } catch (err) {
+    process.stderr.write(`warning: failed to read ${sessionFile}: ${err.message}\n`)
+    return []
+  }
+}
+
+function saveSessions(sessionFile, sessions) {
+  if (!sessionFile) return
+  mkdirSync(dirname(sessionFile), { recursive: true, mode: 0o700 })
+  const tmp = `${sessionFile}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+  try {
+    writeFileSync(tmp, JSON.stringify({ sessions }, null, 2) + '\n', { mode: 0o600 })
+    renameSync(tmp, sessionFile)
+  } catch (err) {
+    rmSync(tmp, { force: true })
+    throw err
+  }
+}
+
+export function gateway(upstream, options = {}) {
+  const origin = options.origin ?? defaultOrigin
+  const shell = renderShell(origin)
+  const sessionFile = options.sessionFile ?? null
+  const now = options.now ?? (() => Date.now())
+  const tickets = new Map()
+  let sessions = loadSessions(sessionFile, now())
+
+  function pruneTickets() {
+    const current = now()
+    for (const [token, expiresAt] of tickets) {
+      if (current > expiresAt) tickets.delete(token)
+    }
+  }
+
+  function activeSessions() {
+    const current = now()
+    return sessions.filter(item => item.expiresAt > current)
+  }
+
+  function issue() {
+    pruneTickets()
+    const token = random()
+    tickets.set(token, now() + ticketTtlMs)
+    while (tickets.size > maxTickets) {
+      tickets.delete(tickets.keys().next().value)
+    }
+    return origin + '/_open#' + token
+  }
+
   const server = http.createServer(async (req, res) => {
-    const { headers, method, url } = req
-    const reject = (code = 403) => res.writeHead(code, {'Content-Type':'text/plain;charset=utf-8'})
-      .end(code === 403 ? '请从本机的 Trivae 云端应用重新打开。' : '云端暂时不可用，请稍后刷新。')
+    const { headers, method, url = '/' } = req
+    const reject = (code = 403, detail) => {
+      if (url.startsWith('/api/')) {
+        const message = detail || (code === 403
+          ? '当前浏览器尚未授权，请先打开本机「Trivae 云端」完成一次绑定。'
+          : '云端暂时不可用，请稍后刷新。')
+        return res.writeHead(code, { 'Content-Type': 'application/json;charset=utf-8' })
+          .end(JSON.stringify({ detail: message }))
+      }
+      return res.writeHead(code, { 'Content-Type': 'text/plain;charset=utf-8' })
+        .end(detail || (code === 403 ? '请从本机的 Trivae 云端应用完成一次激活。' : '云端暂时不可用，请稍后刷新。'))
+    }
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Frame-Options', 'DENY')
     res.setHeader('Referrer-Policy', 'no-referrer')
-    if ('http://' + headers.host !== origin || (headers.origin && headers.origin !== origin)
-      || (method !== 'GET' && method !== 'HEAD' && headers.origin !== origin)) return reject()
-    if (method === 'GET' && url === '/_open') return res.writeHead(200, {'Content-Type':'text/html'}).end(bootstrap)
+
+    // Host + Origin + Sec-Fetch-Site 联合拦截跨站与本机其他端口（same-site）访问。
+    const fetchSite = headers['sec-fetch-site']
+    if (
+      'http://' + headers.host !== origin
+      || (headers.origin && headers.origin !== origin)
+      || (method !== 'GET' && method !== 'HEAD' && headers.origin !== origin)
+      || (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none')
+    ) return reject()
+
+    if (method === 'GET' && url === '/_open') {
+      return res.writeHead(200, { 'Content-Type': 'text/html;charset=utf-8' }).end(bootstrap)
+    }
     if (method === 'POST' && url === '/_session') {
-      if (!ticket || headers['x-ticket'] !== ticket || Date.now() > expires) return reject()
-      ticket = undefined
-      session = random()
-      return res.writeHead(200, {'Content-Type':'text/plain'}).end(session)
+      pruneTickets()
+      const matchedTicket = matchToken(headers['x-ticket'], tickets.keys())
+      if (!matchedTicket) return reject()
+      tickets.delete(matchedTicket)
+      const currentList = activeSessions()
+      const previousToken = matchToken(headers['x-trivae-session'], currentList.map(item => item.token))
+      const nextToken = random()
+      const nextList = currentList.filter(item => item.token !== previousToken)
+      nextList.push({ token: nextToken, expiresAt: now() + sessionTtlMs })
+      const trimmed = nextList.slice(-maxSessions)
+      try {
+        saveSessions(sessionFile, trimmed)
+      } catch {
+        return reject(503, '保存本机授权会话失败，请稍后重试。')
+      }
+      sessions = trimmed
+      return res.writeHead(200, { 'Content-Type': 'text/plain;charset=utf-8' }).end(nextToken)
     }
-    if (method === 'GET' && /^\/(?:admin\/?)?(?:\?|$)/.test(url)) {
-      return res.writeHead(200, {'Content-Type':'text/html'}).end(shell)
+    if (method === 'GET' && /^\/(?:(?:admin|digests)(?:\/[^?]*)?)?(?:\?|$)/.test(url)) {
+      return res.writeHead(200, { 'Content-Type': 'text/html;charset=utf-8' }).end(shell)
     }
+
+    const currentList = activeSessions()
+    if (currentList.length !== sessions.length) sessions = currentList
     const asset = method === 'GET' && /^\/(?:favicon\.svg|assets\/[a-zA-Z0-9_-]+\.(?:js|css))$/.test(url)
-    if (!session || (!asset && headers['x-trivae-session'] !== session)) return reject()
-    if (method === 'POST' && url === '/api/admin/auth/logout') {
-      session = undefined
-      return res.writeHead(200, {'Content-Type':'application/json'}).end('{"status":"ok"}')
-    }
+    const activeToken = matchToken(headers['x-trivae-session'], currentList.map(item => item.token))
+    if (currentList.length === 0 || (!asset && !activeToken)) return reject()
+
+    let path
     try {
-      const path = decodeURIComponent(url.split('?')[0])
-      if (!path.startsWith('/') || path.startsWith('//') || /^\/api\/traces\/.*\/(path|reveal)\/?$/.test(path)) return reject()
-      if (path === '/api/admin/auth/login') return reject()
+      path = decodeURIComponent(url.split('?')[0])
+    } catch {
+      return reject()
+    }
+    if (!path.startsWith('/') || path.startsWith('//') || /^\/api\/traces\/.*\/(path|reveal)\/?$/.test(path)) return reject()
+    if (path === '/api/admin/auth/login') return reject()
+    if (method === 'POST' && path === '/api/admin/auth/logout') {
+      if (!activeToken) return reject()
+      const remaining = currentList.filter(item => item.token !== activeToken)
+      try {
+        saveSessions(sessionFile, remaining)
+      } catch {
+        return reject(503, '注销本机授权会话失败，请稍后重试。')
+      }
+      sessions = remaining
+      return res.writeHead(200, { 'Content-Type': 'application/json;charset=utf-8' }).end('{"status":"ok"}')
+    }
+
+    try {
       const remote = await upstream()
       const forward = { host: '127.0.0.1:8000', 'x-forwarded-host': headers.host }
       for (const key of ['content-type', 'accept', 'x-trivae-filename']) {
@@ -233,7 +402,7 @@ if (import.meta.main) {
   }
   process.on('SIGTERM', shutdown)
   process.on('SIGINT', shutdown)
-  const { server, issue } = gateway(ensureTunnel)
+  const { server, issue } = gateway(ensureTunnel, { sessionFile: defaultSessionFile })
   server.listen(18710, '127.0.0.1', () => {
     const control = dir + '/open.sock'
     rmSync(control, { force: true })

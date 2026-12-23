@@ -312,6 +312,32 @@ describe('AdminConsole', () => {
     expect(wrapper.find('[data-testid="admin-tab-overview"]').exists()).toBe(true)
   })
 
+  it('clears stale authenticated state when logout invalidates local proxy session, and shows error on logout failure', async () => {
+    vi.mocked(adminApi.authStatus)
+      .mockResolvedValueOnce({ auth_required: true, authenticated: true, local_only_blocked: false })
+      .mockRejectedValueOnce(new Error('当前浏览器尚未授权，请先打开本机「Trivae 云端」完成一次绑定。'))
+    vi.mocked(adminApi.logout)
+      .mockRejectedValueOnce(new Error('注销本机授权会话失败，请稍后重试。'))
+      .mockResolvedValueOnce({ status: 'ok' })
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="admin-tab-overview"]').exists()).toBe(true)
+
+    await wrapper.find('.admin-sidebar-foot button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-logout-error"]').text()).toContain('注销本机授权会话失败')
+    expect(wrapper.find('[data-testid="admin-tab-overview"]').exists()).toBe(true)
+
+    await wrapper.find('.admin-sidebar-foot button').trigger('click')
+    await flushPromises()
+
+    expect(adminApi.logout).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="admin-tab-overview"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前浏览器尚未授权')
+    wrapper.unmount()
+  })
+
   it('only uploads the selected sample on confirmation and opens its own scope', async () => {
     window.history.replaceState(null, '', '/admin?tab=setup')
     vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
