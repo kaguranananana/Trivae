@@ -16,6 +16,7 @@ from trivae.config.runtime_control import (
     RuntimeControlConfig,
     default_control_database_path,
     excluded_digest_session_ids,
+    priority_digest_session_ids,
     resolve_effective_model_settings,
 )
 from trivae.config.runtime_control_store import read_control_config_readonly
@@ -88,6 +89,8 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
 
     control_config = read_control_config_readonly(default_control_database_path(database))
     excluded_sessions = excluded_digest_session_ids(control_config)
+    priority_sessions = priority_digest_session_ids(control_config)
+    preferences = "" if control_config is None else control_config.digest.preferences
     # 断点续跑按原快照修订锁定上界，防止实时采集新消息推高全局 revision 误伤原窗口或提前跳过新消息。
     saved_bounds = read_saved_inventory_bounds(directory) if resume else None
     saved_revision = None if saved_bounds is None else saved_bounds[0]
@@ -134,7 +137,14 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         report = await DigestGenerator(
             batch_completion,
             synthesis_completion=synthesis_completion,
-        ).generate(snapshot, directory, run_id=run_id, resume=resume)
+        ).generate(
+            snapshot,
+            directory,
+            run_id=run_id,
+            resume=resume,
+            priority_session_ids=priority_sessions,
+            preferences=preferences,
+        )
         write_digest_files(report, directory)
         return report
     except Exception:

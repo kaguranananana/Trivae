@@ -1293,7 +1293,7 @@ def test_digest_group_exclusion_from_control_store_and_incremental_window(
 def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path: Path) -> None:
     """多批模式首轮返回精炼召回候选，最终报告采用综合阶段结合原文生成的详细正文并保留原来源绑定。"""
 
-    from trivae.digest.generator import _BATCH_RECALL_INSTRUCTIONS, _SINGLE_BATCH_INSTRUCTIONS
+    from trivae.digest.prompts import _BATCH_RECALL_INSTRUCTIONS, _SINGLE_BATCH_INSTRUCTIONS
 
     # 多批（两群）
     multi_db = tmp_path / "multi.sqlite3"
@@ -1473,3 +1473,211 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
         database, start_timestamp=0, end_timestamp=t2 + 120_000, after_revision=sent_day2["through_revision"]
     )
     assert [msg.source_message_id for msg in day3_snap.messages] == ["day3-early"]
+
+
+def test_priority_group_orders_batches_injects_preferences_and_sorts_output(tmp_path: Path) -> None:
+    """重点关注群优先分批并走精读提示，普通群走严审；输出与邮件按重点群 -> 跨群汇总速递 -> 普通群排序。"""
+
+    database = tmp_path / "priority.sqlite3"
+    _import(database, tmp_path, [make_message("n1", 1, 1000, "普通群干货工具 https://example.com/normal")], group="111", name="普通群")
+    _import(database, tmp_path, [make_message("n2", 2, 1100, "A公司秋招内推 https://example.com/a 内推码 AAA")], group="111", name="普通群")
+    _import(database, tmp_path, [make_message("p1", 1, 1200, "奶龙群核心路由检测 https://example.com/check")], group="999", name="奶龙群")
+    _import(database, tmp_path, [make_message("p2", 2, 1300, "B公司秋招内推 https://example.com/b 内推码 BBB")], group="999", name="奶龙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
+
+    prompts: list[str] = []
+
+    def complete(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            # 尽管 qq:999 字典序在 qq:111 之后，重点群必须排第一批
+            assert "当前群：奶龙群" in prompt
+            assert "重点关注群（精读模式）" in prompt
+            assert "关注资源链接，跳过游戏排障" in prompt
+            return json.dumps({"items": [
+                {**_item("m3", "https://example.com/check"), "category": "tools", "title": "路由检测工具"},
+                {**_item("m4", "B公司秋招内推 https://example.com/b 内推码 BBB"), "category": "career", "title": "B公司内推"},
+            ]}, ensure_ascii=False)
+        if len(prompts) == 2:
+            assert "当前群：普通群" in prompt
+            assert "普通群（严审模式）" in prompt
+            assert "关注资源链接，跳过游戏排障" in prompt
+            return json.dumps({"items": [
+                {**_item("m1", "https://example.com/normal"), "category": "tools", "title": "普通群工具"},
+                {**_item("m2", "A公司秋招内推 https://example.com/a 内推码 AAA"), "category": "career", "title": "A公司内推"},
+            ]}, ensure_ascii=False)
+        material = json.loads(prompt.rsplit("\n", 1)[-1])
+        tiers = {cand["title"]: cand["group_tier"] for cand in material["items"]}
+        assert tiers == {"路由检测工具": "priority", "B公司内推": "priority", "普通群工具": "normal", "A公司内推": "normal"}
+        # 故意把普通群条目放最前、重点群放最后，验证程序确定性重排
+        return json.dumps({"items": [
+            {**_item("m1", "https://example.com/normal"), "category": "tools", "title": "普通群工具", "sources": ["r3"]},
+            {
+                "category": "career", "merged": True, "title": "秋招内推速递",
+                "summary": "- A公司：https://example.com/a 内推码 AAA\n- B公司：https://example.com/b 内推码 BBB",
+                "why_it_matters": "集中查看内推入口。", "action": "按需投递。",
+                "sources": ["r2", "r4"],
+            },
+            {**_item("m3", "https://example.com/check"), "category": "tools", "title": "路由检测工具", "sources": ["r1"]},
+        ]}, ensure_ascii=False)
+
+    report = asyncio.run(
+        DigestGenerator(complete).generate(
+            snapshot,
+            tmp_path / "out",
+            run_id="prio-test",
+            priority_session_ids={"qq:999"},
+            preferences="关注资源链接，跳过游戏排障",
+        )
+    )
+    assert [item["title"] for item in report["items"]] == ["路由检测工具", "秋招内推速递", "普通群工具"]
+    assert report["items"][1]["merged"] is True
+    assert report["priority_session_ids"] == ["qq:999"]
+    _, text, document = render_digest(report)
+    assert text.index("群聊：奶龙群 · 重点关注") < text.index("跨群汇总速递") < text.index("群聊：普通群")
+    assert document.index("群聊：奶龙群 · 重点关注") < document.index("跨群汇总速递") < document.index("群聊：普通群")
+
+
+def test_synthesis_allows_cross_group_only_for_merged_and_keeps_grounding(tmp_path: Path) -> None:
+    """跨群汇总速递仅在显式 merged=True 时放行，且仍强制原文连续摘录与类型校验。"""
+
+    database = tmp_path / "merged.sqlite3"
+    _import(database, tmp_path, [make_message("one", 1, 1000, "A公司内推码 111")], group="111", name="群A")
+    _import(database, tmp_path, [make_message("two", 2, 1500, "B公司内推码 222")], group="222", name="群B")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
+    sources = {item.handle: item for item in make_excerpts(snapshot)}
+    references = {"r1": {"id": "m1", "quote": "A公司内推码 111"}, "r2": {"id": "m2", "quote": "B公司内推码 222"}}
+
+    merged_ok = parse_synthesis(
+        json.dumps({"items": [{**_item("m1", "A公司内推码 111"), "merged": True, "sources": ["r1", "r2"]}]}, ensure_ascii=False),
+        sources,
+        references,
+    )
+    assert len(merged_ok) == 1 and merged_ok[0]["merged"] is True
+
+    with pytest.raises(ValueError, match="merged 字段必须为布尔值"):
+        parse_synthesis(
+            json.dumps({"items": [{**_item("m1", "A公司内推码 111"), "merged": "yes", "sources": ["r1"]}]}, ensure_ascii=False),
+            sources,
+            references,
+        )
+
+    bad_refs = {"r1": {"id": "m1", "quote": "编造的摘录"}, "r2": {"id": "m2", "quote": "B公司内推码 222"}}
+    with pytest.raises(ValueError, match="摘录与原文不符"):
+        parse_synthesis(
+            json.dumps({"items": [{**_item("m1", "编造的摘录"), "merged": True, "sources": ["r1", "r2"]}]}, ensure_ascii=False),
+            sources,
+            bad_refs,
+        )
+
+
+def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_trace(tmp_path: Path) -> None:
+    """进度统计必须与续跑共用成功判定：校验失败批次不得计入已完成（含新版与旧版 Trace）。"""
+
+    from trivae.digest.generator import count_completed_batches
+
+    database = tmp_path / "progress.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "有效经验一")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("b", 2, 2000, "有效经验二")], group="222", name="乙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+
+    # 1. 第 1 批通过，第 2 批连续两次摘录校验失败 -> 仅计 1 批
+    calls = 0
+
+    def fail_second_validation(prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return json.dumps({"items": [_item("m1", "有效经验一")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m2", "编造的不存在摘录")]}, ensure_ascii=False)
+
+    dir_two = tmp_path / "two-batches"
+    with pytest.raises(ValueError, match="摘录与原文不符"):
+        asyncio.run(DigestGenerator(fail_second_validation).generate(snapshot, dir_two, run_id="r-two"))
+    assert count_completed_batches(dir_two) == 1
+
+    # 模拟不含 stage_verified 的旧版 Trace，仍应精准剔除校验失败的 batch-2
+    legacy_lines = [
+        line for line in (dir_two / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("event") != "stage_verified"
+    ]
+    (dir_two / "trace.jsonl").write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
+    assert count_completed_batches(dir_two) == 1
+
+    # 2. 第 1 批引用其他批次中真实存在的原文（连续两次被拒）-> 批内作用域校验必须拦截，计 0 批
+    dir_first_fail = tmp_path / "first-fail"
+    with pytest.raises(ValueError, match="本批输入之外的来源"):
+        asyncio.run(
+            DigestGenerator(lambda _p: json.dumps({"items": [_item("m2", "有效经验二")]}, ensure_ascii=False)).generate(
+                snapshot, dir_first_fail, run_id="r-first-fail"
+            )
+        )
+    assert count_completed_batches(dir_first_fail) == 0
+
+    # 3. 旧版续跑（batch-1 复用、batch-2 成功且无 stage_verified、batch-3 中断）-> 必须准确计 2 批
+    _import(database, tmp_path, [make_message("c", 3, 2500, "有效经验三")], group="333", name="丙群")
+    snap3 = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+    dir_legacy_resume = tmp_path / "legacy-resume"
+    step = 0
+
+    def legacy_run(prompt: str) -> str:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return '{"items":[]}'
+        raise CompletionProviderError("HTTP 520 on batch-2")
+
+    with pytest.raises(CompletionProviderError):
+        asyncio.run(DigestGenerator(legacy_run).generate(snap3, dir_legacy_resume, run_id="r-leg"))
+    step = 0
+
+    def legacy_run2(prompt: str) -> str:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return '{"items":[]}'
+        raise CompletionProviderError("HTTP 520 on batch-3")
+
+    with pytest.raises(CompletionProviderError):
+        asyncio.run(DigestGenerator(legacy_run2).generate(snap3, dir_legacy_resume, run_id="r-leg", resume=True))
+    # 剥离全部 stage_verified 模拟旧版生成器续跑产出的 Trace（仅保留 reused_completed_stage + response）
+    stripped = [
+        line for line in (dir_legacy_resume / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("event") != "stage_verified"
+    ]
+    (dir_legacy_resume / "trace.jsonl").write_text("\n".join(stripped) + "\n", encoding="utf-8")
+    assert count_completed_batches(dir_legacy_resume) == 2
+
+    # 4. 禁止 resume=False 覆盖已存在生成产物的目录
+    with pytest.raises(FileExistsError):
+        asyncio.run(DigestGenerator(lambda _p: '{"items":[]}').generate(snapshot, dir_two, run_id="r-overwrite"))
+
+
+def test_normal_group_keeps_strict_tier_without_priority_groups_and_hides_unreferenced_priority(tmp_path: Path) -> None:
+    """无重点群时普通群仍保持严审模式；未出现在报告引用中的重点群 ID 不写入报告。"""
+
+    database = tmp_path / "normal-only.sqlite3"
+    _import(database, tmp_path, [make_message("a", 1, 1000, "普通群经验")], group="111", name="甲群")
+    _import(database, tmp_path, [make_message("b", 2, 2000, "乙群经验")], group="222", name="乙群")
+    snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
+
+    seen_prompts: list[str] = []
+
+    def complete(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        if len(seen_prompts) == 1:
+            assert "普通群（严审模式）" in prompt
+            return json.dumps({"items": [_item("m1", "普通群经验")]}, ensure_ascii=False)
+        if len(seen_prompts) == 2:
+            assert "普通群（严审模式）" in prompt
+            return '{"items":[]}'
+        assert "group_tier" in prompt
+        return json.dumps({"items": [{**_item("m1", "普通群经验"), "sources": ["r1"]}]}, ensure_ascii=False)
+
+    report = asyncio.run(
+        DigestGenerator(complete).generate(
+            snapshot, tmp_path / "out", run_id="normal-only", priority_session_ids={"qq:777"}
+        )
+    )
+    assert len(seen_prompts) == 3
+    assert report["priority_session_ids"] == []

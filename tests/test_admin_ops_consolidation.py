@@ -580,3 +580,163 @@ def test_trace_export_and_import_diagnostics_and_auth_gate(admin_env, tmp_path: 
         locked_client.close()
     finally:
         locked_app.close()
+
+
+def test_digest_preferences_group_priority_preview_resume_and_dismiss(admin_env) -> None:
+    client, db_path, _, _ = admin_env
+
+    # 1. 阅读偏好读写与校验
+    assert client.patch("/api/admin/config", json={"digest": {"preferences": 123}}).status_code == 400
+    assert client.patch("/api/admin/config", json={"digest": {"preferences": "x" * 4001}}).status_code == 400
+    saved_prefs = client.patch("/api/admin/config", json={"digest": {"preferences": "  关注资源链接与工程实操  "}})
+    assert saved_prefs.status_code == 200
+    assert saved_prefs.json()["config"]["digest"]["preferences"] == "关注资源链接与工程实操"
+    assert client.get("/api/admin/digests/status").json()["preferences"] == "关注资源链接与工程实操"
+
+    # 2. 群聊重点关注档位读写与校验
+    assert client.patch("/api/admin/groups/10001", json={"digest_priority": "high"}).status_code == 400
+    prio_resp = client.patch("/api/admin/groups/10001", json={"digest_priority": "priority"})
+    assert prio_resp.status_code == 200
+    assert prio_resp.json()["rule"]["digest_priority"] == "priority"
+    groups_payload = client.get("/api/admin/groups?include_stats=false").json()["groups"]
+    g10001 = next(g for g in groups_payload if g["group_id"] == "10001")
+    assert g10001["rule"]["digest_priority"] == "priority"
+
+    # 3. 预览失败保留已跑完批次进度，无需 SMTP 配置即可断点续跑
+    async def fail_preview(_db: Path, directory: Path, *, run_id: str, **_kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "inventory.json").write_text(
+            json.dumps({"revision": 1, "after_revision": None, "messages": []}),
+            encoding="utf-8",
+        )
+        (directory / "trace.jsonl").write_text(
+            json.dumps({"stage": "batch-1", "event": "response", "content": '{"items":[]}', "observation": None}) + "\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError("simulated preview interruption")
+
+    with patch("trivae.interfaces.web.admin_digest.generate_report", side_effect=fail_preview):
+        start_resp = client.post("/api/admin/digests/preview", json={"date": "2026-12-22"})
+        assert start_resp.status_code == 202
+        preview_id = start_resp.json()["job"]["run_id"]
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+
+    st_after_fail = client.get("/api/admin/digests/status").json()
+    failed_preview = next(r for r in st_after_fail["runs"] if r["run_id"] == preview_id)
+    assert failed_preview["kind"] == "preview"
+    assert failed_preview["status"] == "generation_failed"
+    assert failed_preview["can_resume"] is True
+    assert failed_preview["can_dismiss"] is True
+    assert failed_preview["completed_batches"] == 1
+
+    resumed_flags: list[bool] = []
+
+    async def resume_preview(_db: Path, directory: Path, *, run_id: str, resume: bool = False, **_kwargs):
+        resumed_flags.append(resume)
+        payload = {
+            "run_id": run_id, "window_start": "2026-12-22T00:00:00+08:00",
+            "window_end": "2026-12-23T00:00:00+08:00", "group_count": 1,
+            "root_message_count": 1, "batch_count": 1, "revision": 1, "items": [], "sources": {},
+        }
+        (directory / "report.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+    with patch("trivae.interfaces.web.admin_digest.generate_report", side_effect=resume_preview):
+        resume_resp = client.post(f"/api/admin/digests/{preview_id}/resume", json={})
+        assert resume_resp.status_code == 202
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+    assert resumed_flags == [True]
+    resumed_row = next(r for r in client.get("/api/admin/digests/status").json()["runs"] if r["run_id"] == preview_id)
+    assert resumed_row["status"] == "preview" and resumed_row["has_report"] is True
+
+    # 4. 忽略失败的正式任务和预览任务后不再展示在列表中；已发送任务禁止忽略
+    state_path = db_path.with_name("trivae.digest.sqlite3")
+    fail_dir = db_path.parent / "digests" / "20261221-fail-formal"
+    fail_dir.mkdir(parents=True, exist_ok=True)
+    state = SQLiteDigestState(state_path)
+    state.create("20261221-fail-formal", "2026-12-21", 1000, 2000, fail_dir, "2026-12-21T22:00:00+08:00")
+    state.update("20261221-fail-formal", "generation_failed", error="timeout")
+    state.create("20261220-sent-formal", "2026-12-20", 500, 1000, fail_dir, "2026-12-20T22:00:00+08:00")
+    state.update("20261220-sent-formal", "sent", revision=1, sent_at="2026-12-20T22:01:00+08:00")
+    state.close()
+
+    assert client.post("/api/admin/digests/20261220-sent-formal/dismiss").status_code == 409
+    dismiss_resp = client.post("/api/admin/digests/20261221-fail-formal/dismiss")
+    assert dismiss_resp.status_code == 200
+    remaining_ids = {r["run_id"] for r in client.get("/api/admin/digests/status").json()["runs"]}
+    assert "20261221-fail-formal" not in remaining_ids
+    assert "20261220-sent-formal" in remaining_ids
+
+
+def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_ids(admin_env, tmp_path: Path) -> None:
+    """走真实 generate_report + DigestGenerator：预览建目录不冲突、中断可续跑且前台详情不泄露未参与重点群 ID。"""
+
+    from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
+
+    client, db_path, _, _ = admin_env
+    # 导入第二个群形成 2 批，并把一个未参与本期消息的群 qq:77777 设为重点关注
+    now_ms = int(datetime.now(TIMEZONE).timestamp() * 1000)
+    raw2 = tmp_path / "raw2"
+    raw2.mkdir()
+    export2 = write_export(
+        raw2, "二号群(10002).json",
+        [make_message("m2", 1, now_ms - 30_000, "二号群分享 https://github.com/example/two")],
+        chat_name="二号群", peer_uid="10002", version="0.1.0",
+    )
+    with SQLiteCanonicalStore(db_path) as store:
+        SharedImporter(store).import_paths((export2,))
+    assert client.patch("/api/admin/groups/77777", json={"digest_priority": "priority"}).status_code == 200
+
+    # 1. 首次预览真实走 DigestGenerator，在第 2 批中断；验证无 FileExistsError 且精准记录 1 批进度
+    call_count = 0
+    fail_second = True
+
+    async def fake_complete(_self, prompt: str, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if "当前群：技术群" in prompt:
+            body = json.dumps({"items": [{
+                "category": "tools", "title": "Trivae 项目", "summary": "开源项目推荐",
+                "why_it_matters": "直接可用", "action": "",
+                "sources": [{"id": "m1", "quote": "https://github.com/example/trivae"}],
+            }]}, ensure_ascii=False)
+            return CompletionResult(content=body, observation=CompletionObservation(finish_reason="stop"))
+        if "当前群：二号群" in prompt:
+            if fail_second:
+                raise CompletionProviderError("HTTP 520")
+            return CompletionResult(content='{"items":[]}', observation=CompletionObservation(finish_reason="stop"))
+        synth = json.dumps({"items": [{
+            "category": "tools", "title": "Trivae 项目", "summary": "开源项目推荐。",
+            "why_it_matters": "直接可用。", "action": "", "sources": ["r1"],
+        }]}, ensure_ascii=False)
+        return CompletionResult(content=synth, observation=CompletionObservation(finish_reason="stop"))
+
+    with patch("trivae.query.runtime.openai_adapter.OpenAIAgentsRuntimeAdapter.complete_text_with_observation", fake_complete):
+        resp = client.post("/api/admin/digests/preview", json={})
+        assert resp.status_code == 202
+        preview_id = resp.json()["job"]["run_id"]
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+
+        st_failed = client.get("/api/admin/digests/status").json()
+        assert "FileExistsError" not in (st_failed["job"]["last_error"] or "")
+        failed_entry = next(r for r in st_failed["runs"] if r["run_id"] == preview_id)
+        assert failed_entry["status"] == "generation_failed"
+        assert failed_entry["can_resume"] is True
+        assert failed_entry["completed_batches"] == 1
+
+        # 2. 断点续跑预览：复用 batch-1，只补跑 batch-2 和 synthesis
+        fail_second = False
+        calls_before = call_count
+        resume_resp = client.post(f"/api/admin/digests/{preview_id}/resume", json={})
+        assert resume_resp.status_code == 202
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+        assert call_count - calls_before == 2
+
+    # 3. 校验报告与前台只读详情不泄露未参与本期日报的重点群 ID（qq:77777）
+    report_json = json.loads((db_path.parent / "digests" / preview_id / "report.json").read_text(encoding="utf-8"))
+    assert report_json["priority_session_ids"] == []
+    public_detail = client.get(f"/api/digests/{preview_id}")
+    assert public_detail.status_code == 200
+    detail_payload = public_detail.json()
+    assert "priority_session_ids" not in detail_payload
+    assert "77777" not in json.dumps(detail_payload)

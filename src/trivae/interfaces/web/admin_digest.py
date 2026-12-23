@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
-import sqlite3
 import threading
 import time
-from contextlib import closing
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
@@ -19,6 +16,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from trivae.bootstrap.application import TrivaeApplication
 from trivae.bootstrap.digest import (
     deliver_existing_report,
+    digest_lock,
     generate_report,
     probe_digest_lock_busy,
     resume_and_deliver_report,
@@ -26,25 +24,29 @@ from trivae.bootstrap.digest import (
 )
 from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.runtime_control_store import RuntimeControlStore
-from trivae.data.storage.sqlite_digest import SENDABLE_STATUSES, non_resumable_reason
+from trivae.data.storage.sqlite_digest import (
+    RESUMABLE_STATUSES,
+    SENDABLE_STATUSES,
+    SQLiteDigestState,
+    non_resumable_reason,
+    read_preview_meta,
+    read_saved_inventory_bounds,
+    write_preview_meta,
+)
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailSettings
 
 from .admin_auth import AdminAuthGate
 from .admin_models import project_config, require_selectable
 from .admin_ops import resolve_mail_settings
-from .digest_routes import _report_day
+from .digest_routes import _digest_output_dir as digest_output_dir
+from .digest_routes import _digest_state_path as digest_state_path
+from .digest_routes import list_admin_digest_runs
+from .digest_routes import query_digest_state as _query_digest_state
+from .digest_routes import report_summary as _report_summary
 
 DigestAction = Literal["preview", "run", "resume", "send"]
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,96}$")
-
-
-def digest_state_path(database_path: Path) -> Path:
-    return database_path.with_name(f"{database_path.stem}.digest.sqlite3")
-
-
-def digest_output_dir(database_path: Path) -> Path:
-    return database_path.parent / "digests"
 
 
 def _parse_optional_iso_date(raw: Any, *, field_name: str) -> date | None:
@@ -76,101 +78,6 @@ def _validate_run_id(run_id: str) -> str:
     if not _SAFE_RUN_ID_RE.fullmatch(cleaned):
         raise HTTPException(400, detail={"error_code": "INVALID_RUN_ID", "message": f"非法的日报运行 ID：{run_id!r}"})
     return cleaned
-
-
-def _query_digest_state(state_path: Path, sql: str, params: tuple[object, ...]) -> list[dict[str, Any]]:
-    if not state_path.is_file():
-        return []
-    try:
-        with closing(sqlite3.connect(state_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            has_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'digest_runs'").fetchone()
-            if has_table is None:
-                return []
-            return [dict(row) for row in conn.execute(sql, params).fetchall()]
-    except sqlite3.Error:
-        return []
-
-
-def _report_summary(report_dir: Path) -> tuple[bool, int | None, int | None, str | None]:
-    report_path = report_dir / "report.json"
-    if not report_path.is_file():
-        return False, None, None, None
-    try:
-        parsed = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False, None, None, None
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
-        return False, None, None, None
-    return True, len(parsed["items"]), int(parsed.get("root_message_count") or 0), _report_day(parsed)
-
-
-def list_admin_digest_runs(database_path: Path, *, busy: bool, limit: int = 20) -> list[dict[str, object]]:
-    """合并正式运行状态表与近期预览样稿，暴露失败原因与可恢复动作。"""
-
-    all_state_rows = _query_digest_state(
-        digest_state_path(database_path),
-        "SELECT run_id, day, status, through_revision, report_directory, created_at, sent_at, last_error "
-        "FROM digest_runs ORDER BY created_at DESC, run_id DESC",
-        (),
-    )
-    runs: list[dict[str, object]] = []
-    seen_ids: set[str] = set()
-
-    for row in all_state_rows[:limit]:
-        run_id = str(row.get("run_id") or "")
-        if not run_id or run_id in seen_ids:
-            continue
-        seen_ids.add(run_id)
-        status = str(row.get("status") or "unknown")
-        has_report, item_count, message_count, _ = _report_summary(Path(str(row.get("report_directory") or "")))
-        runs.append({
-            "run_id": run_id,
-            "kind": "formal",
-            "day": str(row.get("day") or ""),
-            "status": status,
-            "created_at": str(row.get("created_at") or ""),
-            "sent_at": None if row.get("sent_at") is None else str(row["sent_at"]),
-            "last_error": None if row.get("last_error") is None else str(row["last_error"]),
-            "has_report": has_report,
-            "item_count": item_count,
-            "root_message_count": message_count,
-            "can_resume": (not busy) and non_resumable_reason(row, all_state_rows) is None,
-            "can_send": (not busy) and has_report and status in SENDABLE_STATUSES,
-        })
-
-    output_dir = digest_output_dir(database_path)
-    if output_dir.is_dir():
-        preview_dirs = sorted(
-            (p for p in output_dir.iterdir() if p.is_dir() and p.name.startswith("preview-") and _SAFE_RUN_ID_RE.fullmatch(p.name)),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for folder in preview_dirs[:10]:
-            if folder.name in seen_ids:
-                continue
-            has_report, item_count, message_count, report_day = _report_summary(folder)
-            if not has_report:
-                continue
-            seen_ids.add(folder.name)
-            created_iso = datetime.fromtimestamp(folder.stat().st_mtime, tz=TIMEZONE).isoformat(timespec="seconds")
-            runs.append({
-                "run_id": folder.name,
-                "kind": "preview",
-                "day": report_day or created_iso[:10],
-                "status": "preview",
-                "created_at": created_iso,
-                "sent_at": None,
-                "last_error": None,
-                "has_report": True,
-                "item_count": item_count,
-                "root_message_count": message_count,
-                "can_resume": False,
-                "can_send": False,
-            })
-
-    runs.sort(key=lambda item: str(item["created_at"]), reverse=True)
-    return runs[:limit]
 
 
 class DigestJobRunner:
@@ -261,38 +168,39 @@ class DigestJobRunner:
         current = datetime.now(TIMEZONE)
         if target_date is None:
             start, end, label = current - timedelta(days=1), current, "近 24 小时"
+            day_label = current.date().isoformat()
         else:
             start = datetime.combine(target_date, dt_time.min, TIMEZONE)
             end, label = start + timedelta(days=1), target_date.isoformat()
+            day_label = target_date.isoformat()
         run_id = "preview-" + current.strftime("%Y%m%d-%H%M%S-%f")
         directory = self._output_dir / run_id
+        meta: dict[str, Any] = {
+            "run_id": run_id, "day": day_label, "created_at": current.isoformat(timespec="seconds"),
+            "start_timestamp": int(start.timestamp() * 1000), "end_timestamp": int(end.timestamp() * 1000),
+            "status": "generating", "last_error": None,
+        }
 
         def _exec() -> dict[str, object]:
             # 预览使用独立目录且不碰正式交付状态表，不占用正式日报锁，避免阻塞 22:00 定时晚报。
-            report = asyncio.run(
-                generate_report(
-                    self._database_path,
-                    directory,
-                    run_id=run_id,
-                    start=int(start.timestamp() * 1000),
-                    end=int(end.timestamp() * 1000),
-                    model_id=model_id,
+            write_preview_meta(directory, meta)
+            try:
+                report = asyncio.run(
+                    generate_report(
+                        self._database_path, directory, run_id=run_id,
+                        start=meta["start_timestamp"], end=meta["end_timestamp"], model_id=model_id,
+                    )
                 )
-            )
-            return {
-                "status": "preview",
-                "run_id": run_id,
-                "items": len(report["items"]),
-                "messages": report["root_message_count"],
-                "batches": report["batch_count"],
-            }
+            except Exception as exc:
+                write_preview_meta(directory, {**meta, "status": "generation_failed", "last_error": f"{type(exc).__name__}: {exc}"})
+                raise
+            write_preview_meta(directory, {**meta, "status": "preview", "last_error": None})
+            return {"status": "preview", "run_id": run_id, "items": len(report["items"]),
+                    "messages": report["root_message_count"], "batches": report["batch_count"]}
 
         return self._start_job(
-            action="preview",
-            initial_run_id=run_id,
-            start_event=f"后台手动触发日报预览（{label}）",
-            fn=_exec,
-            check_formal_lock=False,
+            action="preview", initial_run_id=run_id, start_event=f"后台手动触发日报预览（{label}）",
+            fn=_exec, check_formal_lock=False,
         )
 
     def trigger_run(
@@ -309,6 +217,75 @@ class DigestJobRunner:
             )
 
         return self._start_job(action="run", initial_run_id=None, start_event=f"后台手动触发正式日报生成并发送（{day_label}）", fn=_exec)
+
+    def _resolve_preview_dir(self, run_id: str) -> Path:
+        base = self._output_dir.resolve()
+        candidate = (base / run_id).resolve()
+        if candidate.parent != base or not candidate.is_dir():
+            raise HTTPException(404, detail={"error_code": "DIGEST_RUN_NOT_FOUND", "message": f"未找到日报预览记录：{run_id}"})
+        return candidate
+
+    def trigger_resume_preview(self, *, run_id: str, model_id: str | None = None) -> dict[str, object]:
+        directory = self._resolve_preview_dir(run_id)
+        meta = read_preview_meta(directory)
+        if meta is None or read_saved_inventory_bounds(directory) is None:
+            raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": "该预览任务缺少有效快照，无法续跑；请重新生成"})
+        if str(meta.get("status") or "") not in RESUMABLE_STATUSES:
+            raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": "该预览任务当前不可续跑"})
+
+        def _exec() -> dict[str, object]:
+            write_preview_meta(directory, {**meta, "status": "generating", "last_error": None})
+            try:
+                report = asyncio.run(
+                    generate_report(
+                        self._database_path, directory, run_id=run_id,
+                        start=int(meta["start_timestamp"]), end=int(meta["end_timestamp"]),
+                        resume=True, model_id=model_id,
+                    )
+                )
+            except Exception as exc:
+                write_preview_meta(directory, {**meta, "status": "generation_failed", "last_error": f"{type(exc).__name__}: {exc}"})
+                raise
+            write_preview_meta(directory, {**meta, "status": "preview", "last_error": None})
+            return {"status": "preview", "run_id": run_id, "items": len(report["items"]),
+                    "messages": report["root_message_count"], "batches": report["batch_count"]}
+
+        return self._start_job(
+            action="resume", initial_run_id=run_id, start_event=f"后台手动续跑日报预览（{run_id}）",
+            fn=_exec, check_formal_lock=False,
+        )
+
+    def dismiss_run(self, *, run_id: str) -> dict[str, object]:
+        with self._lock:
+            if self._running and self._run_id == run_id:
+                raise HTTPException(409, detail={"error_code": "DIGEST_ALREADY_RUNNING", "message": "该日报任务正在运行，无法忽略"})
+        if run_id.startswith("preview-"):
+            directory = self._resolve_preview_dir(run_id)
+            meta = read_preview_meta(directory)
+            if meta is None or str(meta.get("status") or "") not in RESUMABLE_STATUSES:
+                raise HTTPException(409, detail={"error_code": "DIGEST_NOT_DISMISSABLE", "message": "仅可忽略未完成或失败的日报任务"})
+            write_preview_meta(directory, {**meta, "status": "dismissed"})
+            self._control_store.record_event(level="info", category="digest", message=f"已忽略失败的日报预览（{run_id}）")
+            return {"status": "dismissed", "run_id": run_id}
+        if not self._state_path.is_file():
+            raise HTTPException(404, detail={"error_code": "DIGEST_RUN_NOT_FOUND", "message": f"未找到日报运行记录：{run_id}"})
+        try:
+            with digest_lock(self._state_path):
+                state = SQLiteDigestState(self._state_path)
+                try:
+                    try:
+                        row = state.get(run_id)
+                    except ValueError as exc:
+                        raise HTTPException(404, detail={"error_code": "DIGEST_RUN_NOT_FOUND", "message": str(exc)}) from exc
+                    if str(row["status"]) not in RESUMABLE_STATUSES:
+                        raise HTTPException(409, detail={"error_code": "DIGEST_NOT_DISMISSABLE", "message": "仅可忽略未完成或失败的日报任务"})
+                    state.update(run_id, "dismissed", error=row.get("last_error"))
+                finally:
+                    state.close()
+        except RuntimeError as exc:
+            raise HTTPException(409, detail={"error_code": "DIGEST_ALREADY_RUNNING", "message": str(exc)}) from exc
+        self._control_store.record_event(level="info", category="digest", message=f"已忽略历史失败日报（{run_id}）")
+        return {"status": "dismissed", "run_id": run_id}
 
     def trigger_resume(self, *, run_id: str, settings: MailSettings, model_id: str | None = None) -> dict[str, object]:
         all_rows = _query_digest_state(
@@ -361,7 +338,13 @@ def digest_overview_summary(application: TrivaeApplication, runner: DigestJobRun
     job = runner.status()
     busy = bool(job["running"] or job["external_running"])
     config = application.control_store.read_config()
-    runs = list_admin_digest_runs(application.store.database_path, busy=busy, limit=1)
+    runs = list_admin_digest_runs(
+        application.store.database_path,
+        busy=busy,
+        local_busy=bool(job["running"]),
+        running_run_id=str(job["run_id"]) if job["running"] and job.get("run_id") else None,
+        limit=1,
+    )
     return {"schedule_paused": config.digest.schedule_paused, "job": job, "latest_run": runs[0] if runs else None}
 
 
@@ -386,10 +369,18 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         except Exception as exc:  # noqa: BLE001
             mail_error = str(exc)
 
-        runs = await asyncio.to_thread(list_admin_digest_runs, application.store.database_path, busy=busy, limit=25)
+        runs = await asyncio.to_thread(
+            list_admin_digest_runs,
+            application.store.database_path,
+            busy=busy,
+            local_busy=bool(job["running"]),
+            running_run_id=str(job["run_id"]) if job["running"] and job.get("run_id") else None,
+            limit=25,
+        )
         return {
             "job": job,
             "schedule_paused": config.digest.schedule_paused,
+            "preferences": config.digest.preferences,
             "effective_model": digest_model,
             "mail_configured": mail_configured,
             "recipient": recipient,
@@ -419,12 +410,22 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
     @router.post("/digests/{run_id}/resume", status_code=202)
     def admin_resume_digest_run(run_id: str, request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         auth.require(request)
-        job = runner.trigger_resume(
-            run_id=_validate_run_id(run_id),
-            settings=_require_digest_mail_settings(),
-            model_id=_validate_optional_model_id(payload.get("model_id")),
-        )
+        validated_id = _validate_run_id(run_id)
+        model_id = _validate_optional_model_id(payload.get("model_id"))
+        if validated_id.startswith("preview-"):
+            job = runner.trigger_resume_preview(run_id=validated_id, model_id=model_id)
+        else:
+            job = runner.trigger_resume(
+                run_id=validated_id,
+                settings=_require_digest_mail_settings(),
+                model_id=model_id,
+            )
         return {"started": True, "job": job}
+
+    @router.post("/digests/{run_id}/dismiss")
+    def admin_dismiss_digest_run(run_id: str, request: Request) -> dict[str, object]:
+        auth.require(request)
+        return runner.dismiss_run(run_id=_validate_run_id(run_id))
 
     @router.post("/digests/{run_id}/send", status_code=202)
     def admin_send_digest_run(run_id: str, request: Request) -> dict[str, object]:

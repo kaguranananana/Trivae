@@ -15,6 +15,33 @@ from trivae.retrieval.structured import MessageProjection
 
 RESUMABLE_STATUSES = frozenset({"generating", "generation_failed"})
 SENDABLE_STATUSES = frozenset({"ready", "send_not_submitted", "send_failed", "sending"})
+PREVIEW_META_FILENAME = "preview_meta.json"
+
+
+def read_preview_meta(directory: Path) -> dict[str, Any] | None:
+    """读取预览任务元数据（时间窗与失败状态）；缺失或损坏时返回 None。"""
+
+    meta_path = directory / PREVIEW_META_FILENAME
+    if not meta_path.is_file():
+        return None
+    try:
+        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    start = parsed.get("start_timestamp")
+    end = parsed.get("end_timestamp")
+    if isinstance(start, bool) or not isinstance(start, int) or isinstance(end, bool) or not isinstance(end, int):
+        return None
+    return parsed
+
+
+def write_preview_meta(directory: Path, meta: dict[str, Any]) -> None:
+    """落盘预览任务元数据，支持预览失败后断点续跑与忽略。"""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / PREVIEW_META_FILENAME).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def read_saved_inventory_bounds(directory: Path) -> tuple[int, int | None] | None:

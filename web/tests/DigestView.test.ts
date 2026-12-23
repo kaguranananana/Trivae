@@ -23,6 +23,7 @@ vi.mock('@/api/admin', () => ({
     triggerDigestRun: vi.fn(),
     resumeDigestRun: vi.fn(),
     sendDigestRun: vi.fn(),
+    dismissDigestRun: vi.fn(),
     patchConfig: vi.fn(),
   },
 }))
@@ -100,13 +101,14 @@ describe('DigestView', () => {
           index: 1,
           category: 'career',
           category_label: '招聘与面试',
-          title: '秋招面经复盘',
-          summary: '重点深挖 Agent 评测与上下文压缩。',
-          why_it_matters: '提前准备高频追问。',
+          merged: true,
+          title: '秋招内推速递',
+          summary: '- A公司内推\n- B公司内推',
+          why_it_matters: '集中投递。',
           action: '',
           urls: [],
-          session_ids: ['qq:10001'],
-          groups: ['Agent开发群'],
+          session_ids: ['qq:10001', 'qq:20002'],
+          groups: ['Agent开发群', '求职互助群'],
           sources: [],
         },
       ],
@@ -123,10 +125,14 @@ describe('DigestView', () => {
     expect(bodyMentions).toHaveLength(1)
     expect(bodyMentions[0]!.text()).toBe('@张三')
 
+    // 单群卡片追问锁定单群；跨群汇总速递卡追问放开全群范围并点明来源群
     await wrapper.find('[data-testid="digest-ask-0"]').trigger('click')
+    await wrapper.find('[data-testid="digest-ask-1"]').trigger('click')
     const emitted = wrapper.emitted('ask')
     expect(emitted).toBeTruthy()
     expect(emitted![0]![0]).toMatchObject({ sessionId: 'qq:10001' })
+    expect(emitted![1]![0]).toMatchObject({ sessionId: null })
+    expect((emitted![1]![0] as { prompt: string }).prompt).toContain('Agent开发群、求职互助群')
   })
 
   it('syncs selected digest detail on browser popstate back and forward navigation', async () => {
@@ -244,8 +250,10 @@ describe('DigestView', () => {
             has_report: false,
             item_count: null,
             root_message_count: null,
+            completed_batches: 3,
             can_resume: true,
             can_send: false,
+            can_dismiss: true,
           },
           {
             run_id: '20261221-ready',
@@ -258,8 +266,10 @@ describe('DigestView', () => {
             has_report: true,
             item_count: 2,
             root_message_count: 30,
+            completed_batches: null,
             can_resume: false,
             can_send: true,
+            can_dismiss: false,
           },
         ],
       })
@@ -307,10 +317,30 @@ describe('DigestView', () => {
       const wrapper = mount(DigestView)
       await flushPromises()
       expect(wrapper.find('[data-testid="digest-ops-bar"]').exists()).toBe(true)
-      // 有待处理记录时自动展开任务记录面板
+      // 默认不自动展开冗长任务报错面板，改为顶部一行轻量待处理提示条
+      expect(wrapper.find('[data-testid="digest-runs-panel"]').exists()).toBe(false)
+      const strip = wrapper.find('[data-testid="digest-actionable-strip"]')
+      expect(strip.exists()).toBe(true)
+      expect(strip.text()).toContain('已保留 3 批进度')
+      expect(wrapper.find('[data-testid="digest-strip-resume-20261222-fail"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="digest-strip-dismiss-20261222-fail"]').exists()).toBe(true)
+
+      // 手动展开任务记录面板后可见完整操作按钮
+      await wrapper.find('[data-testid="digest-toggle-runs"]').trigger('click')
       expect(wrapper.find('[data-testid="digest-runs-panel"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="digest-resume-20261222-fail"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="digest-send-20261221-ready"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="digest-dismiss-20261222-fail"]').exists()).toBe(true)
+
+      // 编辑并保存自定义阅读偏好
+      await wrapper.find('[data-testid="digest-toggle-prefs"]').trigger('click')
+      expect(wrapper.find('[data-testid="digest-prefs-panel"]').exists()).toBe(true)
+      await wrapper.find('[data-testid="digest-prefs-input"]').setValue('关注开源工具链接，跳过游戏排障')
+      await wrapper.find('[data-testid="digest-prefs-save"]').trigger('click')
+      await flushPromises()
+      expect(mockedAdminApi.patchConfig).toHaveBeenCalledWith({
+        digest: { preferences: '关注开源工具链接，跳过游戏排障' },
+      })
 
       // 切换定时日报开关
       await wrapper.find('[data-testid="digest-toggle-schedule"]').trigger('click')
@@ -581,6 +611,8 @@ describe('DigestView', () => {
     const wrapper = mount(DigestView)
     await flushPromises()
     expect(wrapper.find('.digest-alert-badge').text()).toBe('1 待处理')
+    expect(wrapper.find('[data-testid="digest-runs-panel"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="digest-toggle-runs"]').trigger('click')
     expect(wrapper.find('[data-testid="digest-resume-20261221-old-1"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="digest-resume-20261222-latest"]').exists()).toBe(true)
     wrapper.unmount()

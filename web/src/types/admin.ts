@@ -4,6 +4,7 @@ import type { SystemStatusDTO } from '@/types/contracts'
 
 export type AdminTabId = 'overview' | 'setup' | 'models' | 'groups' | 'memory' | 'traces' | 'logs'
 export type GroupReplyMode = 'off' | 'admins_only' | 'allowlist' | 'everyone'
+export type DigestPriority = 'priority' | 'normal'
 
 export interface ImportResultDTO {
   session_id: string
@@ -37,6 +38,7 @@ export interface ModelControlConfigDTO {
 export interface GroupControlRuleDTO {
   ingest_enabled: boolean | null
   digest_enabled?: boolean | null
+  digest_priority?: DigestPriority | null
   reply_mode?: GroupReplyMode | null
   reply_allowlist_user_ids: string[]
   cooldown_seconds: number | null
@@ -58,6 +60,7 @@ export interface OneBotControlConfigDTO {
 
 export interface DigestControlConfigDTO {
   schedule_paused: boolean
+  preferences?: string
 }
 
 export interface RuntimeControlConfigDTO {
@@ -178,13 +181,16 @@ export interface AdminDigestRunDTO {
   has_report: boolean
   item_count: number | null
   root_message_count: number | null
+  completed_batches?: number | null
   can_resume: boolean
   can_send: boolean
+  can_dismiss?: boolean
 }
 
 export interface AdminDigestStatusDTO {
   job: DigestJobStatusDTO
   schedule_paused: boolean
+  preferences?: string
   effective_model?: EffectiveModelDTO | null
   mail_configured: boolean
   recipient: string | null
@@ -282,7 +288,12 @@ export interface AdminGroupItemDTO {
   in_qq: boolean | null
   has_session: boolean
   is_custom_rule: boolean
-  rule: GroupControlRuleDTO & { ingest_enabled: boolean; digest_enabled: boolean; reply_mode: GroupReplyMode }
+  rule: GroupControlRuleDTO & {
+    ingest_enabled: boolean
+    digest_enabled: boolean
+    digest_priority?: DigestPriority
+    reply_mode: GroupReplyMode
+  }
   today_reply_count: number
 }
 

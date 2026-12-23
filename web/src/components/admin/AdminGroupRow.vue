@@ -12,7 +12,7 @@ import type {
 } from '@/types/admin'
 
 type DetailFieldKey = 'reply_mode' | 'reply_allowlist_user_ids' | 'model_id' | 'cooldown_seconds' | 'daily_limit' | 'user_daily_limit'
-type QuickFieldKey = 'ingest_enabled' | 'digest_enabled' | 'reply_mode'
+type QuickFieldKey = 'ingest_enabled' | 'digest_enabled' | 'digest_priority' | 'reply_mode'
 
 const props = defineProps<{
   item: AdminGroupItemDTO
@@ -84,6 +84,8 @@ const digestCaption = computed(() => ({
   standby: '待机',
   excluded: '已排除',
 }[digestState.value]))
+
+const isPriorityDigest = computed(() => rule.value.digest_priority === 'priority')
 
 const digestTooltip = computed(() => ({
   active: '实时采集的新消息将纳入日报',
@@ -158,6 +160,7 @@ function mergeSavedRule(saved: GroupControlRuleDTO, fallback: AdminGroupItemDTO[
     ...saved,
     ingest_enabled: saved.ingest_enabled ?? fallback.ingest_enabled,
     digest_enabled: saved.digest_enabled !== false,
+    digest_priority: saved.digest_priority ?? fallback.digest_priority ?? 'normal',
     reply_mode: saved.reply_mode ?? fallback.reply_mode,
   }
   latestCommittedRule = mergedRule
@@ -377,6 +380,23 @@ onBeforeUnmount(() => {
             {{ digestCaption }}
           </span>
         </label>
+      </div>
+
+      <div class="admin-group-cell admin-group-priority-cell">
+        <span class="admin-group-mobile-label">重点关注</span>
+        <button
+          type="button"
+          class="admin-priority-toggle"
+          :class="{ 'is-priority': isPriorityDigest }"
+          :disabled="syncing || rule.digest_enabled === false"
+          :aria-pressed="isPriorityDigest"
+          :aria-label="`群 ${item.name} 日报档位（${isPriorityDigest ? '重点关注' : '普通'}）`"
+          :title="rule.digest_enabled === false ? '请先开启「参与日报」' : (isPriorityDigest ? '重点关注群：日报置顶展示并精读保留细节（点击改为普通）' : '普通群：日报从严筛选（点击设为重点关注群）')"
+          :data-testid="`admin-digest-priority-${item.group_id}`"
+          @click="applyQuickChange('digest_priority', isPriorityDigest ? 'normal' : 'priority')"
+        >
+          {{ isPriorityDigest ? '★ 重点' : '☆ 普通' }}
+        </button>
       </div>
 
       <div class="admin-group-cell admin-group-reply-cell">

@@ -25,7 +25,10 @@ if TYPE_CHECKING:
     from trivae.config.runtime_control_store import RuntimeControlStore
 
 GroupReplyMode = Literal["off", "admins_only", "allowlist", "everyone"]
+DigestPriority = Literal["priority", "normal"]
 _VALID_REPLY_MODES = frozenset({"off", "admins_only", "allowlist", "everyone"})
+_VALID_DIGEST_PRIORITIES = frozenset({"priority", "normal"})
+_MAX_DIGEST_PREFERENCES_CHARS = 4000
 _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
 _MIN_TOOL_ROUNDS = 1
 _MAX_TOOL_ROUNDS = 12
@@ -125,12 +128,9 @@ class ModelControlConfig:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "web_model_id": self.web_model_id,
-            "onebot_model_id": self.onebot_model_id,
-            "digest_model_id": self.digest_model_id,
-            "max_tool_rounds": self.max_tool_rounds,
-            "reasoning_effort": self.reasoning_effort,
-            "api_reasoning_effort": self.api_reasoning_effort,
+            "web_model_id": self.web_model_id, "onebot_model_id": self.onebot_model_id,
+            "digest_model_id": self.digest_model_id, "max_tool_rounds": self.max_tool_rounds,
+            "reasoning_effort": self.reasoning_effort, "api_reasoning_effort": self.api_reasoning_effort,
             "answer_calibration_enabled": self.answer_calibration_enabled,
         }
 
@@ -143,22 +143,16 @@ class ModelControlConfig:
         if effort is not None and effort not in {"low", "medium", "high"}:
             raise RuntimeControlError("models.reasoning_effort must be low, medium, high, or null")
         api_effort = _validate_optional_str(data.get("api_reasoning_effort"), field_name="models.api_reasoning_effort")
-        valid_api_efforts = frozenset().union(*API_REASONING_EFFORTS.values())
-        if api_effort is not None and api_effort not in valid_api_efforts:
+        if api_effort is not None and api_effort not in frozenset().union(*API_REASONING_EFFORTS.values()):
             raise RuntimeControlError("models.api_reasoning_effort must be low, high, max, or null")
         return cls(
             web_model_id=_validate_optional_str(data.get("web_model_id"), field_name="models.web_model_id"),
             onebot_model_id=_validate_optional_str(data.get("onebot_model_id"), field_name="models.onebot_model_id"),
             digest_model_id=_validate_optional_str(data.get("digest_model_id"), field_name="models.digest_model_id"),
-            max_tool_rounds=_validate_optional_int(
-                data.get("max_tool_rounds"), field_name="models.max_tool_rounds",
-                minimum=_MIN_TOOL_ROUNDS, maximum=_MAX_TOOL_ROUNDS,
-            ),
+            max_tool_rounds=_validate_optional_int(data.get("max_tool_rounds"), field_name="models.max_tool_rounds", minimum=_MIN_TOOL_ROUNDS, maximum=_MAX_TOOL_ROUNDS),
             reasoning_effort=effort,
             api_reasoning_effort=api_effort,
-            answer_calibration_enabled=_validate_optional_bool(
-                data.get("answer_calibration_enabled"), field_name="models.answer_calibration_enabled",
-            ),
+            answer_calibration_enabled=_validate_optional_bool(data.get("answer_calibration_enabled"), field_name="models.answer_calibration_enabled"),
         )
 
 
@@ -171,6 +165,7 @@ class GroupControlRule:
 
     ingest_enabled: bool | None = None
     digest_enabled: bool | None = None
+    digest_priority: DigestPriority | None = None
     reply_mode: GroupReplyMode | None = None
     reply_allowlist_user_ids: tuple[str, ...] = ()
     cooldown_seconds: float | None = None
@@ -184,19 +179,20 @@ class GroupControlRule:
     def should_digest(self) -> bool:
         return self.digest_enabled is not False
 
+    def effective_digest_priority(self) -> DigestPriority:
+        return self.digest_priority or "normal"
+
     def effective_reply_mode(self, gid: str, allowed: Collection[str]) -> GroupReplyMode:
         return self.reply_mode or ("everyone" if gid in allowed else "off")
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "ingest_enabled": self.ingest_enabled,
-            "digest_enabled": self.digest_enabled,
+            "ingest_enabled": self.ingest_enabled, "digest_enabled": self.digest_enabled,
+            "digest_priority": self.digest_priority,
             **({"reply_mode": self.reply_mode} if self.reply_mode is not None else {}),
             "reply_allowlist_user_ids": list(self.reply_allowlist_user_ids),
-            "cooldown_seconds": self.cooldown_seconds,
-            "daily_limit": self.daily_limit,
-            "user_daily_limit": self.user_daily_limit,
-            "model_id": self.model_id,
+            "cooldown_seconds": self.cooldown_seconds, "daily_limit": self.daily_limit,
+            "user_daily_limit": self.user_daily_limit, "model_id": self.model_id,
         }
 
     @classmethod
@@ -205,12 +201,16 @@ class GroupControlRule:
             raise RuntimeControlError(f"groups[{group_id}] must be an object")
         ingest = _validate_optional_bool(raw.get("ingest_enabled"), field_name=f"groups[{group_id}].ingest_enabled")
         digest = _validate_optional_bool(raw.get("digest_enabled"), field_name=f"groups[{group_id}].digest_enabled")
+        priority = raw.get("digest_priority")
+        if priority is not None and (not isinstance(priority, str) or priority not in _VALID_DIGEST_PRIORITIES):
+            raise RuntimeControlError(f"groups[{group_id}].digest_priority must be priority, normal, or null")
         mode = raw.get("reply_mode")
         if mode is not None and (not isinstance(mode, str) or mode not in _VALID_REPLY_MODES):
             raise RuntimeControlError(f"groups[{group_id}].reply_mode must be one of {sorted(_VALID_REPLY_MODES)}")
         return cls(
             ingest_enabled=ingest,
             digest_enabled=digest,
+            digest_priority=cast(DigestPriority | None, priority),
             reply_mode=cast(GroupReplyMode | None, mode),
             reply_allowlist_user_ids=_validate_id_tuple(raw.get("reply_allowlist_user_ids"), field_name=f"groups[{group_id}].reply_allowlist_user_ids"),
             cooldown_seconds=_validate_optional_float(raw.get("cooldown_seconds"), field_name=f"groups[{group_id}].cooldown_seconds", minimum=0.0, maximum=_MAX_COOLDOWN_SECONDS),
@@ -239,12 +239,9 @@ class OneBotControlConfig:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "reply_paused": self.reply_paused,
-            "admin_user_ids": list(self.admin_user_ids),
+            "reply_paused": self.reply_paused, "admin_user_ids": list(self.admin_user_ids),
             "private_reply_enabled": self.private_reply_enabled,
-            "private_reply_user_ids": (
-                None if self.private_reply_user_ids is None else list(self.private_reply_user_ids)
-            ),
+            "private_reply_user_ids": None if self.private_reply_user_ids is None else list(self.private_reply_user_ids),
             "default_group_cooldown_seconds": self.default_group_cooldown_seconds,
             "default_group_daily_limit": self.default_group_daily_limit,
             "default_user_daily_limit": self.default_user_daily_limit,
@@ -263,17 +260,8 @@ class OneBotControlConfig:
         if not isinstance(private_enabled, bool):
             raise RuntimeControlError("onebot.private_reply_enabled must be a boolean")
         raw_private_ids = data.get("private_reply_user_ids")
-        private_ids = (
-            None
-            if raw_private_ids is None
-            else _validate_id_tuple(raw_private_ids, field_name="onebot.private_reply_user_ids")
-        )
-        cooldown = _validate_optional_float(
-            data.get("default_group_cooldown_seconds", 15.0),
-            field_name="onebot.default_group_cooldown_seconds",
-            minimum=0.0,
-            maximum=_MAX_COOLDOWN_SECONDS,
-        )
+        private_ids = None if raw_private_ids is None else _validate_id_tuple(raw_private_ids, field_name="onebot.private_reply_user_ids")
+        cooldown = _validate_optional_float(data.get("default_group_cooldown_seconds", 15.0), field_name="onebot.default_group_cooldown_seconds", minimum=0.0, maximum=_MAX_COOLDOWN_SECONDS)
         raw_groups = data.get("groups") or {}
         if not isinstance(raw_groups, Mapping):
             raise RuntimeControlError("onebot.groups must be an object")
@@ -286,8 +274,7 @@ class OneBotControlConfig:
         return cls(
             reply_paused=reply_paused,
             admin_user_ids=_validate_id_tuple(data.get("admin_user_ids"), field_name="onebot.admin_user_ids"),
-            private_reply_enabled=private_enabled,
-            private_reply_user_ids=private_ids,
+            private_reply_enabled=private_enabled, private_reply_user_ids=private_ids,
             default_group_cooldown_seconds=15.0 if cooldown is None else cooldown,
             default_group_daily_limit=_validate_optional_int(data.get("default_group_daily_limit"), field_name="onebot.default_group_daily_limit", minimum=1),
             default_user_daily_limit=_validate_optional_int(data.get("default_user_daily_limit"), field_name="onebot.default_user_daily_limit", minimum=1),
@@ -297,12 +284,13 @@ class OneBotControlConfig:
 
 @dataclass(frozen=True)
 class DigestControlConfig:
-    """每日日报定时调度控制（不影响手动运行）。"""
+    """每日日报定时调度与阅读偏好（不影响手动运行）。"""
 
     schedule_paused: bool = False
+    preferences: str = ""
 
     def to_dict(self) -> dict[str, object]:
-        return {"schedule_paused": self.schedule_paused}
+        return {"schedule_paused": self.schedule_paused, "preferences": self.preferences}
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any] | None) -> DigestControlConfig:
@@ -312,7 +300,16 @@ class DigestControlConfig:
         paused = data.get("schedule_paused", False)
         if not isinstance(paused, bool):
             raise RuntimeControlError("digest.schedule_paused must be a boolean")
-        return cls(schedule_paused=paused)
+        raw_prefs = data.get("preferences", "")
+        if raw_prefs is None:
+            prefs = ""
+        elif isinstance(raw_prefs, str):
+            prefs = raw_prefs.strip()
+            if len(prefs) > _MAX_DIGEST_PREFERENCES_CHARS:
+                raise RuntimeControlError(f"digest.preferences must be at most {_MAX_DIGEST_PREFERENCES_CHARS} characters")
+        else:
+            raise RuntimeControlError("digest.preferences must be a string or null")
+        return cls(schedule_paused=paused, preferences=prefs)
 
 
 @dataclass(frozen=True)
@@ -327,17 +324,12 @@ class RuntimeControlConfig:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "version": self.version,
-            "updated_at": self.updated_at,
-            "models": self.models.to_dict(),
-            "onebot": self.onebot.to_dict(),
-            "digest": self.digest.to_dict(),
+            "version": self.version, "updated_at": self.updated_at,
+            "models": self.models.to_dict(), "onebot": self.onebot.to_dict(), "digest": self.digest.to_dict(),
         }
 
     @classmethod
-    def from_dict(
-        cls, raw: Mapping[str, Any] | None, *, version: int = 0, updated_at: str | None = None,
-    ) -> RuntimeControlConfig:
+    def from_dict(cls, raw: Mapping[str, Any] | None, *, version: int = 0, updated_at: str | None = None) -> RuntimeControlConfig:
         data = raw or {}
         if not isinstance(data, Mapping):
             raise RuntimeControlError("runtime config must be an object")
@@ -345,8 +337,7 @@ class RuntimeControlConfig:
             models=ModelControlConfig.from_dict(data.get("models")),
             onebot=OneBotControlConfig.from_dict(data.get("onebot")),
             digest=DigestControlConfig.from_dict(data.get("digest")),
-            version=version,
-            updated_at=updated_at,
+            version=version, updated_at=updated_at,
         )
 
 
@@ -482,12 +473,23 @@ def excluded_digest_session_ids(config: RuntimeControlConfig | None) -> frozense
     return frozenset(f"qq:{gid}" for gid, rule in config.onebot.groups.items() if not rule.should_digest())
 
 
+def priority_digest_session_ids(config: RuntimeControlConfig | None) -> frozenset[str]:
+    """返回在控制面设为重点关注且参与日报的 QQ 群会话 ID 集合。"""
+    if config is None:
+        return frozenset()
+    return frozenset(
+        f"qq:{gid}"
+        for gid, rule in config.onebot.groups.items()
+        if rule.should_digest() and rule.effective_digest_priority() == "priority"
+    )
+
+
 __all__ = [
-    "DEFAULT_ONEBOT_MONITOR_STATE_PATH", "DigestControlConfig", "ENV_ONEBOT_GROUP_IDS",
+    "DEFAULT_ONEBOT_MONITOR_STATE_PATH", "DigestControlConfig", "DigestPriority", "ENV_ONEBOT_GROUP_IDS",
     "ENV_ONEBOT_REPLY_GROUP_IDS", "ENV_ONEBOT_REPLY_PRIVATE_USER_IDS", "ENV_ONEBOT_TOKEN",
     "GroupControlRule", "GroupReplyMode", "ModelControlConfig", "OneBotControlConfig",
     "RuntimeControlConfig", "RuntimeControlError", "default_control_database_path",
     "effective_ingest_group_ids", "excluded_digest_session_ids", "is_group_ingest_enabled",
-    "list_model_profiles_status", "resolve_effective_model_settings", "today_date_key",
-    "validate_model_references",
+    "list_model_profiles_status", "priority_digest_session_ids", "resolve_effective_model_settings",
+    "today_date_key", "validate_model_references",
 ]

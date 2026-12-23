@@ -174,6 +174,7 @@ function addDraft() {
     rule: {
       ingest_enabled: defaults.ingest_group_ids === null || defaults.ingest_group_ids.includes(gid),
       digest_enabled: true,
+      digest_priority: 'normal',
       reply_mode: defaults.reply_group_ids.includes(gid) ? 'everyone' : 'off',
       model_id: null,
       reply_allowlist_user_ids: [],
@@ -293,7 +294,7 @@ onMounted(refresh)
     <div class="admin-section-head">
       <div>
         <h2>群聊与权限</h2>
-        <p class="admin-subtitle">采集控制新消息入库；日报仅汇总有新入库或导入消息且未排除的群；@ 回复仅查本群记录。</p>
+        <p class="admin-subtitle">采集控制新消息入库；日报汇总未排除的群，设为重点关注的群置顶精读、普通群从严筛选；@ 回复仅查本群记录。</p>
       </div>
       <button
         type="button"
@@ -435,6 +436,7 @@ onMounted(refresh)
             <span>群聊</span>
             <span class="is-center">实时采集</span>
             <span class="is-center">参与日报</span>
+            <span class="is-center">重点关注</span>
             <span>@ 回复</span>
             <span class="is-center">操作</span>
           </div>

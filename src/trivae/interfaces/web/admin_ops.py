@@ -211,6 +211,7 @@ def collect_groups_dashboard(
                 **rule.to_dict(),
                 "ingest_enabled": rule.should_ingest(gid, startup_ingest),
                 "digest_enabled": rule.should_digest(),
+                "digest_priority": rule.effective_digest_priority(),
                 "reply_mode": rule.effective_reply_mode(gid, startup_reply),
             },
             "today_reply_count": daily_counts["groups"].get(gid, 0),
