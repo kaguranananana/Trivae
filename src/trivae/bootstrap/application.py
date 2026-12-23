@@ -182,6 +182,7 @@ class TrivaeApplication:
             control_store_getter=self._peek_control_store,
             channel=runtime_channel,
             pinned_runtime=agent_runtime,
+            database_path=store.database_path,
         )
         self._evaluation_runner_instance: EvaluationRunner | None = evaluation_runner
         self._warmup_started = False

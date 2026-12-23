@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
+from trivae.config.models import models_config_path
 from trivae.config.runtime_control import (
     RuntimeControlConfig,
     default_control_database_path,
@@ -74,12 +75,17 @@ def _resolve_digest_settings(
     control_config: RuntimeControlConfig | None,
     *,
     model_id: str | None = None,
+    database_path: Path | None = None,
 ) -> ModelSettings:
-    """优先使用 CLI 显式 --model，否则走 models.yaml / 后台保存的每日日报模型设置。"""
+    """优先使用 CLI 显式 --model，否则走用户模型目录 / 后台保存的每日日报模型设置。"""
 
     if model_id is not None:
-        return load_settings(model_id=model_id)
-    return resolve_effective_model_settings(control_config or RuntimeControlConfig(), channel="digest")
+        return load_settings(model_id=model_id, config_path=models_config_path(database_path=database_path))
+    return resolve_effective_model_settings(
+        control_config or RuntimeControlConfig(),
+        channel="digest",
+        database_path=database_path,
+    )
 
 
 async def generate_report(database: Path, directory: Path, *, run_id: str, start: int, end: int,
@@ -113,7 +119,7 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         nonlocal runtime
         if runtime is None:
             runtime = OpenAIAgentsRuntimeAdapter(
-                settings=_resolve_digest_settings(control_config, model_id=model_id)
+                settings=_resolve_digest_settings(control_config, model_id=model_id, database_path=database)
             )
         return runtime
 

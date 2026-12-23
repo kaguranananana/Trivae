@@ -258,3 +258,407 @@ def test_model_probe_is_explicit_isolated_and_sanitized(admin):
         failed = client.post(url, json={})
         assert failed.status_code == 502 and "private-key" not in failed.text
         assert runtime.aclose.await_count == 2
+
+
+def test_user_models_decouple_from_repo_config_into_data_dir(tmp_path, monkeypatch):
+    from trivae.bootstrap.digest import _resolve_digest_settings
+    from trivae.config.models import DEFAULT_MODELS_PATH
+
+    monkeypatch.delenv("TRIVAE_MODELS_CONFIG", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-provider-key")
+    for key in ("TRIVAE_MODEL_NAME", "TRIVAE_MODEL_ID", "TRIVAE_MODEL_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    repo_before = DEFAULT_MODELS_PATH.read_bytes()
+    db_path = tmp_path / "data" / "trivae.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    user_models = db_path.parent / "models.yaml"
+
+    with create_application(db_path) as app:
+        with TestClient(create_web_app(app, admin_password="", system_status_config=SystemStatusConfig())) as client:
+            cfg = client.get("/api/admin/config").json()
+            assert not user_models.exists()
+
+            added = client.post("/api/admin/models", json={
+                "revision": cfg["catalog_revision"],
+                "profile": {
+                    "id": "",
+                    "provider": "openai-compatible",
+                    "model": "deepseek-ai/DeepSeek-V3",
+                    "base_url": "https://api.megaseek.dev/v1",
+                    "api_key": "sk-megaseek-secret",
+                },
+            })
+            assert added.status_code == 200
+            body = added.json()
+            assert body["saved_profile_id"] == "deepseek-v3"
+            assert user_models.is_file()
+            assert DEFAULT_MODELS_PATH.read_bytes() == repo_before
+            assert "sk-megaseek-secret" not in user_models.read_text(encoding="utf-8")
+            keys = list((db_path.parent / ".trivae-keys").iterdir())
+            assert len(keys) == 1 and (keys[0].stat().st_mode & 0o777) == 0o600
+
+            # 再次添加同名模型自动带域名后缀与递增序号防冲突
+            second = client.post("/api/admin/models", json={
+                "revision": body["catalog_revision"],
+                "profile": {
+                    "id": "",
+                    "provider": "openai-compatible",
+                    "model": "deepseek-ai/DeepSeek-V3",
+                    "base_url": "https://api.megaseek.dev/v1",
+                    "api_key": "sk-megaseek-secret-2",
+                },
+            })
+            assert second.status_code == 200
+            assert second.json()["saved_profile_id"] == "megaseek-deepseek-v3"
+
+            third = client.post("/api/admin/models", json={
+                "revision": second.json()["catalog_revision"],
+                "profile": {
+                    "id": "",
+                    "provider": "openai-compatible",
+                    "model": "deepseek-ai/DeepSeek-V3",
+                    "base_url": "https://api.megaseek.dev/v1",
+                    "api_key": "sk-megaseek-secret-3",
+                },
+            })
+            assert third.status_code == 200
+            assert third.json()["saved_profile_id"] == "megaseek-deepseek-v3-2"
+
+            # 通道切换写入 data/models.yaml，Web/Runtime/Digest 共享生效且不改仓库文件
+            saved = client.patch("/api/admin/config", json={
+                "models": {"web_model_id": "deepseek-v3"},
+                "revision": third.json()["catalog_revision"],
+            })
+            assert saved.status_code == 200
+            assert DEFAULT_MODELS_PATH.read_bytes() == repo_before
+            assert app.readiness().provider.model == "deepseek-ai/DeepSeek-V3"
+            assert client.get("/api/models").json()["active_profile_id"] == "deepseek-v3"
+            digest_settings = _resolve_digest_settings(app.control_store.read_config(), database_path=db_path)
+            assert digest_settings.model_name == "deepseek-ai/DeepSeek-V3"
+            assert digest_settings.base_url == "https://api.megaseek.dev/v1"
+
+
+def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
+    from types import SimpleNamespace
+
+    client, catalog, app = admin
+    rev = client.get("/api/admin/config").json()["catalog_revision"]
+
+    # 1. 拉取第三方 /models 列表（去重、排序、不回显 key，拒绝非 JSON 与非法 URL）
+    assert client.post("/api/admin/models/discover").status_code == 415
+    assert client.post("/api/admin/models/discover", json={
+        "provider": "openai-compatible",
+        "base_url": "http://api.megaseek.dev/v1",
+        "api_key": "sk-secret",
+    }).status_code == 400
+    assert client.post("/api/admin/models/discover", json={
+        "provider": "openai-compatible",
+        "base_url": "https://api.megaseek.dev/v1",
+        "api_key": "",
+    }).status_code == 400
+
+    fake_page = SimpleNamespace(data=[
+        SimpleNamespace(id="deepseek-reasoner"),
+        SimpleNamespace(id="deepseek-chat"),
+        SimpleNamespace(id="deepseek-chat"),
+    ])
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.models.list = AsyncMock(return_value=fake_page)
+
+    with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=fake_client) as ctor:
+        resp = client.post("/api/admin/models/discover", json={
+            "provider": "openai-compatible",
+            "base_url": "https://api.megaseek.dev/v1",
+            "api_key": "sk-live-secret",
+        })
+        assert resp.status_code == 200
+        assert resp.json() == {"models": ["deepseek-chat", "deepseek-reasoner"], "total": 2}
+        assert "sk-live-secret" not in resp.text
+        assert ctor.call_args.kwargs["base_url"] == "https://api.megaseek.dev/v1"
+
+    # 2. 保存前草稿测试：不写盘、不生成密钥文件，且更换地址时拒绝复用旧密钥
+    before_bytes = catalog.read_bytes()
+    with patch("trivae.interfaces.web.admin_models.OpenAIAgentsRuntimeAdapter", autospec=True) as adapter:
+        adapter.return_value.complete_text_with_observation.return_value.content = "OK"
+        probe = client.post("/api/admin/models/check", json={
+            "draft": {
+                "id": "",
+                "provider": "openai-compatible",
+                "model": "deepseek-chat",
+                "base_url": "https://api.megaseek.dev/v1",
+                "api_key": "sk-draft-secret",
+            },
+        })
+        assert probe.status_code == 200
+        assert probe.json() == {"model": "deepseek-chat"}
+        assert adapter.call_args.kwargs["settings"].base_url == "https://api.megaseek.dev/v1"
+        assert catalog.read_bytes() == before_bytes
+        assert not (catalog.parent / ".trivae-keys").exists()
+
+    # 先保存一个模型，再验证编辑态复用原密钥时若改换 base_url 必须被拒绝（防密钥外传）
+    saved = client.post("/api/admin/models", json={
+        "revision": rev,
+        "profile": {
+            "id": "megaseek",
+            "provider": "openai-compatible",
+            "model": "deepseek-chat",
+            "base_url": "https://api.megaseek.dev/v1",
+            "api_key": "sk-stored-secret",
+        },
+    })
+    assert saved.status_code == 200
+
+    # 同地址留空 key 可复用旧密钥拉取模型
+    with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=fake_client) as ctor:
+        reused = client.post("/api/admin/models/discover", json={
+            "provider": "openai-compatible",
+            "base_url": "https://api.megaseek.dev/v1",
+            "api_key": "",
+            "profile_id": "megaseek",
+        })
+        assert reused.status_code == 200
+        assert ctor.call_args.kwargs["api_key"] == "sk-stored-secret"
+
+    # 改换地址却留空 key：discover 与 draft check 均必须拒绝
+    assert client.post("/api/admin/models/discover", json={
+        "provider": "openai-compatible",
+        "base_url": "https://evil.example.test/v1",
+        "api_key": "",
+        "profile_id": "megaseek",
+    }).status_code == 400
+    assert client.post("/api/admin/models/check", json={
+        "draft": {
+            "id": "megaseek",
+            "provider": "openai-compatible",
+            "model": "deepseek-chat",
+            "base_url": "https://evil.example.test/v1",
+            "api_key": "",
+        },
+    }).status_code == 400
+
+    # 3. 密码门禁保护 /models/discover
+    locked_app = create_application(tmp_path / "locked.db")
+    try:
+        locked_client = TestClient(create_web_app(locked_app, host="0.0.0.0", admin_password="secret-pw"))
+        assert locked_client.post("/api/admin/models/discover", json={
+            "provider": "openai-compatible",
+            "base_url": "https://api.megaseek.dev/v1",
+            "api_key": "sk-x",
+        }).status_code == 401
+        locked_client.close()
+    finally:
+        locked_app.close()
+
+
+def test_first_write_failures_template_protection_missing_explicit_config_and_probe_classification(
+    tmp_path, monkeypatch
+):
+    import httpx
+
+    from trivae.config.models import DEFAULT_MODELS_PATH
+
+    monkeypatch.delenv("TRIVAE_MODELS_CONFIG", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-provider-key")
+    for key in ("TRIVAE_MODEL_NAME", "TRIVAE_MODEL_ID", "TRIVAE_MODEL_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    repo_before = DEFAULT_MODELS_PATH.read_bytes()
+
+    # 1. 首次写入遇 409/400/500 均不得提前落盘 data/models.yaml 或遗留密钥
+    db_path = tmp_path / "fresh" / "trivae.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    user_models = db_path.parent / "models.yaml"
+    keys_dir = db_path.parent / ".trivae-keys"
+    with create_application(db_path) as app:
+        with TestClient(create_web_app(app, admin_password="", system_status_config=SystemStatusConfig())) as client:
+            rev = client.get("/api/admin/config").json()["catalog_revision"]
+            assert client.post("/api/admin/models", json={
+                "revision": "stale-rev",
+                "profile": {
+                    "id": "m1", "provider": "openai-compatible", "model": "deepseek-chat",
+                    "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test",
+                },
+            }).status_code == 409
+            assert not user_models.exists() and not keys_dir.exists()
+
+            assert client.post("/api/admin/models", json={
+                "revision": rev,
+                "profile": {
+                    "id": "m1", "provider": "openai-compatible", "model": "deepseek-chat",
+                    "base_url": "http://api.megaseek.dev/v1", "api_key": "sk-test",
+                },
+            }).status_code == 400
+            assert not user_models.exists() and not keys_dir.exists()
+
+            with patch.object(Path, "replace", side_effect=OSError("disk full")):
+                assert client.post("/api/admin/models", json={
+                    "revision": rev,
+                    "profile": {
+                        "id": "m1", "provider": "openai-compatible", "model": "deepseek-chat",
+                        "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test",
+                    },
+                }).status_code == 500
+            assert not user_models.exists()
+            assert not keys_dir.exists() or list(keys_dir.iterdir()) == []
+
+            # 首次迁移已有密钥失败时，同样全量回滚不留下 models.yaml 或孤立密钥
+            fake_template_dir = tmp_path / "tpl"
+            fake_template_dir.mkdir()
+            fake_tpl = fake_template_dir / "models.yaml"
+            old_key_id = "a" * 32
+            (fake_template_dir / ".trivae-keys").mkdir()
+            (fake_template_dir / ".trivae-keys" / old_key_id).write_text("old-key-secret", encoding="utf-8")
+            fake_tpl.write_text(
+                "models:\n"
+                "  kept:\n"
+                "    provider: openai-compatible\n"
+                "    model: m-old\n"
+                "    base_url: https://old.example.test/v1\n"
+                f"    auth: {{type: api_key, key_id: {old_key_id}}}\n"
+                "defaults: {web: kept, query: kept}\n"
+                "evaluation: {agent: kept, judge: kept}\n",
+                encoding="utf-8",
+            )
+            with (
+                patch("trivae.config.models.DEFAULT_MODELS_PATH", fake_tpl),
+                patch("trivae.interfaces.web.admin_models.DEFAULT_MODELS_PATH", fake_tpl),
+            ):
+                tpl_rev = client.get("/api/admin/config").json()["catalog_revision"]
+                real_write_key = __import__("trivae.interfaces.web.admin_models", fromlist=["_write_key_file"])._write_key_file
+                calls = {"n": 0}
+
+                def fail_second_key(directory: Path, key_id: str, key_text: str) -> Path:
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise OSError("second key write failed")
+                    return real_write_key(directory, key_id, key_text)
+
+                with patch("trivae.interfaces.web.admin_models._write_key_file", side_effect=fail_second_key):
+                    assert client.post("/api/admin/models", json={
+                        "revision": tpl_rev,
+                        "profile": {
+                            "id": "m2", "provider": "openai-compatible", "model": "deepseek-chat",
+                            "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-new-secret",
+                        },
+                    }).status_code == 500
+                assert not user_models.exists()
+                assert list(keys_dir.iterdir()) == []
+
+                # 密钥文件已创建后 fsync 失败，也必须立即清理当前未完成密钥文件
+                import os as _os
+
+                real_fsync = _os.fsync
+                fsync_calls = {"n": 0}
+
+                def fail_key_fsync(fd: int) -> None:
+                    fsync_calls["n"] += 1
+                    if fsync_calls["n"] == 2:
+                        raise OSError("key fsync failed")
+                    real_fsync(fd)
+
+                with patch("trivae.interfaces.web.admin_models.os.fsync", side_effect=fail_key_fsync):
+                    assert client.post("/api/admin/models", json={
+                        "revision": tpl_rev,
+                        "profile": {
+                            "id": "m2", "provider": "openai-compatible", "model": "deepseek-chat",
+                            "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-new-secret",
+                        },
+                    }).status_code == 500
+                assert not user_models.exists()
+                assert list(keys_dir.iterdir()) == []
+
+    # 1b. 显式 TRIVAE_MODELS_CONFIG 指向合法共享软链接时，保存后软链接与原目录凭据保持完整有效
+    shared_dir = tmp_path / "shared_cfg"
+    link_dir = tmp_path / "link_cfg"
+    shared_dir.mkdir()
+    link_dir.mkdir()
+    shared_yaml = shared_dir / "models.yaml"
+    copyfile(Path(__file__).parent / "fixtures/admin-models.yaml", shared_yaml)
+    link_yaml = link_dir / "models.yaml"
+    link_yaml.symlink_to(shared_yaml)
+    monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(link_yaml))
+    with create_application(tmp_path / "shared_app" / "trivae.sqlite3") as shared_app:
+        with TestClient(create_web_app(shared_app, admin_password="", system_status_config=SystemStatusConfig())) as client:
+            s_rev = client.get("/api/admin/config").json()["catalog_revision"]
+            s_resp = client.post("/api/admin/models", json={
+                "revision": s_rev,
+                "profile": {
+                    "id": "shared-m1", "provider": "openai-compatible", "model": "deepseek-chat",
+                    "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-shared-secret",
+                },
+            })
+            assert s_resp.status_code == 200
+            assert link_yaml.is_symlink() and link_yaml.resolve() == shared_yaml.resolve()
+            assert len(list((shared_dir / ".trivae-keys").iterdir())) == 1
+            assert not (link_dir / ".trivae-keys").exists()
+            by_id = {p["id"]: p for p in client.get("/api/admin/config").json()["model_profiles"]}
+            assert by_id["shared-m1"]["ready"] is True
+    monkeypatch.delenv("TRIVAE_MODELS_CONFIG", raising=False)
+
+    # 2. 数据库与模板同目录或 symlink 指向仓库模板时，保存/通道/删除均必须拒绝，绝不覆盖模板
+    symlink_dir = tmp_path / "symdata"
+    symlink_dir.mkdir()
+    (symlink_dir / "models.yaml").symlink_to(DEFAULT_MODELS_PATH)
+    with create_application(symlink_dir / "trivae.sqlite3") as sym_app:
+        with TestClient(create_web_app(sym_app, admin_password="", system_status_config=SystemStatusConfig())) as client:
+            rev = client.get("/api/admin/config").json()["catalog_revision"]
+            assert client.post("/api/admin/models", json={
+                "revision": rev,
+                "profile": {
+                    "id": "m1", "provider": "openai-compatible", "model": "deepseek-chat",
+                    "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test",
+                },
+            }).status_code == 400
+            assert client.patch("/api/admin/config", json={
+                "revision": rev, "models": {"web_model_id": "deepseek-flash"},
+            }).status_code == 400
+            assert client.delete(f"/api/admin/models/deepseek-flash?revision={rev}").status_code == 400
+    assert DEFAULT_MODELS_PATH.read_bytes() == repo_before
+
+    # 3. 显式 TRIVAE_MODELS_CONFIG 指向不存在文件时，分群绑定不得回退模板
+    monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(tmp_path / "nonexistent-models.yaml"))
+    with create_application(tmp_path / "missing_cfg" / "trivae.sqlite3") as miss_app:
+        with TestClient(create_web_app(miss_app, admin_password="", system_status_config=SystemStatusConfig())) as client:
+            resp = client.patch("/api/admin/groups/222", json={"model_id": "deepseek-flash"})
+            assert resp.status_code == 400
+            assert miss_app.control_store.read_config().onebot.groups.get("222") is None
+
+    # 4. 真实 CompletionProviderError 包装链的 HTTP 401/404/429 分类提示生效且脱敏
+    monkeypatch.delenv("TRIVAE_MODELS_CONFIG", raising=False)
+    from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+    with create_application(tmp_path / "probe" / "trivae.sqlite3") as probe_app:
+        with TestClient(create_web_app(probe_app, admin_password="", system_status_config=SystemStatusConfig())) as client:
+            for status_code, expected_text in (
+                (401, "401/403"),
+                (404, "404"),
+                (429, "429"),
+            ):
+                def _make_handler(code: int):
+                    def _handler(_req: httpx.Request) -> httpx.Response:
+                        return httpx.Response(code, json={"error": {"message": "secret-upstream-detail"}})
+                    return _handler
+
+                real_init = OpenAIAgentsRuntimeAdapter.__init__
+
+                def _make_patched_init(orig_init, code: int):
+                    def _patched_init(self, *args, **kwargs):
+                        orig_init(self, *args, **kwargs)
+                        if self._provider_client is not None:
+                            self._provider_client._client = httpx.AsyncClient(
+                                transport=httpx.MockTransport(_make_handler(code))
+                            )
+                    return _patched_init
+
+                with patch.object(OpenAIAgentsRuntimeAdapter, "__init__", _make_patched_init(real_init, status_code)):
+                    res = client.post("/api/admin/models/check", json={
+                        "draft": {
+                            "id": "", "provider": "openai-compatible", "model": "deepseek-chat",
+                            "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-probe-secret",
+                        },
+                    })
+                assert res.status_code == 502
+                assert expected_text in res.json()["detail"]
+                assert "secret-upstream-detail" not in res.text
+                assert "sk-probe-secret" not in res.text

@@ -31,9 +31,8 @@ from .admin_chatgpt import mount_admin_chatgpt_routes
 from .admin_digest import digest_overview_summary, mount_admin_digest_routes
 from .admin_import import rebuild_lexical, upload_qce
 from .admin_memory import mount_admin_memory_routes
+from .admin_model_probe import mount_admin_model_routes
 from .admin_models import (
-    check_web_model,
-    delete_model_profile,
     models_catalog_lock,
     project_config,
     require_selectable,
@@ -153,7 +152,7 @@ def create_admin_router(
         digest_summary = await asyncio.to_thread(digest_overview_summary, application, digest_runner)
         return {
             "system": status_payload,
-            **project_config(config),
+            **project_config(config, database_path=application.store.database_path),
             "semantic_job": semantic_runner.status(),
             "digest": digest_summary,
             "web_search": {
@@ -168,52 +167,20 @@ def create_admin_router(
     @router.get("/config")
     def admin_get_config(request: Request) -> dict[str, object]:
         auth.require(request)
-        return project_config(application.control_store.read_config())
+        return project_config(application.control_store.read_config(), database_path=application.store.database_path)
 
-    @router.post("/models/check")
-    async def admin_check_model(request: Request) -> dict[str, str]:
-        auth.require(request)
-        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if content_type != "application/json":
-            raise HTTPException(415, "需要 JSON 请求")
-        raw_body = await request.body()
-        profile_id: str | None = None
-        if raw_body.strip():
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPException(400, "请求体必须是合法 JSON") from exc
-            if not isinstance(parsed, dict):
-                raise HTTPException(400, "请求体必须是 JSON 对象")
-            raw_pid = parsed.get("profile_id")
-            if raw_pid is not None and not isinstance(raw_pid, str):
-                raise HTTPException(400, "profile_id 必须是文本")
-            profile_id = raw_pid
-        return await check_web_model(application.control_store.read_config(), profile_id=profile_id)
-
-    @router.post("/models")
-    def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
-        auth.require(request)
-        save_models(application.control_store.read_config(), payload, profile=True)
-        application.control_store.record_event(level="info", category="config", message="更新模型目录")
-        return project_config(application.control_store.read_config())
-
-    @router.delete("/models/{profile_id}")
-    def admin_delete_model(
-        profile_id: str,
-        request: Request,
-        revision: str = Query(...),
-    ) -> dict[str, object]:
-        auth.require(request)
-        delete_model_profile(application.control_store, profile_id=profile_id, revision=revision)
-        application.control_store.record_event(level="info", category="config", message=f"删除模型配置（{profile_id}）")
-        return project_config(application.control_store.read_config())
+    mount_admin_model_routes(router, application, auth)
 
     @router.patch("/config")
     def admin_patch_config(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         auth.require(request)
         if "models" in payload:
-            save_models(application.control_store.read_config(), payload, profile=False)
+            save_models(
+                application.control_store.read_config(),
+                payload,
+                profile=False,
+                database_path=application.store.database_path,
+            )
             message = "更新网页、QQ 与日报模型设置"
         elif set(payload) == {"digest"}:
             try:
@@ -238,7 +205,7 @@ def create_admin_router(
                 raise HTTPException(400, detail={"error_code": "INVALID_ADMIN_CONFIG", "message": str(exc)}) from exc
             message = f"更新 QQ 全局设置（v{saved.version}）"
         application.control_store.record_event(level="info", category="config", message=message)
-        return project_config(application.control_store.read_config())
+        return project_config(application.control_store.read_config(), database_path=application.store.database_path)
 
     @router.get("/groups")
     async def admin_groups(request: Request, include_stats: bool = True) -> dict[str, object]:
@@ -284,7 +251,7 @@ def create_admin_router(
                 if not isinstance(payload["model_id"], str):
                     raise RuntimeControlError("模型 ID 无效")
                 # 与模型删除共享目录锁，防止并发删除与分群绑定交叉产生悬空引用。
-                with models_catalog_lock() as catalog_path:
+                with models_catalog_lock(database_path=application.store.database_path) as catalog_path:
                     require_selectable(load_model_catalog(catalog_path), payload["model_id"])
                     saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}}, validate_models=False)
             else:

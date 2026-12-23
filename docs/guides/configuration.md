@@ -17,7 +17,8 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 
 ### 网页和 QQ 模型
 
-- 在 `/admin?tab=models` 编辑或添加模型。「保存模型」写入 `models`，「保存模型设置」写入 `channels`（分别指定网页对话、QQ 机器人和每日日报的模型）。Web、OneBot 与日报进程应使用同一个可写文件，默认位置可通过 `TRIVAE_MODELS_CONFIG` 更换。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
+- 在 `/admin?tab=models` 编辑或添加模型。表单支持填完接口地址与 API Key 后点击「获取模型」拉取 `/models` 列表勾选（也可手动输入）、保存前「测试连接」，留空「配置名称」时自动按模型名生成唯一标识。「保存模型」写入 `models`，「保存模型设置」写入 `channels`（分别指定网页对话、QQ 机器人和每日日报的模型）。
+- 未设置 `TRIVAE_MODELS_CONFIG` 时，首次在网页保存模型会自动把仓库只读模板 [`config/models.yaml`](../../config/models.yaml) 复制到数据库同级的 `data/models.yaml`（并迁移已引用的本机密钥），之后网页、OneBot、每日日报与记忆蒸馏统一读写该数据目录副本，不再修改 Git 跟踪的 `config/models.yaml`。如需自定义共享路径，可通过 `TRIVAE_MODELS_CONFIG` 显式指定。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
 - 选择顺序：网页对话为 `channels.web_model_id` → `defaults.web`；QQ 机器人为单群指定模型 → `channels.onebot_model_id` → `channels.web_model_id` → `defaults.web`；每日日报为 CLI 显式 `--model` → `channels.digest_model_id` → `channels.web_model_id` → `defaults.web`。没有 `channels` 时沿用控制库中已明确保存的模型与预算。旧文件缺少 `defaults.web` 时使用 `defaults.query`。下次请求或下次日报运行读取新配置，无需重启。升级前若通过 `TRIVAE_MODEL_ID` 或 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 明确指定模型，首次保存通道前仍沿用该选择。首次保存后，这些变量不再影响 Web、QQ 或未传 `--model` 的日报模型选择。
 - DeepSeek 和 OpenAI 兼容服务使用 API Key。内置 DeepSeek 可读 `DEEPSEEK_API_KEY`。后台录入的密钥存放在模型文件同级的 `.trivae-keys/`，新文件权限为 `0600`，YAML 只存 `auth.key_id`。修改端点必须重新输入密钥，远程地址要求 HTTPS，本机回环可用 HTTP。密钥轮换会保留旧文件供回滚，确认不再使用后可自行清理。不要提交或分享密钥目录。
 - 「凭据已配置」只说明本机可读取凭据。ChatGPT 订阅新增或换型号时还会检查当前账号模型目录。预置 `gpt-plus`、`gpt-6.2-sol` 和 `gpt-6.3-astra` 标为 `selectable: false`，保留供独立配置与评测使用。后台选择不改变 `evaluation.agent`、`evaluation.judge` 或 `defaults.query`。评测可指定 `--models-config`、`--agent-model` 和 `--judge-model`。
@@ -37,7 +38,7 @@ Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两�
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
 | `TRIVAE_MODEL_ID` | `config/models.yaml` 的 `defaults.query`（`gpt-6.2-sol`） | 独立加载时选择已登记的 profile |
-| `TRIVAE_MODELS_CONFIG` | `config/models.yaml` | 替换模型 profile 注册表文件 |
+| `TRIVAE_MODELS_CONFIG` | 数据库同级 `data/models.yaml`（未初始化或独立加载时读 `config/models.yaml`） | 显式替换模型 profile 注册表路径；其同级 `.trivae-keys/` 保存后台录入密钥 |
 | `TRIVAE_MAX_TURNS` | `8` | SDK 执行轮数上限 |
 | `TRIVAE_MAX_TOOL_ROUNDS` | `6` | 工具轮数上限，材料足够时可提前完成 |
 | `TRIVAE_MAX_OUTPUT_TOKENS` | `16384` | API key Provider 的 Runtime 输出预算 |

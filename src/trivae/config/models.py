@@ -83,6 +83,7 @@ class ModelCatalog:
     web_default: str
     channels: ModelControlConfig | None
     revision: str
+    source_path: Path | None = None
 
     def select(self, role: str, profile_id: str | None = None) -> ModelProfile:
         """Resolve an explicit profile or the configured default for a known role."""
@@ -104,10 +105,27 @@ class ModelCatalog:
             raise ModelConfigurationError(f"unknown model profile: {profile_id}") from exc
 
 
-def models_config_path(environ: Mapping[str, str] | None = None) -> Path:
+def default_user_models_path(database_path: Path) -> Path:
+    """Derive the runtime user model catalog path beside the canonical database."""
+
+    return database_path.resolve().parent / "models.yaml"
+
+
+def models_config_path(
+    environ: Mapping[str, str] | None = None,
+    *,
+    database_path: Path | None = None,
+    for_write: bool = False,
+) -> Path:
     values = os.environ if environ is None else environ
     raw = values.get("TRIVAE_MODELS_CONFIG", "").strip()
-    return Path(raw) if raw else DEFAULT_MODELS_PATH
+    if raw:
+        return Path(raw)
+    if database_path is not None:
+        user_path = default_user_models_path(database_path)
+        if for_write or user_path.is_file():
+            return user_path
+    return DEFAULT_MODELS_PATH
 
 
 def load_model_catalog(path: Path = DEFAULT_MODELS_PATH) -> ModelCatalog:
@@ -120,10 +138,10 @@ def load_model_catalog(path: Path = DEFAULT_MODELS_PATH) -> ModelCatalog:
         raise ModelConfigurationError(f"cannot read model configuration: {path}") from exc
     except (UnicodeError, yaml.YAMLError) as exc:
         raise ModelConfigurationError(f"cannot parse model configuration: {path}") from exc
-    return parse_catalog(raw, revision=hashlib.sha256(content).hexdigest())
+    return parse_catalog(raw, revision=hashlib.sha256(content).hexdigest(), source_path=path.resolve())
 
 
-def parse_catalog(raw: Any, *, revision: str) -> ModelCatalog:
+def parse_catalog(raw: Any, *, revision: str, source_path: Path | None = None) -> ModelCatalog:
     from trivae.config.runtime_control import ModelControlConfig, RuntimeControlError
 
     if not isinstance(raw, Mapping) or set(raw) - {"models", "defaults", "evaluation", "channels"}:
@@ -160,7 +178,7 @@ def parse_catalog(raw: Any, *, revision: str) -> ModelCatalog:
         ):
             if not ref or ref not in profiles or not profiles[ref].selectable:
                 raise ModelConfigurationError("请选择已启用的模型")
-    return ModelCatalog(profiles, query, agent, judge, web, channels, revision)
+    return ModelCatalog(profiles, query, agent, judge, web, channels, revision, source_path=source_path)
 
 
 def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:

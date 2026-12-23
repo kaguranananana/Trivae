@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · 第三方 OpenAI 兼容模型配置升级（解耦 `data/models.yaml`、`/models` 自动拉取、保存前测试与 `reasoning_effort=null` 修复）
+
+- **需求与改动**：
+  - **第三方兼容修复**：在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py)、[provider_models.py](../src/trivae/query/runtime/provider_models.py) 与 [model_completion.py](../src/trivae/query/runtime/model_completion.py) 中仅当模型存在明确推理档位时才发送 `reasoning_effort`，避免向第三方 OpenAI 兼容网关发送 `"reasoning_effort": null`。
+  - **解耦用户模型目录**：在 [models.py](../src/trivae/config/models.py)、[settings.py](../src/trivae/config/settings.py)、[runtime_control.py](../src/trivae/config/runtime_control.py)、[runtime_manager.py](../src/trivae/bootstrap/runtime_manager.py)、[application.py](../src/trivae/bootstrap/application.py)、[digest.py](../src/trivae/bootstrap/digest.py)、[memory_cli.py](../src/trivae/interfaces/memory_cli.py) 与 Web 路由中将默认模型目录解耦至数据库同级 `data/models.yaml`（`ModelCatalog.source_path` 绑定密钥同级解析）；[admin_models.py](../src/trivae/interfaces/web/admin_models.py) 仅在最终原子提交时由只读模板按需迁移已引用密钥并落盘 `data/models.yaml`（失败全量清理临时文件与新密钥，拒绝默认写路径指向仓库模板，显式软链接按解析后真实路径原子更新）。
+  - **常见 AI 应用配置体验**：新增 [admin_model_probe.py](../src/trivae/interfaces/web/admin_model_probe.py) 提供 `POST /api/admin/models/discover`（拉取 OpenAI 兼容 `/models` 或 ChatGPT 订阅列表）、`POST /api/admin/models/check` 草稿预检（支持脱敏 HTTP 401/403/404/429 分类提示，换地址禁止复用旧密钥）及新增留空配置名自动生成唯一 ID；更新 [AdminModelsTab.vue](../web/src/components/admin/AdminModelsTab.vue)、[admin.ts](../web/src/api/admin.ts)、[admin.css](../web/src/styles/admin.css)、[README.md](../README.md) 与 [configuration.md](guides/configuration.md)，并绑定请求序列与草稿签名防止过期响应或修改凭据后的状态残留。
+- **审查与验证**：经 High 级 `~/.agents/skills/codex-review/run-review.sh --deep` 两轮独立审查（第 1 轮 4 项 Important + 2 项 Nit、第 2 轮 2 项终轮回归边界均已逐一根因修复并补回归）。最终验证通过：`ruff check src tests`、`mypy`（201 文件）、受影响 6 组 pytest 回归 **126 passed**（此前全量 `pytest` **1,151 passed, 1 skipped**，仅 1 项 `main` 存量 `tests/test_web_search.py::_fake_deliver` 缺 `on_progress`）、`pnpm -C web lint && test && build`（**118 passed**）、`.agents/skills/verify-trivae/verify-web.sh --only admin-models` 与编辑器桌面/移动端截图目检（`overflow=0`）及 `.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`valid`，`tools=["lexical_search", "get_message_context"]`，`trace-58b996085f634945b8dfb593474b9d2d`）。无数据库结构变更；回滚方式：`git revert` 本提交并恢复云端旧版应用文件与 `web/dist`（若上线后已在 `data/models.yaml` 新增模型或分群绑定，回滚旧版前需将 `data/models.yaml` 与 `.trivae-keys/` 同步回旧版读取位置或清理对应分群 `model_id`）。
+
 ## 2026-12-23 · 日报生成实时进度条与耗时展示
 
 - **改动内容**：在 [generator.py](../src/trivae/digest/generator.py) 与 [bootstrap/digest.py](../src/trivae/bootstrap/digest.py) 新增可选 `on_progress` 回调（上报读取快照、逐批阅读当前群名/批次、已复用批次数、综合候选整理、排版落盘与发信阶段）；[admin_digest.py](../src/trivae/interfaces/web/admin_digest.py) 在 `GET /api/admin/digests/status` 的 `job.progress` 中暴露实时进度并在任务结束时清空；[DigestView.vue](../web/src/components/digest/DigestView.vue) 与 [style.css](../web/src/style.css) 渲染百分比进度条（外部/启动期走滑动动画）、当前群与批次/复用进度及 1 秒跳动耗时。

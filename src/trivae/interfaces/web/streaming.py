@@ -148,6 +148,7 @@ def _validate_model_selection(application: TrivaeApplication, payload: QueryStre
         settings = resolve_effective_model_settings(
             application.control_store.read_config(),
             channel="web",
+            database_path=application.store.database_path,
             model_id_override=payload.model_profile_id,
             reasoning_effort_override=payload.reasoning_effort,
         )

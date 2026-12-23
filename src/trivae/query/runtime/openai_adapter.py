@@ -802,13 +802,11 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         effort = self._resolved_reasoning_effort() if reasoning_effort_override is None else reasoning_effort_override
         max_tokens = self.completion_max_tokens if max_tokens_override is None else max_tokens_override
         projection: dict[str, object] = {
-            "provider": self._provider_name,
-            "model": self._model_name,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-            "json_mode": json_mode,
-            "reasoning_effort": effort,
+            "provider": self._provider_name, "model": self._model_name,
+            "temperature": 0, "max_tokens": max_tokens, "json_mode": json_mode,
         }
+        if effort is not None:
+            projection["reasoning_effort"] = effort
         if json_mode:
             projection["response_format"] = {"type": "json_object"}
         return projection

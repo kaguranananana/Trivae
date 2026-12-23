@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from trivae.config.dotenv import load_environment_file
+from trivae.config.models import models_config_path
 from trivae.config.settings import load_settings
 from trivae.memory.contracts import (
     BEIJING_TZ,
@@ -127,7 +128,11 @@ async def _run_distill(args: argparse.Namespace, memory_db: Path) -> dict[str, o
     async def completion(prompt: str) -> Any:
         nonlocal runtime
         if runtime is None:
-            settings = load_settings(model_id=args.model, role="web")
+            settings = load_settings(
+                model_id=args.model,
+                role="web",
+                config_path=models_config_path(database_path=args.database),
+            )
             runtime = OpenAIAgentsRuntimeAdapter(settings=settings)
         return await runtime.complete_text_with_observation(prompt, max_tokens_override=6144, json_mode=True)
 
@@ -182,7 +187,11 @@ async def _run_distill_all(args: argparse.Namespace, memory_db: Path) -> dict[st
     async def completion(prompt: str) -> Any:
         nonlocal runtime
         if runtime is None:
-            settings = load_settings(model_id=args.model, role="web")
+            settings = load_settings(
+                model_id=args.model,
+                role="web",
+                config_path=models_config_path(database_path=args.database),
+            )
             runtime = OpenAIAgentsRuntimeAdapter(settings=settings)
         return await runtime.complete_text_with_observation(prompt, max_tokens_override=6144, json_mode=True)
 

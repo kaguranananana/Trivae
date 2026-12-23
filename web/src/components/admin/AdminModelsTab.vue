@@ -32,10 +32,19 @@ const calibrationTouched = ref(false)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
 const testingProfileId = ref<string | null>(null)
+const testingDraft = ref(false)
+const draftNotice = ref('')
+const discoveringModels = ref(false)
+const discoveredModels = ref<string[]>([])
+const discoveredTotal = ref(0)
+const discoverError = ref('')
+const modelFilter = ref('')
 const confirmDeleteId = ref<string | null>(null)
 
 let loginPollTimer: number | null = null
 let awaitingLoginCompletion = false
+let discoverRequestSeq = 0
+let draftCheckRequestSeq = 0
 
 const available = computed(() => data.value?.model_profiles.filter(p => p.ready) ?? [])
 const selectedProfiles = computed(() =>
@@ -341,8 +350,94 @@ function save() {
   })
 }
 
+const filteredDiscoveredModels = computed(() => {
+  const query = modelFilter.value.trim().toLowerCase()
+  if (!query) return discoveredModels.value
+  return discoveredModels.value.filter(item => item.toLowerCase().includes(query))
+})
+
+const canDiscoverModels = computed(() => {
+  const form = editor.value
+  if (!form || discoveringModels.value || busy.value || testingDraft.value) return false
+  if (form.provider === 'chatgpt-plan') return true
+  return Boolean(form.base_url.trim()) && Boolean(form.api_key.trim() || editing.value)
+})
+
+const canTestDraft = computed(() => {
+  const form = editor.value
+  if (!form || testingDraft.value || busy.value || discoveringModels.value) return false
+  if (!form.model.trim()) return false
+  if (form.provider === 'chatgpt-plan') return true
+  return Boolean(form.base_url.trim()) && Boolean(form.api_key.trim() || editing.value)
+})
+
+function profileEndpointHost(p: ModelProfileStatusDTO): string | null {
+  if (p.auth_type !== 'api_key' || !p.base_url) return null
+  try {
+    return new URL(p.base_url).host
+  } catch {
+    return null
+  }
+}
+
+function editorDiscoverSignature(form: ModelProfileInput | null): string {
+  if (!form) return ''
+  return JSON.stringify([
+    form.provider,
+    form.provider === 'chatgpt-plan' ? '' : form.base_url.trim(),
+    form.provider === 'chatgpt-plan' ? '' : form.api_key.trim(),
+    editing.value ? form.id : '',
+  ])
+}
+
+function editorDraftSignature(form: ModelProfileInput | null): string {
+  if (!form) return ''
+  return JSON.stringify([editorDiscoverSignature(form), form.model.trim()])
+}
+
+watch(
+  () => editorDiscoverSignature(editor.value),
+  (next, prev) => {
+    if (next === prev) return
+    discoverRequestSeq += 1
+    draftCheckRequestSeq += 1
+    discoveringModels.value = false
+    testingDraft.value = false
+    discoveredModels.value = []
+    discoveredTotal.value = 0
+    discoverError.value = ''
+    draftNotice.value = ''
+    modelFilter.value = ''
+    if (editor.value) error.value = ''
+  },
+)
+
+watch(
+  () => editor.value?.model.trim() ?? '',
+  (next, prev) => {
+    if (next === prev) return
+    draftCheckRequestSeq += 1
+    testingDraft.value = false
+    draftNotice.value = ''
+    if (editor.value) error.value = ''
+  },
+)
+
+function resetEditorHelpers() {
+  discoverRequestSeq += 1
+  draftCheckRequestSeq += 1
+  discoveringModels.value = false
+  testingDraft.value = false
+  discoveredModels.value = []
+  discoveredTotal.value = 0
+  discoverError.value = ''
+  draftNotice.value = ''
+  modelFilter.value = ''
+}
+
 function openEditor(p?: ModelProfileStatusDTO) {
   notice.value = error.value = ''
+  resetEditorHelpers()
   editing.value = !!p
   editor.value = {
     id: p?.id ?? '', provider: p?.provider ?? 'openai-compatible', model: p?.model ?? '',
@@ -350,10 +445,87 @@ function openEditor(p?: ModelProfileStatusDTO) {
   }
 }
 
+function closeEditor() {
+  editor.value = null
+  error.value = ''
+  resetEditorHelpers()
+}
+
 function changeProvider() {
   const form = editor.value!
   form.api_key = ''
   form.base_url = form.provider === 'deepseek' ? 'https://api.deepseek.com' : ''
+  resetEditorHelpers()
+}
+
+async function fetchProviderModels() {
+  const form = editor.value
+  if (!form || !canDiscoverModels.value) return
+  const reqSeq = ++discoverRequestSeq
+  const expectedSig = editorDiscoverSignature(form)
+  discoveringModels.value = true
+  discoverError.value = ''
+  draftNotice.value = ''
+  error.value = ''
+  try {
+    const res = await adminApi.discoverModels({
+      provider: form.provider,
+      base_url: form.provider === 'chatgpt-plan' ? undefined : form.base_url.trim(),
+      api_key: form.provider === 'chatgpt-plan' ? undefined : form.api_key.trim(),
+      profile_id: editing.value && form.id ? form.id : undefined,
+    })
+    if (reqSeq !== discoverRequestSeq || editorDiscoverSignature(editor.value) !== expectedSig) return
+    discoveredModels.value = res.models
+    discoveredTotal.value = res.total
+    modelFilter.value = ''
+    if (!res.models.length) {
+      discoverError.value = '接口未返回可用模型，请直接手动输入模型 ID。'
+    } else if (!editor.value!.model.trim() && res.models.length === 1) {
+      editor.value!.model = res.models[0]!
+    }
+  } catch (err) {
+    if (reqSeq !== discoverRequestSeq || editorDiscoverSignature(editor.value) !== expectedSig) return
+    discoveredModels.value = []
+    discoveredTotal.value = 0
+    discoverError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (reqSeq === discoverRequestSeq) discoveringModels.value = false
+  }
+}
+
+function pickDiscoveredModel(modelId: string) {
+  if (!editor.value) return
+  editor.value.model = modelId
+  draftNotice.value = ''
+  error.value = ''
+}
+
+async function testDraftProfile() {
+  const form = editor.value
+  if (!form || !canTestDraft.value) return
+  const reqSeq = ++draftCheckRequestSeq
+  const expectedSig = editorDraftSignature(form)
+  testingDraft.value = true
+  error.value = ''
+  draftNotice.value = ''
+  try {
+    const res = await adminApi.checkWebModel({
+      draft: {
+        id: editing.value ? form.id : '',
+        provider: form.provider,
+        model: form.model.trim(),
+        base_url: form.provider === 'chatgpt-plan' ? '' : form.base_url.trim(),
+        api_key: form.provider === 'chatgpt-plan' ? '' : form.api_key.trim(),
+      },
+    })
+    if (reqSeq !== draftCheckRequestSeq || editorDraftSignature(editor.value) !== expectedSig) return
+    draftNotice.value = `连接测试成功（${res.model}）。`
+  } catch (err) {
+    if (reqSeq !== draftCheckRequestSeq || editorDraftSignature(editor.value) !== expectedSig) return
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (reqSeq === draftCheckRequestSeq) testingDraft.value = false
+  }
 }
 
 function saveProfile() {
@@ -363,13 +535,14 @@ function saveProfile() {
   void run(async () => {
     const prevRev = data.value?.catalog_revision
     const res = await adminApi.saveProfile(profile, editing.value, revision)
+    const savedId = res.saved_profile_id || profile.id
     data.value = res
     if (formRevision.value === prevRev) formRevision.value = res.catalog_revision
-    editor.value = null
-    if (!web.value && available.value.some(p => p.id === profile.id)) web.value = profile.id
+    closeEditor()
+    if (!web.value && savedId && available.value.some(p => p.id === savedId)) web.value = savedId
     const active = [res.effective_models.web, res.effective_models.onebot, res.effective_models.digest]
-      .some(p => p?.profile_id === profile.id)
-    notice.value = active ? '模型已保存，下次提问及日报使用新配置。' : '模型已保存，请在左侧模型分配中选择使用。'
+      .some(p => p?.profile_id === savedId)
+    notice.value = active ? '模型已保存，下次提问及日报使用新配置。' : `模型 ${savedId} 已保存，请在左侧模型分配中选择使用。`
   })
 }
 
@@ -421,7 +594,6 @@ onUnmounted(stopLoginPolling)
       <article class="admin-card">
         <div class="admin-card-head">
           <h3>模型分配与参数</h3>
-          <span class="admin-pill">models.yaml</span>
         </div>
         <dl class="admin-effective-summary" data-testid="admin-effective-summary">
           <div>
@@ -525,11 +697,7 @@ onUnmounted(stopLoginPolling)
           </button>
         </div>
         <form v-if="editor" @submit.prevent="saveProfile">
-          <fieldset class="admin-form" :disabled="busy">
-            <label class="admin-field">
-              <span>配置名称</span>
-              <input v-model.trim="editor.id" :disabled="editing" required maxlength="64" placeholder="如 my-model，使用字母、数字、点、短横线或下划线" />
-            </label>
+          <fieldset class="admin-form" :disabled="busy || testingDraft">
             <label class="admin-field">
               <span>服务类型</span>
               <select v-model="editor.provider" :disabled="editing" @change="changeProvider">
@@ -538,30 +706,92 @@ onUnmounted(stopLoginPolling)
                 <option value="chatgpt-plan">ChatGPT 订阅</option>
               </select>
             </label>
-            <label class="admin-field">
-              <span>模型 ID</span>
-              <input v-model.trim="editor.model" required maxlength="200" placeholder="服务商提供的模型名称" />
-            </label>
             <template v-if="editor.provider !== 'chatgpt-plan'">
               <label class="admin-field">
                 <span>接口地址</span>
                 <input v-model.trim="editor.base_url" type="url" required placeholder="https://api.example.com/v1" />
-                <small>需支持 Chat Completions 和工具调用。提问及检索到的内容会发送至此地址。</small>
               </label>
               <label class="admin-field">
                 <span>API Key</span>
                 <input
                   v-model="editor.api_key" type="password" :required="!editing" autocomplete="new-password"
-                  :placeholder="editing ? '留空保留原密钥，更换地址时需重新填写' : '输入服务商密钥'"
+                  :placeholder="editing ? '留空保留原密钥，改地址时重填' : 'sk-...'"
                 />
-                <small>密钥单独保存在服务端，不会写入 YAML 或在页面回显。</small>
               </label>
             </template>
-            <p v-else class="admin-hint">使用本机 ChatGPT 订阅账号。保存时会核对当前账号的可用型号。</p>
+            <div class="admin-field">
+              <div class="admin-field-label-row">
+                <label for="admin-editor-model-id">模型 ID</label>
+                <button
+                  type="button"
+                  class="admin-btn secondary small"
+                  data-testid="admin-fetch-models"
+                  :disabled="!canDiscoverModels"
+                  @click="fetchProviderModels"
+                >
+                  {{ discoveringModels ? '获取中…' : '获取模型' }}
+                </button>
+              </div>
+              <input
+                id="admin-editor-model-id"
+                v-model.trim="editor.model"
+                required
+                maxlength="200"
+                placeholder="手动输入或点击右侧获取模型"
+              />
+              <p v-if="discoverError" class="admin-profile-err">{{ discoverError }}</p>
+              <div v-if="discoveredModels.length" class="admin-discovered-box" data-testid="admin-discovered-models">
+                <div class="admin-discovered-head">
+                  <span>可用模型（{{ discoveredTotal > discoveredModels.length ? `${discoveredModels.length}/${discoveredTotal}` : discoveredModels.length }}）</span>
+                  <input
+                    v-if="discoveredModels.length > 8"
+                    v-model.trim="modelFilter"
+                    type="search"
+                    class="admin-discovered-filter"
+                    placeholder="筛选模型…"
+                    aria-label="筛选模型"
+                  />
+                </div>
+                <div class="admin-discovered-list">
+                  <button
+                    v-for="modelId in filteredDiscoveredModels"
+                    :key="modelId"
+                    type="button"
+                    class="admin-discovered-item"
+                    :class="{ 'is-selected': editor.model === modelId }"
+                    :data-testid="`admin-discovered-model-${modelId}`"
+                    @click="pickDiscoveredModel(modelId)"
+                  >
+                    <span>{{ modelId }}</span>
+                  </button>
+                  <p v-if="!filteredDiscoveredModels.length" class="admin-hint">没有匹配的模型，可直接手动输入。</p>
+                </div>
+              </div>
+            </div>
+            <label class="admin-field">
+              <span>配置名称</span>
+              <input
+                v-model.trim="editor.id"
+                :disabled="editing"
+                :required="editing"
+                maxlength="64"
+                placeholder="留空则按模型 ID 自动生成"
+              />
+            </label>
+            <div v-if="draftNotice" class="admin-banner success" role="status" data-testid="admin-draft-check-notice">{{ draftNotice }}</div>
             <div v-if="error" class="admin-banner error" role="alert">{{ error }}</div>
             <div class="admin-actions-row">
               <button class="admin-btn primary" type="submit" data-testid="admin-save-profile">{{ busy ? '正在保存…' : '保存模型' }}</button>
-              <button class="admin-btn ghost" type="button" @click="editor = null; error = ''">取消</button>
+              <button
+                type="button"
+                class="admin-btn secondary"
+                data-testid="admin-test-draft"
+                :disabled="!canTestDraft"
+                @click="testDraftProfile"
+              >
+                {{ testingDraft ? '测试中…' : '测试连接' }}
+              </button>
+              <button class="admin-btn ghost" type="button" @click="closeEditor">取消</button>
             </div>
           </fieldset>
         </form>
@@ -604,7 +834,9 @@ onUnmounted(stopLoginPolling)
                 </template>
               </div>
             </div>
-            <div class="admin-profile-meta">{{ p.provider }} · {{ p.model }}</div>
+            <div class="admin-profile-meta">
+              {{ p.provider }} · {{ p.model }}<template v-if="profileEndpointHost(p)"> · {{ profileEndpointHost(p) }}</template>
+            </div>
             <div class="admin-actions-row">
               <span class="admin-pill" :class="p.ready ? 'accent' : 'danger'">
                 {{ p.ready ? '可用' : (p.error_code === 'CHATGPT_BRIDGE_OFFLINE' ? '桥接离线' : '缺少有效凭据') }}

@@ -16,6 +16,8 @@ import type {
   AdminUsageResponseDTO,
   ChatGPTAccountsStatusDTO,
   DigestJobStatusDTO,
+  DiscoverModelsRequestDTO,
+  DiscoverModelsResponseDTO,
   GroupControlRuleDTO,
   GroupStatsDTO,
   ImportResultDTO,
@@ -60,10 +62,24 @@ export const adminApi = {
 
   overview: () => adminRequest<AdminOverviewDTO>('/api/admin/overview'),
 
-  checkWebModel: (profileId?: string) =>
-    adminRequest<{ model: string }>('/api/admin/models/check', {
+  checkWebModel: (target?: string | { profileId?: string; draft?: ModelProfileInput }) => {
+    const body = typeof target === 'string'
+      ? { profile_id: target }
+      : target?.draft
+        ? { draft: target.draft }
+        : target?.profileId
+          ? { profile_id: target.profileId }
+          : {}
+    return adminRequest<{ model: string }>('/api/admin/models/check', {
       method: 'POST',
-      body: JSON.stringify(profileId ? { profile_id: profileId } : {}),
+      body: JSON.stringify(body),
+    })
+  },
+
+  discoverModels: (payload: DiscoverModelsRequestDTO) =>
+    adminRequest<DiscoverModelsResponseDTO>('/api/admin/models/discover', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   importQce: (file: File) => adminRequest<ImportResultDTO>('/api/admin/imports/qce', {

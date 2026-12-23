@@ -337,6 +337,8 @@ async def complete_chat_text(
     provider = create_kwargs.pop("provider")
     model = create_kwargs["model"]
     json_mode = create_kwargs.pop("json_mode")
+    if create_kwargs.get("reasoning_effort") is None:
+        create_kwargs.pop("reasoning_effort", None)
     instructions = "Return only the requested JSON or concise text." if json_mode else "Return only the requested Markdown answer."
     create_kwargs["messages"] = [
         {"role": "system", "content": instructions},
