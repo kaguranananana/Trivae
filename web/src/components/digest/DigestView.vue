@@ -46,8 +46,10 @@ const togglingSchedule = ref(false)
 
 let detailSeq = 0
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let elapsedTimer: ReturnType<typeof setInterval> | null = null
 let runningSource: 'local' | 'external' | null = null
 let externalRunSnapshots: Map<string, string> | null = null
+const nowMs = ref(Date.now())
 
 function snapshotFormalRuns(runs: AdminDigestRunDTO[]): Map<string, string> {
   const map = new Map<string, string>()
@@ -88,17 +90,64 @@ const effectiveModelLabel = computed(() => {
     : (eff.model || eff.profile_id || '已就绪')
 })
 
+const jobProgress = computed(() =>
+  opsStatus.value?.job.running ? (opsStatus.value.job.progress ?? null) : null,
+)
+
+const progressPercent = computed<number | null>(() => {
+  const p = jobProgress.value
+  if (!p || !Number.isFinite(p.total) || p.total <= 0) return null
+  const clamped = Math.max(0, Math.min(p.completed, p.total))
+  return Math.round((clamped / p.total) * 100)
+})
+
+const progressFillStyle = computed<Record<string, string> | undefined>(() => {
+  if (progressPercent.value === null || progressPercent.value <= 0) return undefined
+  return { width: `${progressPercent.value}%` }
+})
+
+const progressStageHint = computed(() => {
+  const p = jobProgress.value
+  if (!p) return ''
+  const parts: string[] = []
+  if (p.batch_count && p.batch_count > 0) {
+    if (p.phase === 'synthesis') {
+      parts.push(`全部分批（${p.batch_count} 批）已读完，正在综合成稿`)
+    } else if (p.phase === 'finalizing') {
+      parts.push(`共 ${p.batch_count} 批，正在排版落盘`)
+    } else if (p.phase === 'sending') {
+      parts.push('正文已生成，正在推送邮件')
+    } else {
+      parts.push(`批次 ${Math.min(p.batch_index || 0, p.batch_count)} / ${p.batch_count}`)
+    }
+  }
+  if (p.reused_batches && p.reused_batches > 0) {
+    parts.push(`已复用 ${p.reused_batches} 批`)
+  }
+  return parts.join(' · ')
+})
+
+const elapsedText = computed(() => {
+  const started = opsStatus.value?.job.started_at_ms
+  if (!opsStatus.value?.job.running || !started) return ''
+  const totalSec = Math.max(0, Math.floor((nowMs.value - started) / 1000))
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`
+})
+
 const runningBannerText = computed(() => {
   const job = opsStatus.value?.job
   if (!job) return ''
   if (job.external_running) return '检测到外部定时任务或命令行正在运行日报，完成后将自动同步列表…'
+  if (job.progress?.message) return job.progress.message
   const labels: Record<string, string> = {
     preview: '正在后台生成日报预览（不发送邮件）',
     run: '正在后台生成正式日报并准备推送邮件',
     resume: '正在断点续跑未完成的日报并准备推送邮件',
     send: '正在补发日报邮件',
   }
-  return `${labels[job.action ?? ''] ?? '日报任务执行中'}，请稍候（页面每 3 秒自动刷新状态）…`
+  return `${labels[job.action ?? ''] ?? '日报任务执行中'}，请稍候…`
 })
 
 const filteredItems = computed<DigestTopicItemDTO[]>(() => {
@@ -127,13 +176,24 @@ function stopPolling(): void {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  if (elapsedTimer !== null) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
 }
 
 function startPolling(): void {
-  if (pollTimer !== null) return
-  pollTimer = setInterval(() => {
-    void refreshOpsStatus({ fromPoll: true })
-  }, 3000)
+  if (pollTimer === null) {
+    pollTimer = setInterval(() => {
+      void refreshOpsStatus({ fromPoll: true })
+    }, 3000)
+  }
+  if (elapsedTimer === null) {
+    nowMs.value = Date.now()
+    elapsedTimer = setInterval(() => {
+      nowMs.value = Date.now()
+    }, 1000)
+  }
 }
 
 async function loadList(preferredRunId?: string | null): Promise<void> {
@@ -574,8 +634,38 @@ onBeforeUnmount(stopPolling)
         </div>
       </div>
 
-      <div v-if="isJobBusy" class="digest-banner info" role="status" data-testid="digest-running-banner">
-        {{ runningBannerText }}
+      <div
+        v-if="isJobBusy"
+        class="digest-banner info digest-progress-card"
+        role="status"
+        data-testid="digest-running-banner"
+      >
+        <div class="digest-progress-head">
+          <span class="digest-progress-title">{{ runningBannerText }}</span>
+          <span v-if="progressPercent !== null" class="digest-progress-pct" data-testid="digest-progress-pct">
+            {{ progressPercent }}%
+          </span>
+        </div>
+        <div
+          class="digest-progress-track"
+          role="progressbar"
+          aria-label="日报生成进度"
+          :aria-valuemin="0"
+          :aria-valuemax="100"
+          :aria-valuenow="progressPercent ?? undefined"
+        >
+          <div
+            class="digest-progress-fill"
+            :class="{ 'is-indeterminate': progressPercent === null || progressPercent <= 0 }"
+            :style="progressFillStyle"
+            data-testid="digest-progress-fill"
+          />
+        </div>
+        <div class="digest-progress-meta">
+          <span v-if="progressStageHint">{{ progressStageHint }}</span>
+          <span v-if="elapsedText">已用 {{ elapsedText }}</span>
+          <span class="digest-progress-poll-hint">每 3 秒自动刷新</span>
+        </div>
       </div>
       <div v-if="opsNotice" class="digest-banner success" role="status">{{ opsNotice }}</div>
       <div v-if="opsError" class="digest-banner error" role="alert">{{ opsError }}</div>

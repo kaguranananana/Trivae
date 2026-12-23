@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,8 @@ from trivae.digest.prompts import build_batch_prompt, build_synthesis_prompt
 from trivae.digest.validation import count_completed_batches, parse_items, parse_synthesis
 from trivae.query.completion import CompletionCallback, CompletionProviderError, invoke_completion
 from trivae.query.evidence.tool_records import ReplyKey, reply_key
+
+DigestProgressCallback = Callable[[dict[str, object]], None]
 
 __all__ = [
     "DigestGenerator",
@@ -215,12 +217,18 @@ class DigestGenerator:
         self.synthesis_completion = synthesis_completion or completion
         self.batch_chars = batch_chars
         self.completed: dict[str, tuple[str, str | None]] = {}
+        self.reused_stages: set[str] = set()
 
     async def generate(
         self, snapshot: DigestSnapshot, directory: Path, *, run_id: str,
         resume: bool = False, priority_session_ids: Collection[str] = (), preferences: str = "",
+        on_progress: DigestProgressCallback | None = None,
     ) -> dict[str, Any]:
         """先完整整理各批次，再按群综合；数据选择与群排序由主程序确定，不交给模型猜关键词。"""
+
+        def _emit(payload: dict[str, object]) -> None:
+            if on_progress is not None:
+                on_progress(payload)
 
         if not resume and any((directory / name).exists() for name in ("inventory.json", "trace.jsonl", "report.json")):
             raise FileExistsError(f"日报目录已存在生成产物，不能直接覆盖：{directory}")
@@ -236,6 +244,7 @@ class DigestGenerator:
             "messages": [item.to_dict() for item in excerpts],
         }
         self.completed.clear()
+        self.reused_stages.clear()
         if resume:
             # 真实HTTP520发生在最后综合阶段；显式续跑只重用同一快照、同一输入的成功批次。
             previous = json.loads((directory / "inventory.json").read_text(encoding="utf-8"))
@@ -263,13 +272,26 @@ class DigestGenerator:
         candidates: list[dict[str, Any]] = []
         source_map = {item.handle: item for item in excerpts}
         single_batch = len(batches) == 1
+        total_steps = len(batches) + (1 if len(batches) > 1 else 0)
         window_end = local_time(snapshot.end_timestamp)
+        if batches:
+            _emit({
+                "phase": "batch", "completed": 0, "total": total_steps,
+                "batch_index": 0, "batch_count": len(batches), "group": None,
+                "reused_batches": 0, "message": f"已完成分批（共 {len(batches)} 批），准备开始阅读…",
+            })
         for index, batch in enumerate(batches):
             session_id = batch[0].message.session_id
-            logger.info("日报阅读 %s/%s：%s，%s 个正文片段", index + 1, len(batches),
-                        batch[0].message.session_display, len(batch))
+            group_name = batch[0].message.session_display
+            logger.info("日报阅读 %s/%s：%s，%s 个正文片段", index + 1, len(batches), group_name, len(batch))
+            _emit({
+                "phase": "batch", "completed": index, "total": total_steps,
+                "batch_index": index + 1, "batch_count": len(batches), "group": group_name,
+                "reused_batches": len(self.reused_stages),
+                "message": f"正在阅读第 {index + 1}/{len(batches)} 批：{group_name}",
+            })
             prompt = build_batch_prompt(
-                group_name=batch[0].message.session_display, batch_index=index, single_batch=single_batch,
+                group_name=group_name, batch_index=index, single_batch=single_batch,
                 window_end=window_end, batch_text=_render_batch_text(batch),
                 is_priority=session_id in priority_sessions,
                 preferences=cleaned_preferences,
@@ -277,14 +299,32 @@ class DigestGenerator:
             candidates.extend(await self._complete(prompt, {item.handle: item for item in batch},
                                                    directory, stage=f"batch-{index + 1}",
                                                    use_reasoning=single_batch))
+            _emit({
+                "phase": "batch", "completed": index + 1, "total": total_steps,
+                "batch_index": index + 1, "batch_count": len(batches), "group": group_name,
+                "reused_batches": len(self.reused_stages),
+                "message": f"已完成第 {index + 1}/{len(batches)} 批：{group_name}",
+            })
         items = candidates
         if len(batches) > 1 and candidates:
             logger.info("日报综合：合并 %s 批的 %s 个候选主题", len(batches), len(candidates))
+            _emit({
+                "phase": "synthesis", "completed": len(batches), "total": total_steps,
+                "batch_index": len(batches), "batch_count": len(batches), "group": None,
+                "reused_batches": len(self.reused_stages), "candidate_count": len(candidates),
+                "message": f"全部分批完成，正在综合整理 {len(candidates)} 个候选话题…",
+            })
             items = await self.synthesize_candidates(
                 candidates, source_map, directory,
                 priority_sessions=priority_sessions, preferences=cleaned_preferences,
             )
         items = _sort_digest_items(items, source_map, priority_sessions)
+        _emit({
+            "phase": "finalizing", "completed": total_steps, "total": total_steps,
+            "batch_index": len(batches), "batch_count": len(batches), "group": None,
+            "reused_batches": len(self.reused_stages),
+            "message": "正文已生成，正在排版落盘…",
+        })
         referenced_handles = dict.fromkeys(source["id"] for item in items for source in item["sources"])
         referenced_sessions = {source_map[handle].message.session_id for handle in referenced_handles}
         report = {
@@ -354,6 +394,7 @@ class DigestGenerator:
             except ValueError:
                 pass
             else:
+                self.reused_stages.add(stage)
                 with trace.open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps({"stage": stage, "event": "reused_completed_stage"}) + "\n")
                 return items

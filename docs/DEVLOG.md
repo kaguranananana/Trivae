@@ -4,6 +4,11 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · 日报生成实时进度条与耗时展示
+
+- **改动内容**：在 [generator.py](../src/trivae/digest/generator.py) 与 [bootstrap/digest.py](../src/trivae/bootstrap/digest.py) 新增可选 `on_progress` 回调（上报读取快照、逐批阅读当前群名/批次、已复用批次数、综合候选整理、排版落盘与发信阶段）；[admin_digest.py](../src/trivae/interfaces/web/admin_digest.py) 在 `GET /api/admin/digests/status` 的 `job.progress` 中暴露实时进度并在任务结束时清空；[DigestView.vue](../web/src/components/digest/DigestView.vue) 与 [style.css](../web/src/style.css) 渲染百分比进度条（外部/启动期走滑动动画）、当前群与批次/复用进度及 1 秒跳动耗时。
+- **验证**：`ruff check src tests`、`mypy`（200 文件）、全量 `pytest -q`（**1,149 passed, 1 skipped**）、`pnpm -C web lint && test && build`（**116 passed**）及隔离 `/digests` 桌面/移动端进度条截图目检通过。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端旧版应用文件与 `web/dist` 备份。
+
 ## 2026-12-23 · 日报体验与筛选升级（可编辑阅读偏好、两档群优先级、跨群汇总速递、预览续跑与顶部降噪）
 
 - **需求与根因**：此前日报存在 4 类体验痛点：(1) 缺少可编辑阅读偏好与负面清单，普通群冷门软件/游戏个案排查与求职焦虑吐槽容易混入；(2) 全链路按 QQ 群号排序，无法将高干货群置顶并分级筛选；(3) 通知型入口（如多家公司内推链接）被迫逐条单卡展示，无法跨群合卡；(4) 预览失败缺少前端续跑入口，且 `/digests` 加载时默认展开全部历史报错记录。

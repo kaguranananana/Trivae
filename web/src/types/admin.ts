@@ -159,6 +159,18 @@ export interface SemanticJobStatusDTO {
   last_error: string | null
 }
 
+export interface DigestProgressDTO {
+  phase: 'starting' | 'loading' | 'batch' | 'synthesis' | 'finalizing' | 'sending' | string
+  completed: number
+  total: number
+  batch_index?: number
+  batch_count?: number
+  group?: string | null
+  reused_batches?: number
+  candidate_count?: number
+  message?: string
+}
+
 export interface DigestJobStatusDTO {
   running: boolean
   external_running: boolean
@@ -168,6 +180,7 @@ export interface DigestJobStatusDTO {
   finished_at_ms: number | null
   last_result: Record<string, unknown> | null
   last_error: string | null
+  progress?: DigestProgressDTO | null
 }
 
 export interface AdminDigestRunDTO {

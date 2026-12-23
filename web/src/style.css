@@ -2414,6 +2414,65 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   color: var(--accent);
   border: 1px solid var(--accent-border);
 }
+.digest-progress-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.digest-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.digest-progress-title {
+  font-weight: 500;
+  min-width: 0;
+}
+.digest-progress-pct {
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.digest-progress-track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(36, 93, 78, 0.14);
+  overflow: hidden;
+}
+.digest-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 320ms ease;
+}
+.digest-progress-fill.is-indeterminate {
+  width: 38%;
+  animation: digest-progress-slide 1.4s ease-in-out infinite;
+}
+@keyframes digest-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+.digest-progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.digest-progress-poll-hint {
+  margin-left: auto;
+  color: var(--ink-muted);
+}
 .digest-banner.success {
   background: rgba(36, 93, 78, 0.1);
   color: var(--accent);

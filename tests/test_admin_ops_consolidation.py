@@ -740,3 +740,44 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
     detail_payload = public_detail.json()
     assert "priority_session_ids" not in detail_payload
     assert "77777" not in json.dumps(detail_payload)
+
+
+def test_admin_digest_status_exposes_live_progress_and_clears_on_finish(admin_env) -> None:
+    """运行中状态接口返回实时阶段与进度百分比数据，结束后清空 progress。"""
+
+    import threading
+
+    client, _, _, _ = admin_env
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def slow_preview(_db: Path, directory: Path, *, run_id: str, on_progress=None, **_kwargs):
+        directory.mkdir(parents=True, exist_ok=True)
+        if on_progress is not None:
+            on_progress({
+                "phase": "batch", "completed": 2, "total": 5, "batch_index": 3, "batch_count": 4,
+                "group": "快乐的小奶龙", "reused_batches": 1, "message": "正在阅读第 3/4 批：快乐的小奶龙",
+            })
+        entered.set()
+        release.wait(timeout=5)
+        payload = {
+            "run_id": run_id, "window_start": "2026-12-22T00:00:00+08:00",
+            "window_end": "2026-12-23T00:00:00+08:00", "group_count": 1,
+            "root_message_count": 1, "batch_count": 4, "revision": 1, "items": [], "sources": {},
+        }
+        (directory / "report.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+    with patch("trivae.interfaces.web.admin_digest.generate_report", side_effect=slow_preview):
+        resp = client.post("/api/admin/digests/preview", json={})
+        assert resp.status_code == 202
+        assert entered.wait(timeout=5)
+        mid_status = client.get("/api/admin/digests/status").json()
+        assert mid_status["job"]["running"] is True
+        assert mid_status["job"]["progress"]["completed"] == 2
+        assert mid_status["job"]["progress"]["total"] == 5
+        assert mid_status["job"]["progress"]["group"] == "快乐的小奶龙"
+        release.set()
+        _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
+    done_status = client.get("/api/admin/digests/status").json()
+    assert done_status["job"]["progress"] is None
