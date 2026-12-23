@@ -206,34 +206,79 @@ class RuntimeAdapterTests(unittest.TestCase):
     def test_provider_completion_observation_projects_finish_usage_and_empty_content(self) -> None:
         """验证 Planner 所需的 finish_reason、usage 和空 content 都来自公开 response 字段。"""
 
+        class _FakeChunkStream:
+            def __init__(self, chunks: list[object], *, fail_after: Exception | None = None,
+                         headers: dict[str, str] | None = None, status_code: int = 200) -> None:
+                self._chunks = list(chunks)
+                self._fail_after = fail_after
+                self.closed = False
+                self.response = SimpleNamespace(status_code=status_code, headers=headers or {})
+
+            def __aiter__(self) -> "_FakeChunkStream":
+                self._index = 0
+                return self
+
+            async def __anext__(self) -> object:
+                if self._index < len(self._chunks):
+                    item = self._chunks[self._index]
+                    self._index += 1
+                    return item
+                if self._fail_after is not None:
+                    err = self._fail_after
+                    self._fail_after = None
+                    raise err
+                raise StopAsyncIteration
+
+            async def close(self) -> None:
+                self.closed = True
+
         class RecordingCompletions:
             def __init__(self, content: str | None) -> None:
                 self.content = content
+                self.kwargs: dict[str, object] | None = None
+                self.last_stream: _FakeChunkStream | None = None
 
             async def create(self, **kwargs: object) -> object:
-                return SimpleNamespace(
-                    choices=[
+                self.kwargs = kwargs
+                self.last_stream = _FakeChunkStream(
+                    [
                         SimpleNamespace(
-                            finish_reason="length",
-                            message=SimpleNamespace(content=self.content),
-                        )
+                            id="chatcmpl-1",
+                            choices=[SimpleNamespace(delta=SimpleNamespace(content="", reasoning_content="thinking"), finish_reason=None)],
+                        ),
+                        SimpleNamespace(
+                            id="chatcmpl-1",
+                            choices=[SimpleNamespace(delta=SimpleNamespace(content=self.content), finish_reason="length")],
+                        ),
+                        SimpleNamespace(
+                            id="chatcmpl-1",
+                            choices=[],
+                            usage=SimpleNamespace(
+                                prompt_tokens=11,
+                                completion_tokens=2048,
+                                total_tokens=2059,
+                                completion_tokens_details=SimpleNamespace(reasoning_tokens=2048),
+                            ),
+                        ),
                     ],
-                    usage=SimpleNamespace(
-                        prompt_tokens=11,
-                        completion_tokens=2048,
-                        total_tokens=2059,
-                        completion_tokens_details=SimpleNamespace(reasoning_tokens=2048),
-                    ),
+                    headers={"x-request-id": "req-length"},
                 )
+                return self.last_stream
 
+        completions = RecordingCompletions(None)
         runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
         runtime._provider_client = SimpleNamespace(
-            chat=SimpleNamespace(completions=RecordingCompletions(None))
+            chat=SimpleNamespace(completions=completions)
         )
 
         result = asyncio.run(runtime.complete_text_with_observation("return a JSON object"))
 
         self.assertIsNone(result.content)
+        assert completions.kwargs is not None
+        self.assertTrue(completions.kwargs["stream"])
+        self.assertNotIn("stream_options", completions.kwargs)
+        assert completions.last_stream is not None
+        self.assertTrue(completions.last_stream.closed)
         assert result.observation is not None
         self.assertEqual(result.observation.finish_reason, "length")
         self.assertEqual(result.observation.usage["output_tokens"], 2048)
@@ -241,7 +286,13 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertNotIn("cached_input_tokens", result.observation.usage)
         self.assertEqual(result.observation.request["max_tokens"], 2048)
         self.assertTrue(result.observation.request["json_mode"])
+        self.assertTrue(result.observation.request["stream"])
         self.assertNotIn("api_key", result.observation.request)
+        assert result.observation.transport is not None
+        self.assertEqual(result.observation.transport["transport"], "chat_completions_stream")
+        self.assertEqual(result.observation.transport["chunk_count"], 3)
+        self.assertTrue(result.observation.transport["stream_completed"])
+        self.assertEqual(result.observation.transport["request_id"], "req-length")
 
     def test_provider_completion_uses_verified_deepseek_reasoning_effort(self) -> None:
         """Router/Planner 纯 completion 也必须带官方 DeepSeek 的显式 low 档位。"""
@@ -252,9 +303,18 @@ class RuntimeAdapterTests(unittest.TestCase):
 
             async def create(self, **kwargs: object) -> object:
                 self.kwargs = kwargs
-                return SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))]
-                )
+
+                async def _chunks():
+                    yield SimpleNamespace(
+                        id="chatcmpl-ds",
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content='{"ok":'), finish_reason=None)],
+                    )
+                    yield SimpleNamespace(
+                        id="chatcmpl-ds",
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content='true}'), finish_reason="stop")],
+                    )
+
+                return _chunks()
 
         completions = RecordingCompletions()
         settings = ModelSettings(
@@ -273,6 +333,8 @@ class RuntimeAdapterTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(runtime.complete_text("return a JSON object")), '{"ok":true}')
         assert completions.kwargs is not None
+        self.assertTrue(completions.kwargs["stream"])
+        self.assertNotIn("stream_options", completions.kwargs)
         self.assertEqual(completions.kwargs["response_format"], {"type": "json_object"})
         self.assertEqual(completions.kwargs["max_tokens"], 2048)
         self.assertEqual(completions.kwargs["reasoning_effort"], "low")
@@ -284,7 +346,7 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
 
     def test_openai_compatible_completion_omits_unset_reasoning_effort(self) -> None:
-        """第三方 OpenAI 兼容模型未登记推理档位时，不得发送 reasoning_effort=None。"""
+        """第三方 OpenAI 兼容模型未登记推理档位时，不得发送 reasoning_effort=None，且一律流式请求。"""
 
         class RecordingCompletions:
             def __init__(self) -> None:
@@ -292,9 +354,12 @@ class RuntimeAdapterTests(unittest.TestCase):
 
             async def create(self, **kwargs: object) -> object:
                 self.kwargs = kwargs
-                return SimpleNamespace(
-                    choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))]
-                )
+
+                async def _chunks():
+                    yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="O"), finish_reason=None)])
+                    yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="K"), finish_reason="stop")])
+
+                return _chunks()
 
         completions = RecordingCompletions()
         settings = ModelSettings(
@@ -309,15 +374,197 @@ class RuntimeAdapterTests(unittest.TestCase):
             model=ScriptedModel([]),
             settings=settings,
         )
-        runtime._provider_client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        runtime._provider_client = SimpleNamespace(
+            base_url="https://api.megaseek.dev/v1",
+            chat=SimpleNamespace(completions=completions),
+        )
 
         result = asyncio.run(
             runtime.complete_text_with_observation("Reply with OK.", json_mode=False, max_tokens_override=128)
         )
         self.assertEqual(result.content, "OK")
         assert completions.kwargs is not None
+        self.assertTrue(completions.kwargs["stream"])
+        self.assertNotIn("stream_options", completions.kwargs)
         self.assertNotIn("reasoning_effort", completions.kwargs)
         self.assertNotIn("reasoning_effort", runtime.completion_request_projection(json_mode=False))
+
+    def test_official_openai_completion_requests_stream_usage_and_midstream_drop_reports_transport(self) -> None:
+        """官方 OpenAI 流式补全附加 include_usage；中途断流必须关闭流并上报脱敏 transport。"""
+        from unittest.mock import AsyncMock
+
+        import httpx
+        from openai import APIStatusError
+
+        from trivae.query.completion import CompletionProviderError
+
+        class FailingStream:
+            def __init__(self) -> None:
+                self.closed = False
+                self._step = 0
+                self.response = SimpleNamespace(status_code=200, headers={"x-request-id": "req-drop"})
+
+            def __aiter__(self) -> "FailingStream":
+                return self
+
+            async def __anext__(self) -> object:
+                if self._step == 0:
+                    self._step += 1
+                    return SimpleNamespace(
+                        id="chatcmpl-drop",
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content='{"partial":'), finish_reason=None)],
+                    )
+                raise httpx.RemoteProtocolError("peer closed connection")
+
+            async def close(self) -> None:
+                self.closed = True
+
+        failing_stream = FailingStream()
+        recorded: dict[str, object] = {}
+
+        async def _create(**kwargs: object) -> object:
+            recorded.update(kwargs)
+            return failing_stream
+
+        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
+        runtime._provider_client = SimpleNamespace(
+            base_url="https://api.openai.com/v1",
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+        )
+
+        with self.assertRaises(CompletionProviderError) as ctx:
+            asyncio.run(runtime.complete_text_with_observation("return JSON"))
+
+        self.assertTrue(recorded["stream"])
+        self.assertEqual(recorded["stream_options"], {"include_usage": True})
+        self.assertTrue(failing_stream.closed)
+        obs = ctx.exception.completion_observation
+        assert obs is not None and obs.transport is not None
+        self.assertEqual(obs.transport["transport"], "chat_completions_stream")
+        self.assertEqual(obs.transport["chunk_count"], 1)
+        self.assertFalse(obs.transport["stream_completed"])
+        self.assertEqual(obs.transport["request_id"], "req-drop")
+        self.assertEqual(obs.transport["response_id"], "chatcmpl-drop")
+        self.assertEqual(obs.transport["exception_type"], "RemoteProtocolError")
+        self.assertIsInstance(ctx.exception.__cause__, httpx.RemoteProtocolError)
+
+        # 建连前返回 HTTP 524 时仍以流式 transport 记录并保留原始 APIStatusError 因果链。
+        status_err = APIStatusError(
+            "origin timeout",
+            response=httpx.Response(
+                524,
+                headers={"x-request-id": "req-524"},
+                request=httpx.Request("POST", "https://api.megaseek.dev/v1/chat/completions"),
+            ),
+            body={"code": "origin_response_timeout", "type": "origin"},
+        )
+        runtime._provider_client = SimpleNamespace(
+            base_url="https://api.megaseek.dev/v1",
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=status_err))),
+        )
+        with self.assertRaises(CompletionProviderError) as err_524:
+            asyncio.run(runtime.complete_text_with_observation("return JSON"))
+        self.assertEqual(str(err_524.exception), "provider completion failed (HTTP 524)")
+        self.assertIs(err_524.exception.__cause__, status_err)
+        obs_524 = err_524.exception.completion_observation
+        assert obs_524 is not None and obs_524.transport is not None
+        self.assertEqual(obs_524.transport["transport"], "chat_completions_stream")
+        self.assertEqual(obs_524.transport["status_code"], 524)
+        self.assertEqual(obs_524.transport["request_id"], "req-524")
+        self.assertFalse(obs_524.transport["stream_completed"])
+
+    def test_real_openai_sdk_sse_stream_rejects_premature_eof_and_corrupt_utf8(self) -> None:
+        """真实 OpenAI SDK + MockTransport 覆盖完整 SSE、无终态静默 EOF 与损坏 UTF-8 观测。"""
+        import httpx
+        from openai import AsyncOpenAI
+
+        from trivae.query.completion import CompletionProviderError
+        from trivae.query.runtime.provider_models import ChatStreamInterruptedError
+
+        async def _run() -> None:
+            def _make_runtime(body: bytes, *, req_id: str) -> tuple[OpenAIAgentsRuntimeAdapter, AsyncOpenAI]:
+                transport = httpx.MockTransport(
+                    lambda _req: httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream", "x-request-id": req_id},
+                        content=body,
+                    )
+                )
+                client = AsyncOpenAI(
+                    api_key="fixture-key",
+                    base_url="https://api.megaseek.dev/v1",
+                    max_retries=0,
+                    http_client=httpx.AsyncClient(transport=transport),
+                )
+                settings = ModelSettings(
+                    api_key="fixture-key",
+                    base_url="https://api.megaseek.dev/v1",
+                    provider="openai-compatible",
+                    model_name="deepseek-v4.1-flash",
+                    max_turns=1,
+                )
+                rt = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]), settings=settings)
+                rt._provider_client = client
+                return rt, client
+
+            # 1) 合法 SSE：思考分片 + 正文分片 + stop 终态 + 末尾 usage 空 choices 分片 + [DONE]
+            valid_sse = (
+                b'data: {"id":"cmpl-ok","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"step 1"},"finish_reason":null}]}\n\n'
+                b'data: {"id":"cmpl-ok","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}]}\n\n'
+                b'data: {"id":"cmpl-ok","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"completion_tokens_details":{"reasoning_tokens":15}}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            rt_ok, client_ok = _make_runtime(valid_sse, req_id="req-ok")
+            try:
+                ok_res = await rt_ok.complete_text_with_observation("return JSON")
+                self.assertEqual(ok_res.content, '{"ok":true}')
+                assert ok_res.observation is not None and ok_res.observation.transport is not None
+                self.assertEqual(ok_res.observation.finish_reason, "stop")
+                self.assertEqual(ok_res.observation.usage["reasoning_tokens"], 15)
+                self.assertTrue(ok_res.observation.transport["stream_completed"])
+                self.assertEqual(ok_res.observation.transport["chunk_count"], 3)
+            finally:
+                await client_ok.close()
+
+            # 2) 无异常静默 EOF（未收到 finish_reason 也无 [DONE]）：不得把残缺内容判成成功
+            eof_sse = (
+                b'data: {"id":"cmpl-eof","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"part"},"finish_reason":null}]}\n\n'
+            )
+            rt_eof, client_eof = _make_runtime(eof_sse, req_id="req-eof")
+            try:
+                with self.assertRaises(CompletionProviderError) as eof_ctx:
+                    await rt_eof.complete_text_with_observation("Reply with OK.", json_mode=False)
+                self.assertIsInstance(eof_ctx.exception.__cause__, ChatStreamInterruptedError)
+                eof_obs = eof_ctx.exception.completion_observation
+                assert eof_obs is not None and eof_obs.transport is not None
+                self.assertFalse(eof_obs.transport["stream_completed"])
+                self.assertEqual(eof_obs.transport["chunk_count"], 1)
+                self.assertEqual(eof_obs.transport["request_id"], "req-eof")
+                self.assertEqual(eof_obs.transport["response_id"], "cmpl-eof")
+                self.assertEqual(eof_obs.transport["exception_type"], "ChatStreamInterruptedError")
+            finally:
+                await client_eof.close()
+
+            # 3) SSE 中途出现损坏 UTF-8 字节：纳入统一 CompletionProviderError 与脱敏 transport
+            corrupt_sse = (
+                b'data: {"id":"cmpl-bad","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}\n\n'
+                b"data: \xff\xfe\n\n"
+            )
+            rt_bad, client_bad = _make_runtime(corrupt_sse, req_id="req-utf8")
+            try:
+                with self.assertRaises(CompletionProviderError) as bad_ctx:
+                    await rt_bad.complete_text_with_observation("return JSON")
+                self.assertIsInstance(bad_ctx.exception.__cause__, UnicodeDecodeError)
+                bad_obs = bad_ctx.exception.completion_observation
+                assert bad_obs is not None and bad_obs.transport is not None
+                self.assertFalse(bad_obs.transport["stream_completed"])
+                self.assertEqual(bad_obs.transport["chunk_count"], 1)
+                self.assertEqual(bad_obs.transport["request_id"], "req-utf8")
+                self.assertEqual(bad_obs.transport["exception_type"], "UnicodeDecodeError")
+            finally:
+                await client_bad.close()
+
+        asyncio.run(_run())
 
     def test_deepseek_tool_turn_replays_reasoning_content_for_next_request(self) -> None:
         """锁定 Agents SDK 的 DeepSeek reasoning_content 回放，防止多轮工具请求 400。"""

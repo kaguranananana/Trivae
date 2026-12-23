@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-23 · 统一 Chat Completions 单次补全为标准 SSE 流式聚合（根治第三方网关 120s HTTP 524）
+
+- **根因排查（云端日报 `preview-20261223-223836-190021` 连续 HTTP 524）**：
+  - 云端切用 `openai-compatible` 模型 `deepseek-v4.1-flash`（`https://api.megaseek.dev/v1`，位于 Cloudflare 后）跑预览日报时，单批深度思考消耗近万 `reasoning_tokens`、总耗时超过 120 秒；而 [provider_models.py](../src/trivae/query/runtime/provider_models.py) 的 `complete_chat_text` 与 [model_completion.py](../src/trivae/query/runtime/model_completion.py) 的 `_complete_api_key` 仍使用非流式 `chat.completions.create()`，在全部思考与正文生成完毕前不返回任何字节，必然触发 Cloudflare `120s` Proxy Read Timeout（HTTP 524）。
+- **通用修复（不按模型/平台特化）**：
+  - 在 [provider_models.py](../src/trivae/query/runtime/provider_models.py) 抽出共享 `collect_chat_completion_stream`（标准 `stream=True` SSE 聚合，仅对官方 OpenAI 附加 `stream_options.include_usage=True`，第三方按 SDK 同口径省略）；统一覆盖 `complete_chat_text`（日报、Router/Planner、证据校准、空白恢复、模型连通测试与记忆蒸馏）与 [model_completion.py](../src/trivae/query/runtime/model_completion.py)（评测裁判），并在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 的 `completion_request_projection` 如实标注 `stream: True`。
+  - 统一边界保护：消费流时无论成功或异常均关闭底层流，保留思考分片保活与末尾空 `choices` 的 `usage` 分片；对无异常静默 EOF 缺失 `finish_reason` 抛出 `ChatStreamInterruptedError`（`stream_completed=False`）拒绝把残缺文本判为成功，并将 `OpenAIError` / `httpx.HTTPError` / `JSONDecodeError` / `UnicodeDecodeError` 统一收口为带脱敏 `transport` 的 `CompletionProviderError`。
+- **审查与验证**：经 Medium 级 `~/.agents/skills/codex-review/run-review.sh` 两轮审查（第 1 轮 1 项 Important + 1 项 Nit 均根因修复并补真实 `AsyncOpenAI` + `httpx.MockTransport` SSE 集成测试，第 2 轮 `No issues found.`）。复验通过：`ruff check src tests`、`mypy`（201 文件）、受影响 7 组 pytest **145 passed**（含 `test_repo_guardrails.py`，此前全量 `pytest` **1,153 passed, 1 skipped**，仅 1 项 `main` 存量 `tests/test_web_search.py::_fake_deliver` 缺 `on_progress`）、`.agents/skills/verify-trivae/verify-agent.sh`（`gpt-6.2-sol`，`valid`，`trace-055649545ea142978e5d60823e0f9f36`）。无数据库或配置迁移；回滚方式：`git revert` 本提交并恢复云端 3 个受影响应用文件备份后重启服务。
+
 ## 2026-12-23 · Mac 云端入口支持一次激活后浏览器持久化免密直开
 
 - **需求与改动**：

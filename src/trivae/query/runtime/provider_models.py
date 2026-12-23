@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
 
+import httpx
 from agents.model_settings import ModelSettings as SDKModelSettings
+from agents.models.chatcmpl_helpers import ChatCmplHelpers
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI, OpenAIError
 
 from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
 from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesError, ChatGPTResponsesModel, project_response_usage
@@ -74,6 +79,15 @@ def _provider_transport_observation(
     return observation
 
 
+def _attach_api_error_fields(observation: dict[str, object], error: object) -> None:
+    """复用 SDK 已解析的公开分类字段；异常正文和完整响应不进入 Trace。"""
+
+    for name, attr in (("error_code", "code"), ("error_type", "type")):
+        identifier = _safe_provider_identifier(getattr(error, attr, None))
+        if identifier is not None:
+            observation[name] = identifier
+
+
 def _provider_http_error_observation(error: APIStatusError, *, stream: bool) -> dict[str, object]:
     """HTTP 在建立 stream 前被拒绝时，同样保存状态、请求 ID 和公开错误分类。"""
 
@@ -87,11 +101,7 @@ def _provider_http_error_observation(error: APIStatusError, *, stream: bool) -> 
         exception_type=type(error).__name__,
     )
     observation["transport"] = "chat_completions_stream" if stream else "chat_completions"
-    # 复用 SDK 已解析的分类字段；异常正文和完整响应不进入 Trace。
-    for name, value in (("error_code", error.code), ("error_type", error.type)):
-        identifier = _safe_provider_identifier(value)
-        if identifier is not None:
-            observation[name] = identifier
+    _attach_api_error_fields(observation, error)
     return observation
 
 
@@ -171,34 +181,21 @@ class _ObservedProviderStream:
 
 def _provider_response_shape(response: object) -> dict[str, object]:
     """投影模型 output 的类型/数量/文本空值，不保存任何正文。"""
-
     output = getattr(response, "output", ())
+    shape: dict[str, object] = {
+        "output_is_sequence": False, "output_item_count": 0, "output_item_types": [],
+        "assistant_message_count": 0, "assistant_content_part_count": 0,
+        "assistant_nonempty_text_parts": 0, "assistant_empty_text_parts": 0,
+        "assistant_text_chars": 0, "reasoning_item_count": 0,
+        "tool_call_count": 0, "tool_result_count": 0, "metadata_only_item_count": 0,
+    }
     if not isinstance(output, (list, tuple)):
-        return {
-            "output_is_sequence": False,
-            "output_item_count": 0,
-            "output_item_types": [],
-            "assistant_message_count": 0,
-            "assistant_content_part_count": 0,
-            "assistant_nonempty_text_parts": 0,
-            "assistant_empty_text_parts": 0,
-            "assistant_text_chars": 0,
-            "reasoning_item_count": 0,
-            "tool_call_count": 0,
-            "tool_result_count": 0,
-            "metadata_only_item_count": 0,
-        }
+        return shape
 
     item_types: list[str] = []
-    assistant_message_count = 0
-    assistant_content_part_count = 0
-    assistant_nonempty_text_parts = 0
-    assistant_empty_text_parts = 0
-    assistant_text_chars = 0
-    reasoning_item_count = 0
-    tool_call_count = 0
-    tool_result_count = 0
-    metadata_only_item_count = 0
+    assistant_message_count = assistant_content_part_count = assistant_nonempty_text_parts = 0
+    assistant_empty_text_parts = assistant_text_chars = reasoning_item_count = 0
+    tool_call_count = tool_result_count = metadata_only_item_count = 0
 
     for item in output:
         item_type = _item_type(item)
@@ -218,9 +215,7 @@ def _provider_response_shape(response: object) -> dict[str, object]:
         role = item_mapping.get("role") if item_mapping is not None else getattr(item, "role", None)
         if item_type == "message" and role == "assistant":
             assistant_message_count += 1
-            content = (
-                item_mapping.get("content") if item_mapping is not None else getattr(item, "content", None)
-            )
+            content = item_mapping.get("content") if item_mapping is not None else getattr(item, "content", None)
             parts = content if isinstance(content, (list, tuple)) else [content]
             if content is None:
                 metadata_only_item_count += 1
@@ -230,16 +225,12 @@ def _provider_response_shape(response: object) -> dict[str, object]:
                 assistant_content_part_count += 1
                 part_mapping = _item_mapping(part)
                 text_value = (
-                    part_mapping.get("text")
-                    if part_mapping is not None
-                    else part
-                    if isinstance(part, str)
-                    else getattr(part, "text", None)
+                    part_mapping.get("text") if part_mapping is not None
+                    else part if isinstance(part, str) else getattr(part, "text", None)
                 )
                 if not isinstance(text_value, str):
                     text_value = (
-                        part_mapping.get("refusal")
-                        if part_mapping is not None
+                        part_mapping.get("refusal") if part_mapping is not None
                         else getattr(part, "refusal", None)
                     )
                 if not isinstance(text_value, str):
@@ -250,24 +241,20 @@ def _provider_response_shape(response: object) -> dict[str, object]:
                 else:
                     assistant_empty_text_parts += 1
             continue
-
         metadata_only_item_count += 1
 
-    return {
-        "output_is_sequence": True,
-        "output_item_count": len(output),
-        "output_item_types": item_types,
-        "output_item_types_truncated": len(output) > len(item_types),
+    shape.update({
+        "output_is_sequence": True, "output_item_count": len(output),
+        "output_item_types": item_types, "output_item_types_truncated": len(output) > len(item_types),
         "assistant_message_count": assistant_message_count,
         "assistant_content_part_count": assistant_content_part_count,
         "assistant_nonempty_text_parts": assistant_nonempty_text_parts,
         "assistant_empty_text_parts": assistant_empty_text_parts,
-        "assistant_text_chars": assistant_text_chars,
-        "reasoning_item_count": reasoning_item_count,
-        "tool_call_count": tool_call_count,
-        "tool_result_count": tool_result_count,
+        "assistant_text_chars": assistant_text_chars, "reasoning_item_count": reasoning_item_count,
+        "tool_call_count": tool_call_count, "tool_result_count": tool_result_count,
         "metadata_only_item_count": metadata_only_item_count,
-    }
+    })
+    return shape
 
 
 def _provider_response_observation(response: object) -> dict[str, object]:
@@ -329,58 +316,155 @@ class _ObservedChatCompletionsModel(OpenAIChatCompletionsModel):
         return response
 
 
+@dataclass(frozen=True)
+class CollectedChatCompletion:
+    """流式聚合后的 Chat Completions 公开结果，不含 SDK 原始对象。"""
+
+    content: str | None
+    model: str | None
+    finish_reason: str | None
+    usage: object
+    response_id: str | None
+    request_id: str | None
+    transport: dict[str, object]
+
+
+class ChatCompletionStreamError(RuntimeError):
+    """流式 Chat Completions 建连或读取失败，携带已脱敏的 transport 观测。"""
+
+    def __init__(self, cause: Exception, transport: dict[str, object]) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.transport = transport
+
+
+class ChatStreamInterruptedError(RuntimeError):
+    """SSE 流在未收到 finish_reason 终态前即结束，拒绝把残缺内容当成成功结果。"""
+
+
+def _stream_error_observation(
+    stream: object, exc: Exception, *, response_id: str | None = None,
+    finish_reason: str | None = None, chunk_count: int = 0, usage: object = None,
+) -> dict[str, object]:
+    transport = _provider_transport_observation(
+        stream, response_id=response_id, finish_reason=finish_reason,
+        chunk_count=chunk_count, usage=usage, completed=False, exception_type=type(exc).__name__,
+    )
+    _attach_api_error_fields(transport, exc)
+    return transport
+
+
+async def collect_chat_completion_stream(
+    client: AsyncOpenAI, create_kwargs: Mapping[str, Any],
+) -> CollectedChatCompletion:
+    """以标准 SSE stream=True 调用 Chat Completions，避免长耗时请求撞反向代理读超时。"""
+    kwargs: dict[str, Any] = dict(create_kwargs)
+    kwargs["stream"] = True
+    if "stream_options" not in kwargs and ChatCmplHelpers.is_openai(client):
+        kwargs["stream_options"] = {"include_usage": True}
+
+    try:
+        stream = await client.chat.completions.create(**kwargs)
+    except APIStatusError as exc:
+        raise ChatCompletionStreamError(exc, _provider_http_error_observation(exc, stream=True)) from exc
+    except (OpenAIError, httpx.HTTPError) as exc:
+        raise ChatCompletionStreamError(exc, _stream_error_observation(None, exc)) from exc
+
+    content_parts: list[str] = []
+    chunk_count = 0
+    response_id: str | None = None
+    chunk_model: str | None = None
+    finish_reason: str | None = None
+    usage: object = None
+    try:
+        async for chunk in stream:
+            chunk_count += 1
+            cid = getattr(chunk, "id", None)
+            if isinstance(cid, str) and cid:
+                response_id = cid
+            cmodel = getattr(chunk, "model", None)
+            if isinstance(cmodel, str) and cmodel:
+                chunk_model = cmodel
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                usage = chunk_usage
+            choices = getattr(chunk, "choices", None)
+            if isinstance(choices, (list, tuple)) and choices:
+                choice = choices[0]
+                choice_finish = getattr(choice, "finish_reason", None)
+                if isinstance(choice_finish, str) and choice_finish:
+                    finish_reason = choice_finish
+                delta = getattr(choice, "delta", None)
+                delta_content = None if delta is None else getattr(delta, "content", None)
+                if isinstance(delta_content, str):
+                    content_parts.append(delta_content)
+    except (OpenAIError, httpx.HTTPError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        transport = _stream_error_observation(
+            stream, exc, response_id=response_id, finish_reason=finish_reason,
+            chunk_count=chunk_count, usage=usage,
+        )
+        raise ChatCompletionStreamError(exc, transport) from exc
+    finally:
+        close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+        if callable(close):
+            maybe = close()
+            if inspect.isawaitable(maybe):
+                await maybe
+
+    if finish_reason is None:
+        cause = ChatStreamInterruptedError("stream ended without finish_reason")
+        transport = _stream_error_observation(
+            stream, cause, response_id=response_id, finish_reason=None, chunk_count=chunk_count, usage=usage,
+        )
+        raise ChatCompletionStreamError(cause, transport) from cause
+
+    transport = _provider_transport_observation(
+        stream, response_id=response_id, finish_reason=finish_reason,
+        chunk_count=chunk_count, usage=usage, completed=True,
+    )
+    joined = "".join(content_parts)
+    request_id = transport.get("request_id")
+    return CollectedChatCompletion(
+        content=joined if joined else None, model=chunk_model, finish_reason=finish_reason,
+        usage=usage, response_id=_safe_provider_identifier(response_id),
+        request_id=request_id if isinstance(request_id, str) else None, transport=transport,
+    )
+
+
 async def complete_chat_text(
     client: AsyncOpenAI, prompt: str, request_projection: dict[str, object]
 ) -> CompletionResult:
-    """保留请求投影作观测，剔除本地元数据后发送相同参数。"""
+    """保留请求投影作观测，剔除本地元数据后以流式 Chat Completions 发送相同参数。"""
     create_kwargs: dict[str, Any] = dict(request_projection)
-    provider = create_kwargs.pop("provider")
-    model = create_kwargs["model"]
-    json_mode = create_kwargs.pop("json_mode")
+    provider, model, json_mode = create_kwargs.pop("provider"), create_kwargs["model"], create_kwargs.pop("json_mode")
     if create_kwargs.get("reasoning_effort") is None:
         create_kwargs.pop("reasoning_effort", None)
     instructions = "Return only the requested JSON or concise text." if json_mode else "Return only the requested Markdown answer."
-    create_kwargs["messages"] = [
-        {"role": "system", "content": instructions},
-        {"role": "user", "content": prompt},
-    ]
+    create_kwargs["messages"] = [{"role": "system", "content": instructions}, {"role": "user", "content": prompt}]
     started = perf_counter()
     try:
-        response = await client.chat.completions.create(**create_kwargs)
-    except APIStatusError as exc:
-        # Router/Planner 已有 provider-neutral 失败观测通路；保留 HTTP 事实而不是只剩类型名。
+        collected = await collect_chat_completion_stream(client, create_kwargs)
+    except ChatCompletionStreamError as exc:
+        cause = exc.cause
+        message = (
+            f"provider completion failed (HTTP {cause.status_code})"
+            if isinstance(cause, APIStatusError)
+            else f"provider stream failed ({type(cause).__name__})"
+        )
         raise CompletionProviderError(
-            f"provider completion failed (HTTP {exc.status_code})",
+            message,
             CompletionObservation(
-                provider=provider,
-                model=model,
-                request=request_projection,
-                latency_ms=(perf_counter() - started) * 1000,
-                transport=_provider_http_error_observation(exc, stream=False),
+                provider=provider, model=model, request=request_projection,
+                latency_ms=(perf_counter() - started) * 1000, transport=exc.transport,
             ),
-        ) from exc
-    # 只读取公开 choices/message 字段；不保存 SDK response 或 raw repr。
-    choices = getattr(response, "choices", None)
-    choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
-    message = None if choice is None else getattr(choice, "message", None)
-    content = None if message is None else getattr(message, "content", None)
-    # finish_reason 是判断 Provider length 截断的关键事实，缺失时保持 None。
-    finish_reason = None if choice is None else getattr(choice, "finish_reason", None)
-    if not isinstance(finish_reason, str):
-        finish_reason = None
-    # usage 只投影常见的数字字段，不跨 boundary 传递 SDK Usage 对象。
-    usage = _project_usage_mapping(getattr(response, "usage", None)) or None
+        ) from cause
     observation = CompletionObservation(
-        provider=provider,
-        model=model,
-        request=request_projection,
-        latency_ms=(perf_counter() - started) * 1000,
-        finish_reason=finish_reason,
-        usage=usage,
-        response_content=content if isinstance(content, str) else None,
+        provider=provider, model=model, request=request_projection,
+        latency_ms=(perf_counter() - started) * 1000, finish_reason=collected.finish_reason,
+        usage=_project_usage_mapping(collected.usage) or None,
+        response_content=collected.content, transport=collected.transport,
     )
-    # content 非字符串时返回 None，让 SoftPlanner 将其归为 provider response 阶段失败。
-    return CompletionResult(content if isinstance(content, str) else None, observation)
+    return CompletionResult(collected.content, observation)
 
 
 async def complete_responses_text(

@@ -7,7 +7,7 @@ from time import perf_counter
 from typing import Any
 
 from agents.model_settings import ModelSettings as AgentModelSettings
-from openai import AsyncOpenAI, OpenAIError
+from openai import AsyncOpenAI
 
 from trivae.auth import ChatGPTAuthManager
 from trivae.config.model_capabilities import resolve_reasoning_effort
@@ -16,6 +16,10 @@ from trivae.query.completion import CompletionProviderError
 from trivae.query.runtime.chatgpt_responses import (
     ChatGPTResponsesModel,
     project_response_usage,
+)
+from trivae.query.runtime.provider_models import (
+    ChatCompletionStreamError,
+    collect_chat_completion_stream,
 )
 
 
@@ -128,6 +132,7 @@ async def _complete_api_key(
         "response_format": {"type": "json_object"},
         "temperature": 0,
         "max_tokens": settings.max_output_tokens,
+        "stream": True,
     }
     if reasoning_effort is not None:
         request["reasoning_effort"] = reasoning_effort
@@ -150,27 +155,25 @@ async def _complete_api_key(
             }
             if reasoning_effort is not None:
                 create_kwargs["reasoning_effort"] = reasoning_effort
-            response = await client.chat.completions.create(**create_kwargs)
-        except OpenAIError as exc:
-            message = str(exc)
+            collected = await collect_chat_completion_stream(client, create_kwargs)
+        except ChatCompletionStreamError as exc:
+            cause = exc.cause
+            message = str(cause)
             if settings.api_key:
                 message = message.replace(settings.api_key, "[REDACTED]")
-            observation = {
+            observation: dict[str, object] = {
                 "provider": settings.provider,
                 "model": settings.model_name,
-                "error_type": type(exc).__name__,
+                "error_type": type(cause).__name__,
                 "error_message": message,
-                "status_code": getattr(exc, "status_code", None),
-                "request_id": getattr(exc, "request_id", None),
+                "status_code": getattr(cause, "status_code", None) or exc.transport.get("status_code"),
+                "request_id": getattr(cause, "request_id", None) or exc.transport.get("request_id"),
+                "transport": _safe_transport(exc.transport),
             }
-            raise ModelCompletionError(f"{settings.provider} Judge request failed: {type(exc).__name__}",
-                                       observation) from exc
+            raise ModelCompletionError(f"{settings.provider} Judge request failed: {type(cause).__name__}",
+                                       observation) from cause
 
-    choices = getattr(response, "choices", None)
-    choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
-    response_message = None if choice is None else getattr(choice, "message", None)
-    content = None if response_message is None else getattr(response_message, "content", None)
-    usage_value = getattr(response, "usage", None)
+    usage_value = collected.usage
     usage: dict[str, object] | None = None
     if usage_value is not None:
         dump = getattr(usage_value, "model_dump", None)
@@ -179,14 +182,16 @@ async def _complete_api_key(
             if isinstance(value, dict):
                 usage = value
     return ModelCompletion(
-        content=content if isinstance(content, str) else None,
+        content=collected.content,
         provider=settings.provider,
-        model=getattr(response, "model", settings.model_name),
+        model=collected.model or settings.model_name,
         request=request,
-        finish_reason=_optional_string(getattr(choice, "finish_reason", None)),
+        finish_reason=collected.finish_reason,
         usage=usage,
         latency_ms=(perf_counter() - started) * 1000,
-        request_id=_optional_string(getattr(response, "_request_id", None)),
+        transport=_safe_transport(collected.transport),
+        request_id=collected.request_id,
+        response_id=collected.response_id,
     )
 
 

@@ -251,12 +251,16 @@ def test_empty_judge_receipt_is_invalid_but_metered_and_reused(tmp_path, monkeyp
     from trivae.query.runtime import model_completion
 
     settings = load_settings({"DEEPSEEK_API_KEY": "fixture"}, model_id="deepseek-flash")
+    async def _empty_stream(**_kwargs):
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=content), finish_reason="stop")],
+            usage=SimpleNamespace(model_dump=lambda **_: _judge_input()["usage"]),
+        )
+
     client = MagicMock()
+    client.return_value.__aenter__.return_value.base_url = "https://api.deepseek.com"
     create = client.return_value.__aenter__.return_value.chat.completions.create
-    create.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")],
-        usage=SimpleNamespace(model_dump=lambda **_: _judge_input()["usage"]),
-    )
+    create.side_effect = lambda **kwargs: _empty_stream(**kwargs)
     monkeypatch.setattr(model_completion, "AsyncOpenAI", client)
     monkeypatch.setattr(finding_judge, "evidence_records", lambda *_: [_judge_input(), _judge_input()])
     for live, cached in ((True, False), (True, True), (False, True)):

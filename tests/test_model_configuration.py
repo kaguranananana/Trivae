@@ -80,14 +80,36 @@ def test_model_catalog_rejects_provider_auth_mismatch(tmp_path: Path):
 
 
 def test_api_key_judge_request_uses_selected_model_parameters_and_no_retries():
-    response = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content='{"axes":{}}'), finish_reason="stop")],
-        model="deepseek-flash",
-        usage=SimpleNamespace(model_dump=lambda **_: {"prompt_tokens": 120, "completion_tokens": 60}),
-        _request_id="request-fixture",
-    )
+    class _ChunkStream:
+        response = SimpleNamespace(status_code=200, headers={"x-request-id": "request-fixture"})
+
+        def __init__(self) -> None:
+            self._items = iter([
+                SimpleNamespace(
+                    id="chatcmpl-judge",
+                    model="deepseek-flash",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='{"axes":'), finish_reason=None)],
+                ),
+                SimpleNamespace(
+                    id="chatcmpl-judge",
+                    model="deepseek-flash",
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content='{}' + "}"), finish_reason="stop")],
+                    usage=SimpleNamespace(model_dump=lambda **_: {"prompt_tokens": 120, "completion_tokens": 60}),
+                ),
+            ])
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
     client = AsyncMock()
-    client.chat.completions.create.return_value = response
+    client.base_url = "https://api.deepseek.com"
+    client.chat.completions.create.return_value = _ChunkStream()
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=client)
     context.__aexit__ = AsyncMock(return_value=False)
@@ -103,6 +125,7 @@ def test_api_key_judge_request_uses_selected_model_parameters_and_no_retries():
     assert constructor.call_args.kwargs["max_retries"] == 0
     request = client.chat.completions.create.call_args.kwargs
     assert request["model"] == "deepseek-flash"
+    assert request["stream"] is True
     assert request["messages"] == [
         {"role": "system", "content": "score"},
         {"role": "user", "content": "payload"},
@@ -111,7 +134,10 @@ def test_api_key_judge_request_uses_selected_model_parameters_and_no_retries():
     assert request["max_tokens"] == 16000
     assert request["reasoning_effort"] == "low"
     assert request["response_format"] == {"type": "json_object"}
+    assert completion.content == '{"axes":{}}'
     assert completion.finish_reason == "stop"
+    assert completion.request_id == "request-fixture"
+    assert completion.response_id == "chatcmpl-judge"
     assert completion.usage == {"prompt_tokens": 120, "completion_tokens": 60}
     assert "api-key-fixture" not in json.dumps(completion_record(completion))
 
