@@ -731,5 +731,78 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
             store.close()
 
 
+    def test_non_final_round_search_reserves_budget_for_followup_context_read(self) -> None:
+        """首轮并发宽检索必须为后续轮次预留共享池，避免第 1 轮吃空预算导致无法展开截断消息。"""
+
+        from trivae.query.runtime.budget import compute_round_search_budget
+
+        self.assertEqual(
+            compute_round_search_budget(remaining=32_000, minimum_total=300, tool_rounds=0, max_tool_rounds=6),
+            19_200,
+        )
+        self.assertEqual(
+            compute_round_search_budget(remaining=32_000, minimum_total=300, tool_rounds=5, max_tool_rounds=6),
+            32_000,
+        )
+
+        large_messages = tuple(
+            _message(index, f"long post {index} " + ("详细正文内容与网址链接 " * 60))
+            for index in range(120)
+        )
+
+        class _LargeLexicalTool:
+            name = "lexical_search"
+
+            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
+                retrieval = RetrievalResult(
+                    query=LexicalQuery(keyword="post", limit=120, context_before=0, context_after=0),
+                    filters={}, strategy="lexical",
+                    hits=tuple(MessageHit(m, ("post",), 1.0, "test") for m in large_messages),
+                    expanded_messages=(), total_hits=len(large_messages), returned_messages=len(large_messages),
+                    coverage=Coverage("complete", "canonical_plus_lexical_index"), partial=False, truncated=False,
+                    metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+                )
+                return ToolEnvelope("ok", retrieval, {}, None)
+
+        class _ContextTool:
+            name = "get_message_context"
+
+            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
+                return ToolEnvelope("ok", None, {"expanded": True}, None)
+
+        reg = CapabilityRegistry()
+        reg.register(_LargeLexicalTool())
+        reg.register(_ContextTool())
+        model = ScriptedModel([
+            ModelStep(output=[
+                function_call("lexical_search", {"keyword": "post"}, call_id="r1-a"),
+                function_call("lexical_search", {"keyword": "post"}, call_id="r1-b"),
+            ]),
+            ModelStep(output=[
+                function_call("get_message_context", {"source_id": "m1-1"}, call_id="r2-ctx"),
+            ]),
+            ModelStep(output=[assistant_message("完成展开")]),
+        ])
+        runtime = OpenAIAgentsRuntimeAdapter(reg, model=model, settings=_dynamic_settings(128_000))
+        result = asyncio.run(
+            runtime.run(
+                AgentRunRequest(
+                    "find links",
+                    ExecutionScope(max_results=120),
+                    available_capabilities=("lexical_search", "get_message_context"),
+                )
+            )
+        )
+        self.assertEqual(result.termination, "completed")
+        self.assertEqual(result.tool_rounds, 2)
+        self.assertEqual([c.name for c in result.tool_calls], ["lexical_search", "lexical_search", "get_message_context"])
+        self.assertEqual(result.tool_calls[2].status, "ok")
+        r1_used = (
+            (result.tool_calls[0].tool_result_budget.projected_tool_result_tokens or 0)
+            + (result.tool_calls[1].tool_result_budget.projected_tool_result_tokens or 0)
+        )
+        self.assertLessEqual(r1_used, 20_000)
+
+
 if __name__ == "__main__":
     unittest.main()

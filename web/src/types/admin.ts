@@ -89,6 +89,7 @@ export interface ModelProfileInput {
   model: string
   base_url: string
   api_key: string
+  model_context_window_tokens?: string | number | null
 }
 
 export interface DiscoverModelsRequestDTO {
@@ -101,6 +102,7 @@ export interface DiscoverModelsRequestDTO {
 export interface ModelCapabilitiesDTO {
   supported_reasoning_efforts: string[]
   default_reasoning_effort?: string | null
+  context_window_tokens?: number | null
 }
 
 export interface DiscoverModelsResponseDTO {
@@ -126,6 +128,8 @@ export interface ModelProfileStatusDTO {
   auth_env: string | null
   default_reasoning_effort: string | null
   supported_reasoning_efforts: string[]
+  model_context_window_tokens?: number | null
+  effective_context_window_tokens?: number | null
   is_catalog_default: boolean
   ready: boolean
   error_code: string | null

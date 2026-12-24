@@ -15,7 +15,10 @@ from fastapi import HTTPException
 from openai import AsyncOpenAI
 
 from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, chatgpt_auth_epoch, resolve_chatgpt_runtime_auth
-from trivae.config.model_capabilities import extract_model_reasoning_capabilities_status
+from trivae.config.model_capabilities import (
+    extract_model_context_window,
+    extract_model_reasoning_capabilities_status,
+)
 from trivae.config.models import (
     ModelConfigurationError,
     load_model_catalog,
@@ -29,7 +32,7 @@ _CACHE_MAX_ENTRIES = 32
 _SYNC_TIMEOUT_SECONDS = 8.0
 _SAVE_API_TIMEOUT_SECONDS = 5.0
 
-CapabilityStatus = tuple[bool, tuple[str, ...], str | None]
+CapabilityStatus = tuple[bool, tuple[str, ...], str | None, int | None]
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class FetchedCapabilities:
     declared: bool = False
     supported: tuple[str, ...] = ()
     default: str | None = None
+    context_window_tokens: int | None = None
 
 
 _DISCOVERY_CACHE: dict[tuple[object, ...], tuple[float, dict[str, CapabilityStatus]]] = {}
@@ -59,12 +63,15 @@ def serialize_capabilities(
     default: str | None,
     *,
     include_empty: bool = False,
+    context_window_tokens: int | None = None,
 ) -> dict[str, object] | None:
-    if not supported and not include_empty:
+    if not supported and not include_empty and context_window_tokens is None:
         return None
     result: dict[str, object] = {"supported_reasoning_efforts": list(supported)}
     if default is not None and default in supported:
         result["default_reasoning_effort"] = default
+    if context_window_tokens is not None:
+        result["context_window_tokens"] = context_window_tokens
     return result
 
 
@@ -138,7 +145,8 @@ async def _fetch_api_capabilities_map(
         if isinstance(raw_id, str):
             cleaned = raw_id.strip()
             if cleaned and len(cleaned) <= 200 and cleaned not in found:
-                found[cleaned] = extract_model_reasoning_capabilities_status(item)
+                declared, supported, default = extract_model_reasoning_capabilities_status(item)
+                found[cleaned] = (declared, supported, default, extract_model_context_window(item))
     _cache_put(key, found)
     return found
 
@@ -161,7 +169,8 @@ async def fetch_chatgpt_catalog_map(
         if isinstance(raw_slug, str) and raw_slug.strip():
             slug = raw_slug.strip()
             if slug not in found:
-                found[slug] = extract_model_reasoning_capabilities_status(item)
+                declared, supported, default = extract_model_reasoning_capabilities_status(item)
+                found[slug] = (declared, supported, default, extract_model_context_window(item))
     _cache_put(_chatgpt_cache_key(), found)
     return found
 
@@ -178,13 +187,15 @@ async def resolve_profile_capabilities_for_save(
 
     from .admin_model_probe import resolve_draft_api_key, validate_api_base_url
 
-    if not isinstance(spec, dict) or not all(isinstance(v, str) for v in spec.values()):
+    if not isinstance(spec, dict) or not all(
+        v is None or isinstance(v, str) or (isinstance(v, int) and not isinstance(v, bool)) for v in spec.values()
+    ):
         return FetchedCapabilities(fetched=False)
-    provider = spec.get("provider", "").strip()
-    model = spec.get("model", "").strip()
-    pid = spec.get("id", "").strip()
-    base = spec.get("base_url", "").strip()
-    key = spec.get("api_key", "").strip()
+    provider = str(spec.get("provider") or "").strip()
+    model = str(spec.get("model") or "").strip()
+    pid = str(spec.get("id") or "").strip()
+    base = str(spec.get("base_url") or "").strip()
+    key = str(spec.get("api_key") or "").strip()
     if not model or len(model) > 200:
         return FetchedCapabilities(fetched=False)
 
@@ -212,8 +223,10 @@ async def resolve_profile_capabilities_for_save(
             if existing_same_model:
                 return FetchedCapabilities(fetched=False)
             raise ModelConfigurationError("当前订阅账号的模型目录中没有此型号")
-        declared, supported, default = models_map[model]
-        return FetchedCapabilities(fetched=True, declared=declared, supported=supported, default=default)
+        declared, supported, default, ctx_window = models_map[model]
+        return FetchedCapabilities(
+            fetched=True, declared=declared, supported=supported, default=default, context_window_tokens=ctx_window,
+        )
 
     if provider not in {"deepseek", "openai-compatible"}:
         return FetchedCapabilities(fetched=False)
@@ -239,30 +252,76 @@ async def resolve_profile_capabilities_for_save(
     )
     if api_models_map is None or model not in api_models_map:
         return FetchedCapabilities(fetched=False)
-    declared, supported, default = api_models_map[model]
-    return FetchedCapabilities(fetched=True, declared=declared, supported=supported, default=default)
+    declared, supported, default, ctx_window = api_models_map[model]
+    return FetchedCapabilities(
+        fetched=True, declared=declared, supported=supported, default=default, context_window_tokens=ctx_window,
+    )
+
+
+def parse_optional_context_window_tokens(raw: object) -> int | None:
+    """解析可选的上下文窗口 token 数；留空返回 None，非法值报错。"""
+
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ModelConfigurationError("上下文窗口必须是正整数（如 128000）")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if not cleaned.isdigit():
+            raise ModelConfigurationError("上下文窗口必须是正整数（如 128000）")
+        value = int(cleaned)
+    else:
+        raise ModelConfigurationError("上下文窗口必须是正整数（如 128000）")
+    if value <= 0 or value > 100_000_000:
+        raise ModelConfigurationError("上下文窗口必须是正整数（如 128000）")
+    return value
+
+
+def apply_context_window_override(entry: dict[str, Any], value: int | None) -> None:
+    """将表单显式指定的上下文窗口写入或清除出 entry.parameters。"""
+
+    params = dict(entry.get("parameters") or {}) if isinstance(entry.get("parameters"), dict) else {}
+    if value is None:
+        params.pop("model_context_window_tokens", None)
+    else:
+        params["model_context_window_tokens"] = value
+    if params:
+        entry["parameters"] = params
+    else:
+        entry.pop("parameters", None)
 
 
 def apply_capabilities_to_entry(entry: dict[str, Any], capabilities: FetchedCapabilities) -> bool:
-    """仅当服务商明确声明了推理强度能力时才更新或清理；显式空列表落盘为空集合，不回退旧版内置档位。"""
+    """更新服务商明确声明的推理强度与上下文窗口；保留显式手动设置的上下文窗口。"""
 
-    if not capabilities.fetched or not capabilities.declared:
+    if not capabilities.fetched:
         return False
-    serialized = serialize_capabilities(capabilities.supported, capabilities.default, include_empty=True)
-    assert serialized is not None
     changed = False
-    if entry.get("capabilities") != serialized:
-        entry["capabilities"] = serialized
-        changed = True
-    params = entry.get("parameters")
-    if isinstance(params, dict) and "reasoning_effort" in params:
-        if not capabilities.supported or params["reasoning_effort"] not in capabilities.supported:
-            params = dict(params)
-            params.pop("reasoning_effort", None)
-            if params:
-                entry["parameters"] = params
-            else:
-                entry.pop("parameters", None)
+    if capabilities.declared:
+        serialized = serialize_capabilities(capabilities.supported, capabilities.default, include_empty=True)
+        assert serialized is not None
+        if entry.get("capabilities") != serialized:
+            entry["capabilities"] = serialized
+            changed = True
+        params = entry.get("parameters")
+        if isinstance(params, dict) and "reasoning_effort" in params:
+            if not capabilities.supported or params["reasoning_effort"] not in capabilities.supported:
+                params = dict(params)
+                params.pop("reasoning_effort", None)
+                if params:
+                    entry["parameters"] = params
+                else:
+                    entry.pop("parameters", None)
+                changed = True
+    if capabilities.context_window_tokens is not None:
+        params = dict(entry.get("parameters") or {}) if isinstance(entry.get("parameters"), dict) else {}
+        if "model_context_window_tokens" not in params:
+            params["model_context_window_tokens"] = capabilities.context_window_tokens
+            entry["parameters"] = params
             changed = True
     return changed
 
@@ -318,10 +377,11 @@ async def sync_catalog_capabilities(
             return
         for pid, model in chatgpt_targets:
             if model in models_map:
-                declared, supported, default = models_map[model]
-                if declared:
+                declared, supported, default, ctx_window = models_map[model]
+                if declared or ctx_window is not None:
                     fetched_by_profile[pid] = (
-                        "chatgpt-plan", model, "", None, None, FetchedCapabilities(True, True, supported, default),
+                        "chatgpt-plan", model, "", None, None,
+                        FetchedCapabilities(True, declared, supported, default, ctx_window),
                     )
                     continue
             skipped.append(pid)
@@ -344,10 +404,11 @@ async def sync_catalog_capabilities(
             return
         for pid, model, key_id, auth_env in targets:
             if model in models_map:
-                declared, supported, default = models_map[model]
-                if declared:
+                declared, supported, default, ctx_window = models_map[model]
+                if declared or ctx_window is not None:
                     fetched_by_profile[pid] = (
-                        provider, model, base_url, key_id, auth_env, FetchedCapabilities(True, True, supported, default),
+                        provider, model, base_url, key_id, auth_env,
+                        FetchedCapabilities(True, declared, supported, default, ctx_window),
                     )
                     continue
             skipped.append(pid)

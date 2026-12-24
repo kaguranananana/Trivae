@@ -41,7 +41,9 @@ from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from .admin_model_capabilities import (
     FetchedCapabilities,
     apply_capabilities_to_entry,
+    apply_context_window_override,
     fetch_chatgpt_catalog_map,
+    parse_optional_context_window_tokens,
 )
 from .admin_model_probe import (
     build_draft_model_settings,
@@ -106,19 +108,12 @@ def _effective(
     database_path: Path | None = None,
 ) -> dict[str, object]:
     try:
-        settings = resolve_effective_model_settings(
-            config, channel=channel, catalog=catalog, database_path=database_path
-        )
+        settings = resolve_effective_model_settings(config, channel=channel, catalog=catalog, database_path=database_path)
         status = ProviderReadiness.from_settings(settings)
         return {
-            "status": status.status,
-            "error": status.message,
-            "error_code": status.error_code,
-            "profile_id": settings.model_profile,
-            "provider": settings.provider,
-            "model": settings.model_name,
-            "max_tool_rounds": settings.max_tool_rounds,
-            "reasoning_effort": _effective_reasoning_effort(settings),
+            "status": status.status, "error": status.message, "error_code": status.error_code,
+            "profile_id": settings.model_profile, "provider": settings.provider, "model": settings.model_name,
+            "max_tool_rounds": settings.max_tool_rounds, "reasoning_effort": _effective_reasoning_effort(settings),
             "answer_calibration_enabled": settings.answer_calibration_enabled,
         }
     except SettingsError as exc:
@@ -196,8 +191,8 @@ async def _verify_subscription(model: str) -> FetchedCapabilities:
         raise ModelConfigurationError("无法核实订阅模型，请检查 ChatGPT 登录与连接") from exc
     if model not in models_map:
         raise ModelConfigurationError("当前订阅账号的模型目录中没有此型号")
-    declared, supported, default = models_map[model]
-    return FetchedCapabilities(fetched=True, declared=declared, supported=supported, default=default)
+    declared, supported, default, ctx_window = models_map[model]
+    return FetchedCapabilities(True, declared, supported, default, ctx_window)
 
 
 def _put_profile(
@@ -207,15 +202,14 @@ def _put_profile(
     *,
     capabilities: FetchedCapabilities | None = None,
 ) -> tuple[str, tuple[str, str] | None]:
-    if not isinstance(spec, dict) or set(spec) - {"id", "model", "provider", "base_url", "api_key"}:
+    if not isinstance(spec, dict) or set(spec) - {"id", "model", "provider", "base_url", "api_key", "model_context_window_tokens"}:
         raise ModelConfigurationError("模型字段不正确")
-    if not all(isinstance(v, str) for v in spec.values()):
+    has_ctx = "model_context_window_tokens" in spec
+    ctx_window = parse_optional_context_window_tokens(spec.get("model_context_window_tokens")) if has_ctx else None
+    if not all(isinstance(v, str) for k, v in spec.items() if k != "model_context_window_tokens"):
         raise ModelConfigurationError("模型字段必须是文本")
-    pid = spec.get("id", "").strip()
-    model = spec.get("model", "").strip()
-    provider = spec.get("provider")
-    key = spec.get("api_key", "").strip()
-    base = spec.get("base_url", "").strip()
+    pid, model, provider = spec.get("id", "").strip(), spec.get("model", "").strip(), spec.get("provider")
+    key, base = spec.get("api_key", "").strip(), spec.get("base_url", "").strip()
     if not model or len(model) > 200:
         raise ModelConfigurationError("请填写有效的模型 ID")
     if not pid:
@@ -240,6 +234,8 @@ def _put_profile(
                 capabilities = asyncio.run(_verify_subscription(model))
             entry.pop("parameters", None)
             entry.pop("capabilities", None)
+        if has_ctx:
+            apply_context_window_override(entry, ctx_window)
         if capabilities is not None and capabilities.fetched:
             apply_capabilities_to_entry(entry, capabilities)
         entry["auth"] = {"type": "chatgpt_oauth"}
@@ -247,10 +243,11 @@ def _put_profile(
     if provider not in {"deepseek", "openai-compatible"}:
         raise ModelConfigurationError("不支持的服务类型")
     validated_base = validate_api_base_url(base)
-    endpoint_changed = not old or old.get("base_url") != validated_base
-    if model_changed or endpoint_changed:
+    if model_changed or not old or old.get("base_url") != validated_base:
         entry.pop("parameters", None)
         entry.pop("capabilities", None)
+    if has_ctx:
+        apply_context_window_override(entry, ctx_window)
     if capabilities is not None and capabilities.fetched:
         apply_capabilities_to_entry(entry, capabilities)
     entry["base_url"] = validated_base
@@ -258,8 +255,7 @@ def _put_profile(
         if old and old["base_url"] == validated_base:
             return pid, None
         raise ModelConfigurationError("新增配置或修改服务地址时必须填写 API Key")
-    validated_key = validate_api_key(key)
-    key_id = uuid.uuid4().hex
+    validated_key, key_id = validate_api_key(key), uuid.uuid4().hex
     entry["auth"] = {"type": "api_key", "key_id": key_id}
     return pid, (key_id, validated_key)
 

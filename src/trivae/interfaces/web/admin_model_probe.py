@@ -16,7 +16,10 @@ from openai import APIStatusError, AsyncOpenAI
 
 from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, resolve_chatgpt_runtime_auth
 from trivae.bootstrap.application import TrivaeApplication
-from trivae.config.model_capabilities import extract_model_reasoning_capabilities_status
+from trivae.config.model_capabilities import (
+    extract_model_context_window,
+    extract_model_reasoning_capabilities_status,
+)
 from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.settings import CHATGPT_PLAN_BASE_URL, ModelSettings, SettingsError, load_settings
 from trivae.query.completion import CompletionProviderError
@@ -24,6 +27,7 @@ from trivae.query.completion import CompletionProviderError
 from .admin_auth import AdminAuthGate
 from .admin_model_capabilities import (
     CapabilityStatus,
+    parse_optional_context_window_tokens,
     remember_discovered_capabilities,
     resolve_profile_capabilities_for_save,
     serialize_capabilities,
@@ -147,10 +151,17 @@ def build_draft_model_settings(
 ) -> ModelSettings:
     """将表单中尚未保存的模型草稿校验并构造成临时 ModelSettings（不落盘）。"""
 
-    if not isinstance(draft, dict) or set(draft) - {"id", "provider", "model", "base_url", "api_key"}:
+    if not isinstance(draft, dict) or set(draft) - {
+        "id", "provider", "model", "base_url", "api_key", "model_context_window_tokens",
+    }:
         raise ModelConfigurationError("模型测试参数不正确")
-    if not all(v is None or isinstance(v, str) for v in draft.values()):
+    if not all(
+        v is None or isinstance(v, str) or (k == "model_context_window_tokens" and isinstance(v, int) and not isinstance(v, bool))
+        for k, v in draft.items()
+    ):
         raise ModelConfigurationError("模型测试参数必须是文本")
+    if "model_context_window_tokens" in draft:
+        parse_optional_context_window_tokens(draft.get("model_context_window_tokens"))
     provider = (draft.get("provider") or "").strip().lower()
     model = (draft.get("model") or "").strip()
     base = (draft.get("base_url") or "").strip()
@@ -218,13 +229,16 @@ async def discover_provider_models(
                 slug = raw_slug.strip()
                 if slug not in seen_slugs:
                     slugs.append(slug)
-                    seen_slugs[slug] = extract_model_reasoning_capabilities_status(item)
+                    declared, supported, default = extract_model_reasoning_capabilities_status(item)
+                    seen_slugs[slug] = (declared, supported, default, extract_model_context_window(item))
         remember_discovered_capabilities(provider="chatgpt-plan", capabilities_by_model=seen_slugs)
         limited = slugs[:_DISCOVERY_LIMIT]
         model_caps = {
             slug: caps
             for slug in limited
-            if (caps := serialize_capabilities(seen_slugs[slug][1], seen_slugs[slug][2])) is not None
+            if (caps := serialize_capabilities(
+                seen_slugs[slug][1], seen_slugs[slug][2], context_window_tokens=seen_slugs[slug][3],
+            )) is not None
         }
         return {"models": limited, "total": len(slugs), "model_capabilities": model_caps}
 
@@ -267,7 +281,8 @@ async def discover_provider_models(
             if isinstance(raw_id, str):
                 cleaned = raw_id.strip()
                 if cleaned and len(cleaned) <= 200 and cleaned not in seen:
-                    seen[cleaned] = extract_model_reasoning_capabilities_status(item)
+                    declared, supported, default = extract_model_reasoning_capabilities_status(item)
+                    seen[cleaned] = (declared, supported, default, extract_model_context_window(item))
     remember_discovered_capabilities(
         provider=provider,
         base_url=base_url,
@@ -279,7 +294,9 @@ async def discover_provider_models(
     model_caps = {
         model_id: caps
         for model_id in limited
-        if (caps := serialize_capabilities(seen[model_id][1], seen[model_id][2])) is not None
+        if (caps := serialize_capabilities(
+            seen[model_id][1], seen[model_id][2], context_window_tokens=seen[model_id][3],
+        )) is not None
     }
     return {"models": limited, "total": len(model_ids), "model_capabilities": model_caps}
 

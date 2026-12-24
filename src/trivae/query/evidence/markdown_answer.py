@@ -27,6 +27,7 @@ from trivae.query.evidence.types import (
 )
 
 _SECTION_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,3}[ \t]+\S")
+_BOLD_SUBHEADING_RE = re.compile(r"^\*\*[^*\n]+\*\*[:：]?$")
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 _STRUCTURED_ENVELOPE_KEYS = frozenset({"claims", "content_blocks", "answer"})
 _STRUCTURED_ENVELOPE_KINDS = (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND)
@@ -174,6 +175,54 @@ def _merge_small_tail_blocks(blocks: list[str]) -> list[str]:
     return merged
 
 
+def _pack_section_pieces(pieces: list[str]) -> list[str]:
+    """在单块字符与引用上限内贪心合段，避免跨过 20 引用阈值时拆出孤立引导句或粗体小标题。"""
+
+    grouped: list[str] = []
+    idx = 0
+    while idx < len(pieces):
+        piece = pieces[idx]
+        if (
+            idx + 1 < len(pieces)
+            and "\n" not in piece
+            and _BOLD_SUBHEADING_RE.match(piece)
+            and not extract_inline_citation_handles(piece)
+        ):
+            bound = f"{piece}\n\n{pieces[idx + 1]}"
+            if (
+                len(bound) <= _SAFE_BLOCK_SPLIT_CHARS
+                and len(extract_inline_citation_handles(bound)) <= MAX_SOURCES_PER_EVIDENCE
+            ):
+                grouped.append(bound)
+                idx += 2
+                continue
+        grouped.append(piece)
+        idx += 1
+
+    packed: list[str] = []
+    current_parts: list[str] = []
+    current_len = 0
+    current_handles: set[str] = set()
+    for piece in grouped:
+        piece_handles = set(extract_inline_citation_handles(piece))
+        added_len = len(piece) if not current_parts else len(piece) + 2
+        if current_parts and (
+            current_len + added_len > _SAFE_BLOCK_SPLIT_CHARS
+            or len(current_handles | piece_handles) > MAX_SOURCES_PER_EVIDENCE
+        ):
+            packed.append("\n\n".join(current_parts))
+            current_parts = [piece]
+            current_len = len(piece)
+            current_handles = set(piece_handles)
+        else:
+            current_parts.append(piece)
+            current_len += added_len
+            current_handles |= piece_handles
+    if current_parts:
+        packed.append("\n\n".join(current_parts))
+    return packed
+
+
 def split_markdown_sections(text: str) -> tuple[str, ...]:
     """按一级至三级 ATX 标题切分 Markdown；单节字符或引用超限时再按空行/行边界细分。"""
 
@@ -212,6 +261,7 @@ def split_markdown_sections(text: str) -> tuple[str, ...]:
         if len(paragraphs) > 1 and _SECTION_HEADING_RE.match(paragraphs[0]) and "\n" not in paragraphs[0]:
             leading_heading = paragraphs[0]
             paragraphs = paragraphs[1:]
+        section_pieces: list[str] = []
         for p_idx, paragraph in enumerate(paragraphs):
             heading_prefix = f"{leading_heading}\n\n" if (p_idx == 0 and leading_heading is not None) else ""
             sub_chunks = _split_oversized_paragraph(
@@ -221,7 +271,8 @@ def split_markdown_sections(text: str) -> tuple[str, ...]:
             )
             if heading_prefix and sub_chunks:
                 sub_chunks[0] = f"{heading_prefix}{sub_chunks[0]}"
-            refined.extend(sub_chunks)
+            section_pieces.extend(sub_chunks)
+        refined.extend(_pack_section_pieces(section_pieces))
 
     if len(refined) > MAX_CONTENT_BLOCKS:
         refined = _merge_small_tail_blocks(refined)

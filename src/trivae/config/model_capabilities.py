@@ -124,6 +124,19 @@ def extract_model_reasoning_capabilities_status(raw: Any) -> tuple[bool, tuple[s
     return declared, supported, default_effort
 
 
+def extract_model_context_window(raw: Any) -> int | None:
+    """从服务商 /models 条目提取明确声明的上下文窗口大小（正整数）；未声明时返回 None。"""
+
+    mapping = _to_mapping(raw)
+    if mapping is None:
+        return None
+    for key in ("context_window", "context_length", "max_context_length", "max_model_len", "input_token_limit"):
+        value = mapping.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
 def extract_model_reasoning_capabilities(raw: Any) -> tuple[tuple[str, ...], str | None]:
     """从各服务商 /models 条目中提取可用推理强度列表与服务商原生默认档位。"""
 

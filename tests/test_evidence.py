@@ -2184,6 +2184,23 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(insuff.content_blocks[0].block_id, "insufficient-evidence")
         self.assertIn("insufficient_evidence", insuff.limitations)
 
+        # 5. 超 20 引用无标题长答复：贪心合段并把粗体小标题与收尾总结绑定到相邻有引用段落，不误触发 MISSING_EVIDENCE
+        md_over_20 = (
+            "先说结论：群里反馈比较集中，下面分两块整理。\n\n"
+            "**群里实际用过的几类问法**\n\n"
+            + "- 第一类：" + " ".join(f"[m1-{i}]" for i in range(1, 13)) + "\n\n"
+            "**分寸和避雷**\n\n"
+            + "- 第二类：" + " ".join(f"[m1-{i}]" for i in range(13, 24)) + "\n\n"
+            "所以综合来看，按具体岗位临场调整即可。"
+        )
+        packed_artifact = finalize_answer(md_over_20, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(len(packed_artifact.content_blocks), 2)
+        self.assertEqual(len(packed_artifact.evidence_items), 2)
+        self.assertIn("**群里实际用过的几类问法**", packed_artifact.content_blocks[0].text)
+        self.assertIn("**分寸和避雷**", packed_artifact.content_blocks[1].text)
+        self.assertIn("按具体岗位临场调整即可", packed_artifact.content_blocks[1].text)
+        self.assertEqual(sum(len(ev.sources) for ev in packed_artifact.evidence_items), 23)
+
 
 if __name__ == "__main__":
     unittest.main()

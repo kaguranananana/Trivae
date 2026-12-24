@@ -496,6 +496,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             abort_event=abort_event,
             trace_context=request.trace_context,
             tool_result_budget_policy=self._tool_result_budget_config.new_policy(),
+            max_tool_rounds=self.max_tool_rounds,
             context_window_limit=request.context_window_limit,
         )
         if request.evaluation_time is not None:

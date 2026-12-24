@@ -1222,4 +1222,46 @@ describe('AdminConsole', () => {
     wrapper.unmount()
   })
 
+  it('allows setting model context window tokens and renders effective window on profile card', async () => {
+    window.history.replaceState(null, '', '/admin?tab=models')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    const initial = structuredClone(mockConfig) as unknown as import('@/types/admin').AdminConfigResponseDTO
+    initial.model_profiles[1]!.effective_context_window_tokens = 1_000_000
+    vi.mocked(adminApi.getConfig).mockResolvedValueOnce(initial)
+    const afterSave = structuredClone(initial)
+    afterSave.catalog_revision = 'rev-ctx'
+    afterSave.model_profiles.push({
+      id: 'megaseek-ds', provider: 'openai-compatible', model: 'deepseek-v4.1-flash',
+      base_url: 'https://api.megaseek.dev/v1', auth_type: 'api_key', auth_env: null,
+      default_reasoning_effort: null, supported_reasoning_efforts: [],
+      model_context_window_tokens: 200_000, effective_context_window_tokens: 200_000,
+      is_catalog_default: false, ready: true, error_code: null, message: null,
+    })
+    vi.mocked(adminApi.saveProfile).mockResolvedValueOnce({ ...afterSave, saved_profile_id: 'megaseek-ds' })
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-nav-models"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('1M')
+
+    await wrapper.get('[data-testid="admin-add-model"]').trigger('click')
+    await wrapper.get('input[type="url"]').setValue('https://api.megaseek.dev/v1')
+    await wrapper.get('input[type="password"]').setValue('sk-megaseek')
+    await wrapper.get('#admin-editor-model-id').setValue('deepseek-v4.1-flash')
+    await wrapper.get('[data-testid="admin-editor-context-window"]').setValue('200000')
+    await wrapper.findAll('form')[1]!.trigger('submit')
+    await flushPromises()
+    expect(adminApi.saveProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'deepseek-v4.1-flash',
+        model_context_window_tokens: '200000',
+      }),
+      false,
+      'sample',
+    )
+    expect(wrapper.text()).toContain('200k')
+    wrapper.unmount()
+  })
+
 })

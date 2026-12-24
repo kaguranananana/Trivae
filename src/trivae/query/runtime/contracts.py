@@ -15,6 +15,7 @@ from trivae.capabilities.contracts import (
     ExecutionScope,
 )
 from trivae.capabilities.registry import CapabilityRegistry
+from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
 from trivae.query.evidence import ToolResultRecord
 from trivae.query.evidence.transcript import SeenMessages
 from trivae.query.runtime.budget import (
@@ -22,6 +23,7 @@ from trivae.query.runtime.budget import (
     ToolResultBudgetConfig,
     ToolResultBudgetPolicy,
     ToolResultBudgetSnapshot,
+    compute_round_search_budget,
 )
 from trivae.retrieval.discussion import DiscussionSearch
 
@@ -143,6 +145,7 @@ class RuntimeContext:
     available_capabilities: tuple[str, ...]
     tool_calls: list[RuntimeToolCall] = field(default_factory=list)
     tool_rounds: int = 0
+    max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
     aborted: bool = False
     abort_event: object | None = None
     current_tool_round: int = 1
@@ -167,8 +170,9 @@ class RuntimeContext:
     _next_tool_call_number: int = field(default=0, repr=False)
     # 当前 SDK 响应的每个调用先预留一个预算错误结果，保证整轮协议能闭合。
     budget_stop_reservations: dict[str, ToolResultBudgetCall] = field(default_factory=dict, repr=False)
-    # 同轮多路搜索共享剩余额度，防止高频词耗尽后续线索的空间。
+    # 同轮多路搜索共享剩余额度，非终轮保留后续补读原文与二次追查空间。
     pending_search_calls: set[str] = field(default_factory=set, repr=False)
+    round_search_budget_remaining: int | None = field(default=None, repr=False)
     tool_result_budget_exhausted: bool = False
     # 同一次 Run 内已发给模型的消息去重表：(internal_message_id, content_offset) -> (首次 source_id, 字符长度, 是否为 full 视图)。
     seen_projected_messages: SeenMessages = field(default_factory=dict, repr=False)
@@ -180,6 +184,40 @@ class RuntimeContext:
     query_time: datetime = field(default_factory=lambda: datetime.now(BEIJING_TIMEZONE))
     # 同轮同范围内按模型声明的独立搜索分配补搜词，键为 SDK call id。
     supplemental_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def configure_round_search_budget(self, search_calls: list[tuple[str, int]]) -> None:
+        """为本轮检索类工具设定共享上限，防止首轮宽检索直接吃空后续轮次预算。"""
+
+        self.pending_search_calls.clear()
+        self.round_search_budget_remaining = None
+        remaining = self.tool_result_budget_policy.remaining_run_tool_evidence_budget
+        if not search_calls or remaining is None:
+            return
+        self.pending_search_calls.update(call_id for call_id, _ in search_calls)
+        self.round_search_budget_remaining = compute_round_search_budget(
+            remaining=remaining,
+            minimum_total=sum(minimum for _, minimum in search_calls),
+            tool_rounds=self.tool_rounds,
+            max_tool_rounds=self.max_tool_rounds,
+        )
+
+    def search_call_budget_limit(self, tool_call_id: str, minimum: int) -> int | None:
+        """返回本轮待执行检索调用的单次预算上限；非检索调用不受本轮搜索池限流。"""
+
+        remaining = self.tool_result_budget_policy.remaining_run_tool_evidence_budget
+        if tool_call_id not in self.pending_search_calls or remaining is None:
+            return None
+        pool = remaining if self.round_search_budget_remaining is None else min(remaining, self.round_search_budget_remaining)
+        return max(1, min(remaining, max(minimum, pool // len(self.pending_search_calls))))
+
+    def consume_search_call_budget(self, tool_call_id: str, estimated_tokens: int) -> None:
+        """结算单次检索调用后释放剩余本轮搜索配额给同轮其余检索。"""
+
+        if tool_call_id not in self.pending_search_calls:
+            return
+        self.pending_search_calls.discard(tool_call_id)
+        if self.round_search_budget_remaining is not None:
+            self.round_search_budget_remaining = max(0, self.round_search_budget_remaining - estimated_tokens)
 
     def discussion_options(self, call_id: str | None, before: int, after: int) -> DiscussionSearch:
         extras = self.supplemental_keywords.get(call_id, ()) if call_id else ()

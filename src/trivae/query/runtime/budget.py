@@ -308,6 +308,20 @@ class ToolResultBudgetPolicy:
         )
 
 
+def compute_round_search_budget(
+    *,
+    remaining: int,
+    minimum_total: int,
+    tool_rounds: int,
+    max_tool_rounds: int,
+) -> int:
+    """非终轮搜索保留 40% 共享池给后续补读原文或二次追查，避免首轮并发检索耗尽整轮预算。"""
+
+    if tool_rounds + 1 >= max_tool_rounds:
+        return remaining
+    return min(remaining, max(minimum_total, (remaining * 60) // 100))
+
+
 def _require_percentage(value: object, field_name: str) -> None:
     """校验百分比，拒绝 bool 这种 Python 整数子类。"""
 

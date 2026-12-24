@@ -415,6 +415,7 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
     """仅展示开放给交互入口的配置，本机凭据状态不保证模型远端可用。"""
 
     from trivae.bootstrap.status import ProviderReadiness
+    from trivae.config.model_capabilities import resolve_context_window
 
     items: list[dict[str, object]] = []
     for profile_id, profile in catalog.profiles.items():
@@ -425,11 +426,17 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
             ready, error_code, message = readiness.status == "ready", readiness.error_code, readiness.message
         except SettingsError as exc:
             ready, error_code, message = False, type(exc).__name__, str(exc)
+        resolved_ctx = resolve_context_window(
+            explicit_context_window_tokens=profile.model_context_window_tokens,
+            provider=profile.provider, model_name=profile.model,
+        )
         items.append({
             "id": profile_id, "base_url": profile.base_url, "provider": profile.provider, "model": profile.model,
             "auth_type": profile.auth_type, "auth_env": profile.auth_env,
             "default_reasoning_effort": profile.reasoning_effort or profile.default_reasoning_effort,
             "supported_reasoning_efforts": list(profile.supported_reasoning_efforts),
+            "model_context_window_tokens": profile.model_context_window_tokens,
+            "effective_context_window_tokens": resolved_ctx.context_window_tokens,
             "is_catalog_default": profile_id == catalog.web_default,
             "ready": ready, "error_code": error_code, "message": message,
         })

@@ -363,6 +363,13 @@ const canTestDraft = computed(() => {
   return Boolean(form.base_url.trim()) && Boolean(form.api_key.trim() || editing.value)
 })
 
+function formatContextWindow(tokens?: number | null): string | null {
+  if (!tokens || tokens <= 0) return null
+  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`
+  return String(tokens)
+}
+
 function profileEndpointHost(p: ModelProfileStatusDTO): string | null {
   if (p.auth_type !== 'api_key' || !p.base_url) return null
   try {
@@ -435,6 +442,7 @@ function openEditor(p?: ModelProfileStatusDTO) {
   editor.value = {
     id: p?.id ?? '', provider: p?.provider ?? 'openai-compatible', model: p?.model ?? '',
     base_url: p?.auth_type === 'api_key' ? p.base_url : '', api_key: '',
+    model_context_window_tokens: p?.model_context_window_tokens ? String(p.model_context_window_tokens) : '',
   }
 }
 
@@ -491,6 +499,10 @@ async function fetchProviderModels() {
 function pickDiscoveredModel(modelId: string) {
   if (!editor.value) return
   editor.value.model = modelId
+  const detectedCtx = discoveredCapabilities.value[modelId]?.context_window_tokens
+  if (detectedCtx && !String(editor.value.model_context_window_tokens ?? '').trim()) {
+    editor.value.model_context_window_tokens = String(detectedCtx)
+  }
   draftNotice.value = ''
   error.value = ''
 }
@@ -527,9 +539,15 @@ function saveProfile() {
   const profile = editor.value
   const revision = data.value?.catalog_revision
   if (!profile || !revision) return
+  const rawCtx = String(profile.model_context_window_tokens ?? '').trim()
+  const payload: ModelProfileInput = {
+    id: profile.id, provider: profile.provider, model: profile.model,
+    base_url: profile.base_url, api_key: profile.api_key,
+    ...(rawCtx || editing.value ? { model_context_window_tokens: rawCtx } : {}),
+  }
   void run(async () => {
     const prevRev = data.value?.catalog_revision
-    const res = await adminApi.saveProfile(profile, editing.value, revision)
+    const res = await adminApi.saveProfile(payload, editing.value, revision)
     const savedId = res.saved_profile_id || profile.id
     data.value = res
     if (formRevision.value === prevRev) formRevision.value = res.catalog_revision
@@ -813,6 +831,18 @@ onUnmounted(stopLoginPolling)
               </div>
             </div>
             <label class="admin-field">
+              <span>上下文窗口（tokens，可选）</span>
+              <input
+                v-model.trim="editor.model_context_window_tokens"
+                type="number"
+                min="1024"
+                max="100000000"
+                step="1024"
+                data-testid="admin-editor-context-window"
+                placeholder="留空自动识别，如 128000"
+              />
+            </label>
+            <label class="admin-field">
               <span>配置名称</span>
               <input
                 v-model.trim="editor.id"
@@ -879,7 +909,7 @@ onUnmounted(stopLoginPolling)
               </div>
             </div>
             <div class="admin-profile-meta">
-              {{ p.provider }} · {{ p.model }}<template v-if="profileEndpointHost(p)"> · {{ profileEndpointHost(p) }}</template>
+              {{ p.provider }} · {{ p.model }}<template v-if="profileEndpointHost(p)"> · {{ profileEndpointHost(p) }}</template><template v-if="formatContextWindow(p.effective_context_window_tokens)"> · {{ formatContextWindow(p.effective_context_window_tokens) }}</template>
             </div>
             <div
               v-if="p.supported_reasoning_efforts.length"

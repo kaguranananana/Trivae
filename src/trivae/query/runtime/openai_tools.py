@@ -108,8 +108,10 @@ def reserve_budget_stop_results(context: RuntimeContext, calls: list[tuple[str, 
             minimum_budget=minimum,
             maximum_budget=minimum,
         )
-    if len(calls) > 1 and all(name in SEARCH_TOOL_NAMES or name == "get_recent_messages" for name, _ in calls):
-        context.pending_search_calls.update(call_id for call_id, _ in required)
+    context.configure_round_search_budget([
+        (cid, minimum) for (name, _), (cid, minimum) in zip(calls, required, strict=True)
+        if name in SEARCH_TOOL_NAMES or name == "get_recent_messages"
+    ])
 
 
 def protect_tool_result_budget(tool: Any) -> None:
@@ -278,10 +280,8 @@ def _tool_runtime_context(
     if tool_name not in runtime_context.available_capabilities:
         raise RuntimeError(f"{tool_name} was invoked outside the allowed capability set")
     minimum = minimum_budget_stop_tokens(runtime_context, tool_name, tool_call_id)
-    # 工具按锁顺序结算，较小的结果节省出的份额继续供本轮其余搜索使用。
-    pending = runtime_context.pending_search_calls
-    remaining = runtime_context.tool_result_budget_policy.remaining_run_tool_evidence_budget
-    maximum = max(1, remaining // len(pending)) if tool_call_id in pending and remaining is not None else None
+    # 工具按锁顺序结算，较小的结果节省出的份额继续供本轮其余搜索使用，非终轮为后续补读留出预算。
+    maximum = runtime_context.search_call_budget_limit(tool_call_id, minimum)
     budget_call = runtime_context.tool_result_budget_policy.begin_call(minimum_budget=minimum, maximum_budget=maximum)
     return runtime_context, tool_call_id, trace_context, budget_call
 
@@ -361,7 +361,7 @@ def _append_runtime_tool_result(
         or omitted_messages is None
     ):
         raise RuntimeError("model projection did not expose complete budget metrics")
-    runtime_context.pending_search_calls.discard(tool_call_id)
+    runtime_context.consume_search_call_budget(tool_call_id, estimated_tokens)
     control = runtime_context.budget_stop_reservations.pop(tool_call_id, None)
     if control is not None and control != budget_call:
         runtime_context.tool_result_budget_policy.cancel_call(control)

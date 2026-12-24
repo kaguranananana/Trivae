@@ -911,3 +911,88 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
         locked_client.close()
     finally:
         locked_app.close()
+
+
+def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypatch) -> None:
+    """管理员可手动配置/清空上下文窗口，/models 声明时自动提取且不覆盖手动值，非法值返回 400。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    import yaml
+
+    from trivae.config.models import DEFAULT_MODELS_PATH
+
+    catalog = tmp_path / "models.yaml"
+    catalog.write_text(DEFAULT_MODELS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(catalog))
+    app = create_application(tmp_path / "ctx_window.db")
+    client = TestClient(create_web_app(app))
+    try:
+        rev = client.get("/api/admin/config").json()["catalog_revision"]
+
+        # 1. 非法上下文窗口值（0、负数、非数字、bool）必须显式拒绝
+        for bad in ("0", "-128000", "128k", True):
+            resp = client.post(
+                "/api/admin/models",
+                json={
+                    "revision": rev, "edit": False,
+                    "profile": {
+                        "id": "bad-ctx", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                        "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test-ctx",
+                        "model_context_window_tokens": bad,
+                    },
+                },
+            )
+            assert resp.status_code == 400
+
+        # 2. 保存自定义中转模型并指定 200000 上下文窗口，落盘至 parameters.model_context_window_tokens 且投影给前端
+        empty_client = AsyncMock()
+        empty_client.__aenter__.return_value = empty_client
+        empty_client.__aexit__.return_value = None
+        empty_client.models.list = AsyncMock(
+            return_value=SimpleNamespace(data=[{"id": "deepseek-v4.1-flash", "context_length": 128_000}])
+        )
+        with patch("trivae.interfaces.web.admin_model_capabilities.AsyncOpenAI", return_value=empty_client):
+            saved = client.post(
+                "/api/admin/models",
+                json={
+                    "revision": rev, "edit": False,
+                    "profile": {
+                        "id": "megaseek-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                        "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test-ctx",
+                        "model_context_window_tokens": "200000",
+                    },
+                },
+            )
+        assert saved.status_code == 200
+        by_id = {p["id"]: p for p in saved.json()["model_profiles"]}
+        assert by_id["megaseek-ds"]["model_context_window_tokens"] == 200_000
+        assert by_id["megaseek-ds"]["effective_context_window_tokens"] == 200_000
+        raw_saved = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+        assert raw_saved["models"]["megaseek-ds"]["parameters"]["model_context_window_tokens"] == 200_000
+
+        # 3. 编辑清空上下文窗口时，若服务商 /models 未声明则清空回到 None
+        rev2 = saved.json()["catalog_revision"]
+        no_ctx_client = AsyncMock()
+        no_ctx_client.__aenter__.return_value = no_ctx_client
+        no_ctx_client.__aexit__.return_value = None
+        no_ctx_client.models.list = AsyncMock(return_value=SimpleNamespace(data=[{"id": "deepseek-v4.1-flash"}]))
+        with patch("trivae.interfaces.web.admin_model_capabilities.AsyncOpenAI", return_value=no_ctx_client):
+            cleared = client.post(
+                "/api/admin/models",
+                json={
+                    "revision": rev2, "edit": True,
+                    "profile": {
+                        "id": "megaseek-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                        "base_url": "https://api.megaseek.dev/v1", "api_key": "",
+                        "model_context_window_tokens": "",
+                    },
+                },
+            )
+        assert cleared.status_code == 200
+        cleared_item = {p["id"]: p for p in cleared.json()["model_profiles"]}["megaseek-ds"]
+        assert cleared_item["model_context_window_tokens"] is None
+        assert cleared_item["effective_context_window_tokens"] is None
+    finally:
+        client.close()
+        app.close()
