@@ -16,11 +16,19 @@ from openai import APIStatusError, AsyncOpenAI
 
 from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, resolve_chatgpt_runtime_auth
 from trivae.bootstrap.application import TrivaeApplication
+from trivae.config.model_capabilities import extract_model_reasoning_capabilities_status
 from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.settings import CHATGPT_PLAN_BASE_URL, ModelSettings, SettingsError, load_settings
 from trivae.query.completion import CompletionProviderError
 
 from .admin_auth import AdminAuthGate
+from .admin_model_capabilities import (
+    CapabilityStatus,
+    remember_discovered_capabilities,
+    resolve_profile_capabilities_for_save,
+    serialize_capabilities,
+    sync_catalog_capabilities,
+)
 
 _PROFILE_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 _DISCOVERY_LIMIT = 500
@@ -200,8 +208,25 @@ async def discover_provider_models(
                 await manager.aclose()
         except (ChatGPTAuthError, TimeoutError, OSError) as exc:
             raise HTTPException(502, "无法获取 ChatGPT 订阅模型列表，请检查登录与连接。") from exc
-        slugs = list(dict.fromkeys(str(m["slug"]).strip() for m in items if isinstance(m, Mapping) and m.get("slug")))
-        return {"models": slugs[:_DISCOVERY_LIMIT], "total": len(slugs)}
+        slugs: list[str] = []
+        seen_slugs: dict[str, CapabilityStatus] = {}
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            raw_slug = item.get("slug")
+            if isinstance(raw_slug, str) and raw_slug.strip():
+                slug = raw_slug.strip()
+                if slug not in seen_slugs:
+                    slugs.append(slug)
+                    seen_slugs[slug] = extract_model_reasoning_capabilities_status(item)
+        remember_discovered_capabilities(provider="chatgpt-plan", capabilities_by_model=seen_slugs)
+        limited = slugs[:_DISCOVERY_LIMIT]
+        model_caps = {
+            slug: caps
+            for slug in limited
+            if (caps := serialize_capabilities(seen_slugs[slug][1], seen_slugs[slug][2])) is not None
+        }
+        return {"models": limited, "total": len(slugs), "model_capabilities": model_caps}
 
     if provider not in {"deepseek", "openai-compatible"}:
         raise HTTPException(400, "不支持的服务类型")
@@ -235,16 +260,28 @@ async def discover_provider_models(
         raise HTTPException(502, "无法连接该接口获取模型列表，请检查接口地址或手动输入模型 ID。") from exc
 
     raw_items = getattr(page, "data", page)
-    seen: dict[str, None] = {}
+    seen: dict[str, CapabilityStatus] = {}
     if isinstance(raw_items, (list, tuple)):
         for item in raw_items:
             raw_id = item.get("id") if isinstance(item, Mapping) else getattr(item, "id", None)
             if isinstance(raw_id, str):
                 cleaned = raw_id.strip()
-                if cleaned and len(cleaned) <= 200:
-                    seen[cleaned] = None
+                if cleaned and len(cleaned) <= 200 and cleaned not in seen:
+                    seen[cleaned] = extract_model_reasoning_capabilities_status(item)
+    remember_discovered_capabilities(
+        provider=provider,
+        base_url=base_url,
+        api_key=api_key,
+        capabilities_by_model=seen,
+    )
     model_ids = sorted(seen.keys(), key=str.casefold)
-    return {"models": model_ids[:_DISCOVERY_LIMIT], "total": len(model_ids)}
+    limited = model_ids[:_DISCOVERY_LIMIT]
+    model_caps = {
+        model_id: caps
+        for model_id in limited
+        if (caps := serialize_capabilities(seen[model_id][1], seen[model_id][2])) is not None
+    }
+    return {"models": limited, "total": len(model_ids), "model_capabilities": model_caps}
 
 
 def _extract_probe_http_status(exc: BaseException) -> int | None:
@@ -300,6 +337,7 @@ def mount_admin_model_routes(
 ) -> None:
     """挂载模型列表发现、连通性测试、保存与删除接口。"""
 
+    from . import admin_models
     from .admin_models import check_web_model, delete_model_profile, project_config, save_models
 
     db_path = application.store.database_path
@@ -350,11 +388,56 @@ def mount_admin_model_routes(
         )
 
     @router.post("/models")
-    def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
+    async def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         auth.require(request)
-        saved_id = save_models(application.control_store.read_config(), payload, profile=True, database_path=db_path)
+        try:
+            current_catalog = load_model_catalog(models_config_path(database_path=db_path))
+        except ModelConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if payload.get("revision") != current_catalog.revision:
+            raise HTTPException(409, "模型文件已更新，请刷新后重试")
+        try:
+            fetched = await resolve_profile_capabilities_for_save(
+                payload.get("profile"),
+                edit=payload.get("edit") is True,
+                database_path=db_path,
+                manager_factory=admin_models.ChatGPTAuthManager,
+                client_cls=AsyncOpenAI,
+            )
+        except ModelConfigurationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        saved_id = await asyncio.to_thread(
+            save_models,
+            application.control_store.read_config(),
+            payload,
+            profile=True,
+            database_path=db_path,
+            capabilities=fetched,
+        )
         application.control_store.record_event(level="info", category="config", message="更新模型目录")
         return {**project_config(application.control_store.read_config(), database_path=db_path), "saved_profile_id": saved_id}
+
+    @router.post("/models/sync")
+    async def admin_sync_model_capabilities(
+        request: Request,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict[str, object]:
+        auth.require(request)
+        revision = payload.get("revision")
+        if not isinstance(revision, str) or not revision.strip():
+            raise HTTPException(409, "模型文件已更新，请刷新后重试")
+        sync_result = await sync_catalog_capabilities(
+            revision=revision,
+            database_path=db_path,
+            manager_factory=admin_models.ChatGPTAuthManager,
+            client_cls=AsyncOpenAI,
+        )
+        if sync_result.get("changed"):
+            application.control_store.record_event(level="info", category="config", message="同步模型推理强度能力")
+        return {
+            **project_config(application.control_store.read_config(), database_path=db_path),
+            "sync": sync_result,
+        }
 
     @router.delete("/models/{profile_id}")
     def admin_delete_model(

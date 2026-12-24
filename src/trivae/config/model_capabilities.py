@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 ContextWindowSource = Literal[
     "explicit_config",
@@ -11,16 +13,137 @@ ContextWindowSource = Literal[
     "fallback",
     "not_used",
 ]
-ReasoningEffort = Literal["low", "high", "max"]
-# 按当前账号模型目录登记已确认的 effort；context容量单独按目录明确字段登记。
-CHATGPT_REASONING_EFFORTS = {
-    ("chatgpt-plan", "gpt-6.1-sol"): frozenset({"medium", "high"}),
-    ("chatgpt-plan", "gpt-6.2-sol"): frozenset({"medium", "high"}),
-    ("chatgpt-plan", "gpt-6.3-astra"): frozenset({"medium", "high"}),
+ReasoningEffort = str
+
+_REASONING_EFFORT_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}")
+_EFFORT_ORDER: dict[str, int] = {
+    "none": 0,
+    "minimal": 1,
+    "low": 2,
+    "medium": 3,
+    "high": 4,
+    "xhigh": 5,
+    "max": 6,
+    "ultra": 7,
+    "persistent": 8,
 }
-API_REASONING_EFFORTS = {
-    ("deepseek", "deepseek-flash"): frozenset({"low", "high", "max"}),
+
+
+def is_valid_reasoning_effort(value: object) -> bool:
+    """校验单个推理强度标识的合法格式（不写死封闭枚举，兼容各服务商自定义档位）。"""
+
+    return isinstance(value, str) and bool(_REASONING_EFFORT_RE.fullmatch(value.strip()))
+
+
+def normalize_reasoning_efforts(values: Iterable[object]) -> tuple[str, ...]:
+    """去重并保留服务商原始顺序，仅保留合法的推理强度标识。"""
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if cleaned and _REASONING_EFFORT_RE.fullmatch(cleaned) and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return tuple(ordered)
+
+
+def _to_mapping(raw: Any) -> Mapping[str, Any] | None:
+    if isinstance(raw, Mapping):
+        return raw
+    dump = getattr(raw, "model_dump", None)
+    if callable(dump):
+        dumped = dump()
+        if isinstance(dumped, Mapping):
+            return dumped
+    return None
+
+
+def _extract_effort_list(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    candidates: list[object] = []
+    for item in raw:
+        if isinstance(item, str):
+            candidates.append(item)
+        elif isinstance(item, Mapping):
+            value = item.get("effort") or item.get("level") or item.get("id")
+            if isinstance(value, str):
+                candidates.append(value)
+    return normalize_reasoning_efforts(candidates)
+
+
+def extract_model_reasoning_capabilities_status(raw: Any) -> tuple[bool, tuple[str, ...], str | None]:
+    """提取服务商 /models 条目的推理强度能力，并区分「未提供能力字段」与「明确声明」。
+
+    返回 ``(declared, supported_efforts, default_effort)``：
+    - ``declared=False``：条目不含任何推理强度元数据键（如标准 OpenAI /models 或旧版桥接），
+      同步时不得据此抹掉已有配置。
+    - ``declared=True``：条目明确返回了推理强度字段（即使为空列表）。
+    """
+
+    mapping = _to_mapping(raw)
+    if mapping is None:
+        return False, (), None
+
+    declared = False
+    supported: tuple[str, ...] = ()
+    default_raw: object = None
+
+    if "supported_reasoning_levels" in mapping:
+        declared = True
+        supported = _extract_effort_list(mapping.get("supported_reasoning_levels"))
+        default_raw = mapping.get("default_reasoning_level")
+    if not declared and isinstance(mapping.get("effort"), Mapping):
+        effort_obj = mapping["effort"]
+        for key in ("supported_levels", "supported_efforts", "levels"):
+            if key in effort_obj:
+                declared = True
+                supported = _extract_effort_list(effort_obj.get(key))
+                break
+        for key in ("default_level", "default_effort", "default"):
+            if effort_obj.get(key) is not None:
+                default_raw = effort_obj.get(key)
+                break
+    if not declared and "supported_reasoning_efforts" in mapping:
+        declared = True
+        supported = _extract_effort_list(mapping.get("supported_reasoning_efforts"))
+        default_raw = mapping.get("default_reasoning_effort")
+    if not declared and "reasoning_efforts" in mapping:
+        declared = True
+        supported = _extract_effort_list(mapping.get("reasoning_efforts"))
+        default_raw = mapping.get("default_reasoning_effort")
+
+    default_effort: str | None = None
+    if isinstance(default_raw, str):
+        cleaned = default_raw.strip()
+        if cleaned and _REASONING_EFFORT_RE.fullmatch(cleaned) and cleaned in supported:
+            default_effort = cleaned
+    return declared, supported, default_effort
+
+
+def extract_model_reasoning_capabilities(raw: Any) -> tuple[tuple[str, ...], str | None]:
+    """从各服务商 /models 条目中提取可用推理强度列表与服务商原生默认档位。"""
+
+    _, supported, default_effort = extract_model_reasoning_capabilities_status(raw)
+    return supported, default_effort
+
+
+# 仅用于升级前尚未写入 capabilities 块的旧版 models.yaml 兼容回退，不覆盖显式 capabilities，也不注入请求默认档位。
+_LEGACY_UNSYNCED_CAPABILITIES: dict[tuple[str, str], tuple[tuple[str, ...], str | None]] = {
+    ("deepseek", "deepseek-flash"): (("low", "high", "max"), "high"),
+    ("chatgpt-plan", "gpt-6.1-sol"): (("low", "medium", "high", "xhigh", "max", "ultra"), "low"),
+    ("chatgpt-plan", "gpt-6.2-sol"): (("low", "medium", "high", "xhigh", "max", "ultra"), "low"),
+    ("chatgpt-plan", "gpt-6.3-astra"): (("low", "medium", "high", "xhigh", "max", "ultra", "persistent"), "low"),
 }
+
+
+def fallback_legacy_reasoning_capabilities(provider: str, model_name: str) -> tuple[tuple[str, ...], str | None]:
+    """为旧版缺少 capabilities 块的内置型号提供升级前兼容列表；未知型号返回空集合。"""
+
+    return _LEGACY_UNSYNCED_CAPABILITIES.get((provider.strip().casefold(), model_name.strip().casefold()), ((), None))
 
 
 class ModelCapabilityError(ValueError):
@@ -49,10 +172,12 @@ class VerifiedModelMetadata:
             or self.context_window_tokens <= 0
         ):
             raise ModelCapabilityError("context_window_tokens must be a positive integer")
-        if self.reasoning_effort not in {None, "low", "high", "max"}:
-            raise ModelCapabilityError("reasoning_effort must be low, high, max, or None")
+        if self.reasoning_effort is not None and not is_valid_reasoning_effort(self.reasoning_effort):
+            raise ModelCapabilityError("reasoning_effort must be a valid effort token or None")
         object.__setattr__(self, "provider", self.provider.strip())
         object.__setattr__(self, "model_name", self.model_name.strip())
+        if self.reasoning_effort is not None:
+            object.__setattr__(self, "reasoning_effort", self.reasoning_effort.strip())
 
 
 class ModelCapabilityRegistry:
@@ -119,19 +244,16 @@ class ContextWindowResolution:
 DEFAULT_MODEL_CAPABILITY_REGISTRY = ModelCapabilityRegistry(
     (
         # 2026-10-23官方订阅/models目录明确返回context_window=500000；不由effort或型号猜测。
-        # 仅登记此provider/model，令既有动态公式分配125000证据池，未知模型仍沿用原边界。
         VerifiedModelMetadata(
             provider="chatgpt-plan",
             model_name="gpt-6.1-sol",
             context_window_tokens=500_000,
         ),
-        # 官方 DeepSeek 文档确认当前 deepseek-flash 支持 1M context；low 是本项目为
-        # 保留最终 JSON 输出预算而显式选择的请求档位，不把 provider 默认 high 带入 Runtime。
+        # 官方 DeepSeek /models 确认 deepseek-flash 支持 1M context；不再硬编码人为默认推理档位。
         VerifiedModelMetadata(
             provider="deepseek",
             model_name="deepseek-flash",
             context_window_tokens=1_000_000,
-            reasoning_effort="low",
         ),
     )
 )
@@ -160,37 +282,11 @@ def resolve_context_window(
     return ContextWindowResolution(None, "fallback")
 
 
-_EFFORT_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2, "max": 3}
+def ordered_reasoning_efforts(efforts: Iterable[str]) -> list[str]:
+    """按 none → minimal → low → medium → high → xhigh → max → ultra → persistent 排列。"""
 
-
-def _capability_key(provider: str, model_name: str) -> tuple[str, str]:
-    return (provider.strip().casefold(), model_name.strip().casefold())
-
-
-def ordered_reasoning_efforts(efforts: frozenset[str]) -> list[str]:
-    """按 low → medium → high → max 的推理强度自然顺序排列。"""
-
-    return sorted(efforts, key=lambda item: (_EFFORT_ORDER.get(item, 99), item))
-
-
-def supported_chatgpt_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:
-    """返回已登记 ChatGPT 订阅模型允许配置的 reasoning_effort 集合。"""
-
-    return CHATGPT_REASONING_EFFORTS.get(_capability_key(provider, model_name), frozenset())
-
-
-def supported_api_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:
-    """返回已登记 API-key 模型允许配置的 reasoning_effort 集合。"""
-
-    return API_REASONING_EFFORTS.get(_capability_key(provider, model_name), frozenset())
-
-
-def supported_reasoning_efforts(provider: str, model_name: str) -> frozenset[str]:
-    """返回已登记的 provider/model 允许配置的 reasoning_effort 集合；未知组合返回空集。"""
-
-    return supported_chatgpt_reasoning_efforts(provider, model_name) or supported_api_reasoning_efforts(
-        provider, model_name
-    )
+    unique = normalize_reasoning_efforts(efforts)
+    return sorted(unique, key=lambda item: (_EFFORT_ORDER.get(item.lower(), 99), item))
 
 
 def resolve_reasoning_effort(
@@ -199,7 +295,7 @@ def resolve_reasoning_effort(
     model_name: str,
     registry: ModelCapabilityRegistry = DEFAULT_MODEL_CAPABILITY_REGISTRY,
 ) -> ReasoningEffort | None:
-    """只为已精确登记的 provider/model 返回 reasoning 档位，未知组合不猜测。"""
+    """仅当显式注册表登记了 reasoning 档位时返回；默认不注入人为默认强度。"""
 
     metadata = registry.resolve(provider, model_name)
     return None if metadata is None else metadata.reasoning_effort

@@ -1026,3 +1026,72 @@ def test_keepalive_invalid_payload_or_without_terminal_remains_explicit(event, c
             await model.close()
 
     asyncio.run(run())
+
+
+def test_chatgpt_responses_validates_live_catalog_reasoning_efforts():
+    """订阅 Responses 模型支持实时目录返回的全部高档位（如 xhigh/persistent），并拒绝目录外档位。"""
+
+    sent: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=sse(completed([message("ok")])),
+        )
+
+    catalog = [
+        {
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3-Astra",
+            "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            "default_reasoning_effort": "low",
+        },
+        {
+            "slug": "gpt-6-luna",
+            "display_name": "GPT-6-Luna",
+            "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_reasoning_effort": "medium",
+        },
+        {
+            "slug": "gpt-plain",
+            "display_name": "GPT-Plain",
+            "supported_reasoning_efforts": [],
+        },
+    ]
+
+    async def run():
+        ok_model = ChatGPTResponsesModel(
+            "gpt-6.3-astra",
+            FakeAuth(models=catalog),
+            reasoning_effort="persistent",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        bad_model = ChatGPTResponsesModel(
+            "gpt-6-luna",
+            FakeAuth(models=catalog),
+            reasoning_effort="persistent",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        empty_model = ChatGPTResponsesModel(
+            "gpt-plain",
+            FakeAuth(models=catalog),
+            reasoning_effort="low",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        try:
+            await ok_model.get_response(**sdk_args())
+            assert sent[0]["reasoning"] == {"summary": "auto", "effort": "persistent"}
+            with pytest.raises(ChatGPTResponsesError) as err:
+                await bad_model.get_response(**sdk_args())
+            assert err.value.code == "UNSUPPORTED_REASONING_EFFORT"
+            with pytest.raises(ChatGPTResponsesError) as empty_err:
+                await empty_model.get_response(**sdk_args())
+            assert empty_err.value.code == "UNSUPPORTED_REASONING_EFFORT"
+        finally:
+            await ok_model.close()
+            await bad_model.close()
+            await empty_model.close()
+
+    asyncio.run(run())

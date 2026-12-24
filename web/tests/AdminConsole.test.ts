@@ -20,6 +20,7 @@ vi.mock('@/api/admin', () => ({
     deleteProfile: vi.fn(),
     checkWebModel: vi.fn(),
     discoverModels: vi.fn(),
+    syncModelCapabilities: vi.fn(),
     chatgptAccounts: vi.fn(),
     selectChatGPTAccount: vi.fn(),
     loginChatGPTAccount: vi.fn(),
@@ -653,7 +654,7 @@ describe('AdminConsole', () => {
     expect(wrapper.get('[data-testid="admin-effective-summary"]').text()).toContain('deepseek-flash')
     const apiSelect = wrapper.get('[data-testid="admin-api-reasoning-effort"]')
     const chatgptSelect = wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]')
-    expect(apiSelect.text()).toContain('low（默认）')
+    expect(apiSelect.text()).toContain('跟随模型默认（low）')
     expect(apiSelect.text()).toContain('max')
     expect(chatgptSelect.text()).not.toContain('max')
     expect(wrapper.get('[data-testid="admin-calibration-select"]').text()).toContain('关闭（默认）')
@@ -1168,6 +1169,56 @@ describe('AdminConsole', () => {
     await keyInput.setValue('sk-changed-key')
     await flushPromises()
     expect(wrapper.find('[data-testid="admin-draft-check-notice"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('syncs provider reasoning efforts and supports clearing override back to model default', async () => {
+    window.history.replaceState(null, '', '/admin?tab=models')
+    vi.mocked(adminApi.authStatus).mockResolvedValue({ auth_required: false, authenticated: true, local_only_blocked: false })
+    const initial = structuredClone(mockConfig)
+    initial.model_profiles[0]!.supported_reasoning_efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    initial.model_profiles[0]!.default_reasoning_effort = 'low'
+    initial.config.models.reasoning_effort = 'xhigh'
+    vi.mocked(adminApi.getConfig).mockResolvedValueOnce(initial)
+
+    const synced = structuredClone(initial)
+    synced.catalog_revision = 'rev-synced'
+    synced.model_profiles[1]!.supported_reasoning_efforts = ['low', 'high', 'max']
+    synced.model_profiles[1]!.default_reasoning_effort = 'high'
+    vi.mocked(adminApi.syncModelCapabilities).mockResolvedValueOnce({
+      ...synced,
+      sync: { synced: ['gpt-6.2-sol', 'deepseek-flash'], skipped: [], changed: true },
+    })
+    vi.mocked(adminApi.patchConfig).mockResolvedValueOnce({
+      ...synced,
+      config: { ...synced.config, models: { ...synced.config.models, reasoning_effort: null } },
+    })
+
+    const wrapper = mount(AdminConsole)
+    await flushPromises()
+    await wrapper.get('[data-testid="admin-nav-models"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="admin-profile-efforts-gpt-6.2-sol"]').text()).toContain('xhigh')
+    expect(wrapper.get('[data-testid="admin-profile-efforts-gpt-6.2-sol"]').text()).toContain('ultra')
+
+    // 一键同步思考强度（必须携带当前 revision 防止覆盖其他标签页并发修改）
+    await wrapper.get('[data-testid="admin-sync-capabilities"]').trigger('click')
+    await flushPromises()
+    expect(adminApi.syncModelCapabilities).toHaveBeenCalledWith('sample')
+    expect(wrapper.get('[data-testid="admin-profile-efforts-deepseek-flash"]').text()).toContain('high（默认）')
+
+    // 清空思考强度覆盖，恢复「跟随模型默认」
+    await wrapper.get('[data-testid="admin-chatgpt-reasoning-effort"]').setValue('')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(adminApi.patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        revision: 'rev-synced',
+        models: expect.objectContaining({
+          reasoning_effort: null,
+        }),
+      }),
+    )
     wrapper.unmount()
   })
 

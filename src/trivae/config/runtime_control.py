@@ -9,14 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from trivae.config.model_capabilities import (
-    API_REASONING_EFFORTS,
-    ordered_reasoning_efforts,
-    resolve_reasoning_effort,
-    supported_api_reasoning_efforts,
-    supported_chatgpt_reasoning_efforts,
-    supported_reasoning_efforts,
-)
+from trivae.config.model_capabilities import is_valid_reasoning_effort
 from trivae.config.models import ModelCatalog, ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.settings import ModelSettings, SettingsError, load_settings
 from trivae.digest.contracts import TIMEZONE
@@ -140,11 +133,11 @@ class ModelControlConfig:
         if not isinstance(data, Mapping):
             raise RuntimeControlError("models config must be an object")
         effort = _validate_optional_str(data.get("reasoning_effort"), field_name="models.reasoning_effort")
-        if effort is not None and effort not in {"low", "medium", "high"}:
-            raise RuntimeControlError("models.reasoning_effort must be low, medium, high, or null")
+        if effort is not None and not is_valid_reasoning_effort(effort):
+            raise RuntimeControlError("models.reasoning_effort must be a valid effort token or null")
         api_effort = _validate_optional_str(data.get("api_reasoning_effort"), field_name="models.api_reasoning_effort")
-        if api_effort is not None and api_effort not in frozenset().union(*API_REASONING_EFFORTS.values()):
-            raise RuntimeControlError("models.api_reasoning_effort must be low, high, max, or null")
+        if api_effort is not None and not is_valid_reasoning_effort(api_effort):
+            raise RuntimeControlError("models.api_reasoning_effort must be a valid effort token or null")
         return cls(
             web_model_id=_validate_optional_str(data.get("web_model_id"), field_name="models.web_model_id"),
             onebot_model_id=_validate_optional_str(data.get("onebot_model_id"), field_name="models.onebot_model_id"),
@@ -405,11 +398,7 @@ def resolve_effective_model_settings(
     if models.answer_calibration_enabled is not None:
         updates["answer_calibration_enabled"] = models.answer_calibration_enabled
     is_chatgpt = base.provider == "chatgpt-plan"
-    supported_efforts = (
-        supported_chatgpt_reasoning_efforts(base.provider, base.model_name)
-        if is_chatgpt
-        else supported_api_reasoning_efforts(base.provider, base.model_name)
-    )
+    supported_efforts = base.supported_reasoning_efforts
     effort_field = "chatgpt_reasoning_effort" if is_chatgpt else "reasoning_effort"
     if reasoning_effort_override is not None:
         if reasoning_effort_override not in supported_efforts:
@@ -439,12 +428,8 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
         items.append({
             "id": profile_id, "base_url": profile.base_url, "provider": profile.provider, "model": profile.model,
             "auth_type": profile.auth_type, "auth_env": profile.auth_env,
-            "default_reasoning_effort": profile.reasoning_effort or resolve_reasoning_effort(
-                provider=profile.provider, model_name=profile.model
-            ),
-            "supported_reasoning_efforts": ordered_reasoning_efforts(
-                supported_reasoning_efforts(profile.provider, profile.model)
-            ),
+            "default_reasoning_effort": profile.reasoning_effort or profile.default_reasoning_effort,
+            "supported_reasoning_efforts": list(profile.supported_reasoning_efforts),
             "is_catalog_default": profile_id == catalog.web_default,
             "ready": ready, "error_code": error_code, "message": message,
         })

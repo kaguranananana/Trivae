@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Mapping
 from contextlib import aclosing
 from typing import Annotated, Any, Literal, Protocol, cast
 
@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 
 from trivae.auth import ChatGPTAuthError
 from trivae.auth.chatgpt import TERMINAL_REFRESH_ERRORS
-from trivae.config.model_capabilities import CHATGPT_REASONING_EFFORTS
+from trivae.config.model_capabilities import extract_model_reasoning_capabilities_status, is_valid_reasoning_effort
 from trivae.query.completion import QUOTA_TERMINAL_ERROR_CODES, CompletionProviderError
 
 RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses"
@@ -147,11 +147,12 @@ class ChatGPTResponsesModel(Model):
         client: httpx.AsyncClient | None = None,
         observer: Callable[[Mapping[str, object]], None] | None = None,
         reasoning_effort: str | None = None,
+        supported_reasoning_efforts: Collection[str] | None = None,
         bridge_url: str | None = None,
     ) -> None:
-        # Model 也可直接注入 SDK；同一能力表保证该入口不会绕过配置校验。
-        if reasoning_effort is not None and reasoning_effort not in CHATGPT_REASONING_EFFORTS.get(
-            ("chatgpt-plan", model), frozenset(),
+        if reasoning_effort is not None and (
+            not is_valid_reasoning_effort(reasoning_effort)
+            or (supported_reasoning_efforts and reasoning_effort not in supported_reasoning_efforts)
         ):
             raise ValueError("unsupported chatgpt reasoning effort for the configured model")
         self.model = model
@@ -175,13 +176,21 @@ class ChatGPTResponsesModel(Model):
         async with self._validation_lock:
             if self._validated:
                 return
-            # 模型名称完全来自账号目录，不能按 GPT 名字猜测授权。
+            # 模型名称与可用推理强度均以账号目录为准，不再依赖静态写死子集。
             catalog = await self.auth.list_models()
-            if self.model not in {item.get("slug") for item in catalog}:
+            matched = next((item for item in catalog if item.get("slug") == self.model), None)
+            if matched is None:
                 raise ChatGPTResponsesError(
                     "MODEL_NOT_AUTHORIZED",
                     "configured model is absent from the account catalog",
                     {"model": self.model, "stream_completed": False},
+                )
+            live_declared, live_supported, _ = extract_model_reasoning_capabilities_status(matched)
+            if self.reasoning_effort is not None and live_declared and self.reasoning_effort not in live_supported:
+                raise ChatGPTResponsesError(
+                    "UNSUPPORTED_REASONING_EFFORT",
+                    f"model {self.model} does not support reasoning effort {self.reasoning_effort}",
+                    {"model": self.model, "reasoning_effort": self.reasoning_effort, "stream_completed": False},
                 )
             self._validated = True
 

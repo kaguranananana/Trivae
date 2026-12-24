@@ -3,6 +3,12 @@ models:
     provider: deepseek
     model: deepseek-flash
     base_url: https://api.deepseek.com
+    capabilities:
+      supported_reasoning_efforts:
+        - low
+        - high
+        - max
+      default_reasoning_effort: high
     auth:
       type: api_key
       env: DEEPSEEK_API_KEY
@@ -11,6 +17,15 @@ models:
     selectable: false
     provider: chatgpt-plan
     model: gpt-6.1-sol
+    capabilities:
+      supported_reasoning_efforts:
+        - low
+        - medium
+        - high
+        - xhigh
+        - max
+        - ultra
+      default_reasoning_effort: low
     parameters:
       reasoning_effort: medium
     auth:
@@ -20,6 +35,15 @@ models:
     selectable: false
     provider: chatgpt-plan
     model: gpt-6.2-sol
+    capabilities:
+      supported_reasoning_efforts:
+        - low
+        - medium
+        - high
+        - xhigh
+        - max
+        - ultra
+      default_reasoning_effort: low
     parameters:
       reasoning_effort: medium
     auth:
@@ -29,6 +53,16 @@ models:
     selectable: false
     provider: chatgpt-plan
     model: gpt-6.3-astra
+    capabilities:
+      supported_reasoning_efforts:
+        - low
+        - medium
+        - high
+        - xhigh
+        - max
+        - ultra
+        - persistent
+      default_reasoning_effort: low
     parameters:
       reasoning_effort: medium
     auth:

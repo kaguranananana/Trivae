@@ -5,6 +5,7 @@ import { api } from '@/api/client'
 import type { ChatModelProfileDTO, ChatModelSelection, ChatModelsResponseDTO } from '@/types/contracts'
 
 const STORAGE_KEY = 'trivae:chat-model-selection'
+const STORAGE_VERSION = 2
 
 const props = defineProps<{
   fallbackModel?: string | null
@@ -24,15 +25,19 @@ const catalog = ref<ChatModelsResponseDTO | null>(null)
 const chosenProfileId = ref<string | null>(null)
 const chosenEffort = ref<string | null>(null)
 const hasUserChoice = ref(false)
+let migratedLegacyStorage = false
 
 function readStored(): ChatModelSelection | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as { profileId?: unknown; reasoningEffort?: unknown } | null
+    const parsed = JSON.parse(raw) as { version?: unknown; profileId?: unknown; reasoningEffort?: unknown } | null
     if (!parsed || typeof parsed !== 'object') return null
     const profileId = typeof parsed.profileId === 'string' && parsed.profileId.trim() ? parsed.profileId.trim() : null
-    const reasoningEffort = typeof parsed.reasoningEffort === 'string' && parsed.reasoningEffort.trim()
+    // v1 缓存会在选模型时自动写入旧默认档位；升级到 v2 时仅保留模型选择、丢弃旧自动档位，避免继续注入人为默认值。
+    const isV2 = parsed.version === STORAGE_VERSION
+    if (!isV2) migratedLegacyStorage = true
+    const reasoningEffort = isV2 && typeof parsed.reasoningEffort === 'string' && parsed.reasoningEffort.trim()
       ? parsed.reasoningEffort.trim()
       : null
     return profileId || reasoningEffort ? { profileId, reasoningEffort } : null
@@ -47,7 +52,7 @@ function writeStored(selection: ChatModelSelection | null): void {
       window.localStorage.removeItem(STORAGE_KEY)
       return
     }
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(selection))
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: STORAGE_VERSION, ...selection }))
   } catch {
     // 忽略受限存储环境
   }
@@ -81,14 +86,12 @@ const activeEffort = computed<string | null>(() => {
   if (chosenEffort.value && profile.supported_reasoning_efforts.includes(chosenEffort.value)) {
     return chosenEffort.value
   }
-  if (
-    catalog.value?.active_profile_id === profile.id
-    && catalog.value.active_reasoning_effort
-    && profile.supported_reasoning_efforts.includes(catalog.value.active_reasoning_effort)
-  ) {
-    return catalog.value.active_reasoning_effort
+  const serverEffective = profile.effective_reasoning_effort
+    ?? (catalog.value?.active_profile_id === profile.id ? catalog.value.active_reasoning_effort : null)
+  if (serverEffective && profile.supported_reasoning_efforts.includes(serverEffective)) {
+    return serverEffective
   }
-  return profile.default_reasoning_effort ?? profile.supported_reasoning_efforts[0] ?? null
+  return profile.default_reasoning_effort ?? null
 })
 
 const triggerLabel = computed(() => {
@@ -111,12 +114,16 @@ function emitSelection(): void {
     emit('update:selection', null)
     return
   }
-  const effort = activeEffort.value
-  const matchesServerDefault = (
-    profile.id === catalog.value?.active_profile_id
-    && (effort ?? null) === (catalog.value?.active_reasoning_effort ?? null)
-  )
-  emit('update:selection', matchesServerDefault ? null : { profileId: profile.id, reasoningEffort: effort })
+  const serverEffective = profile.effective_reasoning_effort
+    ?? (catalog.value?.active_profile_id === profile.id ? catalog.value.active_reasoning_effort : null)
+  const rawExplicit = chosenEffort.value && profile.supported_reasoning_efforts.includes(chosenEffort.value)
+    ? chosenEffort.value
+    : null
+  const explicitEffort = rawExplicit !== null && serverEffective != null && rawExplicit === serverEffective
+    ? null
+    : rawExplicit
+  const matchesServerDefault = profile.id === catalog.value?.active_profile_id && explicitEffort === null
+  emit('update:selection', matchesServerDefault ? null : { profileId: profile.id, reasoningEffort: explicitEffort })
 }
 
 function reconcileWithCatalog(): void {
@@ -128,10 +135,19 @@ function reconcileWithCatalog(): void {
       chosenProfileId.value = null
       chosenEffort.value = null
       hasUserChoice.value = false
+      migratedLegacyStorage = false
       writeStored(null)
     } else if (chosenEffort.value && !matched.supported_reasoning_efforts.includes(chosenEffort.value)) {
-      chosenEffort.value = matched.default_reasoning_effort ?? matched.supported_reasoning_efforts[0] ?? null
+      chosenEffort.value = null
+      migratedLegacyStorage = false
+      writeStored({ profileId: chosenProfileId.value, reasoningEffort: null })
+    } else if (migratedLegacyStorage) {
+      migratedLegacyStorage = false
+      writeStored({ profileId: chosenProfileId.value, reasoningEffort: chosenEffort.value })
     }
+  } else if (migratedLegacyStorage) {
+    migratedLegacyStorage = false
+    writeStored(null)
   }
   emitSelection()
 }
@@ -152,17 +168,9 @@ async function refresh(): Promise<void> {
 function selectProfile(profile: ChatModelProfileDTO): void {
   if (!profile.ready) return
   chosenProfileId.value = profile.id
+  chosenEffort.value = null
   hasUserChoice.value = true
-  if (!profile.supported_reasoning_efforts.length) {
-    chosenEffort.value = null
-  } else if (!chosenEffort.value || !profile.supported_reasoning_efforts.includes(chosenEffort.value)) {
-    const isServerDefault = catalog.value?.active_profile_id === profile.id
-    const preferred = isServerDefault ? catalog.value?.active_reasoning_effort : null
-    chosenEffort.value = (preferred && profile.supported_reasoning_efforts.includes(preferred))
-      ? preferred
-      : (profile.default_reasoning_effort ?? profile.supported_reasoning_efforts[0] ?? null)
-  }
-  writeStored({ profileId: chosenProfileId.value, reasoningEffort: chosenEffort.value })
+  writeStored({ profileId: chosenProfileId.value, reasoningEffort: null })
   emitSelection()
 }
 

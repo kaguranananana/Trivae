@@ -5,6 +5,7 @@ import type {
   AdminConfigResponseDTO,
   ChatGPTAccountDTO,
   ChatGPTAccountsStatusDTO,
+  ModelCapabilitiesDTO,
   ModelProfileInput,
   ModelProfileStatusDTO,
 } from '@/types/admin'
@@ -26,8 +27,6 @@ const rounds = ref<number | ''>('')
 const chatgptEffort = ref('')
 const apiEffort = ref('')
 const calibration = ref<boolean>(false)
-const chatgptEffortTouched = ref(false)
-const apiEffortTouched = ref(false)
 const calibrationTouched = ref(false)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
@@ -35,7 +34,9 @@ const testingProfileId = ref<string | null>(null)
 const testingDraft = ref(false)
 const draftNotice = ref('')
 const discoveringModels = ref(false)
+const syncingCapabilities = ref(false)
 const discoveredModels = ref<string[]>([])
+const discoveredCapabilities = ref<Record<string, ModelCapabilitiesDTO>>({})
 const discoveredTotal = ref(0)
 const discoverError = ref('')
 const modelFilter = ref('')
@@ -54,12 +55,14 @@ const chatgptProfiles = computed(() => selectedProfiles.value.filter(p => p.prov
 const apiProfiles = computed(() => selectedProfiles.value.filter(p => p.provider !== 'chatgpt-plan'))
 const chatgptEfforts = computed(() => [...new Set(chatgptProfiles.value.flatMap(p => p.supported_reasoning_efforts))])
 const apiEfforts = computed(() => [...new Set(apiProfiles.value.flatMap(p => p.supported_reasoning_efforts))])
-const defaultChatgptEffort = computed(() =>
-  chatgptProfiles.value.find(p => p.default_reasoning_effort)?.default_reasoning_effort ?? chatgptEfforts.value[0] ?? null,
-)
-const defaultApiEffort = computed(() =>
-  apiProfiles.value.find(p => p.default_reasoning_effort)?.default_reasoning_effort ?? apiEfforts.value[0] ?? null,
-)
+const defaultChatgptEffort = computed(() => {
+  const defaults = [...new Set(chatgptProfiles.value.map(p => p.default_reasoning_effort).filter((v): v is string => !!v))]
+  return defaults.length === 1 ? defaults[0]! : null
+})
+const defaultApiEffort = computed(() => {
+  const defaults = [...new Set(apiProfiles.value.map(p => p.default_reasoning_effort).filter((v): v is string => !!v))]
+  return defaults.length === 1 ? defaults[0]! : null
+})
 const defaultToolRounds = computed(() => data.value?.service_defaults?.max_tool_rounds ?? 6)
 const defaultCalibration = computed(() => data.value?.service_defaults?.answer_calibration_enabled ?? false)
 const webDisplayName = computed(() => {
@@ -258,18 +261,14 @@ async function logoutChatGPTAccount(account: ChatGPTAccountDTO) {
 }
 
 watch(apiEfforts, list => {
-  if (!list.length) {
+  if (!list.length || (apiEffort.value && !list.includes(apiEffort.value))) {
     apiEffort.value = ''
-  } else if (!list.includes(apiEffort.value)) {
-    apiEffort.value = defaultApiEffort.value ?? list[0] ?? ''
   }
 })
 
 watch(chatgptEfforts, list => {
-  if (!list.length) {
+  if (!list.length || (chatgptEffort.value && !list.includes(chatgptEffort.value))) {
     chatgptEffort.value = ''
-  } else if (!list.includes(chatgptEffort.value)) {
-    chatgptEffort.value = defaultChatgptEffort.value ?? list[0] ?? ''
   }
 })
 
@@ -282,19 +281,12 @@ function hydrate(res: AdminConfigResponseDTO) {
   qq.value = m.onebot_model_id ?? ''
   digest.value = m.digest_model_id ?? ''
   rounds.value = m.max_tool_rounds ?? ''
-  const effList = [res.effective_models.web, res.effective_models.onebot, res.effective_models.digest].filter(
-    (item): item is NonNullable<typeof item> => !!item,
-  )
-  const liveChatgptEffort = effList.find(item => item.provider === 'chatgpt-plan')?.reasoning_effort ?? null
-  const liveApiEffort = effList.find(item => item.provider !== 'chatgpt-plan')?.reasoning_effort ?? null
-  chatgptEffort.value = m.reasoning_effort ?? liveChatgptEffort ?? defaultChatgptEffort.value ?? ''
-  apiEffort.value = m.api_reasoning_effort ?? liveApiEffort ?? defaultApiEffort.value ?? ''
+  chatgptEffort.value = m.reasoning_effort ?? ''
+  apiEffort.value = m.api_reasoning_effort ?? ''
   calibration.value = m.answer_calibration_enabled
     ?? res.effective_models.web.answer_calibration_enabled
     ?? res.service_defaults?.answer_calibration_enabled
     ?? false
-  chatgptEffortTouched.value = false
-  apiEffortTouched.value = false
   calibrationTouched.value = false
   if (!res.catalog_revision) error.value = res.effective_models.web.error ?? '无法读取模型配置文件'
 }
@@ -322,12 +314,12 @@ function save() {
   if (!revision || !web.value) return
   void run(async () => {
     const existing = data.value?.config.models
-    const resolvedChatgptEffort = chatgptEfforts.value.includes(chatgptEffort.value)
-      ? (chatgptEffortTouched.value || existing?.reasoning_effort != null ? chatgptEffort.value : null)
-      : null
-    const resolvedApiEffort = apiEfforts.value.includes(apiEffort.value)
-      ? (apiEffortTouched.value || existing?.api_reasoning_effort != null ? apiEffort.value : null)
-      : null
+    const resolvedChatgptEffort = chatgptEfforts.value.length
+      ? (chatgptEffort.value && chatgptEfforts.value.includes(chatgptEffort.value) ? chatgptEffort.value : null)
+      : (existing?.reasoning_effort ?? null)
+    const resolvedApiEffort = apiEfforts.value.length
+      ? (apiEffort.value && apiEfforts.value.includes(apiEffort.value) ? apiEffort.value : null)
+      : (existing?.api_reasoning_effort ?? null)
     const resolvedCalibration = (
       calibrationTouched.value || existing?.answer_calibration_enabled != null
         ? calibration.value
@@ -404,6 +396,7 @@ watch(
     discoveringModels.value = false
     testingDraft.value = false
     discoveredModels.value = []
+    discoveredCapabilities.value = {}
     discoveredTotal.value = 0
     discoverError.value = ''
     draftNotice.value = ''
@@ -476,6 +469,7 @@ async function fetchProviderModels() {
     })
     if (reqSeq !== discoverRequestSeq || editorDiscoverSignature(editor.value) !== expectedSig) return
     discoveredModels.value = res.models
+    discoveredCapabilities.value = res.model_capabilities ?? {}
     discoveredTotal.value = res.total
     modelFilter.value = ''
     if (!res.models.length) {
@@ -486,6 +480,7 @@ async function fetchProviderModels() {
   } catch (err) {
     if (reqSeq !== discoverRequestSeq || editorDiscoverSignature(editor.value) !== expectedSig) return
     discoveredModels.value = []
+    discoveredCapabilities.value = {}
     discoveredTotal.value = 0
     discoverError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -558,6 +553,36 @@ async function testProfile(p: ModelProfileStatusDTO) {
     error.value = `测试 ${p.id} 失败：${err instanceof Error ? err.message : String(err)}`
   } finally {
     testingProfileId.value = null
+  }
+}
+
+async function syncCapabilities() {
+  const revision = formRevision.value ?? data.value?.catalog_revision
+  if (!revision || busy.value || syncingCapabilities.value || editor.value) return
+  syncingCapabilities.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await adminApi.syncModelCapabilities(revision)
+    data.value = res
+    if (formRevision.value === revision) formRevision.value = res.catalog_revision
+    const syncedCount = res.sync.synced.length
+    const skippedCount = res.sync.skipped.length
+    if (!syncedCount) {
+      notice.value = skippedCount
+        ? '未能从服务商拉取到可更新的模型思考强度。'
+        : '当前没有需要同步思考强度的模型。'
+    } else if (res.sync.changed) {
+      notice.value = skippedCount
+        ? `已同步 ${syncedCount} 个模型的思考强度（${skippedCount} 个未返回目录）。`
+        : `已同步 ${syncedCount} 个模型的思考强度。`
+    } else {
+      notice.value = `已核对 ${syncedCount} 个模型，思考强度已是最新。`
+    }
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    syncingCapabilities.value = false
   }
 }
 
@@ -651,18 +676,20 @@ onUnmounted(stopLoginPolling)
               <input v-model="rounds" type="number" min="1" max="12" :placeholder="`当前默认 ${defaultToolRounds} 轮`" data-testid="admin-max-tool-rounds" />
             </label>
             <label v-if="apiEfforts.length" class="admin-field">
-              <span>{{ chatgptEfforts.length ? 'API 模型推理强度' : '推理强度' }}</span>
-              <select v-model="apiEffort" data-testid="admin-api-reasoning-effort" @change="apiEffortTouched = true">
+              <span>{{ chatgptEfforts.length ? 'API 模型思考强度' : '思考强度' }}</span>
+              <select v-model="apiEffort" data-testid="admin-api-reasoning-effort">
+                <option value="">{{ defaultApiEffort ? `跟随模型默认（${defaultApiEffort}）` : '跟随模型默认' }}</option>
                 <option v-for="option in apiEfforts" :key="option" :value="option">
-                  {{ option }}{{ defaultApiEffort === option ? '（默认）' : '' }}
+                  {{ option }}
                 </option>
               </select>
             </label>
             <label v-if="chatgptEfforts.length" class="admin-field">
-              <span>{{ apiEfforts.length ? 'ChatGPT 订阅推理强度' : '推理强度' }}</span>
-              <select v-model="chatgptEffort" data-testid="admin-chatgpt-reasoning-effort" @change="chatgptEffortTouched = true">
+              <span>{{ apiEfforts.length ? 'ChatGPT 订阅思考强度' : '思考强度' }}</span>
+              <select v-model="chatgptEffort" data-testid="admin-chatgpt-reasoning-effort">
+                <option value="">{{ defaultChatgptEffort ? `跟随模型默认（${defaultChatgptEffort}）` : '跟随模型默认' }}</option>
                 <option v-for="option in chatgptEfforts" :key="option" :value="option">
-                  {{ option }}{{ defaultChatgptEffort === option ? '（默认）' : '' }}
+                  {{ option }}
                 </option>
               </select>
             </label>
@@ -689,13 +716,24 @@ onUnmounted(stopLoginPolling)
         <article class="admin-card">
           <div class="admin-card-head">
             <h3>{{ editor ? (editing ? '编辑模型' : '添加模型') : '我的模型' }}</h3>
-          <button
-            v-if="!editor" type="button" class="admin-btn secondary small" data-testid="admin-add-model"
-            :disabled="busy || !data.catalog_revision" @click="openEditor()"
-          >
-            ＋ 添加模型
-          </button>
-        </div>
+            <div v-if="!editor" class="admin-actions-row">
+              <button
+                type="button"
+                class="admin-btn secondary small"
+                data-testid="admin-sync-capabilities"
+                :disabled="busy || syncingCapabilities || !data.catalog_revision"
+                @click="syncCapabilities"
+              >
+                {{ syncingCapabilities ? '同步中…' : '同步思考强度' }}
+              </button>
+              <button
+                type="button" class="admin-btn secondary small" data-testid="admin-add-model"
+                :disabled="busy || syncingCapabilities || !data.catalog_revision" @click="openEditor()"
+              >
+                ＋ 添加模型
+              </button>
+            </div>
+          </div>
         <form v-if="editor" @submit.prevent="saveProfile">
           <fieldset class="admin-form" :disabled="busy || testingDraft">
             <label class="admin-field">
@@ -763,6 +801,12 @@ onUnmounted(stopLoginPolling)
                     @click="pickDiscoveredModel(modelId)"
                   >
                     <span>{{ modelId }}</span>
+                    <small
+                      v-if="discoveredCapabilities[modelId]?.supported_reasoning_efforts.length"
+                      class="admin-discovered-efforts"
+                    >
+                      {{ discoveredCapabilities[modelId]!.supported_reasoning_efforts.length }} 档
+                    </small>
                   </button>
                   <p v-if="!filteredDiscoveredModels.length" class="admin-hint">没有匹配的模型，可直接手动输入。</p>
                 </div>
@@ -836,6 +880,13 @@ onUnmounted(stopLoginPolling)
             </div>
             <div class="admin-profile-meta">
               {{ p.provider }} · {{ p.model }}<template v-if="profileEndpointHost(p)"> · {{ profileEndpointHost(p) }}</template>
+            </div>
+            <div
+              v-if="p.supported_reasoning_efforts.length"
+              class="admin-profile-efforts"
+              :data-testid="`admin-profile-efforts-${p.id}`"
+            >
+              思考强度：{{ p.supported_reasoning_efforts.map(item => p.default_reasoning_effort === item ? `${item}（默认）` : item).join(' · ') }}
             </div>
             <div class="admin-actions-row">
               <span class="admin-pill" :class="p.ready ? 'accent' : 'danger'">

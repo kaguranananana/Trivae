@@ -25,6 +25,7 @@ import type {
   ModelProfileInput,
   SemanticJobMode,
   SemanticJobStatusDTO,
+  SyncModelCapabilitiesResponseDTO,
 } from '@/types/admin'
 
 async function parseAdminError(response: Response): Promise<string> {
@@ -80,6 +81,12 @@ export const adminApi = {
     adminRequest<DiscoverModelsResponseDTO>('/api/admin/models/discover', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  syncModelCapabilities: (revision: string) =>
+    adminRequest<SyncModelCapabilitiesResponseDTO>('/api/admin/models/sync', {
+      method: 'POST',
+      body: JSON.stringify({ revision }),
     }),
 
   importQce: (file: File) => adminRequest<ImportResultDTO>('/api/admin/imports/qce', {

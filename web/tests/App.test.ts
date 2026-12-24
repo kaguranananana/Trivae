@@ -659,4 +659,167 @@ describe('App source scope navigation', () => {
     wrapper.unmount()
   })
 
+  it('shows all pulled reasoning levels and uses model default without fabricating effort on switch', async () => {
+    const originalFetch = fetch
+    const streamPayloads: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/models') {
+        return new Response(JSON.stringify({
+          status: 'ready',
+          error: null,
+          active_profile_id: 'deepseek-flash',
+          active_provider: 'deepseek',
+          active_model: 'deepseek-flash',
+          active_reasoning_effort: null,
+          profiles: [
+            {
+              id: 'deepseek-flash',
+              provider: 'deepseek',
+              model: 'deepseek-flash',
+              ready: true,
+              error_code: null,
+              message: null,
+              default_reasoning_effort: 'high',
+              supported_reasoning_efforts: ['low', 'high', 'max'],
+            },
+            {
+              id: 'gpt-6.3-astra',
+              provider: 'chatgpt-plan',
+              model: 'gpt-6.3-astra',
+              ready: true,
+              error_code: null,
+              message: null,
+              default_reasoning_effort: 'low',
+              supported_reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+            },
+          ],
+        }))
+      }
+      if (url === '/api/conversations' && init?.method === 'POST') {
+        return new Response(detail(allSummary), { status: 201 })
+      }
+      if (url === '/api/query/stream' && init?.method === 'POST') {
+        streamPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        return new Response('', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      return originalFetch(input, init)
+    }))
+
+    const wrapper = mount(App, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('high')
+
+    await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="chat-model-option-gpt-6.3-astra"]').trigger('click')
+    // 切换模型后展示全部拉取档位，默认展示该模型原生默认 low，且不强行写入覆盖值
+    expect(wrapper.find('[data-testid="chat-effort-option-xhigh"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-effort-option-ultra"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chat-effort-option-persistent"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('low')
+
+    await wrapper.get('textarea').setValue('用原生默认强度提问')
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(streamPayloads[0]?.model_profile_id).toBe('gpt-6.3-astra')
+    expect(streamPayloads[0]?.reasoning_effort).toBeUndefined()
+
+    // 显式选择 persistent 时透传该档位
+    await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="chat-effort-option-persistent"]').trigger('click')
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('persistent')
+    await wrapper.get('textarea').setValue('用最高档位提问')
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(streamPayloads[1]?.model_profile_id).toBe('gpt-6.3-astra')
+    expect(streamPayloads[1]?.reasoning_effort).toBe('persistent')
+    wrapper.unmount()
+  })
+
+  it('migrates legacy v1 localStorage effort and displays backend effective_reasoning_effort on model switch', async () => {
+    window.localStorage.setItem(
+      'trivae:chat-model-selection',
+      JSON.stringify({ profileId: 'deepseek-flash', reasoningEffort: 'low' }),
+    )
+    const originalFetch = fetch
+    const streamPayloads: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/models') {
+        return new Response(JSON.stringify({
+          status: 'ready',
+          error: null,
+          active_profile_id: 'deepseek-flash',
+          active_provider: 'deepseek',
+          active_model: 'deepseek-flash',
+          active_reasoning_effort: 'high',
+          profiles: [
+            {
+              id: 'deepseek-flash',
+              provider: 'deepseek',
+              model: 'deepseek-flash',
+              ready: true,
+              error_code: null,
+              message: null,
+              default_reasoning_effort: 'high',
+              effective_reasoning_effort: 'high',
+              supported_reasoning_efforts: ['low', 'high', 'max'],
+            },
+            {
+              id: 'deepseek-pro',
+              provider: 'deepseek',
+              model: 'deepseek-v4-pro',
+              ready: true,
+              error_code: null,
+              message: null,
+              default_reasoning_effort: 'low',
+              effective_reasoning_effort: 'high',
+              supported_reasoning_efforts: ['low', 'high'],
+            },
+          ],
+        }))
+      }
+      if (url === '/api/conversations' && init?.method === 'POST') {
+        return new Response(detail(allSummary), { status: 201 })
+      }
+      if (url === '/api/query/stream' && init?.method === 'POST') {
+        streamPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        return new Response('', { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      return originalFetch(input, init)
+    }))
+
+    const wrapper = mount(App, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    // 1. 旧版 v1 localStorage 自动缓存的 low 被丢弃，不再继续注入人为默认档位，且已迁移为 v2
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('high')
+    const migrated = JSON.parse(window.localStorage.getItem('trivae:chat-model-selection') || '{}') as Record<string, unknown>
+    expect(migrated).toEqual({ version: 2, profileId: 'deepseek-flash', reasoningEffort: null })
+
+    // 2. 切到另一模型时展示后端投影的 effective_reasoning_effort（high），与实际发送请求一致
+    await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="chat-model-option-deepseek-pro"]').trigger('click')
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('high')
+    await wrapper.get('textarea').setValue('验证渠道生效档位')
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(streamPayloads[0]?.model_profile_id).toBe('deepseek-pro')
+    expect(streamPayloads[0]?.reasoning_effort).toBeUndefined()
+
+    // 3. 显式点选该模型原生默认 low 时，透传 low 以覆盖渠道级 high
+    await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="chat-effort-option-low"]').trigger('click')
+    expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('low')
+    await wrapper.get('textarea').setValue('覆盖回原生默认')
+    await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(streamPayloads[1]?.model_profile_id).toBe('deepseek-pro')
+    expect(streamPayloads[1]?.reasoning_effort).toBe('low')
+    wrapper.unmount()
+  })
+
 })

@@ -102,15 +102,11 @@ class OAuthServer:
             )
         if str(request.url) == f"{RESOURCE}/models":
             assert request.headers["authorization"] in {"Bearer secret-access", "Bearer new-access"}
-            return httpx.Response(
-                200,
-                json={
-                    "models": [
-                        {"slug": "account-only-model", "display_name": "Allowed GPT", "visibility": "list"},
-                        {"slug": "internal", "display_name": "Hidden", "visibility": "hidden"},
-                    ]
-                },
-            )
+            models = getattr(self, "models", None) or [
+                {"slug": "account-only-model", "display_name": "Allowed GPT", "visibility": "list"},
+                {"slug": "internal", "display_name": "Hidden", "visibility": "hidden"},
+            ]
+            return httpx.Response(200, json={"models": models})
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     def browser(self, url: str) -> bool:
@@ -685,3 +681,60 @@ def test_oidc_rejects_time_claims_outside_clock_skew(tmp_path: Path, monkeypatch
 
     run(scenario())
     assert store.status()["accounts"] == []
+
+
+def test_list_models_preserves_provider_reasoning_capabilities_and_context_window(tmp_path: Path) -> None:
+    """官方 /models 返回 supported_reasoning_levels/default_reasoning_level/context_window 时原样提取保留。"""
+    _, server, manager = setup(tmp_path)
+    server.models = [
+        {
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3-Astra",
+            "visibility": "list",
+            "default_reasoning_level": "low",
+            "supported_reasoning_levels": [
+                {"effort": "low", "description": "fast"},
+                {"effort": "medium", "description": "balanced"},
+                {"effort": "high", "description": "deep"},
+                {"effort": "xhigh", "description": "extra"},
+                {"effort": "max", "description": "max"},
+                {"effort": "ultra", "description": "ultra"},
+                {"effort": "persistent", "description": "long"},
+            ],
+            "context_window": 272000,
+        },
+        {
+            "slug": "no-reasoning-gpt",
+            "display_name": "No Reasoning GPT",
+            "visibility": "list",
+            "supported_reasoning_levels": [],
+        },
+        {
+            "slug": "hidden-model",
+            "display_name": "Hidden",
+            "visibility": "hidden",
+            "default_reasoning_level": "high",
+            "supported_reasoning_levels": [{"effort": "high"}],
+        },
+    ]
+
+    async def scenario() -> None:
+        await manager.login(browser_opener=server.browser)
+        models = await manager.list_models()
+        assert models == [
+            {
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT-6.3-Astra",
+                "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "default_reasoning_effort": "low",
+                "context_window": 272000,
+            },
+            {
+                "slug": "no-reasoning-gpt",
+                "display_name": "No Reasoning GPT",
+                "supported_reasoning_efforts": [],
+            },
+        ]
+        await asyncio.gather(*server.browser_tasks)
+
+    run(scenario())

@@ -185,20 +185,25 @@ class ChatGPTSettingsTests(unittest.TestCase):
         self.assertIsNone(run.operational_measurements["provider"])
 
 
-@pytest.mark.parametrize("effort", ["medium", "high"])
-def test_effort_is_explicit_and_rejects_unverified_provider_model_combinations(effort):
-    """精确身份允许已验证档位，未知组合仍显式拒绝，不悄悄改档。"""
-    import pytest
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+def test_effort_is_explicit_and_rejects_invalid_or_cross_provider_combinations(effort):
+    """订阅模型允许服务商合法推理档位，但跨 provider、非法格式或超出目录支持集合时仍显式拒绝。"""
 
-    values = {"TRIVAE_MODEL_PROVIDER": "chatgpt-plan", "TRIVAE_MODEL_NAME": "gpt-6.1-sol",
+    values = {"TRIVAE_MODEL_PROVIDER": "chatgpt-plan", "TRIVAE_MODEL_NAME": "gpt-6.3-astra",
               "TRIVAE_CHATGPT_REASONING_EFFORT": effort}
     settings = load_settings(values)
     assert settings.chatgpt_reasoning_effort == effort
     assert settings.to_safe_dict()["reasoning_effort"] == effort
-    for override in ({"TRIVAE_MODEL_NAME": "unknown"}, {"TRIVAE_CHATGPT_REASONING_EFFORT": "low"},
-                     {"TRIVAE_MODEL_PROVIDER": "deepseek", "TRIVAE_MODEL_API_KEY": "test",
-                      "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com"}):
+    for override in (
+        {"TRIVAE_CHATGPT_REASONING_EFFORT": ""},
+        {"TRIVAE_CHATGPT_REASONING_EFFORT": "bad effort!"},
+        {"TRIVAE_MODEL_PROVIDER": "deepseek", "TRIVAE_MODEL_API_KEY": "test",
+         "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com"},
+    ):
         with pytest.raises(SettingsError, match="reasoning effort"):
             load_settings({**values, **override})
+    # 从模型目录加载的 profile 携带拉取到的支持集合：超出该模型支持列表时显式拒绝。
     with pytest.raises(SettingsError, match="reasoning effort"):
-        replace(settings, model_name="unknown")
+        load_settings({"TRIVAE_CHATGPT_REASONING_EFFORT": "persistent"}, model_id="gpt-plus")
+    with pytest.raises(SettingsError, match="reasoning effort"):
+        replace(settings, supported_reasoning_efforts=("low", "medium"), chatgpt_reasoning_effort="ultra")

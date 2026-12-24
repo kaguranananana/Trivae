@@ -10,7 +10,6 @@ from agents.model_settings import ModelSettings as AgentModelSettings
 from openai import AsyncOpenAI
 
 from trivae.auth import ChatGPTAuthManager
-from trivae.config.model_capabilities import resolve_reasoning_effort
 from trivae.config.settings import ModelSettings
 from trivae.query.completion import CompletionProviderError
 from trivae.query.runtime.chatgpt_responses import (
@@ -79,11 +78,18 @@ async def _complete_chatgpt(settings: ModelSettings, *, system_prompt: str, user
     auth, bridge_url = resolve_chatgpt_runtime_auth(manager_factory=ChatGPTAuthManager)
     model = (
         ChatGPTResponsesModel(
-            model=settings.model_name, auth=auth, reasoning_effort=settings.chatgpt_reasoning_effort, bridge_url=bridge_url
+            model=settings.model_name,
+            auth=auth,
+            reasoning_effort=settings.chatgpt_reasoning_effort,
+            supported_reasoning_efforts=settings.supported_reasoning_efforts or None,
+            bridge_url=bridge_url,
         )
         if bridge_url
         else ChatGPTResponsesModel(
-            model=settings.model_name, auth=auth, reasoning_effort=settings.chatgpt_reasoning_effort
+            model=settings.model_name,
+            auth=auth,
+            reasoning_effort=settings.chatgpt_reasoning_effort,
+            supported_reasoning_efforts=settings.supported_reasoning_efforts or None,
         )
     )
     request = model.request_projection()
@@ -122,9 +128,7 @@ async def _complete_api_key(
     system_prompt: str,
     user_prompt: str,
 ) -> ModelCompletion:
-    reasoning_effort = settings.reasoning_effort or resolve_reasoning_effort(
-        provider=settings.provider, model_name=settings.model_name
-    )
+    reasoning_effort = settings.reasoning_effort
     request: dict[str, object] = {
         "provider": settings.provider,
         "model": settings.model_name,

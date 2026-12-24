@@ -3,11 +3,17 @@ models:
     provider: deepseek
     model: deepseek-flash
     base_url: https://models.example.test/v1
+    capabilities:
+      supported_reasoning_efforts: [low, high, max]
+      default_reasoning_effort: high
     auth: {type: api_key, env: DEEPSEEK_API_KEY}
   gpt-6.2-sol:
     selectable: false
     provider: chatgpt-plan
     model: gpt-6.2-sol
+    capabilities:
+      supported_reasoning_efforts: [low, medium, high, xhigh, max, ultra]
+      default_reasoning_effort: low
     auth: {type: chatgpt_oauth}
 defaults: {web: deepseek-flash, query: gpt-6.2-sol}
 evaluation: {agent: gpt-6.2-sol, judge: gpt-6.2-sol}

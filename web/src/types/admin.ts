@@ -98,9 +98,23 @@ export interface DiscoverModelsRequestDTO {
   profile_id?: string
 }
 
+export interface ModelCapabilitiesDTO {
+  supported_reasoning_efforts: string[]
+  default_reasoning_effort?: string | null
+}
+
 export interface DiscoverModelsResponseDTO {
   models: string[]
   total: number
+  model_capabilities?: Record<string, ModelCapabilitiesDTO>
+}
+
+export interface SyncModelCapabilitiesResponseDTO extends AdminConfigResponseDTO {
+  sync: {
+    synced: string[]
+    skipped: string[]
+    changed: boolean
+  }
 }
 
 export interface ModelProfileStatusDTO {

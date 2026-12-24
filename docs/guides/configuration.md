@@ -17,7 +17,7 @@ CLI 的 `web` 和 `eval` 入口默认读取当前工作目录的 `.env`；已经
 
 ### 网页和 QQ 模型
 
-- 在 `/admin?tab=models` 编辑或添加模型。表单支持填完接口地址与 API Key 后点击「获取模型」拉取 `/models` 列表勾选（也可手动输入）、保存前「测试连接」，留空「配置名称」时自动按模型名生成唯一标识。「保存模型」写入 `models`，「保存模型设置」写入 `channels`（分别指定网页对话、QQ 机器人和每日日报的模型）。
+- 在 `/admin?tab=models` 编辑或添加模型。表单支持填完接口地址与 API Key 后点击「获取模型」拉取 `/models` 列表勾选（也可手动输入）、保存前「测试连接」，留空「配置名称」时自动按模型名生成唯一标识。保存模型或点击「同步思考强度」时，系统自动从服务商 `/models` 拉取各模型支持的思考强度列表（如 `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent` 等）与服务商原生默认档位并持久化到对应 profile 的 `capabilities` 字段；未显式覆盖时直接沿用模型原生默认，不注入人为默认值。「保存模型」写入 `models`，「保存模型设置」写入 `channels`（分别指定网页对话、QQ 机器人、每日日报的模型及可选的通道思考强度覆盖）。
 - 未设置 `TRIVAE_MODELS_CONFIG` 时，首次在网页保存模型会自动把仓库只读模板 [`config/models.yaml`](../../config/models.yaml) 复制到数据库同级的 `data/models.yaml`（并迁移已引用的本机密钥），之后网页、OneBot、每日日报与记忆蒸馏统一读写该数据目录副本，不再修改 Git 跟踪的 `config/models.yaml`。如需自定义共享路径，可通过 `TRIVAE_MODELS_CONFIG` 显式指定。保存使用版本检查和原子替换，文件冲突时刷新后重新编辑。YAML 会重新排版，不保留注释。
 - 选择顺序：网页对话为 `channels.web_model_id` → `defaults.web`；QQ 机器人为单群指定模型 → `channels.onebot_model_id` → `channels.web_model_id` → `defaults.web`；每日日报为 CLI 显式 `--model` → `channels.digest_model_id` → `channels.web_model_id` → `defaults.web`。没有 `channels` 时沿用控制库中已明确保存的模型与预算。旧文件缺少 `defaults.web` 时使用 `defaults.query`。下次请求或下次日报运行读取新配置，无需重启。升级前若通过 `TRIVAE_MODEL_ID` 或 `TRIVAE_MODEL_PROVIDER` / `TRIVAE_MODEL_NAME` 明确指定模型，首次保存通道前仍沿用该选择。首次保存后，这些变量不再影响 Web、QQ 或未传 `--model` 的日报模型选择。
 - DeepSeek 和 OpenAI 兼容服务使用 API Key。内置 DeepSeek 可读 `DEEPSEEK_API_KEY`。后台录入的密钥存放在模型文件同级的 `.trivae-keys/`，新文件权限为 `0600`，YAML 只存 `auth.key_id`。修改端点必须重新输入密钥，远程地址要求 HTTPS，本机回环可用 HTTP。密钥轮换会保留旧文件供回滚，确认不再使用后可自行清理。不要提交或分享密钥目录。
@@ -51,7 +51,7 @@ Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两�
 | `TRIVAE_RUN_TOOL_EVIDENCE_CAP` | `256000` | 单次 Run 证据池预算上限 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_BUDGET` | 未配置 | 显式覆盖单次 Run 的证据池预算 |
 | `TRIVAE_ANSWER_CALIBRATION_ENABLED` | `false` | 可选开启独立二次证据核验校准阶段（设为 `true` 开启；DeepSeek 纯空白终态恢复默认独立生效） |
-| `TRIVAE_REASONING_EFFORT` | 未配置（沿用模型能力表默认） | 覆盖已登记 API key 模型的 `reasoning_effort`（如 `deepseek-flash` 支持 `low`/`high`/`max`；对未登记推理档位的模型或订阅模式自动忽略，对已登记模型的非法档位显式失败） |
+| `TRIVAE_REASONING_EFFORT` | 未配置（沿用模型原生默认） | 覆盖已具备思考强度能力的 API key 模型 `reasoning_effort`（按 `models.yaml` 中从 `/models` 拉取的 `capabilities.supported_reasoning_efforts` 校验；对不支持思考强度的模型或订阅模式自动忽略，对超出支持列表的值显式失败） |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。
 
@@ -90,7 +90,7 @@ TRIVAE_MODEL_ID=gpt-plus
 
 订阅模式使用 OAuth Bearer 和官方 `https://api.openai.com/v1` Responses API。已有 `TRIVAE_MODEL_API_KEY`、`DEEPSEEK_API_KEY` 与传统 base URL 不参与此调用，不会自动换到 API key 计费。服务端请求固定 `store=false`、`stream=true`，不发送 `max_output_tokens`、`max_tokens` 或 `temperature`；本地 `MAX_TURNS`、`MAX_TOOL_ROUNDS` 与工具结果预算继续有效。
 
-可选变量 `TRIVAE_CHATGPT_REASONING_EFFORT` 按当前代码登记的 Provider / 精确模型组合校验；不支持的值显式失败。不要根据模型名称自行推断可用档位；不配置时保留 Provider 默认行为。
+可选变量 `TRIVAE_CHATGPT_REASONING_EFFORT` 按模型从账号 `/models` 拉取的 `capabilities.supported_reasoning_efforts`（以及运行期实时账号目录）校验；不配置时省略 `reasoning.effort`，保留服务商原生默认思考强度。
 
 ### 多账号与 workspace
 

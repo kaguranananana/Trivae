@@ -197,11 +197,79 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(runtime.max_turns, 3)
         self.assertEqual(runtime._tool_result_budget_config.context_window_tokens, 1_000_000)
         self.assertEqual(runtime._tool_result_budget_config.context_window_source, "verified_model_registry")
-        self.assertIsNotNone(agent.model_settings.reasoning)
-        self.assertEqual(agent.model_settings.reasoning.effort, "low")
+        # 未显式指定 reasoning_effort 时不注入人为默认档位，沿用服务商原生默认。
+        self.assertIsNone(agent.model_settings.reasoning)
         self.assertIsNone(agent.model_settings.extra_args)
         self.assertEqual(agent.model_settings.max_tokens, 16384)
         asyncio.run(runtime.aclose())
+
+        explicit_settings = load_settings(
+            {
+                "TRIVAE_MODEL_PROVIDER": "deepseek",
+                "TRIVAE_MODEL_API_KEY": "fake-deepseek-key",
+                "TRIVAE_MODEL_BASE_URL": "https://api.deepseek.com",
+                "TRIVAE_MODEL_NAME": "deepseek-flash",
+                "TRIVAE_REASONING_EFFORT": "low",
+            }
+        )
+        explicit_runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=explicit_settings, max_turns=3)
+        explicit_agent = explicit_runtime._build_agent(request, explicit_runtime._build_context(request), object())
+        self.assertIsNotNone(explicit_agent.model_settings.reasoning)
+        self.assertEqual(explicit_agent.model_settings.reasoning.effort, "low")
+        asyncio.run(explicit_runtime.aclose())
+
+        # 服务商动态高档位（如 ultra/persistent）通过 SDK 主链路透传至真实 HTTP 请求体，不触发 SDK Literal 校验失败。
+        import json
+
+        import httpx
+        from agents.models.interface import ModelTracing
+
+        sent_bodies: list[dict[str, object]] = []
+
+        def _capture_http(req: httpx.Request) -> httpx.Response:
+            sent_bodies.append(json.loads(req.content))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-dyn",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "custom-reasoner",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                },
+            )
+
+        dynamic_settings = ModelSettings(
+            api_key="fake-key",
+            base_url="https://api.example.test/v1",
+            provider="openai-compatible",
+            model_name="custom-reasoner",
+            max_turns=3,
+            reasoning_effort="persistent",
+            supported_reasoning_efforts=("low", "high", "ultra", "persistent"),
+        )
+        dynamic_runtime = OpenAIAgentsRuntimeAdapter(self.registry, settings=dynamic_settings, max_turns=3)
+        dynamic_agent = dynamic_runtime._build_agent(request, dynamic_runtime._build_context(request), object())
+        self.assertIsNotNone(dynamic_agent.model_settings.reasoning)
+        self.assertEqual(dynamic_agent.model_settings.reasoning.effort, "persistent")
+        assert dynamic_runtime._provider_client is not None
+        dynamic_runtime._provider_client._client = httpx.AsyncClient(transport=httpx.MockTransport(_capture_http))
+        asyncio.run(
+            dynamic_runtime._model.get_response(
+                None,
+                "hi",
+                dynamic_agent.model_settings,
+                [],
+                None,
+                [],
+                ModelTracing.DISABLED,
+                previous_response_id=None,
+                conversation_id=None,
+                prompt=None,
+            )
+        )
+        self.assertEqual(sent_bodies[0]["reasoning_effort"], "persistent")
+        asyncio.run(dynamic_runtime.aclose())
 
     def test_provider_completion_observation_projects_finish_usage_and_empty_content(self) -> None:
         """验证 Planner 所需的 finish_reason、usage 和空 content 都来自公开 response 字段。"""
@@ -337,13 +405,31 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertNotIn("stream_options", completions.kwargs)
         self.assertEqual(completions.kwargs["response_format"], {"type": "json_object"})
         self.assertEqual(completions.kwargs["max_tokens"], 2048)
-        self.assertEqual(completions.kwargs["reasoning_effort"], "low")
-        self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
-        # 校准阶段对已验证的 DeepSeek Flash 关闭思考，常规 completion 保留低档位。
+        self.assertNotIn("reasoning_effort", completions.kwargs)
+        self.assertNotIn("reasoning_effort", runtime.completion_request_projection())
+        # 校准阶段对已验证的 DeepSeek Flash 关闭思考，常规 completion 保持未覆盖状态（交由服务商默认）。
         cal_result = asyncio.run(runtime.complete_calibration_text_with_observation("return a JSON object"))
         self.assertEqual(completions.kwargs["reasoning_effort"], "none")
         self.assertEqual(cal_result.observation.request["reasoning_effort"], "none")
-        self.assertEqual(runtime.completion_request_projection()["reasoning_effort"], "low")
+        self.assertNotIn("reasoning_effort", runtime.completion_request_projection())
+
+        # 显式指定 reasoning_effort 时，常规 completion 透传显式档位。
+        explicit_runtime = OpenAIAgentsRuntimeAdapter(
+            self.registry,
+            model=ScriptedModel([]),
+            settings=ModelSettings(
+                api_key="fixture-key",
+                base_url="https://api.deepseek.com",
+                provider="deepseek",
+                model_name="deepseek-flash",
+                max_turns=1,
+                reasoning_effort="low",
+            ),
+        )
+        explicit_runtime._provider_client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        self.assertEqual(asyncio.run(explicit_runtime.complete_text("return a JSON object")), '{"ok":true}')
+        self.assertEqual(completions.kwargs["reasoning_effort"], "low")
+        self.assertEqual(explicit_runtime.completion_request_projection()["reasoning_effort"], "low")
 
     def test_openai_compatible_completion_omits_unset_reasoning_effort(self) -> None:
         """第三方 OpenAI 兼容模型未登记推理档位时，不得发送 reasoning_effort=None，且一律流式请求。"""

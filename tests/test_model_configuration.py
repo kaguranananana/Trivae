@@ -132,7 +132,7 @@ def test_api_key_judge_request_uses_selected_model_parameters_and_no_retries():
     ]
     assert request["temperature"] == 0
     assert request["max_tokens"] == 16000
-    assert request["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in request
     assert request["response_format"] == {"type": "json_object"}
     assert completion.content == '{"axes":{}}'
     assert completion.finish_reason == "stop"
@@ -181,7 +181,12 @@ def test_chatgpt_judge_uses_existing_oauth_responses_model_without_api_client(te
         completion = asyncio.run(
             complete_json(settings, system_prompt="judge prompt", user_prompt="case")
         )
-    constructor.assert_called_once_with(model="gpt-6.1-sol", auth=auth, reasoning_effort="medium")
+    constructor.assert_called_once_with(
+        model="gpt-6.1-sol",
+        auth=auth,
+        reasoning_effort="medium",
+        supported_reasoning_efforts=("low", "medium", "high", "xhigh", "max", "ultra"),
+    )
     model._payload.assert_called_once()
     assert model._payload.call_args.args[0] == "judge prompt"
     assert model._payload.call_args.args[1] == [{"role": "user", "content": "case"}]
@@ -219,6 +224,12 @@ def test_model_catalog_supports_gpt_63_astra_and_configurable_deepseek_reasoning
         "    provider: deepseek\n"
         "    model: DeepSeek-Flash\n"
         "    base_url: https://api.deepseek.com\n"
+        "    capabilities:\n"
+        "      supported_reasoning_efforts:\n"
+        "        - low\n"
+        "        - high\n"
+        "        - max\n"
+        "      default_reasoning_effort: high\n"
         "    parameters:\n"
         "      reasoning_effort: high\n"
         "    auth:\n"
@@ -290,7 +301,7 @@ def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tm
     catalog = load_model_catalog()
     profiles = {item["id"]: item for item in list_model_profiles_status(catalog)}
     assert profiles["deepseek-flash"]["supported_reasoning_efforts"] == ["low", "high", "max"]
-    assert profiles["deepseek-flash"]["default_reasoning_effort"] == "low"
+    assert profiles["deepseek-flash"]["default_reasoning_effort"] == "high"
 
     store = RuntimeControlStore.for_canonical_database(tmp_path / "trivae.sqlite3")
     try:
@@ -684,6 +695,12 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
         "    provider: deepseek\n"
         "    model: deepseek-flash\n"
         "    base_url: https://api.deepseek.com\n"
+        "    capabilities:\n"
+        "      supported_reasoning_efforts:\n"
+        "        - low\n"
+        "        - high\n"
+        "        - max\n"
+        "      default_reasoning_effort: high\n"
         "    auth:\n"
         "      type: api_key\n"
         "      env: DEEPSEEK_API_KEY\n"
@@ -691,8 +708,16 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
         "    selectable: true\n"
         "    provider: chatgpt-plan\n"
         "    model: gpt-6.3-astra\n"
-        "    parameters:\n"
-        "      reasoning_effort: medium\n"
+        "    capabilities:\n"
+        "      supported_reasoning_efforts:\n"
+        "        - low\n"
+        "        - medium\n"
+        "        - high\n"
+        "        - xhigh\n"
+        "        - max\n"
+        "        - ultra\n"
+        "        - persistent\n"
+        "      default_reasoning_effort: low\n"
         "    auth:\n"
         "      type: chatgpt_oauth\n"
         "  hidden-model:\n"
@@ -722,11 +747,16 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
             assert res.status_code == 200
             body = res.json()
             assert body["active_profile_id"] == "deepseek-flash"
-            assert body["active_reasoning_effort"] == "low"
+            assert body["active_reasoning_effort"] is None
             by_id = {p["id"]: p for p in body["profiles"]}
             assert "hidden-model" not in by_id
             assert by_id["deepseek-flash"]["ready"] is True
             assert by_id["deepseek-flash"]["supported_reasoning_efforts"] == ["low", "high", "max"]
+            assert by_id["deepseek-flash"]["default_reasoning_effort"] == "high"
+            assert by_id["gpt-6.3-astra"]["supported_reasoning_efforts"] == [
+                "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+            ]
+            assert by_id["gpt-6.3-astra"]["default_reasoning_effort"] == "low"
             assert by_id["gpt-6.3-astra"]["ready"] is False
             assert by_id["gpt-6.3-astra"]["error_code"] == "CHATGPT_BRIDGE_OFFLINE"
 
@@ -744,7 +774,7 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
 
             offline_astra = client.post(
                 "/api/query/stream",
-                json={"query": "hello", "scope": {"mode": "all"}, "model_profile_id": "gpt-6.3-astra", "reasoning_effort": "medium"},
+                json={"query": "hello", "scope": {"mode": "all"}, "model_profile_id": "gpt-6.3-astra", "reasoning_effort": "persistent"},
             )
             assert offline_astra.status_code == 503
             assert offline_astra.json()["detail"]["error_code"] == "CHATGPT_BRIDGE_OFFLINE"
@@ -770,6 +800,56 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
             environ={"DEEPSEEK_API_KEY": "sk-test-fixture", "TRIVAE_REASONING_EFFORT": "high"},
         )
         assert resolved_low.reasoning_effort == "low"
+
+        # 旧版 models.yaml（未包含 capabilities 字段）升级后仍应保留已保存的通道与环境显式档位，不静默失效。
+        legacy_path = tmp_path / "legacy-models.yaml"
+        legacy_path.write_text(
+            "models:\n"
+            "  deepseek-flash:\n"
+            "    provider: deepseek\n"
+            "    model: deepseek-flash\n"
+            "    base_url: https://api.deepseek.com\n"
+            "    auth:\n"
+            "      type: api_key\n"
+            "      env: DEEPSEEK_API_KEY\n"
+            "  deepseek-alt:\n"
+            "    provider: deepseek\n"
+            "    model: deepseek-v4-pro\n"
+            "    base_url: https://api.deepseek.com\n"
+            "    capabilities:\n"
+            "      supported_reasoning_efforts: [low, high]\n"
+            "      default_reasoning_effort: low\n"
+            "    auth:\n"
+            "      type: api_key\n"
+            "      env: DEEPSEEK_API_KEY\n"
+            "channels:\n"
+            "  web_model_id: deepseek-flash\n"
+            "  api_reasoning_effort: high\n"
+            "defaults:\n  web: deepseek-flash\n  query: deepseek-flash\n"
+            "evaluation:\n  agent: deepseek-flash\n  judge: deepseek-flash\n",
+            encoding="utf-8",
+        )
+        legacy_catalog = load_model_catalog(legacy_path)
+        legacy_resolved = resolve_effective_model_settings(
+            RuntimeControlConfig(),
+            channel="web",
+            catalog=legacy_catalog,
+            environ={"DEEPSEEK_API_KEY": "sk-test-fixture"},
+        )
+        assert legacy_resolved.reasoning_effort == "high"
+        legacy_env = load_settings(
+            {"DEEPSEEK_API_KEY": "sk-test-fixture", "TRIVAE_REASONING_EFFORT": "low"},
+            model_id="deepseek-flash",
+            catalog=legacy_catalog,
+        )
+        assert legacy_env.reasoning_effort == "low"
+
+        # GET /api/models 须按各模型实际解析结果投影 effective_reasoning_effort，避免前端展示与后端执行不一致。
+        monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(legacy_path))
+        models_body = client.get("/api/models").json()
+        proj_by_id = {p["id"]: p for p in models_body["profiles"]}
+        assert proj_by_id["deepseek-alt"]["default_reasoning_effort"] == "low"
+        assert proj_by_id["deepseek-alt"]["effective_reasoning_effort"] == "high"
     finally:
         app_core.close()
 

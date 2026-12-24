@@ -14,6 +14,7 @@ from agents.model_settings import ModelSettings as SDKModelSettings
 from agents.run_config import CallModelData, ModelInputData
 from agents.tool import tool_namespace
 from openai import AsyncOpenAI
+from openai.types.shared import Reasoning
 
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.config.limits import (
@@ -22,7 +23,7 @@ from trivae.config.limits import (
     DEFAULT_MAX_TOOL_ROUNDS,
     DEFAULT_MAX_TURNS,
 )
-from trivae.config.model_capabilities import ReasoningEffort, resolve_context_window, resolve_reasoning_effort
+from trivae.config.model_capabilities import ReasoningEffort, resolve_context_window
 from trivae.config.settings import ModelSettings, load_settings
 from trivae.query.calibration import (
     CalibrationAborted,
@@ -173,7 +174,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
             chatgpt_model = ChatGPTResponsesModel(
                 model=settings.model_name, auth=self._chatgpt_auth, observer=observe,
-                reasoning_effort=settings.chatgpt_reasoning_effort, bridge_url=bridge_url,
+                reasoning_effort=settings.chatgpt_reasoning_effort,
+                supported_reasoning_efforts=settings.supported_reasoning_efforts or None,
+                bridge_url=bridge_url,
             )
             return chatgpt_model, None
         client = AsyncOpenAI(
@@ -523,9 +526,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             if name in context.available_capabilities
         ]
 
-        # 从精确 provider/model registry 读取已验证请求档位；未知组合不猜测 reasoning。
-        reasoning_effort = self._resolved_reasoning_effort()
-        reasoning = None if reasoning_effort is None else {"effort": reasoning_effort}
+        # 仅透传显式配置的档位，并用 model_construct 保留服务商动态档位（如 max/ultra/persistent）。
+        effort = self._resolved_reasoning_effort()
+        reasoning = None if effort is None else Reasoning.model_construct(effort=cast(Any, effort))
 
         for tool in tools:
             # 所有工具共用同一预算协议边界，Capability 本身无需了解 SDK 或控制结果。
@@ -820,11 +823,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
     _calibration_reasoning_effort = fast_completion_reasoning_effort
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:
-        """复用同一精确能力 registry，允许显式配置覆盖默认 reasoning 档位。"""
-
-        if self._runtime_settings is not None and self._runtime_settings.reasoning_effort is not None:
-            return self._runtime_settings.reasoning_effort
-        return resolve_reasoning_effort(provider=self._provider_name, model_name=self._model_name)
+        """仅返回显式配置的 reasoning 档位；未配置时不注入人为默认强度。"""
+        return None if self._runtime_settings is None else self._runtime_settings.reasoning_effort
 
     @property
     def _supports_provider_completion(self) -> bool:

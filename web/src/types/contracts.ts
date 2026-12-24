@@ -85,6 +85,7 @@ export interface ChatModelProfileDTO {
   error_code: string | null
   message: string | null
   default_reasoning_effort: string | null
+  effective_reasoning_effort?: string | null
   supported_reasoning_efforts: string[]
 }
 

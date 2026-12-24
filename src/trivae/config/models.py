@@ -19,8 +19,9 @@ if TYPE_CHECKING:
 DEFAULT_MODELS_PATH = Path(__file__).resolve().parents[3] / "config" / "models.yaml"
 MODEL_PROVIDERS = frozenset({"deepseek", "chatgpt-plan", "openai-compatible"})
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_MODEL_KEYS = {"provider", "model", "base_url", "auth", "parameters", "selectable"}
+_MODEL_KEYS = {"provider", "model", "base_url", "auth", "parameters", "capabilities", "selectable"}
 _PARAMETER_KEYS = {"reasoning_effort", "max_output_tokens", "completion_max_tokens", "model_context_window_tokens"}
+_CAPABILITY_KEYS = {"supported_reasoning_efforts", "default_reasoning_effort"}
 
 
 class ModelConfigurationError(ValueError):
@@ -43,6 +44,8 @@ class ModelProfile:
     max_output_tokens: int | None
     completion_max_tokens: int | None
     model_context_window_tokens: int | None
+    supported_reasoning_efforts: tuple[str, ...] = ()
+    default_reasoning_effort: str | None = None
 
     def to_safe_dict(self) -> dict[str, object]:
         """Return the selected profile without credentials or private auth state."""
@@ -217,14 +220,45 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
                 or parsed.username is not None or "\\" in base_url or any(c.isspace() for c in base_url)):
             raise ModelConfigurationError(f"invalid base_url in model profile: {profile_id}")
 
+    from trivae.config.model_capabilities import (
+        fallback_legacy_reasoning_capabilities,
+        is_valid_reasoning_effort,
+        normalize_reasoning_efforts,
+    )
+
+    has_capabilities = "capabilities" in raw
+    raw_capabilities = raw.get("capabilities", {})
+    if not isinstance(raw_capabilities, Mapping) or set(raw_capabilities) - _CAPABILITY_KEYS:
+        raise ModelConfigurationError(f"unsupported model capabilities in profile: {profile_id}")
+    raw_supported = raw_capabilities.get("supported_reasoning_efforts")
+    if raw_supported is None:
+        supported_efforts: tuple[str, ...] = ()
+    elif isinstance(raw_supported, list) and all(is_valid_reasoning_effort(item) for item in raw_supported):
+        supported_efforts = normalize_reasoning_efforts(raw_supported)
+    else:
+        raise ModelConfigurationError(f"invalid supported_reasoning_efforts in model profile: {profile_id}")
+    raw_default_effort = raw_capabilities.get("default_reasoning_effort")
+    if raw_default_effort is None:
+        default_effort: str | None = None
+    elif is_valid_reasoning_effort(raw_default_effort):
+        cleaned_default = raw_default_effort.strip()
+        if not supported_efforts or cleaned_default not in supported_efforts:
+            raise ModelConfigurationError(f"invalid default_reasoning_effort in model profile: {profile_id}")
+        default_effort = cleaned_default
+    else:
+        raise ModelConfigurationError(f"invalid default_reasoning_effort in model profile: {profile_id}")
+    if not has_capabilities:
+        supported_efforts, default_effort = fallback_legacy_reasoning_capabilities(provider, model)
+
     parameters = raw.get("parameters", {})
     if not isinstance(parameters, Mapping) or set(parameters) - _PARAMETER_KEYS:
         raise ModelConfigurationError(f"unsupported model parameters in profile: {profile_id}")
     effort = parameters.get("reasoning_effort")
     if effort is not None:
-        from trivae.config.model_capabilities import supported_reasoning_efforts
-
-        if not isinstance(effort, str) or effort not in supported_reasoning_efforts(provider, model):
+        if not is_valid_reasoning_effort(effort):
+            raise ModelConfigurationError(f"unsupported reasoning_effort in model profile: {profile_id}")
+        effort = effort.strip()
+        if supported_efforts and effort not in supported_efforts:
             raise ModelConfigurationError(f"unsupported reasoning_effort in model profile: {profile_id}")
     max_output_tokens = _positive_optional(parameters, "max_output_tokens", profile_id)
     completion_max_tokens = _positive_optional(parameters, "completion_max_tokens", profile_id)
@@ -243,6 +277,8 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         max_output_tokens=max_output_tokens,
         completion_max_tokens=completion_max_tokens,
         model_context_window_tokens=model_context_window_tokens,
+        supported_reasoning_efforts=supported_efforts,
+        default_reasoning_effort=default_effort,
     )
 
 

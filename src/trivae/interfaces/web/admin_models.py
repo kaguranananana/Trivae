@@ -17,10 +17,9 @@ from typing import Any, Literal
 import yaml  # type: ignore[import-untyped]
 from fastapi import HTTPException
 
-from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, resolve_chatgpt_runtime_auth
+from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager
 from trivae.bootstrap.status import ProviderReadiness
 from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
-from trivae.config.model_capabilities import resolve_reasoning_effort
 from trivae.config.models import (
     DEFAULT_MODELS_PATH,
     ModelCatalog,
@@ -39,6 +38,11 @@ from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.config.settings import SettingsError, load_settings
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
+from .admin_model_capabilities import (
+    FetchedCapabilities,
+    apply_capabilities_to_entry,
+    fetch_chatgpt_catalog_map,
+)
 from .admin_model_probe import (
     build_draft_model_settings,
     generate_profile_id,
@@ -78,9 +82,7 @@ async def check_web_model(
 def _effective_reasoning_effort(settings: Any) -> str | None:
     if settings.provider == "chatgpt-plan":
         return settings.chatgpt_reasoning_effort
-    return settings.reasoning_effort or resolve_reasoning_effort(
-        provider=settings.provider, model_name=settings.model_name
-    )
+    return settings.reasoning_effort
 
 
 def _service_defaults() -> dict[str, object]:
@@ -130,35 +132,35 @@ def project_chat_models(config: RuntimeControlConfig, *, database_path: Path | N
         catalog = load_model_catalog(models_config_path(database_path=database_path))
     except ModelConfigurationError as exc:
         return {
-            "status": "not_configured",
-            "error": str(exc),
-            "active_profile_id": None,
-            "active_provider": None,
-            "active_model": None,
-            "active_reasoning_effort": None,
-            "profiles": [],
+            "status": "not_configured", "error": str(exc), "active_profile_id": None,
+            "active_provider": None, "active_model": None, "active_reasoning_effort": None, "profiles": [],
         }
     effective = _effective(config, "web", catalog, database_path=database_path)
+
+    def _profile_effective_effort(item: dict[str, object]) -> str | None:
+        if not item["ready"]:
+            return None
+        try:
+            return _effective_reasoning_effort(resolve_effective_model_settings(
+                config, channel="web", catalog=catalog, database_path=database_path, model_id_override=str(item["id"]),
+            ))
+        except SettingsError:
+            return None
+
     profiles = [
         {
-            "id": item["id"],
-            "provider": item["provider"],
-            "model": item["model"],
-            "ready": item["ready"],
-            "error_code": item["error_code"],
-            "message": item["message"],
+            "id": item["id"], "provider": item["provider"], "model": item["model"], "ready": item["ready"],
+            "error_code": item["error_code"], "message": item["message"],
             "default_reasoning_effort": item["default_reasoning_effort"],
+            "effective_reasoning_effort": _profile_effective_effort(item),
             "supported_reasoning_efforts": item["supported_reasoning_efforts"],
         }
         for item in list_model_profiles_status(catalog)
     ]
     return {
-        "status": effective.get("status", "not_configured"),
-        "error": effective.get("error"),
-        "active_profile_id": effective.get("profile_id"),
-        "active_provider": effective.get("provider"),
-        "active_model": effective.get("model"),
-        "active_reasoning_effort": effective.get("reasoning_effort"),
+        "status": effective.get("status", "not_configured"), "error": effective.get("error"),
+        "active_profile_id": effective.get("profile_id"), "active_provider": effective.get("provider"),
+        "active_model": effective.get("model"), "active_reasoning_effort": effective.get("reasoning_effort"),
         "profiles": profiles,
     }
 
@@ -187,19 +189,24 @@ def project_config(config: RuntimeControlConfig, *, database_path: Path | None =
     }
 
 
-async def _verify_subscription(model: str) -> None:
-    manager, _ = resolve_chatgpt_runtime_auth(manager_factory=ChatGPTAuthManager)
+async def _verify_subscription(model: str) -> FetchedCapabilities:
     try:
-        models = await asyncio.wait_for(manager.list_models(), timeout=8)
-        if not any(m["slug"] == model for m in models):
-            raise ModelConfigurationError("当前订阅账号的模型目录中没有此型号")
+        models_map = await fetch_chatgpt_catalog_map(timeout=8.0, manager_factory=ChatGPTAuthManager)
     except (ChatGPTAuthError, TimeoutError, OSError) as exc:
         raise ModelConfigurationError("无法核实订阅模型，请检查 ChatGPT 登录与连接") from exc
-    finally:
-        await manager.aclose()
+    if model not in models_map:
+        raise ModelConfigurationError("当前订阅账号的模型目录中没有此型号")
+    declared, supported, default = models_map[model]
+    return FetchedCapabilities(fetched=True, declared=declared, supported=supported, default=default)
 
 
-def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, tuple[str, str] | None]:
+def _put_profile(
+    raw: dict[str, Any],
+    spec: Any,
+    edit: bool,
+    *,
+    capabilities: FetchedCapabilities | None = None,
+) -> tuple[str, tuple[str, str] | None]:
     if not isinstance(spec, dict) or set(spec) - {"id", "model", "provider", "base_url", "api_key"}:
         raise ModelConfigurationError("模型字段不正确")
     if not all(isinstance(v, str) for v in spec.values()):
@@ -224,19 +231,28 @@ def _put_profile(raw: dict[str, Any], spec: Any, edit: bool) -> tuple[str, tuple
         raise ModelConfigurationError("请新增配置来更换服务类型")
     entry = dict(old or {}, provider=provider, model=model)
     raw["models"][pid] = entry
+    model_changed = not old or old["model"] != model
     if provider == "chatgpt-plan":
         if key or base:
             raise ModelConfigurationError("订阅模型仅使用官方地址和本机授权")
-        if not old or old["model"] != model:
-            asyncio.run(_verify_subscription(model))
+        if model_changed:
+            if capabilities is None or not capabilities.fetched:
+                capabilities = asyncio.run(_verify_subscription(model))
             entry.pop("parameters", None)
+            entry.pop("capabilities", None)
+        if capabilities is not None and capabilities.fetched:
+            apply_capabilities_to_entry(entry, capabilities)
         entry["auth"] = {"type": "chatgpt_oauth"}
         return pid, None
     if provider not in {"deepseek", "openai-compatible"}:
         raise ModelConfigurationError("不支持的服务类型")
-    if old and old["model"] != model:
-        entry.pop("parameters", None)
     validated_base = validate_api_base_url(base)
+    endpoint_changed = not old or old.get("base_url") != validated_base
+    if model_changed or endpoint_changed:
+        entry.pop("parameters", None)
+        entry.pop("capabilities", None)
+    if capabilities is not None and capabilities.fetched:
+        apply_capabilities_to_entry(entry, capabilities)
     entry["base_url"] = validated_base
     if not key:
         if old and old["base_url"] == validated_base:
@@ -351,6 +367,7 @@ def save_models(
     *,
     profile: bool,
     database_path: Path | None = None,
+    capabilities: FetchedCapabilities | None = None,
 ) -> str | None:
     try:
         write_target = _resolve_writable_target(database_path)
@@ -362,7 +379,9 @@ def save_models(
             secret = None
             saved_pid: str | None = None
             if profile:
-                saved_pid, secret = _put_profile(raw, payload.get("profile"), payload.get("edit") is True)
+                saved_pid, secret = _put_profile(
+                    raw, payload.get("profile"), payload.get("edit") is True, capabilities=capabilities
+                )
             else:
                 changes = payload.get("models")
                 if not isinstance(changes, dict) or set(payload) - {"models", "revision"}:

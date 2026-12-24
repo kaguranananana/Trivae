@@ -146,9 +146,8 @@ class ToolResultBudgetPolicyTests(unittest.TestCase):
         )
         self.assertEqual(official.context_window_tokens, 1_000_000)
         self.assertEqual(official.source, "verified_model_registry")
-        self.assertEqual(
-            resolve_reasoning_effort(provider="deepseek", model_name="deepseek-flash"),
-            "low",
+        self.assertIsNone(
+            resolve_reasoning_effort(provider="deepseek", model_name="deepseek-flash")
         )
         self.assertIsNone(
             resolve_reasoning_effort(provider="deepseek", model_name="deepseek-flash-preview")

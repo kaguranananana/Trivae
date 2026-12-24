@@ -480,6 +480,8 @@ class ChatGPTAuthManager:
         models = payload.get("models")
         if not isinstance(models, list):
             raise ChatGPTAuthError("AUTH_MODELS", "Model catalog did not include a models array")
+        from trivae.config.model_capabilities import extract_model_reasoning_capabilities_status
+
         result: list[dict[str, object]] = []
         for model in models:
             if not isinstance(model, dict):
@@ -487,7 +489,16 @@ class ChatGPTAuthManager:
             if model.get("visibility") == "list":
                 if not isinstance(model.get("slug"), str) or not isinstance(model.get("display_name"), str):
                     raise ChatGPTAuthError("AUTH_MODELS", "Listed model requires slug and display_name")
-                result.append({"slug": model["slug"], "display_name": model["display_name"]})
+                entry: dict[str, object] = {"slug": model["slug"], "display_name": model["display_name"]}
+                declared, supported, default = extract_model_reasoning_capabilities_status(model)
+                if declared:
+                    entry["supported_reasoning_efforts"] = list(supported)
+                if default is not None:
+                    entry["default_reasoning_effort"] = default
+                context_window = model.get("context_window")
+                if isinstance(context_window, int) and not isinstance(context_window, bool) and context_window > 0:
+                    entry["context_window"] = context_window
+                result.append(entry)
         return result
 
     async def login(

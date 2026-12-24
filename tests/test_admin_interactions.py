@@ -359,7 +359,13 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
 
     fake_page = SimpleNamespace(data=[
         SimpleNamespace(id="deepseek-reasoner"),
-        SimpleNamespace(id="deepseek-chat"),
+        SimpleNamespace(
+            id="deepseek-chat",
+            model_dump=lambda: {
+                "id": "deepseek-chat",
+                "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"},
+            },
+        ),
         SimpleNamespace(id="deepseek-chat"),
     ])
     fake_client = AsyncMock()
@@ -374,7 +380,16 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
             "api_key": "sk-live-secret",
         })
         assert resp.status_code == 200
-        assert resp.json() == {"models": ["deepseek-chat", "deepseek-reasoner"], "total": 2}
+        assert resp.json() == {
+            "models": ["deepseek-chat", "deepseek-reasoner"],
+            "total": 2,
+            "model_capabilities": {
+                "deepseek-chat": {
+                    "supported_reasoning_efforts": ["low", "high", "max"],
+                    "default_reasoning_effort": "high",
+                },
+            },
+        }
         assert "sk-live-secret" not in resp.text
         assert ctor.call_args.kwargs["base_url"] == "https://api.megaseek.dev/v1"
 
@@ -662,3 +677,237 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
                 assert expected_text in res.json()["detail"]
                 assert "secret-upstream-detail" not in res.text
                 assert "sk-probe-secret" not in res.text
+
+
+def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
+    """保存与同步模型时自动从服务商 /models 拉取真实可用思考强度与原生默认档位，不写死子集或人为默认。"""
+    from types import SimpleNamespace
+
+    import yaml
+
+    from trivae.interfaces.web.admin_model_capabilities import clear_discovery_cache
+
+    clear_discovery_cache()
+    client, catalog, _ = admin
+    rev = client.get("/api/admin/config").json()["catalog_revision"]
+
+    fake_gpt_models = [
+        {
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3-Astra",
+            "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            "default_reasoning_effort": "low",
+        },
+        {
+            "slug": "gpt-6-luna",
+            "display_name": "GPT-6-Luna",
+            "supported_reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_reasoning_effort": "medium",
+        },
+    ]
+
+    with patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as manager_cls:
+        manager = manager_cls.return_value
+        manager.list_models = AsyncMock(return_value=fake_gpt_models)
+        manager.aclose = AsyncMock()
+        added = client.post("/api/admin/models", json={
+            "revision": rev,
+            "profile": {
+                "id": "my-astra",
+                "provider": "chatgpt-plan",
+                "model": "gpt-6.3-astra",
+                "base_url": "",
+                "api_key": "",
+            },
+        })
+    assert added.status_code == 200
+    by_id = {item["id"]: item for item in added.json()["model_profiles"]}
+    assert by_id["my-astra"]["supported_reasoning_efforts"] == [
+        "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+    ]
+    assert by_id["my-astra"]["default_reasoning_effort"] == "low"
+    rev = added.json()["catalog_revision"]
+
+    # DeepSeek / OpenAI 兼容模型保存时自动从 /models 提取 effort.supported_levels 与 default_level
+    fake_api_page = SimpleNamespace(data=[
+        SimpleNamespace(
+            id="deepseek-v4-pro",
+            model_dump=lambda: {
+                "id": "deepseek-v4-pro",
+                "effort": {"supported_levels": ["low", "high", "max"], "default_level": "high"},
+            },
+        ),
+        SimpleNamespace(id="plain-chat", model_dump=lambda: {"id": "plain-chat"}),
+    ])
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.models.list = AsyncMock(return_value=fake_api_page)
+
+    with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=fake_client):
+        added_api = client.post("/api/admin/models", json={
+            "revision": rev,
+            "profile": {
+                "id": "ds-pro",
+                "provider": "openai-compatible",
+                "model": "deepseek-v4-pro",
+                "base_url": "https://api.example.test/v1",
+                "api_key": "sk-pro-key",
+            },
+        })
+    assert added_api.status_code == 200
+    by_id = {item["id"]: item for item in added_api.json()["model_profiles"]}
+    assert by_id["ds-pro"]["supported_reasoning_efforts"] == ["low", "high", "max"]
+    assert by_id["ds-pro"]["default_reasoning_effort"] == "high"
+
+    # 模拟旧配置缺少 capabilities，且 ds-pro 曾显式配置 parameters.reasoning_effort=max
+    raw_yaml = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+    raw_yaml["models"]["my-astra"].pop("capabilities", None)
+    raw_yaml["models"]["ds-pro"]["parameters"] = {"reasoning_effort": "max"}
+    catalog.write_text(yaml.safe_dump(raw_yaml, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    stale_rev = rev
+    fresh_rev = client.get("/api/admin/config").json()["catalog_revision"]
+
+    # 过期 revision 必须返回 409，不能绕过版本冲突保护
+    assert client.post("/api/admin/models/sync", json={"revision": stale_rev}).status_code == 409
+
+    # 当 /models 仅返回模型 ID（未提供任何思考强度元数据字段）时，不得抹掉已有 capabilities 或 parameters
+    metadata_free_page = SimpleNamespace(data=[SimpleNamespace(id="deepseek-v4-pro")])
+    metadata_free_client = AsyncMock()
+    metadata_free_client.__aenter__.return_value = metadata_free_client
+    metadata_free_client.__aexit__.return_value = None
+    metadata_free_client.models.list = AsyncMock(return_value=metadata_free_page)
+    with (
+        patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as manager_cls,
+        patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=metadata_free_client),
+    ):
+        manager = manager_cls.return_value
+        manager.list_models = AsyncMock(return_value=[{"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra"}])
+        manager.aclose = AsyncMock()
+        noop_sync = client.post("/api/admin/models/sync", json={"revision": fresh_rev})
+    assert noop_sync.status_code == 200
+    assert noop_sync.json()["sync"]["changed"] is False
+    assert "ds-pro" in noop_sync.json()["sync"]["skipped"]
+    assert "my-astra" in noop_sync.json()["sync"]["skipped"]
+    preserved_by_id = {item["id"]: item for item in noop_sync.json()["model_profiles"]}
+    assert preserved_by_id["ds-pro"]["supported_reasoning_efforts"] == ["low", "high", "max"]
+    assert yaml.safe_load(catalog.read_text(encoding="utf-8"))["models"]["ds-pro"]["parameters"] == {
+        "reasoning_effort": "max"
+    }
+
+    # 拉取期间若文件被其他标签页并发修改，写锁内复核版本必须返回 409 且不落盘旧结果
+    async def _mutate_during_fetch():
+        mutated = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+        mutated["channels"] = {"web_model_id": "deepseek-flash", "max_tool_rounds": 9}
+        catalog.write_text(yaml.safe_dump(mutated, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        return fake_gpt_models
+
+    with (
+        patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as manager_cls,
+        patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=fake_client),
+    ):
+        manager = manager_cls.return_value
+        manager.list_models = AsyncMock(side_effect=_mutate_during_fetch)
+        manager.aclose = AsyncMock()
+        conflict_sync = client.post("/api/admin/models/sync", json={"revision": fresh_rev})
+    assert conflict_sync.status_code == 409
+    assert "capabilities" not in yaml.safe_load(catalog.read_text(encoding="utf-8"))["models"]["my-astra"]
+
+    # 使用最新 revision 同步：服务商明确声明 ds-pro 仅支持 low/high，写入新能力并清理已失效的 parameters.reasoning_effort=max
+    narrowed_api_page = SimpleNamespace(data=[
+        SimpleNamespace(
+            id="deepseek-v4-pro",
+            model_dump=lambda: {
+                "id": "deepseek-v4-pro",
+                "effort": {"supported_levels": ["low", "high"], "default_level": "high"},
+            },
+        ),
+    ])
+    narrowed_client = AsyncMock()
+    narrowed_client.__aenter__.return_value = narrowed_client
+    narrowed_client.__aexit__.return_value = None
+    narrowed_client.models.list = AsyncMock(return_value=narrowed_api_page)
+    latest_rev = client.get("/api/admin/config").json()["catalog_revision"]
+    with (
+        patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as manager_cls,
+        patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=narrowed_client),
+    ):
+        manager = manager_cls.return_value
+        manager.list_models = AsyncMock(return_value=fake_gpt_models)
+        manager.aclose = AsyncMock()
+        synced = client.post("/api/admin/models/sync", json={"revision": latest_rev})
+    assert synced.status_code == 200
+    sync_body = synced.json()
+    assert "my-astra" in sync_body["sync"]["synced"]
+    assert "ds-pro" in sync_body["sync"]["synced"]
+    assert sync_body["sync"]["changed"] is True
+    synced_by_id = {item["id"]: item for item in sync_body["model_profiles"]}
+    assert synced_by_id["my-astra"]["supported_reasoning_efforts"] == [
+        "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+    ]
+    assert synced_by_id["my-astra"]["default_reasoning_effort"] == "low"
+    assert synced_by_id["ds-pro"]["supported_reasoning_efforts"] == ["low", "high"]
+    # 服务商明确移除了 max，过时的 parameters.reasoning_effort 已被清理
+    reloaded = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+    assert "parameters" not in reloaded["models"]["ds-pro"]
+
+    # 1. 服务商明确声明空档位列表时，落盘 supported_reasoning_efforts: []，重载不得回退旧版内置档位
+    empty_api_page = SimpleNamespace(data=[
+        SimpleNamespace(
+            id="deepseek-flash",
+            model_dump=lambda: {"id": "deepseek-flash", "effort": {"supported_levels": []}},
+        ),
+    ])
+    empty_client = AsyncMock()
+    empty_client.__aenter__.return_value = empty_client
+    empty_client.__aexit__.return_value = None
+    empty_client.models.list = AsyncMock(return_value=empty_api_page)
+    rev_before_empty = synced.json()["catalog_revision"]
+    with (
+        patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as manager_cls,
+        patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=empty_client),
+    ):
+        manager = manager_cls.return_value
+        manager.list_models = AsyncMock(return_value=[
+            {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "supported_reasoning_efforts": []},
+        ])
+        manager.aclose = AsyncMock()
+        emptied = client.post("/api/admin/models/sync", json={"revision": rev_before_empty})
+    assert emptied.status_code == 200
+    emptied_by_id = {item["id"]: item for item in emptied.json()["model_profiles"]}
+    assert emptied_by_id["deepseek-flash"]["supported_reasoning_efforts"] == []
+    assert emptied_by_id["my-astra"]["supported_reasoning_efforts"] == []
+    assert yaml.safe_load(catalog.read_text(encoding="utf-8"))["models"]["deepseek-flash"]["capabilities"] == {
+        "supported_reasoning_efforts": []
+    }
+
+    # 2. 同步期间切换 ChatGPT 账号（auth_epoch 变化），写锁内必须返回 409 拒绝写入旧账号能力
+    rev_before_switch = emptied.json()["catalog_revision"]
+    epoch_state = {"val": ("local", 1)}
+
+    async def _switch_account_during_fetch():
+        epoch_state["val"] = ("local", 2)
+        return fake_gpt_models
+
+    with (
+        patch("trivae.interfaces.web.admin_model_capabilities.chatgpt_auth_epoch", side_effect=lambda: epoch_state["val"]),
+        patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as manager_cls,
+        patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=empty_client),
+    ):
+        manager = manager_cls.return_value
+        manager.list_models = AsyncMock(side_effect=_switch_account_during_fetch)
+        manager.aclose = AsyncMock()
+        epoch_conflict = client.post("/api/admin/models/sync", json={"revision": rev_before_switch})
+    assert epoch_conflict.status_code == 409
+    assert yaml.safe_load(catalog.read_text(encoding="utf-8"))["models"]["my-astra"]["capabilities"] == {
+        "supported_reasoning_efforts": []
+    }
+
+    # 管理员密码门禁保护 POST /api/admin/models/sync
+    locked_app = create_application(tmp_path / "sync_locked.db")
+    try:
+        locked_client = TestClient(create_web_app(locked_app, host="0.0.0.0", admin_password="secret-pw"))
+        assert locked_client.post("/api/admin/models/sync", json={"revision": "any"}).status_code == 401
+        locked_client.close()
+    finally:
+        locked_app.close()

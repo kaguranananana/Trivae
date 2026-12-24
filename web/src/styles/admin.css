@@ -438,6 +438,12 @@
   overflow-wrap: anywhere;
 }
 
+.admin-profile-efforts {
+  font-size: 12px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
 .admin-profile-err {
   font-size: 12px;
   color: var(--danger);
@@ -491,6 +497,9 @@
 }
 
 .admin-discovered-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   max-width: 100%;
   padding: 5px 10px;
   border-radius: 8px;
@@ -502,6 +511,15 @@
   overflow-wrap: anywhere;
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.admin-discovered-efforts {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--paper-canvas);
+  color: var(--ink-muted);
+  font-size: 10.5px;
 }
 
 .admin-discovered-item:hover {

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope
 from trivae.config.limits import DEFAULT_TRUSTED_RESULT_LIMIT
+from trivae.config.model_capabilities import is_valid_reasoning_effort
 
 
 class ScopeRequest(BaseModel):
@@ -113,8 +114,18 @@ class QueryStreamRequest(BaseModel):
     request_id: str | None = Field(default=None, min_length=1)
     quote: FollowUpQuoteRequest | None = None
     model_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
-    reasoning_effort: Literal["low", "medium", "high", "max"] | None = None
+    reasoning_effort: str | None = None
     web_search_enabled: bool = False
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def _validate_reasoning_effort(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not is_valid_reasoning_effort(cleaned):
+            raise ValueError("reasoning_effort must be a valid effort token")
+        return cleaned
 
     @field_validator("query")
     @classmethod
