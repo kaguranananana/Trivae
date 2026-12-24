@@ -803,6 +803,65 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         )
         self.assertLessEqual(r1_used, 20_000)
 
+    def test_final_round_mixed_batch_preserves_original_unthrottled_budget(self) -> None:
+        """终轮混合批次（2 检索 + 1 上下文）沿用原不均分语义，不因非终轮预留策略提前截断。"""
+
+        large_messages = tuple(
+            _message(index, f"item {index} " + ("关键详情 " * 30))
+            for index in range(60)
+        )
+
+        class _MixedLexicalTool:
+            name = "lexical_search"
+
+            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
+                retrieval = RetrievalResult(
+                    query=LexicalQuery(keyword="item", limit=60, context_before=0, context_after=0),
+                    filters={}, strategy="lexical",
+                    hits=tuple(MessageHit(m, ("item",), 1.0, "test") for m in large_messages),
+                    expanded_messages=(), total_hits=len(large_messages), returned_messages=len(large_messages),
+                    coverage=Coverage("complete", "canonical_plus_lexical_index"), partial=False, truncated=False,
+                    metadata=RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0),
+                )
+                return ToolEnvelope("ok", retrieval, {}, None)
+
+        class _ContextTool:
+            name = "get_message_context"
+
+            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
+                return ToolEnvelope("ok", None, {"expanded": True}, None)
+
+        reg = CapabilityRegistry()
+        reg.register(_MixedLexicalTool())
+        reg.register(_ContextTool())
+        model = ScriptedModel([
+            ModelStep(output=[
+                function_call("lexical_search", {"keyword": "item"}, call_id="f-s1"),
+                function_call("lexical_search", {"keyword": "item"}, call_id="f-s2"),
+                function_call("get_message_context", {"source_id": "m1-1"}, call_id="f-ctx"),
+            ]),
+            ModelStep(output=[assistant_message("终轮完成")]),
+        ])
+        settings = ModelSettings(
+            api_key="", base_url="https://example.test/v1", provider="injected", model_name="fixture-model",
+            max_turns=4, max_tool_rounds=1, tool_result_budget_mode="dynamic", model_context_window_tokens=64_000,
+        )
+        runtime = OpenAIAgentsRuntimeAdapter(reg, model=model, settings=settings)
+        result = asyncio.run(
+            runtime.run(
+                AgentRunRequest(
+                    "final round mixed",
+                    ExecutionScope(max_results=60),
+                    available_capabilities=("lexical_search", "get_message_context"),
+                )
+            )
+        )
+        self.assertEqual(result.termination, "completed")
+        first_budget = result.tool_calls[0].tool_result_budget
+        assert first_budget is not None
+        self.assertGreater(first_budget.effective_per_call_tool_result_budget, 14_000)
+        self.assertEqual(first_budget.omitted_hit_messages, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

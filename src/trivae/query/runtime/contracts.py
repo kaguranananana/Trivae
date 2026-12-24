@@ -185,13 +185,19 @@ class RuntimeContext:
     # 同轮同范围内按模型声明的独立搜索分配补搜词，键为 SDK call id。
     supplemental_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
-    def configure_round_search_budget(self, search_calls: list[tuple[str, int]]) -> None:
-        """为本轮检索类工具设定共享上限，防止首轮宽检索直接吃空后续轮次预算。"""
+    def configure_round_search_budget(
+        self, search_calls: list[tuple[str, int]], *, all_search_calls: bool,
+    ) -> None:
+        """非终轮为检索类工具预留 40% 共享池给后续补读；终轮保持原全搜索批次均分语义。"""
 
         self.pending_search_calls.clear()
         self.round_search_budget_remaining = None
         remaining = self.tool_result_budget_policy.remaining_run_tool_evidence_budget
         if not search_calls or remaining is None:
+            return
+        if self.tool_rounds + 1 >= self.max_tool_rounds:
+            if len(search_calls) > 1 and all_search_calls:
+                self.pending_search_calls.update(call_id for call_id, _ in search_calls)
             return
         self.pending_search_calls.update(call_id for call_id, _ in search_calls)
         self.round_search_budget_remaining = compute_round_search_budget(
@@ -207,7 +213,9 @@ class RuntimeContext:
         remaining = self.tool_result_budget_policy.remaining_run_tool_evidence_budget
         if tool_call_id not in self.pending_search_calls or remaining is None:
             return None
-        pool = remaining if self.round_search_budget_remaining is None else min(remaining, self.round_search_budget_remaining)
+        if self.round_search_budget_remaining is None:
+            return max(1, remaining // len(self.pending_search_calls))
+        pool = min(remaining, self.round_search_budget_remaining)
         return max(1, min(remaining, max(minimum, pool // len(self.pending_search_calls))))
 
     def consume_search_call_budget(self, tool_call_id: str, estimated_tokens: int) -> None:

@@ -37,6 +37,7 @@ def _settings_signature(settings: ModelSettings, *, chatgpt_epoch: object = None
         settings.answer_calibration_enabled,
         settings.tool_result_budget_mode,
         settings.model_context_window_tokens,
+        settings.discovered_context_window_tokens,
         settings.run_tool_evidence_budget,
         chatgpt_epoch,
     )

@@ -108,10 +108,8 @@ def reserve_budget_stop_results(context: RuntimeContext, calls: list[tuple[str, 
             minimum_budget=minimum,
             maximum_budget=minimum,
         )
-    context.configure_round_search_budget([
-        (cid, minimum) for (name, _), (cid, minimum) in zip(calls, required, strict=True)
-        if name in SEARCH_TOOL_NAMES or name == "get_recent_messages"
-    ])
+    search_calls = [(cid, minimum) for (name, _), (cid, minimum) in zip(calls, required, strict=True) if name in SEARCH_TOOL_NAMES or name == "get_recent_messages"]
+    context.configure_round_search_budget(search_calls, all_search_calls=len(search_calls) == len(calls))
 
 
 def protect_tool_result_budget(tool: Any) -> None:

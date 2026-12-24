@@ -21,7 +21,7 @@ MODEL_PROVIDERS = frozenset({"deepseek", "chatgpt-plan", "openai-compatible"})
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _MODEL_KEYS = {"provider", "model", "base_url", "auth", "parameters", "capabilities", "selectable"}
 _PARAMETER_KEYS = {"reasoning_effort", "max_output_tokens", "completion_max_tokens", "model_context_window_tokens"}
-_CAPABILITY_KEYS = {"supported_reasoning_efforts", "default_reasoning_effort"}
+_CAPABILITY_KEYS = {"supported_reasoning_efforts", "default_reasoning_effort", "context_window_tokens"}
 
 
 class ModelConfigurationError(ValueError):
@@ -46,6 +46,7 @@ class ModelProfile:
     model_context_window_tokens: int | None
     supported_reasoning_efforts: tuple[str, ...] = ()
     default_reasoning_effort: str | None = None
+    discovered_context_window_tokens: int | None = None
 
     def to_safe_dict(self) -> dict[str, object]:
         """Return the selected profile without credentials or private auth state."""
@@ -247,6 +248,7 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         default_effort = cleaned_default
     else:
         raise ModelConfigurationError(f"invalid default_reasoning_effort in model profile: {profile_id}")
+    discovered_context_window_tokens = _positive_optional(raw_capabilities, "context_window_tokens", profile_id)
     if not has_capabilities:
         supported_efforts, default_effort = fallback_legacy_reasoning_capabilities(provider, model)
 
@@ -279,6 +281,7 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         model_context_window_tokens=model_context_window_tokens,
         supported_reasoning_efforts=supported_efforts,
         default_reasoning_effort=default_effort,
+        discovered_context_window_tokens=discovered_context_window_tokens,
     )
 
 

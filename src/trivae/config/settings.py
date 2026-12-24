@@ -53,6 +53,7 @@ class ModelSettings:
     completion_max_tokens: int = DEFAULT_COMPLETION_MAX_TOKENS
     tool_result_budget_mode: ToolResultBudgetMode = "dynamic"
     model_context_window_tokens: int | None = None
+    discovered_context_window_tokens: int | None = None
     per_call_tool_result_percent: int = DEFAULT_PER_CALL_TOOL_RESULT_PERCENT
     per_call_tool_result_cap: int = DEFAULT_PER_CALL_TOOL_RESULT_CAP
     run_tool_evidence_percent: int = DEFAULT_RUN_TOOL_EVIDENCE_PERCENT
@@ -238,6 +239,7 @@ def load_settings(
         model_profile=profile.profile_id,
         auth_mode=profile.auth_type,
         api_key_env=profile.auth_env,
+        discovered_context_window_tokens=profile.discovered_context_window_tokens,
     )
 
 

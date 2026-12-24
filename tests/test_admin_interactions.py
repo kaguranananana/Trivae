@@ -914,14 +914,16 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
 
 
 def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypatch) -> None:
-    """管理员可手动配置/清空上下文窗口，/models 声明时自动提取且不覆盖手动值，非法值返回 400。"""
+    """隔离外部网络：验证非法窗口前置拦截、自动发现与连续同步、手动覆盖优先、清空回退与环境变量覆盖。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch
 
     import yaml
 
     from trivae.config.models import DEFAULT_MODELS_PATH
+    from trivae.interfaces.web.admin_model_capabilities import clear_discovery_cache
 
+    clear_discovery_cache()
     catalog = tmp_path / "models.yaml"
     catalog.write_text(DEFAULT_MODELS_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(catalog))
@@ -930,69 +932,122 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
     try:
         rev = client.get("/api/admin/config").json()["catalog_revision"]
 
-        # 1. 非法上下文窗口值（0、负数、非数字、bool）必须显式拒绝
-        for bad in ("0", "-128000", "128k", True):
-            resp = client.post(
+        # 1. 非法上下文窗口值（0、负数、非数字、bool）必须在任何外网拉取前直接返回 400
+        guard_client = AsyncMock()
+        guard_client.__aenter__.return_value = guard_client
+        guard_client.__aexit__.return_value = None
+        guard_client.models.list = AsyncMock()
+        with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=guard_client):
+            for bad in ("0", "-128000", "128k", True):
+                resp = client.post(
+                    "/api/admin/models",
+                    json={
+                        "revision": rev, "edit": False,
+                        "profile": {
+                            "id": "bad-ctx", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                            "base_url": "https://api.example.test/v1", "api_key": "sk-test-ctx",
+                            "model_context_window_tokens": bad,
+                        },
+                    },
+                )
+                assert resp.status_code == 400
+        assert guard_client.models.list.await_count == 0
+
+        # 2. 留空保存时自动提取服务商 /models 的 context_length=128000 到 capabilities（不污染 parameters）
+        auto_client = AsyncMock()
+        auto_client.__aenter__.return_value = auto_client
+        auto_client.__aexit__.return_value = None
+        auto_client.models.list = AsyncMock(
+            return_value=SimpleNamespace(data=[{"id": "deepseek-v4.1-flash", "context_length": 128_000}])
+        )
+        with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=auto_client):
+            saved_auto = client.post(
                 "/api/admin/models",
                 json={
                     "revision": rev, "edit": False,
                     "profile": {
-                        "id": "bad-ctx", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
-                        "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test-ctx",
-                        "model_context_window_tokens": bad,
+                        "id": "relay-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                        "base_url": "https://api.example.test/v1", "api_key": "sk-test-ctx",
                     },
                 },
             )
-            assert resp.status_code == 400
+        assert saved_auto.status_code == 200
+        assert auto_client.models.list.await_count == 1
+        by_id = {p["id"]: p for p in saved_auto.json()["model_profiles"]}
+        assert by_id["relay-ds"]["model_context_window_tokens"] is None
+        assert by_id["relay-ds"]["discovered_context_window_tokens"] == 128_000
+        assert by_id["relay-ds"]["effective_context_window_tokens"] == 128_000
+        raw_auto = yaml.safe_load(catalog.read_text(encoding="utf-8"))["models"]["relay-ds"]
+        assert raw_auto["capabilities"]["context_window_tokens"] == 128_000
+        assert "parameters" not in raw_auto
 
-        # 2. 保存自定义中转模型并指定 200000 上下文窗口，落盘至 parameters.model_context_window_tokens 且投影给前端
-        empty_client = AsyncMock()
-        empty_client.__aenter__.return_value = empty_client
-        empty_client.__aexit__.return_value = None
-        empty_client.models.list = AsyncMock(
-            return_value=SimpleNamespace(data=[{"id": "deepseek-v4.1-flash", "context_length": 128_000}])
+        # 3. 服务商声明变更为 64000 后调用 /api/admin/models/sync，必须更新 capabilities 且 changed=True
+        clear_discovery_cache()
+        sync_client = AsyncMock()
+        sync_client.__aenter__.return_value = sync_client
+        sync_client.__aexit__.return_value = None
+        sync_client.models.list = AsyncMock(
+            return_value=SimpleNamespace(data=[{"id": "deepseek-v4.1-flash", "context_length": 64_000}])
         )
-        with patch("trivae.interfaces.web.admin_model_capabilities.AsyncOpenAI", return_value=empty_client):
-            saved = client.post(
+        with (
+            patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=sync_client),
+            patch("trivae.interfaces.web.admin_models.ChatGPTAuthManager") as mgr_cls,
+        ):
+            mgr = mgr_cls.return_value
+            mgr.list_models = AsyncMock(return_value=[])
+            mgr.aclose = AsyncMock()
+            synced = client.post("/api/admin/models/sync", json={"revision": saved_auto.json()["catalog_revision"]})
+        assert synced.status_code == 200
+        assert synced.json()["sync"]["changed"] is True
+        assert sync_client.models.list.await_count >= 1
+        synced_item = {p["id"]: p for p in synced.json()["model_profiles"]}["relay-ds"]
+        assert synced_item["discovered_context_window_tokens"] == 64_000
+        assert synced_item["effective_context_window_tokens"] == 64_000
+
+        # 4. 手动设置 200000 覆盖服务商声明；再次清空后回退到 capabilities.context_window_tokens=64000
+        clear_discovery_cache()
+        with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=sync_client):
+            manual = client.post(
                 "/api/admin/models",
                 json={
-                    "revision": rev, "edit": False,
+                    "revision": synced.json()["catalog_revision"], "edit": True,
                     "profile": {
-                        "id": "megaseek-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
-                        "base_url": "https://api.megaseek.dev/v1", "api_key": "sk-test-ctx",
+                        "id": "relay-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                        "base_url": "https://api.example.test/v1", "api_key": "",
                         "model_context_window_tokens": "200000",
                     },
                 },
             )
-        assert saved.status_code == 200
-        by_id = {p["id"]: p for p in saved.json()["model_profiles"]}
-        assert by_id["megaseek-ds"]["model_context_window_tokens"] == 200_000
-        assert by_id["megaseek-ds"]["effective_context_window_tokens"] == 200_000
-        raw_saved = yaml.safe_load(catalog.read_text(encoding="utf-8"))
-        assert raw_saved["models"]["megaseek-ds"]["parameters"]["model_context_window_tokens"] == 200_000
+        assert manual.status_code == 200
+        manual_item = {p["id"]: p for p in manual.json()["model_profiles"]}["relay-ds"]
+        assert manual_item["model_context_window_tokens"] == 200_000
+        assert manual_item["discovered_context_window_tokens"] == 64_000
+        assert manual_item["effective_context_window_tokens"] == 200_000
 
-        # 3. 编辑清空上下文窗口时，若服务商 /models 未声明则清空回到 None
-        rev2 = saved.json()["catalog_revision"]
-        no_ctx_client = AsyncMock()
-        no_ctx_client.__aenter__.return_value = no_ctx_client
-        no_ctx_client.__aexit__.return_value = None
-        no_ctx_client.models.list = AsyncMock(return_value=SimpleNamespace(data=[{"id": "deepseek-v4.1-flash"}]))
-        with patch("trivae.interfaces.web.admin_model_capabilities.AsyncOpenAI", return_value=no_ctx_client):
+        clear_discovery_cache()
+        with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=sync_client):
             cleared = client.post(
                 "/api/admin/models",
                 json={
-                    "revision": rev2, "edit": True,
+                    "revision": manual.json()["catalog_revision"], "edit": True,
                     "profile": {
-                        "id": "megaseek-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
-                        "base_url": "https://api.megaseek.dev/v1", "api_key": "",
+                        "id": "relay-ds", "provider": "openai-compatible", "model": "deepseek-v4.1-flash",
+                        "base_url": "https://api.example.test/v1", "api_key": "",
                         "model_context_window_tokens": "",
                     },
                 },
             )
         assert cleared.status_code == 200
-        cleared_item = {p["id"]: p for p in cleared.json()["model_profiles"]}["megaseek-ds"]
+        cleared_item = {p["id"]: p for p in cleared.json()["model_profiles"]}["relay-ds"]
         assert cleared_item["model_context_window_tokens"] is None
-        assert cleared_item["effective_context_window_tokens"] is None
+        assert cleared_item["discovered_context_window_tokens"] == 64_000
+        assert cleared_item["effective_context_window_tokens"] == 64_000
+
+        # 5. 环境变量 TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS 覆盖必须同步反映在后台 effective_context_window_tokens 中
+        monkeypatch.setenv("TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS", "32000")
+        env_cfg = {p["id"]: p for p in client.get("/api/admin/config").json()["model_profiles"]}
+        assert env_cfg["relay-ds"]["effective_context_window_tokens"] == 32_000
     finally:
+        clear_discovery_cache()
         client.close()
         app.close()

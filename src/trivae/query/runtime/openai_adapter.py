@@ -141,8 +141,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         if mode == "dynamic":
             context = resolve_context_window(
                 explicit_context_window_tokens=settings.model_context_window_tokens if settings else None,
-                provider=self._provider_name,
-                model_name=self._model_name,
+                provider=self._provider_name, model_name=self._model_name,
+                discovered_context_window_tokens=settings.discovered_context_window_tokens if settings else None,
             )
         self._tool_result_budget_config = ToolResultBudgetConfig(
             mode=mode,

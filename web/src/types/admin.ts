@@ -129,6 +129,7 @@ export interface ModelProfileStatusDTO {
   default_reasoning_effort: string | null
   supported_reasoning_efforts: string[]
   model_context_window_tokens?: number | null
+  discovered_context_window_tokens?: number | null
   effective_context_window_tokens?: number | null
   is_catalog_default: boolean
   ready: boolean

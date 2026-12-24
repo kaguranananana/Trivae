@@ -421,14 +421,24 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
     for profile_id, profile in catalog.profiles.items():
         if not profile.selectable:
             continue
+        loaded_settings: ModelSettings | None = None
         try:
-            readiness = ProviderReadiness.from_settings(load_settings(model_id=profile_id, catalog=catalog))
+            loaded_settings = load_settings(model_id=profile_id, catalog=catalog)
+            readiness = ProviderReadiness.from_settings(loaded_settings)
             ready, error_code, message = readiness.status == "ready", readiness.error_code, readiness.message
         except SettingsError as exc:
             ready, error_code, message = False, type(exc).__name__, str(exc)
         resolved_ctx = resolve_context_window(
-            explicit_context_window_tokens=profile.model_context_window_tokens,
-            provider=profile.provider, model_name=profile.model,
+            explicit_context_window_tokens=(
+                loaded_settings.model_context_window_tokens if loaded_settings is not None else profile.model_context_window_tokens
+            ),
+            provider=loaded_settings.provider if loaded_settings is not None else profile.provider,
+            model_name=loaded_settings.model_name if loaded_settings is not None else profile.model,
+            discovered_context_window_tokens=(
+                loaded_settings.discovered_context_window_tokens
+                if loaded_settings is not None
+                else profile.discovered_context_window_tokens
+            ),
         )
         items.append({
             "id": profile_id, "base_url": profile.base_url, "provider": profile.provider, "model": profile.model,
@@ -436,6 +446,7 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
             "default_reasoning_effort": profile.reasoning_effort or profile.default_reasoning_effort,
             "supported_reasoning_efforts": list(profile.supported_reasoning_efforts),
             "model_context_window_tokens": profile.model_context_window_tokens,
+            "discovered_context_window_tokens": profile.discovered_context_window_tokens,
             "effective_context_window_tokens": resolved_ctx.context_window_tokens,
             "is_catalog_default": profile_id == catalog.web_default,
             "ready": ready, "error_code": error_code, "message": message,

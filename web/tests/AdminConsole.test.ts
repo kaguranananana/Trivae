@@ -1237,6 +1237,14 @@ describe('AdminConsole', () => {
       model_context_window_tokens: 200_000, effective_context_window_tokens: 200_000,
       is_catalog_default: false, ready: true, error_code: null, message: null,
     })
+    vi.mocked(adminApi.discoverModels).mockResolvedValueOnce({
+      models: ['model-a', 'model-b'],
+      total: 2,
+      model_capabilities: {
+        'model-a': { supported_reasoning_efforts: [], context_window_tokens: 131_072 },
+        'model-b': { supported_reasoning_efforts: [], context_window_tokens: 32_768 },
+      },
+    })
     vi.mocked(adminApi.saveProfile).mockResolvedValueOnce({ ...afterSave, saved_profile_id: 'megaseek-ds' })
 
     const wrapper = mount(AdminConsole)
@@ -1248,9 +1256,26 @@ describe('AdminConsole', () => {
     await wrapper.get('[data-testid="admin-add-model"]').trigger('click')
     await wrapper.get('input[type="url"]').setValue('https://api.megaseek.dev/v1')
     await wrapper.get('input[type="password"]').setValue('sk-megaseek')
+    await wrapper.get('[data-testid="admin-fetch-models"]').trigger('click')
+    await flushPromises()
+
+    // 切换不同自动识别窗口的模型时仅更新占位提示，不将旧模型窗口写死为手动覆盖
+    await wrapper.get('[data-testid="admin-discovered-model-model-a"]').trigger('click')
+    const ctxInput = wrapper.get('[data-testid="admin-editor-context-window"]')
+    expect(ctxInput.attributes('placeholder')).toContain('131072')
+    expect((ctxInput.element as HTMLInputElement).value).toBe('')
+    await wrapper.get('[data-testid="admin-discovered-model-model-b"]').trigger('click')
+    expect(ctxInput.attributes('placeholder')).toContain('32768')
+    expect((ctxInput.element as HTMLInputElement).value).toBe('')
+
+    // 手动输入 200000 和 1000000 均必须通过原生 HTML5 表单校验（step=1, min=1）
     await wrapper.get('#admin-editor-model-id').setValue('deepseek-v4.1-flash')
-    await wrapper.get('[data-testid="admin-editor-context-window"]').setValue('200000')
-    await wrapper.findAll('form')[1]!.trigger('submit')
+    await ctxInput.setValue('1000000')
+    const profileForm = wrapper.findAll('form')[1]!.element as HTMLFormElement
+    expect(profileForm.checkValidity()).toBe(true)
+    await ctxInput.setValue('200000')
+    expect(profileForm.checkValidity()).toBe(true)
+    profileForm.requestSubmit()
     await flushPromises()
     expect(adminApi.saveProfile).toHaveBeenCalledWith(
       expect.objectContaining({

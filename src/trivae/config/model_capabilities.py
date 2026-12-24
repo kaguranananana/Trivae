@@ -277,9 +277,10 @@ def resolve_context_window(
     explicit_context_window_tokens: int | None,
     provider: str,
     model_name: str,
+    discovered_context_window_tokens: int | None = None,
     registry: ModelCapabilityRegistry = DEFAULT_MODEL_CAPABILITY_REGISTRY,
 ) -> ContextWindowResolution:
-    """按 explicit → verified registry → fallback 的固定优先级解析 context。"""
+    """按 explicit → 服务商 /models 声明 → verified registry → fallback 的固定优先级解析 context。"""
 
     if explicit_context_window_tokens is not None:
         if (
@@ -289,6 +290,14 @@ def resolve_context_window(
         ):
             raise ModelCapabilityError("explicit context window must be a positive integer")
         return ContextWindowResolution(explicit_context_window_tokens, "explicit_config")
+    if discovered_context_window_tokens is not None:
+        if (
+            isinstance(discovered_context_window_tokens, bool)
+            or not isinstance(discovered_context_window_tokens, int)
+            or discovered_context_window_tokens <= 0
+        ):
+            raise ModelCapabilityError("discovered context window must be a positive integer")
+        return ContextWindowResolution(discovered_context_window_tokens, "verified_model_registry")
     metadata = registry.resolve(provider, model_name)
     if metadata is not None:
         return ContextWindowResolution(metadata.context_window_tokens, "verified_model_registry")

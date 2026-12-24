@@ -363,6 +363,21 @@ const canTestDraft = computed(() => {
   return Boolean(form.base_url.trim()) && Boolean(form.api_key.trim() || editing.value)
 })
 
+const contextWindowPlaceholder = computed(() => {
+  const form = editor.value
+  if (!form) return '留空自动识别，如 200000'
+  const modelId = form.model.trim()
+  const detected = discoveredCapabilities.value[modelId]?.context_window_tokens
+  if (detected) return `自动识别：${detected}（留空沿用）`
+  if (editing.value) {
+    const saved = data.value?.model_profiles.find(p => p.id === form.id && p.model === modelId)
+    if (saved?.discovered_context_window_tokens) {
+      return `自动识别：${saved.discovered_context_window_tokens}（留空沿用）`
+    }
+  }
+  return '留空自动识别，如 200000'
+})
+
 function formatContextWindow(tokens?: number | null): string | null {
   if (!tokens || tokens <= 0) return null
   if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`
@@ -499,10 +514,6 @@ async function fetchProviderModels() {
 function pickDiscoveredModel(modelId: string) {
   if (!editor.value) return
   editor.value.model = modelId
-  const detectedCtx = discoveredCapabilities.value[modelId]?.context_window_tokens
-  if (detectedCtx && !String(editor.value.model_context_window_tokens ?? '').trim()) {
-    editor.value.model_context_window_tokens = String(detectedCtx)
-  }
   draftNotice.value = ''
   error.value = ''
 }
@@ -835,11 +846,11 @@ onUnmounted(stopLoginPolling)
               <input
                 v-model.trim="editor.model_context_window_tokens"
                 type="number"
-                min="1024"
+                min="1"
                 max="100000000"
-                step="1024"
+                step="1"
                 data-testid="admin-editor-context-window"
-                placeholder="留空自动识别，如 128000"
+                :placeholder="contextWindowPlaceholder"
               />
             </label>
             <label class="admin-field">

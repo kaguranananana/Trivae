@@ -187,9 +187,13 @@ async def resolve_profile_capabilities_for_save(
 
     from .admin_model_probe import resolve_draft_api_key, validate_api_base_url
 
-    if not isinstance(spec, dict) or not all(
-        v is None or isinstance(v, str) or (isinstance(v, int) and not isinstance(v, bool)) for v in spec.values()
-    ):
+    if not isinstance(spec, dict) or set(spec) - {
+        "id", "model", "provider", "base_url", "api_key", "model_context_window_tokens",
+    }:
+        return FetchedCapabilities(fetched=False)
+    if "model_context_window_tokens" in spec:
+        parse_optional_context_window_tokens(spec.get("model_context_window_tokens"))
+    if not all(isinstance(v, str) for k, v in spec.items() if k != "model_context_window_tokens"):
         return FetchedCapabilities(fetched=False)
     provider = str(spec.get("provider") or "").strip()
     model = str(spec.get("model") or "").strip()
@@ -296,17 +300,19 @@ def apply_context_window_override(entry: dict[str, Any], value: int | None) -> N
 
 
 def apply_capabilities_to_entry(entry: dict[str, Any], capabilities: FetchedCapabilities) -> bool:
-    """更新服务商明确声明的推理强度与上下文窗口；保留显式手动设置的上下文窗口。"""
+    """更新服务商明确声明的推理强度与上下文窗口至 capabilities，绝不覆盖手动 parameters。"""
 
     if not capabilities.fetched:
         return False
     changed = False
+    existing_caps = dict(entry.get("capabilities") or {}) if isinstance(entry.get("capabilities"), dict) else {}
+    updated_caps = dict(existing_caps)
     if capabilities.declared:
         serialized = serialize_capabilities(capabilities.supported, capabilities.default, include_empty=True)
         assert serialized is not None
-        if entry.get("capabilities") != serialized:
-            entry["capabilities"] = serialized
-            changed = True
+        updated_caps.pop("supported_reasoning_efforts", None)
+        updated_caps.pop("default_reasoning_effort", None)
+        updated_caps.update(serialized)
         params = entry.get("parameters")
         if isinstance(params, dict) and "reasoning_effort" in params:
             if not capabilities.supported or params["reasoning_effort"] not in capabilities.supported:
@@ -318,11 +324,10 @@ def apply_capabilities_to_entry(entry: dict[str, Any], capabilities: FetchedCapa
                     entry.pop("parameters", None)
                 changed = True
     if capabilities.context_window_tokens is not None:
-        params = dict(entry.get("parameters") or {}) if isinstance(entry.get("parameters"), dict) else {}
-        if "model_context_window_tokens" not in params:
-            params["model_context_window_tokens"] = capabilities.context_window_tokens
-            entry["parameters"] = params
-            changed = True
+        updated_caps["context_window_tokens"] = capabilities.context_window_tokens
+    if updated_caps and updated_caps != existing_caps:
+        entry["capabilities"] = updated_caps
+        changed = True
     return changed
 
 
