@@ -227,10 +227,10 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
         normalize_reasoning_efforts,
     )
 
-    has_capabilities = "capabilities" in raw
     raw_capabilities = raw.get("capabilities", {})
     if not isinstance(raw_capabilities, Mapping) or set(raw_capabilities) - _CAPABILITY_KEYS:
         raise ModelConfigurationError(f"unsupported model capabilities in profile: {profile_id}")
+    has_reasoning_capabilities = "supported_reasoning_efforts" in raw_capabilities
     raw_supported = raw_capabilities.get("supported_reasoning_efforts")
     if raw_supported is None:
         supported_efforts: tuple[str, ...] = ()
@@ -249,7 +249,7 @@ def _parse_profile(profile_id: str, raw: Any) -> ModelProfile:
     else:
         raise ModelConfigurationError(f"invalid default_reasoning_effort in model profile: {profile_id}")
     discovered_context_window_tokens = _positive_optional(raw_capabilities, "context_window_tokens", profile_id)
-    if not has_capabilities:
+    if not has_reasoning_capabilities:
         supported_efforts, default_effort = fallback_legacy_reasoning_capabilities(provider, model)
 
     parameters = raw.get("parameters", {})

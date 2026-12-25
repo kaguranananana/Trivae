@@ -1047,6 +1047,25 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
         monkeypatch.setenv("TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS", "32000")
         env_cfg = {p["id"]: p for p in client.get("/api/admin/config").json()["model_profiles"]}
         assert env_cfg["relay-ds"]["effective_context_window_tokens"] == 32_000
+
+        # 6. capabilities 仅含 context_window_tokens 时不得屏蔽旧版内置推理强度回退；显式空列表仍保持空集合
+        monkeypatch.delenv("TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS", raising=False)
+        raw_doc = yaml.safe_load(catalog.read_text(encoding="utf-8"))
+        raw_doc["models"]["deepseek-flash"]["capabilities"] = {"context_window_tokens": 1_000_000}
+        catalog.write_text(yaml.safe_dump(raw_doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        legacy_item = {p["id"]: p for p in client.get("/api/admin/config").json()["model_profiles"]}["deepseek-flash"]
+        assert legacy_item["supported_reasoning_efforts"] == ["low", "high", "max"]
+        assert legacy_item["default_reasoning_effort"] == "high"
+        assert legacy_item["discovered_context_window_tokens"] == 1_000_000
+
+        raw_doc["models"]["deepseek-flash"]["capabilities"] = {
+            "supported_reasoning_efforts": [],
+            "context_window_tokens": 1_000_000,
+        }
+        catalog.write_text(yaml.safe_dump(raw_doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        explicit_empty_item = {p["id"]: p for p in client.get("/api/admin/config").json()["model_profiles"]}["deepseek-flash"]
+        assert explicit_empty_item["supported_reasoning_efforts"] == []
+        assert explicit_empty_item["default_reasoning_effort"] is None
     finally:
         clear_discovery_cache()
         client.close()
