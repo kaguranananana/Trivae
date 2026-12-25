@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -120,10 +121,11 @@ def execute_readonly_sql(
 
     connection.set_progress_handler(interrupt_expired_query, 1000)
     allow_main = not _requires_scoped_materialization(scope)
+    scoped_internal_views: dict[str, str] = {}
     try:
-        # bootstrap 阶段只做 adapter 自己的 temp-table materialization，不执行模型 SQL。
+        # bootstrap 阶段只做 adapter 自己的 temp-view 隔离，不执行模型 SQL。
         if not allow_main:
-            _prepare_scoped_sql_connection(connection, scope)
+            scoped_internal_views = _prepare_scoped_sql_connection(connection, scope)
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA query_only = ON")
         connection.set_authorizer(
@@ -135,6 +137,7 @@ def execute_readonly_sql(
                 source,
                 state,
                 allow_main,
+                scoped_internal_views,
             )
         )
         cursor = connection.execute(query.sql)
@@ -181,28 +184,35 @@ def execute_readonly_sql(
         connection.close()
 
 
-def _prepare_scoped_sql_connection(connection: sqlite3.Connection, scope: ScopeFilters) -> None:
-    """在 authorizer 安装前建立只含 trusted scope 的只读 temporary views，避免全表拷贝并保留主表索引。"""
+def _prepare_scoped_sql_connection(connection: sqlite3.Connection, scope: ScopeFilters) -> dict[str, str]:
+    """在 authorizer 安装前建立两层只读 temp view：随机令牌内部视图承接 main，公开视图转发，防止同名 CTE 仿冒。"""
 
+    token = secrets.token_hex(16)
+    internal = {table: f"_trivae_scope_{token}_{table}" for table in PUBLIC_SQL_TABLES}
     message_scope = _sql_scope_clause(scope, "m")
     connection.execute(
-        f"CREATE TEMP VIEW messages AS SELECT {_qualified_columns('messages', 'm')} "
+        f"CREATE TEMP VIEW {internal['messages']} AS SELECT {_qualified_columns('messages', 'm')} "
         f"FROM main.messages AS m WHERE {message_scope}"
     )
     connection.execute(
-        f"CREATE TEMP VIEW chat_sessions AS "
+        f"CREATE TEMP VIEW {internal['chat_sessions']} AS "
         f"SELECT {_qualified_columns('chat_sessions', 's')} FROM main.chat_sessions AS s "
         f"WHERE EXISTS (SELECT 1 FROM main.messages AS m WHERE m.session_id = s.session_id AND {message_scope})"
     )
     membership_scope = _membership_scope_clause(scope, "m")
     connection.execute(
-        f"CREATE TEMP VIEW memberships AS SELECT {_qualified_columns('memberships', 'm')} "
+        f"CREATE TEMP VIEW {internal['memberships']} AS SELECT {_qualified_columns('memberships', 'm')} "
         f"FROM main.memberships AS m WHERE {membership_scope}"
     )
     connection.execute(
-        f"CREATE TEMP VIEW users AS SELECT {_qualified_columns('users', 'u')} FROM main.users AS u "
+        f"CREATE TEMP VIEW {internal['users']} AS SELECT {_qualified_columns('users', 'u')} FROM main.users AS u "
         f"WHERE EXISTS (SELECT 1 FROM main.memberships AS m WHERE m.user_id = u.user_id AND {membership_scope})"
     )
+    for table in PUBLIC_SQL_TABLES:
+        connection.execute(
+            f"CREATE TEMP VIEW {table} AS SELECT {_qualified_columns(table, 'v')} FROM temp.{internal[table]} AS v"
+        )
+    return {view_name: table for table, view_name in internal.items()}
 
 
 def _raise_sql_error(
