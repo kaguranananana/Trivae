@@ -227,9 +227,11 @@ class RuntimeContext:
         if self.round_search_budget_remaining is not None:
             self.round_search_budget_remaining = max(0, self.round_search_budget_remaining - estimated_tokens)
 
-    def discussion_options(self, call_id: str | None, before: int, after: int) -> DiscussionSearch:
+    def discussion_options(
+        self, call_id: str | None, before: int | None, after: int | None,
+    ) -> DiscussionSearch:
         extras = self.supplemental_keywords.get(call_id, ()) if call_id else ()
-        return DiscussionSearch(extras, compact_neighbors=not (before or after))
+        return DiscussionSearch(extras, compact_neighbors=before is None and after is None)
 
     def time_bounds(
         self, calendar: CalendarPeriod | None, start: int | None, end: int | None,

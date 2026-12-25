@@ -229,7 +229,7 @@ class StageCToolsTests(unittest.TestCase):
         self.assertIsInstance(scoped_count.data, SQLQueryResult)
         assert isinstance(scoped_count.data, SQLQueryResult)
         self.assertEqual(scoped_count.data.rows, ({"total": 5},))
-        self.assertIn("scope_filtered_temp_tables", scoped_count.data.metadata.details["scope_enforcement"])
+        self.assertIn("scope_filtered_temp_views", scoped_count.data.metadata.details["scope_enforcement"])
 
         scoped_join = self._execute(
             "SELECT s.name AS session_name, COUNT(*) AS total "
@@ -244,6 +244,33 @@ class StageCToolsTests(unittest.TestCase):
         escape = self._execute("SELECT COUNT(*) AS total FROM main.messages", scope=scope)
         self.assertEqual(escape.status, "error")
         self.assertEqual(escape.error.code, "SQL_SCOPE_VIOLATION")
+
+        for bypass_sql, expected_code in (
+            ("WITH messages AS (SELECT content_text, session_id FROM main.messages) SELECT * FROM messages", "SQL_SCOPE_VIOLATION"),
+            ("WITH users AS (SELECT content_text, session_id FROM main.messages) SELECT * FROM users", "SQL_SCOPE_VIOLATION"),
+            ("WITH messages AS MATERIALIZED (SELECT internal_message_id FROM main.messages) SELECT COUNT(*) FROM messages", "SQL_SCOPE_VIOLATION"),
+            ("WITH messages AS (SELECT internal_message_id FROM main.messages) SELECT COUNT(internal_message_id) FROM messages", "SQL_SCOPE_VIOLATION"),
+            ("WITH messages AS (SELECT internal_message_id FROM main.messages) SELECT COUNT(*) FROM messages", "SQL_SCOPE_VIOLATION"),
+            ("SELECT COUNT(*) FROM (SELECT internal_message_id FROM main.messages)", "SQL_SCOPE_VIOLATION"),
+            ("WITH messages AS (SELECT * FROM main.messages) SELECT COUNT(*) FROM messages", "SQL_SCOPE_VIOLATION"),
+            ("SELECT name FROM sqlite_master", "SQL_SCHEMA_VIOLATION"),
+            ("SELECT name FROM temp.sqlite_master", "SQL_SCHEMA_VIOLATION"),
+            ("CREATE TEMP VIEW fake AS SELECT * FROM main.messages", "SQL_READ_ONLY_VIOLATION"),
+        ):
+            with self.subTest(bypass_sql=bypass_sql):
+                denied = self._execute(bypass_sql, scope=scope)
+                self.assertEqual(denied.status, "error")
+                self.assertEqual(denied.error.code, expected_code)
+
+        for mixed_case_sql, expected_total in (
+            ("SELECT COUNT(*) AS total FROM MESSAGES", 5),
+            ("SELECT COUNT(*) AS total FROM Messages", 5),
+            ("SELECT COUNT(*) AS total FROM Chat_Sessions", 1),
+        ):
+            with self.subTest(mixed_case_sql=mixed_case_sql):
+                allowed = self._execute(mixed_case_sql, scope=scope)
+                self.assertEqual(allowed.status, "ok")
+                self.assertEqual(allowed.data.rows, ({"total": expected_total},))
 
         time_scoped = self._execute(
             "SELECT COUNT(*) AS total FROM messages",

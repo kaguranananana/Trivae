@@ -47,10 +47,12 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 async def run() -> tuple[dict[str, object], dict[str, object]]:
                     context.allocate_tool_call_id("c1")
                     w1 = ToolContext(context=context, tool_name="lexical_search", tool_call_id="c1", tool_arguments="{}")
-                    idx_res = await tool.on_invoke_tool(w1, json.dumps({"keyword": "Codex"}))
+                    idx_res = await tool.on_invoke_tool(w1, json.dumps({"keyword": "Codex", "discussion": False}))
                     context.allocate_tool_call_id("c2")
                     w2 = ToolContext(context=context, tool_name="lexical_search", tool_call_id="c2", tool_arguments="{}")
-                    full_res = await tool.on_invoke_tool(w2, json.dumps({"keyword": "Codex", "detail": "full"}))
+                    full_res = await tool.on_invoke_tool(
+                        w2, json.dumps({"keyword": "Codex", "discussion": False, "detail": "full"})
+                    )
                     return idx_res, full_res
 
                 idx_res, full_res = asyncio.run(run())

@@ -440,7 +440,10 @@ class StageBToolsTests(unittest.TestCase):
                 wrapper = ToolContext(context=context, tool_name="lexical_search", tool_call_id="search", tool_arguments="{}")
                 search = LexicalSearchSDKToolAdapter(app.capability_registry).as_sdk_tool(trusted_max_results=10)
                 found = await search.on_invoke_tool(
-                    wrapper, json.dumps({"keyword": "具体提问", "limit": 10, "context_before": 0, "context_after": 0})
+                    wrapper,
+                    json.dumps(
+                        {"keyword": "具体提问", "limit": 10, "discussion": False, "context_before": 0, "context_after": 0}
+                    ),
                 )
                 preview_transcript = found["data"]["transcript"]
                 self.assertIn("[m1-1*]", preview_transcript)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 
-from trivae.capabilities.contracts import ToolEnvelope
+from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_beijing
 from trivae.config.limits import DEFAULT_TOOL_RESULT_TOKEN_BUDGET, MAX_MESSAGE_CONTENT_PAGE_CHARS
 from trivae.query.evidence.discussion import add_resource_index, discussion_selection
 from trivae.query.evidence.projection_metrics import _projected_source_ids, _set_projection_metrics
@@ -252,6 +252,11 @@ def project_tool_result_for_model(
                 compact["reused_messages"] = reused
         if anchor in visible:
             compact["anchor_source_id"] = anchor
+        if isinstance(data, StructuredMessageResult) and visible and (data.partial or truncated):
+            timestamps = [line.item.message.timestamp for line in visible.values()]
+            compact["shown_time_span"] = (
+                f"[{format_timestamp_beijing(min(timestamps))}, {format_timestamp_beijing(max(timestamps))}] (北京时间)"
+            )
         compact["transcript"] = render_compact_transcript(ordered, visible)
         if resource_bytes is not None:
             add_resource_index(compact, lines, resource_bytes)
@@ -320,7 +325,7 @@ def project_tool_result_for_model(
         if not original or not try_hits(_binary_search_min(len(original), try_hits)):
             raise ToolResultProjectionError("canonical tool result cannot fit the independent model token budget")
 
-    if discussion and any(line.item.urls for line in lines):
+    if any(line.item.urls for line in lines) and not isinstance(data, MessageContextResult):
         resource_bytes = max(0, min(max_bytes // 8, max_bytes - size - 64))
         if not fits():
             resource_bytes = None

@@ -184,16 +184,19 @@ def _contract_error_envelope(error: CapabilityContractError) -> ToolEnvelope:
 
 def _clamp_context_window(
     runtime_context: RuntimeContext,
-    context_before: int,
-    context_after: int,
+    context_before: int | None,
+    context_after: int | None,
     discussion: bool = False,
 ) -> tuple[int, int]:
-    if discussion and not (context_before or context_after):
-        context_before = context_after = DEFAULT_CONTEXT_WINDOW
+    if context_before is None and context_after is None:
+        before = after = DEFAULT_CONTEXT_WINDOW if discussion else 0
+    else:
+        before = 0 if context_before is None else context_before
+        after = 0 if context_after is None else context_after
     limit = runtime_context.context_window_limit
     if limit is None:
-        return context_before, context_after
-    return min(context_before, limit), min(context_after, limit)
+        return before, after
+    return min(before, limit), min(after, limit)
 
 
 def _int_or_none(value: object) -> int | None:
@@ -483,11 +486,14 @@ class SearchMessagesSDKToolAdapter:
             default_limit=DEFAULT_LEXICAL_RESULT_LIMIT,
             max_limit=MAX_LEXICAL_RESULT_LIMIT,
         )
+        default_discussion = self.tool_name == "lexical_search"
         if self.tool_name == "lexical_search":
             description = (
                 "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
-                "Use discussion=true for nearby context, linked replies and separate name/version searches. Use calendar for named days. "
-                "For bounded topics omit limit for broad recall. Limit counts hits only."
+                "Includes discussion context, linked replies, and name/version expansion by default (discussion=true); "
+                "omit context_before/context_after for compact discussion neighbors, pass 0 for hits only, "
+                "or pass explicit counts for raw neighbors. Set discussion=false for pure literal hits. "
+                "Use calendar for named days. For bounded topics omit limit for broad recall. Limit counts hits only."
             )
         else:
             description = "Legacy exact lexical search; prefer lexical_search."
@@ -511,26 +517,12 @@ class SearchMessagesSDKToolAdapter:
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
-            context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
-            context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
-            discussion: Annotated[bool, Field(strict=True)] = False,
+            context_before: Annotated[int, Field(strict=True, ge=0)] | None = None,
+            context_after: Annotated[int, Field(strict=True, ge=0)] | None = None,
+            discussion: Annotated[bool, Field(strict=True)] = default_discussion,
             detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
-            """只接受 typed 字段；scope、registry 和 call identity 都来自 local context。
-
-            Args:
-                keyword: One non-empty search string; whitespace-separated terms use AND matching.
-                session_ids: Optional non-empty session ID array.
-                start_timestamp: Optional inclusive lower bound in ms.
-                end_timestamp: Optional exclusive upper bound in ms.
-                time_range: Optional relative range object anchored to archive_latest.
-                sender_user_ids: Optional canonical user_id array from find_members (never UIN/nickname).
-                message_types: Optional non-empty message type array.
-                limit: Positive result count <= trusted maximum.
-                context_before: Messages before each hit (default 0).
-                context_after: Messages after each hit (default 0).
-                detail: 'index' (default, 1-line previews + reply counts) or 'full' (fuller message text).
-            """
+            """只接受 typed 字段；scope、registry 和 call identity 都来自 local context。"""
 
             def _build(runtime_context: RuntimeContext) -> SearchMessagesInput:
                 start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
@@ -662,7 +654,9 @@ class HybridSearchSDKToolAdapter:
         description = (
             "Combined FTS5 lexical + semantic embedding search fused with RRF in one call. "
             "Use when a topic mixes exact terms (optional keyword) with paraphrased discussion (query). "
-            "Includes nearby context and replies by default. Set discussion=false for hits only."
+            "Includes discussion context and replies by default; omit context_before/context_after for compact "
+            "discussion neighbors, pass 0 for hits only, or pass explicit counts for raw neighbors. "
+            "Set discussion=false for hits only."
         )
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
@@ -685,8 +679,8 @@ class HybridSearchSDKToolAdapter:
             sender_user_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             message_types: Annotated[list[str] | None, Field(min_length=1)] = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
-            context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
-            context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
+            context_before: Annotated[int, Field(strict=True, ge=0)] | None = None,
+            context_after: Annotated[int, Field(strict=True, ge=0)] | None = None,
             dense_top_k: Annotated[int, Field(strict=True, ge=1)] = 40,
             discussion: Annotated[bool, Field(strict=True)] = True,
             detail: Literal["index", "full"] = "index",
@@ -951,6 +945,8 @@ class GetRecentMessagesSDKToolAdapter:
         description = (
             "Read chronological messages in a time window for time-determined overviews or topic discovery. "
             "Defaults to last 2 days anchored at archive_latest. Continue with the exact host next_cursor. "
+            "For busy windows where shown_time_span covers only part of the requested range, combine min_chars "
+            "(to scan longer posts across the full window) or execute_sql (for per-group/time breakdowns) with targeted follow-ups. "
             "Pass canonical user_id in sender_user_ids when filtering by a person."
         )
 

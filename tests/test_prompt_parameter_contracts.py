@@ -212,7 +212,9 @@ def test_scalar_schemas_and_legal_arguments_preserve_defaults():
         assert tool.params_json_schema["properties"]["keyword"]["type"] == "string"
         for field in ("context_before", "context_after"):
             schema = tool.params_json_schema["properties"][field]
-            assert schema["minimum"] == 0 and schema["default"] == 0 and "maximum" not in schema
+            assert schema["default"] is None
+            int_branch = next(item for item in schema["anyOf"] if item.get("type") == "integer")
+            assert int_branch["minimum"] == 0 and "maximum" not in int_branch
         response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
         assert response["status"] == "ok"
         assert (handler.calls[0].keyword, handler.calls[0].context_before, handler.calls[0].context_after) == (
@@ -509,6 +511,7 @@ def test_real_scoped_lexical_omission_executes_without_contract_error(adapter, n
         wrapper = ToolContext(context=context, tool_name=name, tool_call_id="default", tool_arguments="{}")
         tool = adapter(app.capability_registry).as_sdk_tool(trusted_max_results=5)
         response = asyncio.run(tool.on_invoke_tool(wrapper, json.dumps({"keyword": "first"})))
-        assert response["status"] == "ok" and response["data"]["shown_messages"] == 1
+        expected_shown = 5 if name == "lexical_search" else 1
+        assert response["status"] == "ok" and response["data"]["shown_messages"] == expected_shown
     finally:
         fixture.tearDown()

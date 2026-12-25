@@ -120,40 +120,56 @@ PUBLIC_SQL_COLUMNS: dict[str, tuple[str, ...]] = {
 PUBLIC_SQL_TABLES = tuple(PUBLIC_SQL_COLUMNS)
 
 
-def _sql_scope_clause(scope: ScopeFilters, alias: str) -> tuple[str, list[object]]:
-    """为 SQL scoped materialization 生成只包含 trusted session/time 边界的 predicate。"""
+def _sql_literal_string(value: str) -> str:
+    """将受信任的 scope 字符串转为只读 TEMP VIEW 常量字面量，拒绝 NUL 字节。"""
+
+    if not isinstance(value, str) or "\x00" in value:
+        raise RetrievalError("SQL scope literal must be a string without NUL bytes")
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_literal_int(value: int) -> str:
+    """将受信任的整数时间边界转为只读 TEMP VIEW 常量字面量。"""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RetrievalError("SQL scope timestamp must be an integer")
+    return str(value)
+
+
+def _sql_scope_clause(scope: ScopeFilters, alias: str) -> str:
+    """为只读 TEMP VIEW 生成只含受信任常量谓词的 scope 子句，让 SQLite 直接复用主表索引。"""
 
     clauses: list[str] = []
-    parameters: list[object] = []
     if scope.session_ids is not None:
-        placeholders = ", ".join("?" for _ in scope.session_ids)
-        clauses.append(f"{alias}.session_id IN ({placeholders})")
-        parameters.extend(scope.session_ids)
+        if not scope.session_ids:
+            return "1 = 0"
+        literals = ", ".join(_sql_literal_string(sid) for sid in scope.session_ids)
+        clauses.append(f"{alias}.session_id IN ({literals})")
     if scope.start_timestamp is not None:
-        clauses.append(f"{alias}.timestamp >= ?")
-        parameters.append(scope.start_timestamp)
+        clauses.append(f"{alias}.timestamp >= {_sql_literal_int(scope.start_timestamp)}")
     if scope.end_timestamp is not None:
-        clauses.append(f"{alias}.timestamp < ?")
-        parameters.append(scope.end_timestamp)
-    return (" AND ".join(clauses) if clauses else "1 = 1"), parameters
+        clauses.append(f"{alias}.timestamp < {_sql_literal_int(scope.end_timestamp)}")
+    return " AND ".join(clauses) if clauses else "1 = 1"
 
 
-def _membership_scope_clause(scope: ScopeFilters, alias: str) -> tuple[str, list[object]]:
-    """按 Membership 的观察区间裁剪 scope table，避免身份查询暴露越界群聊。"""
+def _membership_scope_clause(scope: ScopeFilters, alias: str) -> str:
+    """按 Membership 的观察区间生成只读 TEMP VIEW 谓词，避免身份查询暴露越界群聊。"""
 
     clauses: list[str] = []
-    parameters: list[object] = []
     if scope.session_ids is not None:
-        placeholders = ", ".join("?" for _ in scope.session_ids)
-        clauses.append(f"{alias}.session_id IN ({placeholders})")
-        parameters.extend(scope.session_ids)
+        if not scope.session_ids:
+            return "1 = 0"
+        literals = ", ".join(_sql_literal_string(sid) for sid in scope.session_ids)
+        clauses.append(f"{alias}.session_id IN ({literals})")
     if scope.start_timestamp is not None:
-        clauses.append(f"({alias}.last_seen_timestamp IS NULL OR {alias}.last_seen_timestamp >= ?)")
-        parameters.append(scope.start_timestamp)
+        clauses.append(
+            f"({alias}.last_seen_timestamp IS NULL OR {alias}.last_seen_timestamp >= {_sql_literal_int(scope.start_timestamp)})"
+        )
     if scope.end_timestamp is not None:
-        clauses.append(f"({alias}.first_seen_timestamp IS NULL OR {alias}.first_seen_timestamp < ?)")
-        parameters.append(scope.end_timestamp)
-    return (" AND ".join(clauses) if clauses else "1 = 1"), parameters
+        clauses.append(
+            f"({alias}.first_seen_timestamp IS NULL OR {alias}.first_seen_timestamp < {_sql_literal_int(scope.end_timestamp)})"
+        )
+    return " AND ".join(clauses) if clauses else "1 = 1"
 
 
 def _qualified_columns(table: str, alias: str) -> str:
@@ -196,9 +212,10 @@ def _sql_authorizer(
     first: str | None,
     second: str | None,
     database: str | None,
-    _source: str | None,
+    source: str | None,
     state: dict[str, str],
     allow_main: bool,
+    scoped_internal_views: dict[str, str] | None = None,
 ) -> int:
     """在 SQLite driver 层阻止写操作、内部表访问和 scoped data escape。"""
 
@@ -251,14 +268,30 @@ def _sql_authorizer(
 
     table = first or ""
     column = second or ""
+    internal_views = scoped_internal_views or {}
+    # 内部作用域视图仅用于从公开 temp view 转发到 main，禁止模型直接按名读取，且仅允许其自身读取 main。
+    if table in internal_views:
+        base_table = internal_views[table]
+        allowed_internal_columns = PUBLIC_SQL_COLUMNS[base_table]
+        if column and column not in allowed_internal_columns:
+            state["code"] = SQLSchemaViolation.error_code
+            return sqlite3.SQLITE_DENY
+        if database in {"temp", None} and (source or "").lower() in PUBLIC_SQL_TABLES:
+            return sqlite3.SQLITE_OK
+        state["code"] = SQLScopeViolation.error_code
+        return sqlite3.SQLITE_DENY
+
     allowed_columns = PUBLIC_SQL_COLUMNS.get(table)
     # SQLite 用空列名表示 COUNT(*)/EXISTS 等只需要读取表行的操作；仍要求表本身 public。
     if allowed_columns is None or (column and column not in allowed_columns):
         state["code"] = SQLSchemaViolation.error_code
         return sqlite3.SQLITE_DENY
-    # SQLite 对未限定表名的 READ callback 在当前 driver 返回 None；partial scope 已为全部 public
-    # 表建立同名 temp shadow，因此 None 在该分支只会命中 scoped temp table。
+    # partial scope 下通过每连接随机不可预测命名的内部 temp view 承接 main 读取：
+    # 顶层语句、子查询及与公开表同名的 CTE（SQLite 会把 CTE 名作为 source）均无法命中内部视图名，
+    # 同时公开 temp view 展开后由内部视图名作为 source，保留大小写不敏感表名与主表索引下推。
     if database == "main" and not allow_main:
+        if source in internal_views:
+            return sqlite3.SQLITE_OK
         state["code"] = SQLScopeViolation.error_code
         return sqlite3.SQLITE_DENY
     if database not in {"main", "temp", None}:
