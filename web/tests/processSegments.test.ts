@@ -13,7 +13,7 @@ const hasError = (block: Block) => block.error === true
 describe('buildProcessSegments timeline mode', () => {
   it('groups consecutive process blocks and splits on non-foldable blocks', () => {
     const blocks: Block[] = [
-      { kind: 'route' },
+      { kind: 'narration' },
       { kind: 'thinking' },
       { kind: 'tool' },
       { kind: 'error', text: '失败' },
@@ -27,7 +27,7 @@ describe('buildProcessSegments timeline mode', () => {
   })
 
   it('keeps process-only stream in one active group', () => {
-    const blocks: Block[] = [{ kind: 'route' }, { kind: 'thinking' }]
+    const blocks: Block[] = [{ kind: 'narration' }, { kind: 'thinking' }]
     const segments = buildProcessSegments(blocks, { isFoldable, mode: 'timeline' })
     expect(segments).toHaveLength(1)
     expect(isActiveProcessSegment(segments, 0, true)).toBe(true)
@@ -38,7 +38,7 @@ describe('buildProcessSegments timeline mode', () => {
 describe('buildProcessSegments completed mode', () => {
   it('collapses foldable process blocks into one group while keeping non-foldable blocks visible', () => {
     const blocks: Block[] = [
-      { kind: 'route' },
+      { kind: 'narration' },
       { kind: 'thinking' },
       { kind: 'error', text: '局部错误' },
       { kind: 'tool', error: true },

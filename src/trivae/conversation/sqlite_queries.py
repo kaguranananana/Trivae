@@ -1,5 +1,3 @@
-"""Conversation Store 单 SQL CTE 列表、轻量 scope/context 读取与单行 Artifact 查询辅助。"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -23,8 +21,6 @@ MAX_PREVIEW_CHARS = 160
 def scope_identity_predicate(
     selector: ConversationScopeSelector | None,
 ) -> tuple[str, tuple[object, ...]]:
-    """构造 exact scope identity predicate，严格区分 all 与多群集合。"""
-
     if selector is None:
         return "", ()
     sessions = selector.allowed_session_ids
@@ -48,8 +44,6 @@ def scope_identity_predicate(
 
 
 def format_preview(role: str | None, content: object) -> str | None:
-    """格式化会话最后一条消息的 bounded preview。"""
-
     if not isinstance(content, str):
         return None
     label = "You" if role == "user" else "Assistant"
@@ -69,8 +63,6 @@ def query_conversation_summaries(
     archived: bool = False,
     decode_scope: Callable[[object], ExecutionScope | None],
 ) -> tuple[ConversationSummary, ...]:
-    """用单条 CTE SQL 替代 3N+1 查询，批量返回最近会话摘要。"""
-
     where_clause, selector_params = scope_identity_predicate(selector)
     archive_predicate = "archived_at IS NOT NULL" if archived else "archived_at IS NULL"
     where_clause += (" AND " if where_clause else "WHERE ") + archive_predicate
@@ -158,8 +150,6 @@ def query_single_summary(
     *,
     decode_scope: Callable[[object], ExecutionScope | None],
 ) -> ConversationSummary:
-    """按主键单次 SQL 读取单条会话摘要，供 stream.end / rename 局部更新。"""
-
     row = connection.execute(
         """
         WITH agg AS (
@@ -214,8 +204,6 @@ def query_conversation_scope(
     *,
     decode_scope: Callable[[object], ExecutionScope | None],
 ) -> ExecutionScope | None:
-    """只读单行 scope 快照，不加载历史消息与 AnswerArtifact。"""
-
     row = connection.execute(
         "SELECT scope_snapshot_json FROM conversations WHERE conversation_id = ?",
         (conversation_id,),
@@ -233,8 +221,6 @@ def query_conversation_message(
     decode_scope: Callable[[object], ExecutionScope | None],
     deserialize_artifact: Callable[[str], AnswerArtifact],
 ) -> tuple[ExecutionScope | None, ConversationMessage | None]:
-    """O(1) 读取单条消息及其 AnswerArtifact，避免源消息上下文检查全量反序列化会话。"""
-
     scope = query_conversation_scope(connection, conversation_id, decode_scope=decode_scope)
     row = connection.execute(
         """

@@ -1,5 +1,3 @@
-"""Conversation domain 与 SQLite persistence exports。"""
-
 from .contracts import (
     Conversation,
     ConversationCodecError,

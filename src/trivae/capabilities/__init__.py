@@ -1,5 +1,3 @@
-"""Capability / Tool Layer 的最小实现。"""
-
 from trivae.capabilities.contracts import (
     CapabilityContractError,
     CapabilityMetadata,

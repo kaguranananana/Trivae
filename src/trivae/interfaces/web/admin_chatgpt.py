@@ -1,5 +1,3 @@
-"""管理后台 ChatGPT 订阅账号管理路由（支持本机直连与 Mac 反向桥接双模式）。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -25,8 +23,6 @@ from .admin_auth import AdminAuthGate
 
 
 async def _invalidate_chatgpt_runtimes(application: TrivaeApplication) -> None:
-    """安全淘汰已缓存的 ChatGPT Runtime（在途查询不受中断，待最后一个使用者释放后关闭）。"""
-
     manager = getattr(application, "_runtime_manager", None)
     invalidate = getattr(manager, "invalidate_chatgpt", None)
     if not callable(invalidate):
@@ -102,8 +98,6 @@ def mount_admin_chatgpt_routes(
     application: TrivaeApplication,
     auth: AdminAuthGate,
 ) -> None:
-    """挂载 /api/admin/chatgpt/* 账号查询、一键切号、浏览器授权登录与退出路由。"""
-
     local_lock = asyncio.Lock()
     local_login_tasks: set[asyncio.Task[None]] = set()
     local_login_in_progress = False

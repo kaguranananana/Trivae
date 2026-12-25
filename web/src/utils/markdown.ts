@@ -7,12 +7,9 @@ interface MarkdownRenderEnvironment {
   trustedSpeakers?: readonly string[]
 }
 
-/** answer/thinking 的 Markdown 渲染：禁 HTML，只渲染 canonical trusted URL，保留 LRU 缓存。 */
-
 const md = new MarkdownIt({
   html: false,
   breaks: true,
-  // 不启用 MarkdownIt 的全量 linkify，正文 URL 必须经过 trusted snapshot 精确匹配。
   linkify: false,
   typographer: true,
 })
@@ -21,7 +18,6 @@ const defaultLinkOpen = md.renderer.rules.link_open
 md.renderer.rules.link_open = (tokens, index, options, environment, self) => {
   const token = tokens[index]
   if (token) {
-    // 只有 token 层已经通过 exact trusted URL 校验的链接才会到达这里。
     token.attrSet('target', '_blank')
     token.attrSet('rel', 'noopener noreferrer')
   }
@@ -45,10 +41,6 @@ function normalizedTrustedSpeakers(input: readonly string[] | undefined): string
   return [...unique].sort((a, b) => b.length - a.length || a.localeCompare(b))
 }
 
-/**
- * 确定性切分文本中的已核验 `@昵称` 提及（供对话 Markdown 与日报正文共用）。
- * 跳过反引号代码片段并严守左右边界，避免误伤邮箱 `a@b.com`、代码、`@Alice_dev` 或 `@张三丰` 等前缀撞名。
- */
 export function splitSpeakerMentions(
   text: string,
   speakers: readonly string[] | undefined,
@@ -110,7 +102,6 @@ export function splitSpeakerMentions(
   return segments
 }
 
-/** 先在完整文本上识别代码范围与 `@昵称`，再按空行切分为自然段（避免含空行的围栏代码被拆断）。 */
 export function splitParagraphsWithSpeakers(
   text: string,
   speakers: readonly string[] | undefined,
@@ -157,47 +148,38 @@ function createSpeakerMentionTokens(
 }
 
 export function isHttpUrl(value: string): boolean {
-  // 前端再次确认协议和 percent escape，避免旧 snapshot 的坏值成为导航目标。
   if (!value || value.trim() !== value || INVALID_PERCENT_ESCAPE.test(value)) return false
   try {
     const parsed = new URL(value)
-    // URL 对象只用于验证；href 仍然使用 snapshot 原文，保证 exact canonical contract。
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && md.validateLink(value)
   } catch {
-    // malformed snapshot URL 不是可渲染链接，普通回答文本仍然照常渲染。
     return false
   }
 }
 
 function normalizedTrustedUrls(input: readonly string[] | undefined): string[] {
-  // Set 同时去重，保证同一回答的 cache key 与渲染集合稳定。
   const unique = new Set<string>()
   for (const value of input ?? []) {
     if (isHttpUrl(value)) unique.add(value)
   }
-  // 统一排序只用于 cache key；匹配阶段会按长度重新排序以处理 URL 前缀关系。
   return [...unique].sort()
 }
 
 function isContinuationAfter(text: string, end: number): boolean {
   const next = text[end]
   if (!next) return false
-  // query、fragment、路径和 ASCII 单词字符继续出现时，不能把 trusted URL 的短前缀单独链接。
   if (ASCII_URL_CONTINUATION.test(next)) return true
-  // 句末的单独句号是边界，但 `.html` 这类 ASCII 扩展仍属于同一个错误 token。
   return next === '.' && ASCII_WORD.test(text[end + 1] ?? '')
 }
 
 function isContinuationBefore(text: string, start: number): boolean {
   const previous = text[start - 1]
-  // 不在 ASCII 单词中间插入链接；中文相邻文本可以作为自然边界。
   return previous !== undefined && ASCII_WORD.test(previous)
 }
 
 function findTrustedUrlAt(text: string, start: number, trustedUrls: readonly string[]): string | null {
   for (const url of trustedUrls) {
     if (!text.startsWith(url, start)) continue
-    // 同时检查前后边界，避免只匹配 canonical URL 的 substring/prefix。
     if (isContinuationBefore(text, start) || isContinuationAfter(text, start + url.length)) continue
     return url
   }
@@ -208,7 +190,6 @@ function createTrustedLinkTokens(
   url: string,
   tokenConstructor: StateCore['Token'],
 ): Token[] {
-  // 用 Markdown token 构造链接，让 renderer 继续负责 HTML escaping 和属性输出。
   const linkOpen = new tokenConstructor('link_open', 'a', 1)
   linkOpen.attrSet('href', url)
   const linkText = new tokenConstructor('text', '', 0)
@@ -229,7 +210,6 @@ function linkifyTrustedText(
     let matchStart = -1
     let matchUrl: string | null = null
 
-    // 从当前游标向后扫描，保证先处理最早出现的 URL；同一位置由 helper 选择最长 URL。
     for (let candidateStart = cursor; candidateStart < text.length; candidateStart += 1) {
       const candidateUrl = findTrustedUrlAt(text, candidateStart, trustedUrls)
       if (candidateUrl !== null) {
@@ -241,7 +221,6 @@ function linkifyTrustedText(
 
     if (matchStart < 0 || matchUrl === null) break
 
-    // 普通文本先原样保留，只有 exact trusted URL 片段转换成链接 token。
     if (matchStart > cursor) {
       const textToken = new tokenConstructor('text', '', 0)
       textToken.content = text.slice(cursor, matchStart)
@@ -251,7 +230,6 @@ function linkifyTrustedText(
     cursor = matchStart + matchUrl.length
   }
 
-  // 把最后未匹配的正文保留为普通 text token。
   if (cursor < text.length) {
     const textToken = new tokenConstructor('text', '', 0)
     textToken.content = text.slice(cursor)
@@ -263,7 +241,6 @@ function linkifyTrustedText(
 const INLINE_CITE_ONLY_RE = /\[\[cite:(\d+)\]\]/g
 const STREAMING_HANDLE_RE = /[ \t]*(?:\[\s*(?:(?:来源|见)\s*[:：]?\s*)?[msw]\d+-\d+(?:\s*[,，、;；]\s*[msw]\d+-\d+)*\s*\]|\(\s*(?:(?:来源|见)\s*[:：]?\s*)?[msw]\d+-\d+(?:\s*[,，、;；]\s*[msw]\d+-\d+)*\s*\)|（\s*(?:(?:来源|见)\s*[:：]?\s*)?[msw]\d+-\d+(?:\s*[,，、;；]\s*[msw]\d+-\d+)*\s*）)/g
 
-/** 拆分带前置引用块的用户追问（`> 引用...\n\n追问正文`），供气泡优雅分层渲染。 */
 export function splitQuotedUserMessage(content: string): { quote: string | null; body: string } {
   if (!content.startsWith('> ')) return { quote: null, body: content }
   const lines = content.split('\n')
@@ -280,22 +257,18 @@ export function splitQuotedUserMessage(content: string): { quote: string | null;
   return { quote, body }
 }
 
-/** 清理正文里的内部 `[[cite:N]]` 标记，供剪贴板复制使用。 */
 export function stripInlineCitations(text: string): string {
   return text.replace(INLINE_CITE_ONLY_RE, '')
 }
 
-/** 把 `[[cite:N]]` 转为可读角标 `[N]`，便于连同命中消息一并粘贴给其他模型参考。 */
 export function formatInlineCitationsForCopy(text: string): string {
   return text.replace(INLINE_CITE_ONLY_RE, '[$1]')
 }
 
-/** 隐藏流式输出尚未最终编译的原始 handle（如 `[m3-5]`、`（m3-5、m3-6）`）。 */
 export function stripStreamingHandles(text: string): string {
   return text.replace(STREAMING_HANDLE_RE, '')
 }
 
-/** 提取正文里已被行内绑定的来源序号集合。 */
 export function extractInlineCitationIndices(text: string): Set<number> {
   const indices = new Set<number>()
   for (const match of text.matchAll(INLINE_CITE_ONLY_RE)) {
@@ -482,7 +455,6 @@ export function renderMarkdown(
 ): string {
   if (!text) return ''
 
-  // cache key 必须同时包含正文、trustedUrls 和 trustedSpeakers，防止不同来源集合串用 HTML。
   const normalizedUrls = normalizedTrustedUrls(trustedUrls)
   const normalizedSpeakers = normalizedTrustedSpeakers(trustedSpeakers)
   const cacheKey = JSON.stringify([text, normalizedUrls, normalizedSpeakers])

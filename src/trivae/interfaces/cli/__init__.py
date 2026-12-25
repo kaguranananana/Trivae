@@ -1,5 +1,3 @@
-"""Trivae CLI：只做参数解析、Application 调用和结果投影。"""
-
 from __future__ import annotations
 
 import argparse
@@ -33,9 +31,6 @@ _WEB_CLASSIFIED_ERRORS = (
 
 
 def _run_web_command(args: argparse.Namespace) -> int:
-    """启动 Local Web UI；执行链路仍然完全复用 Application。"""
-
-    # 延迟导入保持其他 CLI 子命令不加载 FastAPI。
     from trivae.interfaces.web.server import WebServerSettings, run_web_server
 
     try:
@@ -56,25 +51,17 @@ def _run_web_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """执行 CLI；已分类 ingestion error 转成非零状态，未知异常继续暴露。"""
-
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "digest":
         from trivae.interfaces.digest_cli import run_digest_command
 
         return run_digest_command(args)
-    if args.command == "memory":
-        from trivae.interfaces.memory_cli import run_memory_command
-
-        return run_memory_command(args)
     if args.command == "import-once":
-        # 轻量 Composition Root 仍使用 SharedImporter，不初始化 Evaluation 或模型。
         from trivae.interfaces.import_once_cli import run_import_once_command
 
         return run_import_once_command(args)
     if args.command == "auth":
-        # OAuth 生命周期由独立认证模块拥有，CLI 不接触或打印 Token。
         from trivae.interfaces.auth_cli import run_auth_command
 
         return run_auth_command(args)
@@ -129,11 +116,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
-        # Application 负责 lifecycle，CLI 不直接创建 Parser/Store，也不复制导入语义。
         with create_application(args.database) as application:
             summary = application.import_directory(args.raw_dir)
     except IngestionError as exc:
-        # 已分类错误需要给调用方可读信息；未知异常不在这里被吞掉。
         print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
 

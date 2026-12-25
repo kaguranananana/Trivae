@@ -20,13 +20,9 @@ from trivae.query.streaming import (
 
 
 class _StreamingAnswerRuntime:
-    """输出真实 RuntimeEvent 顺序，验证 Application 不逐 token 提交 Conversation。"""
-
     _artifact = "### 第一节\n\n第一段\n\n### 第二节\n\n第二段"
 
     async def stream(self, request):
-        """把原生 Markdown 回答切成多个 provider delta，并只返回一个 terminal result。"""
-
         yield RuntimeEvent("run_started", "test", "stream-model", 1, run_id="stream-run")
         yield RuntimeEvent("turn_started", "test", "stream-model", 2, run_id="stream-run")
         yield RuntimeEvent("thinking_delta", "test", "stream-model", 3, text="检索证据", run_id="stream-run")
@@ -54,8 +50,6 @@ class _StreamingAnswerRuntime:
         yield RuntimeEvent("completed", "test", "stream-model", 8, result=result, run_id="stream-run")
 
     async def run(self, request):
-        """非 streaming caller 仍可按同一 Runtime contract 完整消费 terminal。"""
-
         terminal = None
         async for event in self.stream(request):
             if event.result is not None:
@@ -66,13 +60,9 @@ class _StreamingAnswerRuntime:
 
 
 class _LongRunOnlyRuntime:
-    """不产生 delta 的 runtime，用于验证 normal Trace 截断不污染 authoritative live answer。"""
-
     answer = "长答案" * 240
 
     async def run(self, request):
-        """返回 Finalizer 可接受的 plain text，正文长度显著超过 normal capture 上限。"""
-
         return RuntimeResult(
             final_answer=self.answer,
             provider="test",
@@ -84,11 +74,7 @@ class _LongRunOnlyRuntime:
 
 
 class _SafeFailedRuntime:
-    """返回 Runtime-owned 安全错误文案，验证 terminal live event 不丢失信息。"""
-
     async def run(self, request):
-        """错误正文已经过 Runtime adapter 边界归一化，不包含 provider exception body。"""
-
         from trivae.query.runtime.contracts import RuntimeErrorInfo
 
         return RuntimeResult(
@@ -106,8 +92,6 @@ class _SafeFailedRuntime:
 
 
 class _BrokenTraceStore:
-    """只模拟持久化失败，证明 live observer 不依赖 SQLite polling。"""
-
     def create_trace(self, trace_id, request_id, profile, started_at):
         raise OSError("create unavailable")
 
@@ -132,8 +116,6 @@ def _normalized_event(
     parent_operation_id: str | None = None,
     failure: FailureInfo | None = None,
 ) -> NormalizedQueryEvent:
-    """构造固定 normalized fact，测试 Query adapter 不依赖 Store replay。"""
-
     return NormalizedQueryEvent(
         schema_version=1,
         event_id=f"event-{sequence}",
@@ -155,8 +137,6 @@ def _normalized_event(
 
 
 class ProviderDeltaNormalizationTests(unittest.TestCase):
-    """SDK public reasoning/content delta 在 Runtime adapter 边界完成归一化。"""
-
     def _event(self, event_type: str, delta: object = None) -> object:
         return SimpleNamespace(data=SimpleNamespace(type=event_type, delta=delta))
 
@@ -169,8 +149,6 @@ class ProviderDeltaNormalizationTests(unittest.TestCase):
             self._event("response.output_text.delta", '{"content_blocks"')
         )
 
-        # 2026-08-27 Web UI reasoning visibility contract：provider/SDK 实际下发的
-        # reasoning text 属于合法可获得内容，按 provider_reasoning 透传（不再丢弃）。
         self.assertEqual(summary, ("thinking_summary", "分析问题"))
         self.assertEqual(reasoning, ("reasoning_text", "继续分析"))
         self.assertEqual(answer, ("content", '{"content_blocks"'))
@@ -184,8 +162,6 @@ class ProviderDeltaNormalizationTests(unittest.TestCase):
 
 
 class MarkdownAnswerStreamingTests(unittest.TestCase):
-    """原生 Markdown 流式透传：跨任意分片保留内容、修剪首尾空白，且含花括号/引号不崩溃。"""
-
     def _stream(self, raw: str, *, chunk_width: int = 7, provisional: bool = False) -> str:
         events: list[QueryStreamEvent] = []
         adapter = QueryStreamAdapter(events.append, provisional_answer_streaming=provisional)
@@ -211,14 +187,11 @@ class MarkdownAnswerStreamingTests(unittest.TestCase):
                 )
 
     def test_unclosed_braces_never_fail_streaming(self) -> None:
-        # 复现云端 trace-6d25 故障触发条件：未闭合大括号文本绝不会在流式阶段抛出异常杀死主链路。
         raw = '{"claims":[{"text":"未闭合{"nested":[1,2'
         self.assertEqual(self._stream(raw, chunk_width=5, provisional=True), raw)
 
 
 class QueryStreamProjectionTests(unittest.TestCase):
-    """Runtime 与 normalized 两个真实来源共享一个 live sequence。"""
-
     def test_multi_tool_projection_preserves_source_order_and_real_stats(self) -> None:
         events: list[QueryStreamEvent] = []
         adapter = QueryStreamAdapter(events.append, trace_id="trace-stream")
@@ -308,8 +281,6 @@ class QueryStreamProjectionTests(unittest.TestCase):
         self.assertEqual(events[7].thinking_visibility, "public_summary")
 
     def test_turn_tool_boundaries_form_distinct_thinking_segments(self) -> None:
-        """多 Tool 回合必须保留三个独立 Thinking 生命周期，不能回写第一段。"""
-
         events: list[QueryStreamEvent] = []
         adapter = QueryStreamAdapter(events.append)
         for turn, tool_id in ((1, "tool:a"), (2, "tool:b")):
@@ -407,8 +378,6 @@ class QueryStreamProjectionTests(unittest.TestCase):
             application.close()
 
     def test_tool_turn_provisional_text_is_not_projected_as_answer(self) -> None:
-        """Tool 前的模型说明不冒充答案，只有无 Tool 的最终 turn 才进入 live answer。"""
-
         events: list[QueryStreamEvent] = []
         adapter = QueryStreamAdapter(events.append)
         adapter.handle_runtime_event(RuntimeEvent("turn_started", "test", "model", 1))

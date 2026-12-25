@@ -1,5 +1,3 @@
-"""Agent-facing capabilities 共用的 trusted scope enforcement。"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
@@ -28,8 +26,6 @@ CapabilitySearchInput = SearchMessagesInput | SemanticSearchInput | HybridSearch
 
 
 def scope_filters(scope: ExecutionScope) -> ScopeFilters:
-    """把 Application trusted scope 投影为 Retrieval 共用的只读过滤。"""
-
     return ScopeFilters(
         session_ids=scope.allowed_session_ids,
         start_timestamp=scope.start_timestamp,
@@ -43,8 +39,6 @@ class _HasSessionIds(Protocol):
 
 
 def effective_sessions(request: _HasSessionIds, scope: ExecutionScope) -> tuple[str, ...] | None:
-    """显式 session filter 必须是 trusted scope 的子集。"""
-
     if scope.allowed_session_ids is None:
         return request.session_ids
     if request.session_ids is None:
@@ -56,8 +50,6 @@ def effective_sessions(request: _HasSessionIds, scope: ExecutionScope) -> tuple[
 
 
 def effective_start(request: CapabilitySearchInput, scope: ExecutionScope) -> int | None:
-    """输入时间范围不能向 trusted scope 之前扩展。"""
-
     start = request.start_timestamp if request.start_timestamp is not None else scope.start_timestamp
     if scope.start_timestamp is not None and (start is None or start < scope.start_timestamp):
         raise CapabilityScopeError("requested start timestamp is outside trusted scope")
@@ -65,8 +57,6 @@ def effective_start(request: CapabilitySearchInput, scope: ExecutionScope) -> in
 
 
 def effective_end(request: CapabilitySearchInput, scope: ExecutionScope) -> int | None:
-    """输入时间范围不能向 trusted scope 之后扩展。"""
-
     end = request.end_timestamp if request.end_timestamp is not None else scope.end_timestamp
     if scope.end_timestamp is not None and (end is None or end > scope.end_timestamp):
         raise CapabilityScopeError("requested end timestamp is outside trusted scope")
@@ -77,8 +67,6 @@ def absolute_time_range(
     start_timestamp: int | None,
     end_timestamp: int | None,
 ) -> dict[str, object]:
-    """把显式 absolute scope 统一投影为 Host-owned 时间事实。"""
-
     result: dict[str, object] = {
         "kind": "absolute",
         "anchor": "request",
@@ -101,8 +89,6 @@ def search_scope(
     scope: ExecutionScope,
     retrieval: LexicalRetrieval | SemanticRetrieval | HybridRetrieval,
 ) -> tuple[ScopeFilters, dict[str, object] | None]:
-    """三个搜索入口共享群和时间边界，只有滚动窗口才需要查询归档锚点。"""
-
     sessions = effective_sessions(request, scope)
     if request.time_range is None:
         start = effective_start(request, scope)
@@ -130,8 +116,6 @@ def resolve_relative_time_range(
     *,
     latest_timestamp: int | None,
 ) -> ResolvedTimeRange | None:
-    """把模型相对时间意图解析成当前 trusted scope 内的绝对区间。"""
-
     if request.time_range is None:
         return None
     if latest_timestamp is None:
@@ -151,6 +135,4 @@ def resolve_relative_time_range(
 
 
 def effective_member_sessions(request: FindMembersInput, scope: ExecutionScope) -> tuple[str, ...] | None:
-    """成员查询的 session filter 必须是 trusted access scope 的子集。"""
-
     return effective_sessions(request, scope)

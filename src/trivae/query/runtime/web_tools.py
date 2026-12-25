@@ -1,5 +1,3 @@
-"""将 web_search / web_fetch Capability 接入 OpenAI Agents SDK Function Tool。"""
-
 from __future__ import annotations
 
 from typing import Annotated, Any
@@ -22,8 +20,6 @@ from trivae.query.runtime.openai_tools import _bounded_limit, _execute_sdk_tool,
 
 
 class WebSearchSDKToolAdapter:
-    """把 web_search 接入统一 Runtime/Evidence 预算链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
@@ -68,8 +64,6 @@ class WebSearchSDKToolAdapter:
 
 
 class WebFetchSDKToolAdapter:
-    """把 web_fetch 接入统一 Runtime/Evidence 预算链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
@@ -107,8 +101,6 @@ class WebFetchSDKToolAdapter:
 
 
 def web_tool_specs() -> tuple[tuple[str, type[Any], bool], ...]:
-    """供 Runtime 注册表挂载联网工具适配器的单点入口。"""
-
     return (
         ("web_search", WebSearchSDKToolAdapter, True),
         ("web_fetch", WebFetchSDKToolAdapter, False),

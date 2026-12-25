@@ -1,9 +1,3 @@
-"""OneBot 11 实时群消息归一化与 SQLite 入库适配器。
-
-只处理标准 OneBot 11 事件语义，不绑定 NapCat / Lagrange / LLOneBot 等具体协议端；
-与 QQChatExporter 历史导入共用同一个 Canonical Store 与词法增量水位。
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,8 +40,6 @@ ONEBOT_PLATFORM = "qq"
 
 @dataclass(frozen=True)
 class OneBotIngestOutcome:
-    """单条 OneBot 11 事件的处理结果。"""
-
     status: Literal["inserted", "duplicate", "conflict", "recalled", "ignored"]
     reason: str | None = None
     session_id: str | None = None
@@ -68,11 +60,6 @@ def normalize_onebot_group_event(
     record_index: int,
     resolved_sender: _ResolvedSender | None = None,
 ) -> tuple[SourceDescriptor, ChatSession, CanonicalMessage, str | None]:
-    """将单条 OneBot 11 群消息事件归一化为 Canonical Model。
-
-    返回值第 4 项为事件显式携带的群名（缺失时为 None，避免覆盖历史已知群名）。
-    """
-
     group_id = require_positive_id(event.get("group_id"), "group_id")
     sender_uin = require_positive_id(event.get("user_id"), "user_id")
     self_uin = optional_text(event.get("self_id"))
@@ -163,8 +150,6 @@ def normalize_onebot_group_event(
 
 
 class OneBotIngestService:
-    """线程安全的 OneBot 11 实时事件入库服务。"""
-
     def __init__(
         self,
         database_path: Path,
@@ -204,16 +189,12 @@ class OneBotIngestService:
 
     @property
     def allowed_group_ids(self) -> frozenset[str]:
-        """返回当前生效的白名单群号（结合启动配置与控制面热更新；未授权时为空集）。"""
-
         return effective_ingest_group_ids(
             control_store=self._control_store,
             startup_allowed_group_ids=self._allowed_group_ids,
         )
 
     def latest_group_timestamp_ms(self, group_id: str) -> int | None:
-        """读取指定群在 Canonical Store 中的最新消息时间戳（毫秒）。"""
-
         session_id = f"{ONEBOT_PLATFORM}:{group_id}"
         with self._lock:
             row = self._store.connection.execute(
@@ -225,8 +206,6 @@ class OneBotIngestService:
         return int(row["latest_ts"])
 
     def ingest_event(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:
-        """处理单条 OneBot 11 事件：群消息写入 Canonical Store 并增量同步词法索引。"""
-
         if not isinstance(event, Mapping):
             raise RecordValidationError("OneBot event must be a JSON object")
 
@@ -261,13 +240,6 @@ class OneBotIngestService:
         session_id: str,
         source_message_id: str,
     ) -> _ResolvedSender | None:
-        """按已落库消息与 QQ 号确定性复用 users 身份。
-
-        - 若同一 `(session_id, source_message_id)` 已按相同 QQ 号入库，原样重投固定沿用原身份，
-          不因后续补采新增 `qq:uid:*` 或 `qq:uin:*` 记录而触发假 `conflict`。
-        - 新消息优先复用已有 `qq:uid:*`（与 QCE `uid` 优先口径一致），避免拆裂历史成员。
-        """
-
         existing_msg = self._store.connection.execute(
             """
             SELECT m.sender_user_id, m.sender_platform_id, COALESCE(u.remark, m.sender_remark) AS remark
@@ -304,7 +276,6 @@ class OneBotIngestService:
         if row is None:
             return None
         raw_platform_id = None if row["platform_user_id"] is None else str(row["platform_user_id"])
-        # SQLiteCanonicalStore 为无 uid 的用户写入合成 key `uin:<uin>`，消息投影中 sender_platform_id 仍应为 None。
         platform_user_id = None if raw_platform_id is None or raw_platform_id.startswith("uin:") else raw_platform_id
         return _ResolvedSender(
             user_id=str(row["user_id"]),
@@ -366,7 +337,6 @@ class OneBotIngestService:
                         revision_before=revision_before,
                     )
                 elif self._current_revision() != revision_before:
-                    # 仅群名变更推进 canonical_revision 且未修改消息正文时同步词法水位。
                     lexical_synced = sync_lexical_metadata_revision(
                         self._store.connection,
                         revision_before=revision_before,

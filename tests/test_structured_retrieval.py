@@ -19,8 +19,6 @@ from trivae.retrieval.structured import (
 
 
 class _StructuredRetrievalFixture:
-    """用两个 session 固定 M2.0/M2.1 的 scope、ordering 与 aggregate 契约。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         directory = Path(self.temporary.name)
@@ -81,8 +79,6 @@ class _StructuredRetrievalFixture:
 
 
 class StructuredRetrievalTests(_StructuredRetrievalFixture, unittest.TestCase):
-    """M2.0/M2.1 结构化检索与聚合契约测试。"""
-
     def test_session_source_and_reply_filters_are_isolated(self) -> None:
         source_a = self.retrieval.retrieve_messages(
             MessageQuery(session_ids=("qq:100",), source_message_id="shared-source")
@@ -222,8 +218,6 @@ class StructuredRetrievalTests(_StructuredRetrievalFixture, unittest.TestCase):
                     make_query()
 
     def test_range_does_not_include_previous_message_with_same_timestamp_and_seq(self) -> None:
-        """同 timestamp/seq 的真实 QQ 消息仍必须按 internal ID 精确截取。"""
-
         from trivae.bootstrap.application import create_application
 
         with tempfile.TemporaryDirectory() as temporary:

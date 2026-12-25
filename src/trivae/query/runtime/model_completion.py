@@ -1,5 +1,3 @@
-"""One-shot JSON completions for independent evaluators, using the configured provider."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -23,8 +21,6 @@ from trivae.query.runtime.provider_models import (
 
 
 class ModelCompletionError(CompletionProviderError):
-    """A sanitized one-shot completion failure with provider diagnostics."""
-
     def __init__(self, message: str, observation: dict[str, object]) -> None:
         super().__init__(message, stops_inference=observation.get("status_code") in (401, 402, 403, 429))
         self.observation = observation
@@ -32,8 +28,6 @@ class ModelCompletionError(CompletionProviderError):
 
 @dataclass(frozen=True)
 class ModelCompletion:
-    """Provider receipt before JSON validation. Empty responses can still carry paid usage."""
-
     content: str | None
     provider: str
     model: str
@@ -46,7 +40,6 @@ class ModelCompletion:
     response_id: str | None = None
 
     def require_content(self) -> str:
-        """Reject missing JSON only after evaluators have had a chance to save the receipt."""
         if self.content is None or not self.content.strip():
             raise ModelCompletionError("Judge returned no JSON content", {
                 "provider": self.provider, "model": self.model, "finish_reason": self.finish_reason,
@@ -61,8 +54,6 @@ async def complete_json(
     system_prompt: str,
     user_prompt: str,
 ) -> ModelCompletion:
-    """Request one JSON object; subscription models use OAuth and the official Responses stream."""
-
     if settings.provider == "chatgpt-plan":
         return await _complete_chatgpt(settings, system_prompt=system_prompt, user_prompt=user_prompt)
     return await _complete_api_key(
@@ -200,8 +191,6 @@ async def _complete_api_key(
 
 
 def completion_record(completion: ModelCompletion) -> dict[str, object]:
-    """Project the saved response fields without any authorization header or credential."""
-
     return {
         "provider": completion.provider,
         "model": completion.model,
@@ -217,8 +206,6 @@ def completion_record(completion: ModelCompletion) -> dict[str, object]:
 
 
 def _safe_transport(value: dict[str, object]) -> dict[str, object]:
-    """Keep only non-secret transport facts from the existing OAuth Responses boundary."""
-
     allowed = {"status_code", "request_id", "response_id", "terminal_event", "stream_completed", "chunk_count"}
     return {key: item for key, item in value.items() if key in allowed}
 

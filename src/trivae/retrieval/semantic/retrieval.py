@@ -1,5 +1,3 @@
-"""Semantic ANN candidate retrieval、canonical range recovery 与 bounded context expansion。"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -41,8 +39,6 @@ from trivae.retrieval.timing import RetrievalTimer
 
 @dataclass(frozen=True)
 class _RecoveredCandidate:
-    """保留既有 dense 候选与已通过硬过滤的正文，不引入额外召回来源。"""
-
     candidate: SemanticIndexCandidate
     messages: tuple[MessageProjection, ...]
     matching_messages: tuple[MessageProjection, ...]
@@ -50,8 +46,6 @@ class _RecoveredCandidate:
 
 
 class SemanticRetrieval:
-    """只消费独立 vector store 与 canonical read port，不实现 lexical/hybrid fallback。"""
-
     def __init__(
         self,
         repository: CanonicalReadRepository,
@@ -75,8 +69,6 @@ class SemanticRetrieval:
 
     @property
     def identity(self) -> SemanticIndexIdentity:
-        """使用与 Builder 完全相同的 identity 组合规则。"""
-
         return SemanticIndexIdentity(
             database_identity=self.database_identity,
             embedding=self.provider.identity,
@@ -85,8 +77,6 @@ class SemanticRetrieval:
         )
 
     def search(self, query: SemanticQuery) -> SemanticRetrievalResult:
-        """执行 dense candidate → canonical filters → range/context recovery 主链路。"""
-
         timer = RetrievalTimer()
         identity = self.identity
         state = self.store.state()
@@ -94,7 +84,6 @@ class SemanticRetrieval:
             raise SemanticIndexUnavailable("semantic index is unavailable; build it first")
         if state.identity.serialized != identity.serialized:
             raise SemanticIndexStale("semantic index identity is stale; rebuild it")
-        # 在 query embedding 前拒绝不可查询终态，避免 building/failed 状态仍加载模型。
         if state.status == "building":
             raise SemanticIndexUnavailable("semantic index is building")
         if state.status == "failed":
@@ -109,8 +98,6 @@ class SemanticRetrieval:
             lag_revisions = canonical_revision - state.canonical_revision
             lagging_tail = False
             if lag_message_count != 0 or lag_revisions != 0:
-                # 仅当所有变更（含新消息入库、热尾撤回/更新）的旧/新时间戳都严格晚于各群已索引尾端时，
-                # 已索引 chunk 才完全未受污染，允许热尾容忍；任何影响已索引区间的改/删/迟到补录或整群改名必须判 stale。
                 if lag_message_count < 0 or lag_revisions <= 0:
                     raise SemanticIndexStale("canonical message content changed; rebuild semantic index")
                 min_affected_timestamps = self.repository.session_change_min_timestamps(
@@ -133,7 +120,6 @@ class SemanticRetrieval:
             raise ValueError("semantic query limit must be present after validation")
         timer.mark("freshness")
         query_vector = self.provider.embed_query(query.query)
-        # ANN k 是 bounded candidate pool，不将它误称为全局精确 total hits。
         timer.mark("embedding")
         candidate_pool = min(max(query.dense_top_k, limit * 4), 1000)
         candidates = self.store.dense_search(
@@ -147,11 +133,9 @@ class SemanticRetrieval:
 
         timer.mark("dense_search")
         recovered_candidates: list[_RecoveredCandidate] = []
-        # 完整查询串只在真实正文里匹配；不使用预览、群名、昵称或 embedding header。
         literal_query = query.query.casefold()
         for candidate in candidates:
             messages = self._read_candidate_messages(candidate)
-            # chunk 只要求与时间范围相交；真正交给回答模型的正文必须逐条满足外层 scope。
             messages = tuple(message for message in messages if self._within_scope(message, query))
             matching_messages = self._matching_query_messages(messages, query)
             if not matching_messages:
@@ -165,7 +149,6 @@ class SemanticRetrieval:
                 _RecoveredCandidate(candidate, messages, matching_messages, literal_message_ids)
             )
 
-        # 先完成现有有界池的硬过滤，再排序和取 limit，避免池内真实短语证据被提前截掉。
         timer.mark("recovery")
         ranked_candidates = sorted(
             recovered_candidates,
@@ -181,9 +164,7 @@ class SemanticRetrieval:
             candidate = recovered.candidate
             messages = recovered.messages
             matching_messages = recovered.matching_messages
-            # 仅按 occurrence ID 消除 overlap 重复；不同父消息/群的同文转发仍各自保留。
             message_ids = tuple(message.internal_message_id for message in matching_messages)
-            # 每个新命中段至少有一条不同的可引用原文。优先选该段的字面匹配，避免长段挤走后面的讨论。
             representative = next(
                 (mid for mid in (*recovered.literal_message_ids, *message_ids) if mid not in ranked_message_ids), None
             )
@@ -191,9 +172,7 @@ class SemanticRetrieval:
                 continue
             representatives.append(representative)
             ranked_message_ids.update(dict.fromkeys(message_ids))
-            # 按重排后的候选和 occurrence 顺序保存真实字面证据，后续容量裁剪优先保留它们。
             preferred_message_ids.update(dict.fromkeys(recovered.literal_message_ids))
-            # 邻居窗口的两端必须是真实命中，避免拿其他发送者作为受限 context 的 anchor。
             first_match = messages.index(matching_messages[0])
             last_match = messages.index(matching_messages[-1])
             core = messages[first_match : last_match + 1]
@@ -230,23 +209,18 @@ class SemanticRetrieval:
             ranges,
             before=query.context_before,
             after=query.context_after,
-            # 保留 semantic 的 bounded context 语义，同时不越过 ToolResultRecord 的 item bound。
             limit=min(query.message_limit, self.expansion_message_limit),
             scope=context_scope(query),
             preferred_primary_message_ids=priority,
-            # 请求上下文时，语义命中的明确回复与词法命中使用相同的关系恢复策略。
             include_direct_replies=True,
             preloaded_cores=tuple(recovered_cores),
         )
-        # 邻居同样只能来自请求 scope；内部原始时间不参与当前群的时间过滤。
         expanded_messages = tuple(
             message for message in expansion.messages if self._within_scope(message, query)
         )
         expanded_ids = {message.internal_message_id for message in expanded_messages}
-        # 只将实际返回的字面 occurrence 交给 Host；未通过过滤或已被容量省略的 ID 不形成来源。
         literal_message_ids = tuple(message_id for message_id in preferred_message_ids if message_id in expanded_ids)
         retained_core_ids = set(expansion.primary_message_ids) & expanded_ids
-        # 空 messages 是源文件的信息缺口，不能因本次没有命中就宣称检索覆盖完整。
         timer.mark("context")
         missing_forward_nodes = self.repository.forward_content_gaps(query)
         timer.mark("forward_gaps")
@@ -274,7 +248,6 @@ class SemanticRetrieval:
             returned_messages=len(expanded_messages),
             coverage=Coverage(
                 status="partial" if partial else "complete",
-                # 源文件空节点与 ANN 容量限制不会把一个 completed index 变成未建完的 index。
                 basis=(
                     "canonical_plus_partial_semantic_index"
                     if state.status == "partial"
@@ -327,8 +300,6 @@ class SemanticRetrieval:
         )
 
     def _read_candidate_messages(self, candidate: SemanticIndexCandidate) -> tuple[MessageProjection, ...]:
-        """从 semantic range 恢复 canonical projection，拒绝把 chunk 当 citation source。"""
-
         try:
             session_id = candidate.session_id
             start_message_id = candidate.start_message_id
@@ -359,8 +330,6 @@ class SemanticRetrieval:
 
     @staticmethod
     def _within_scope(message: MessageProjection, query: SemanticQuery) -> bool:
-        """在候选与邻居恢复后复核当前群和半开转发时间区间。"""
-
         if query.session_ids is not None and message.session_id not in query.session_ids:
             return False
         if query.start_timestamp is not None and message.timestamp < query.start_timestamp:
@@ -373,8 +342,6 @@ class SemanticRetrieval:
     def _matching_query_messages(
         messages: Sequence[MessageProjection], query: SemanticQuery
     ) -> tuple[MessageProjection, ...]:
-        """逐条复核无法下推到 vec0 的字段，只有真实符合条件的 occurrence 才标为命中。"""
-
         matched: list[MessageProjection] = []
         for message in messages:
             if query.sender_user_ids is not None and message.sender_user_id not in query.sender_user_ids:

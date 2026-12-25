@@ -1,80 +1,25 @@
-"""一轮回答的 bounded 过程摘要收集（UI-neutral）。
-
-该收集器只消费 ``QueryStreamEvent`` 中真实发生的事实，把 router/plan/thinking/tool/
-retrieval/usage/error 压缩成普通值 mapping，供 Conversation 持久化与各 interface 回放。
-它不生成任何不存在的过程步骤，也不把 provider 之外的内容伪装成 reasoning。
-"""
-
 from __future__ import annotations
 
 from typing import Literal, Mapping
 
 from trivae.query.streaming import QueryStreamEvent
 
-# conversation 内保存的 thinking 文本按段有界；完整事实仍在 provider stream/Trace 边界内，
-# 截断以显式 flag 暴露，回放 UI 必须展示"已截断"。
 MAX_THINKING_SEGMENT_CHARS = 1_500
 MAX_TOOL_ARGUMENT_JSON_CHARS = 1_200
-MAX_PLAN_STEPS = 20
 MAX_PROCESS_STEPS = 64
 
 
 class TurnProcessCollector:
-    """按 sequence 顺序收集一轮 Query 的过程事实，输出 bounded JSON-ready mapping。"""
-
     def __init__(self) -> None:
-        self._router: dict[str, object] | None = None
-        self._plan: dict[str, object] | None = None
         self._steps: list[dict[str, object]] = []
         self._tools_by_call_id: dict[str, dict[str, object]] = {}
         self._usage: dict[str, object] | None = None
         self._error: dict[str, object] | None = None
         self._status: Literal["completed", "failed", "aborted"] | None = None
-        # thinking 段在 started 与 completed 之间积累文本；visibility 由 delta 提供。
         self._thinking_index: int | None = None
         self._search_hit_messages: int | None = None
 
     def handle(self, event: QueryStreamEvent) -> None:
-        """消费一个 live event；未知类型不产生伪造步骤。"""
-
-        if event.type == "route.completed":
-            metadata = event.metadata
-            self._router = {
-                "route": event.route,
-                "reason": metadata.get("reason"),
-                "confidence": metadata.get("confidence"),
-                "source": metadata.get("source"),
-                "degradation_code": metadata.get("degradation_code"),
-                "duration_ms": event.duration_ms,
-            }
-            return
-        if event.type == "plan.completed" and event.plan is not None:
-            plan = event.plan
-            steps = plan.get("steps")
-            self._plan = {
-                "title": plan.get("title"),
-                "intent": plan.get("intent"),
-                "step_count": plan.get("step_count"),
-                "success_criteria": plan.get("success_criteria"),
-                "steps": [
-                    {
-                        "goal": step.get("goal"),
-                        "suggested_tools": step.get("suggested_tools"),
-                        "evidence_needed": step.get("evidence_needed"),
-                    }
-                    for step in (steps if isinstance(steps, list) else [])[:MAX_PLAN_STEPS]
-                ],
-                "duration_ms": event.duration_ms,
-            }
-            return
-        if event.type == "plan.failed":
-            self._plan = {
-                "failed": True,
-                "error_code": event.error_code,
-                "error_message": event.error_message,
-                "duration_ms": event.duration_ms,
-            }
-            return
         if event.type == "thinking.started":
             if len(self._steps) >= MAX_PROCESS_STEPS:
                 return
@@ -98,7 +43,6 @@ class TurnProcessCollector:
                     thinking_step["visibility"] = visibility
             return
         if event.type in {"thinking.completed", "answer.delta"}:
-            # thinking.completed 只关闭段；answer.delta 已由 answer_text 覆盖，不重复保存。
             if event.type == "thinking.completed":
                 self._thinking_index = None
             return
@@ -158,12 +102,8 @@ class TurnProcessCollector:
             return
 
     def to_projection(self) -> dict[str, object]:
-        """输出可直接进入 Conversation Store 的 bounded 普通值 mapping。"""
-
         projection: dict[str, object] = {
             "schema_version": 1,
-            "router": self._router,
-            "plan": self._plan,
             "steps": self._steps,
             "usage": self._usage,
             "error": self._error,
@@ -175,8 +115,6 @@ class TurnProcessCollector:
 
 
 def _bounded_arguments(arguments: Mapping[str, object] | None) -> object:
-    """arguments 保持结构化；只防止单个字符串字段无界增长。"""
-
     if arguments is None:
         return None
     bounded: dict[str, object] = {}

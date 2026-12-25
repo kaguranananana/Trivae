@@ -1,5 +1,3 @@
-"""Canonical Tool Result 归档与 provenance 构建。"""
-
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -8,7 +6,6 @@ from typing import Any, Literal, Mapping
 
 from trivae.capabilities.contracts import ExecutionScope, ToolEnvelope
 from trivae.config.limits import MAX_MESSAGE_CONTENT_PAGE_CHARS, MAX_TOOL_RESULT_MESSAGE_ITEMS
-from trivae.memory.contracts import SearchMemoryResult
 from trivae.query.evidence.models import AnswerArtifact, RecentRetrievalWindow
 from trivae.query.evidence.types import (
     MAX_SAFE_EXCERPT_CHARS,
@@ -62,8 +59,6 @@ def reply_key(message: MessageProjection, source_message_id: str) -> ReplyKey:
 
 @dataclass(frozen=True)
 class ToolMessageItem:
-    """Tool Result 中一个可引用的 bounded canonical message projection。"""
-
     result_item_id: str
     message: MessageProjection
     content_truncated: bool = False
@@ -85,8 +80,6 @@ class ToolMessageItem:
 
 @dataclass(frozen=True)
 class ToolStructuredItem:
-    """Tool Result 中一个可引用的 structured locator/value projection。"""
-
     locator_kind: StructuredLocatorKind
     locator: str
     value_snapshot: object
@@ -103,8 +96,6 @@ class ToolStructuredItem:
 
 @dataclass(frozen=True)
 class ToolResultRecord:
-    """当前 Run 取得的一个 Tool Result 的最小 provenance 和 bounded 内容。"""
-
     run_id: str
     tool_call_id: str
     tool_result_id: str
@@ -115,9 +106,7 @@ class ToolResultRecord:
     message_items: tuple[ToolMessageItem, ...] = ()
     structured_items: tuple[ToolStructuredItem, ...] = ()
     limitations: tuple[str, ...] = ()
-    # SDK 完成预算裁剪后冻结可见集合。非模型调用没有投影，直接使用原有结果。
     projected_message_handles: frozenset[str] | None = None
-    # Only handles displaying the entire body in one projection, excluding dedup pointers.
     full_message_handles: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -163,8 +152,6 @@ class ToolResultRecord:
     def resolve_source_handle(
         self, source_id: str
     ) -> tuple[Literal["message", "structured"], ToolMessageItem | ToolStructuredItem] | None:
-        """编号是原始元组的一基位置，裁剪后仍须通过可见性检查。"""
-
         prefix, _, position = source_id.rpartition("-")
         if not position or len(position) > len(str(MAX_TOOL_RESULT_MESSAGE_ITEMS)) or position[0] == "0":
             return None
@@ -272,8 +259,6 @@ def _recent_time_range_key(time_range: Mapping[str, object]) -> tuple[object, ob
 
 
 def _recent_window_group_key(time_range: Mapping[str, object], record: ToolResultRecord) -> tuple[object, ...]:
-    """区分同一时间窗下不同候选集筛选条件（session/sender/min_chars），避免误判 COVERAGE_MISMATCH。"""
-
     snapshot = record.query_scope_snapshot
     raw_sessions = snapshot.get("session_ids")
     raw_senders = snapshot.get("sender_user_ids")
@@ -355,8 +340,6 @@ def _recent_window_coverage(tool_results: tuple[ToolResultRecord, ...]) -> dict[
 
 
 def _attach_execution_facts(artifact: AnswerArtifact, tool_results: tuple[ToolResultRecord, ...]) -> AnswerArtifact:
-    """把当前 Run 的窗口与 retrieval limitation 编译进最终 Artifact。"""
-
     windows = tuple(RecentRetrievalWindow(tr, _recent_window_coverage(recs)) for tr, recs in _group_recent_records(tool_results))
     resolved_time_range = windows[0].resolved_time_range if len(windows) == 1 else None
     retrieval_coverage = windows[0].retrieval_coverage if len(windows) == 1 else None
@@ -402,8 +385,6 @@ def build_tool_result_record(
     envelope: ToolEnvelope,
     scope: ExecutionScope,
 ) -> ToolResultRecord:
-    """把既有 ToolEnvelope 转换为 bounded current-run provenance record。"""
-
     data = envelope.data
     message_items: tuple[ToolMessageItem, ...] = ()
     structured_items: tuple[ToolStructuredItem, ...] = ()
@@ -453,9 +434,6 @@ def build_tool_result_record(
     elif isinstance(data, FindMembersResult):
         structured_items = tuple(ToolStructuredItem("row", f"candidates[{i}]", c.to_dict()) for i, c in enumerate(data.candidates))
         query_snapshot = data.query.to_dict()
-    elif isinstance(data, SearchMemoryResult):
-        structured_items = tuple(ToolStructuredItem("row", f"memories[{i}]", m.to_dict()) for i, m in enumerate(data.memories))
-        query_snapshot = data.query_snapshot()
     elif isinstance(data, StructuredAggregateResult):
         query_snapshot = data.query.to_dict()
         structured_items = _aggregate_items(data)

@@ -21,7 +21,7 @@ const label = computed(() => {
       <span v-if="block.running" class="inline-block h-2 w-2 animate-pulse rounded-full bg-primary" />
       <span class="font-medium" :class="block.running ? 'text-primary' : 'text-default'">{{ label }}</span>
     </div>
-    <!-- 内容多时内部滚动，不粗暴截断 -->
+
     <div class="md-body mt-1 max-h-64 overflow-y-auto whitespace-pre-wrap text-dimmed" v-html="html" />
     <div v-if="block.textTruncated" class="mt-1 text-warning">内容已截断（完整数据见 Trace）</div>
   </div>

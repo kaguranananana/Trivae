@@ -1,8 +1,3 @@
-"""独立 SQLite Evaluation Store。
-
-Store 只持久化 Evaluation metadata/result/review/reference，不复制 Canonical Chat 或 Trace event。
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,23 +17,21 @@ _Decoded = TypeVar("_Decoded")
 
 
 class EvaluationStoreError(RuntimeError):
-    """Evaluation Store 读写或 lifecycle 失败。"""
+    pass
 
 
 class EvaluationStore(Protocol):
-    """Runner 需要的最小持久化边界。"""
-
     def save_run(self, run: EvaluationRun) -> None:
-        """保存单次 Run。"""
+        ...
 
     def save_result(self, result: EvaluationResult) -> None:
-        """保存 Run Result。"""
+        ...
 
     def save_review(self, review: EvaluationReview) -> None:
-        """保存 Review。"""
+        ...
 
     def save_comparison(self, comparison: PairedComparison) -> None:
-        """保存 Paired Comparison。"""
+        ...
 
 
 SCHEMA_SQL = """
@@ -111,8 +104,6 @@ CREATE TABLE IF NOT EXISTS evaluation_diagnoses (
 
 
 def _json_dumps(value: object) -> str:
-    """只将已通过 contract 的普通值写入 JSON；编码失败必须显式暴露。"""
-
     try:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except (TypeError, ValueError) as exc:
@@ -127,8 +118,6 @@ def _json_loads(value: str, field_name: str) -> object:
 
 
 class SQLiteEvaluationStore:
-    """拥有独立 SQLite connection 的 local-first Evaluation Store。"""
-
     def __init__(self, database_path: Path) -> None:
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
@@ -144,8 +133,6 @@ class SQLiteEvaluationStore:
         self._closed = False
 
     def close(self) -> None:
-        """关闭连接；close 后不会偷偷重建 Store。"""
-
         if self._closed:
             return
         self._closed = True
@@ -291,8 +278,6 @@ class SQLiteEvaluationStore:
         return self._get("evaluation_comparisons", "comparison_id", comparison_id, PairedComparison.from_dict, "comparison")
 
     def list_runs(self, *, case_id: str | None = None) -> tuple[EvaluationRun, ...]:
-        """按 started_at 返回单次 Run，便于 CLI 回溯而不是只看 aggregate。"""
-
         self._ensure_open()
         if case_id is None:
             rows = self.connection.execute(

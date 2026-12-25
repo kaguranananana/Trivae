@@ -18,7 +18,6 @@ const statusLabel = computed(() => {
   if (props.block.status === 'running') return '执行中…'
   if (props.block.status === 'failed') return '失败'
   const summaryStatus = (props.block.resultSummary?.['status'] as string | undefined) ?? null
-  // partial/truncated 必须如实展示，不全部染绿。
   if (props.block.retrieval) {
     const partial = props.block.retrieval['partial'] === true
     const truncated = props.block.retrieval['truncated'] === true
@@ -89,13 +88,11 @@ function formatTimestamp(timestamp?: number): string {
     </button>
 
     <div v-if="expanded" class="mt-2 space-y-2">
-      <!-- Arguments -->
       <div v-if="block.arguments">
         <div class="mb-1 text-dimmed">工具参数 · {{ block.toolName }}</div>
         <pre class="max-h-48 overflow-auto rounded bg-elevated p-2 font-mono">{{ JSON.stringify(block.arguments, null, 2) }}</pre>
       </div>
 
-      <!-- Retrieval stats -->
       <div v-if="retrievalRows.length > 0" class="rounded border border-default/60 p-2">
         <div class="mb-1 text-dimmed">检索详情</div>
         <div class="grid grid-cols-2 gap-x-4 gap-y-0.5">
@@ -106,7 +103,6 @@ function formatTimestamp(timestamp?: number): string {
         </div>
       </div>
 
-      <!-- 结构化 Result -->
       <div v-if="result && result.item_kind !== 'none'">
         <div class="mb-1 flex items-center justify-between">
           <span class="text-dimmed">结果</span>

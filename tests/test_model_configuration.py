@@ -1,5 +1,3 @@
-"""Named profiles keep model identity separate from API keys and OAuth state."""
-
 import asyncio
 import json
 from pathlib import Path
@@ -257,7 +255,6 @@ def test_model_catalog_supports_gpt_63_astra_and_configurable_deepseek_reasoning
     )
     assert overridden.reasoning_effort == "low"
 
-    # TRIVAE_REASONING_EFFORT=max 在同进程存在时，不得阻断其他未登记 API 档位的模型或传统 ChatGPT 环境入口。
     office = load_settings(
         {"OFFICE_API_KEY": "api-key-fixture", "TRIVAE_REASONING_EFFORT": "max"},
         model_id="office",
@@ -305,7 +302,6 @@ def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tm
 
     store = RuntimeControlStore.for_canonical_database(tmp_path / "trivae.sqlite3")
     try:
-        # 1. 混合通道与升级兼容：已有 ChatGPT reasoning_effort=high 不改变 DeepSeek，api_reasoning_effort 不改变 ChatGPT。
         mixed = store.update_config(
             {
                 "models": {
@@ -338,7 +334,6 @@ def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tm
         assert ds_high.chatgpt_reasoning_effort is None
         assert gpt_default.chatgpt_reasoning_effort == "medium"
 
-        # 2. 同进程热更新：DynamicRuntimeManager 缓存键必须包含 settings.reasoning_effort。
         monkeypatch.setenv("DEEPSEEK_API_KEY", "api-key-fixture")
         monkeypatch.delenv("TRIVAE_REASONING_EFFORT", raising=False)
         store.update_config({"models": {"web_model_id": "deepseek-flash", "api_reasoning_effort": "low"}})
@@ -353,7 +348,6 @@ def test_deepseek_configured_reasoning_effort_propagates_to_runtime_and_admin(tm
         assert isinstance(second, OpenAIAgentsRuntimeAdapter)
         assert second._resolved_reasoning_effort() == "high"
 
-        # 3. 单次对话覆盖（Web 内联模型选择器）独立于通道默认配置与 OneBot 通道。
         third = manager.get_runtime(model_profile_id="deepseek-flash", reasoning_effort="max")
         assert third is not second
         assert isinstance(third, OpenAIAgentsRuntimeAdapter)
@@ -402,7 +396,6 @@ def test_chatgpt_loopback_bridge_validation_readiness_and_responses(monkeypatch)
         with pytest.raises(ChatGPTAuthError):
             chatgpt_bridge_url({"TRIVAE_CHATGPT_BRIDGE_URL": bad})
 
-    # 配置回环桥接后，即使本地存在旧 OAuth 登录态，就绪检查与运行时也一律走桥接、不触碰本地凭证库。
     monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
     settings = load_settings({}, model_id="gpt-6.3-astra")
     with (
@@ -472,7 +465,6 @@ def test_chatgpt_loopback_bridge_validation_readiness_and_responses(monkeypatch)
     assert {k.lower(): v for k, v in seen_headers[1].items()}.get("x-trivae-account-id") == "acct-bridge-pinned"
     assert probe_bridge_status("http://127.0.0.1:1")["online"] is False
 
-    # 查询期间桥接断连（无论在目录校验还是 Responses 阶段）统一返回 CHATGPT_BRIDGE_OFFLINE。
     async def run_mid_query_disconnect(fail_on_models: bool) -> str:
         from trivae.auth import BridgedChatGPTAuth
         from trivae.query.runtime.chatgpt_responses import ChatGPTResponsesError
@@ -588,7 +580,6 @@ def test_macos_chatgpt_bridge_app_pins_account_and_decompresses_gzip_sse():
                 assert health_ok.json()["authenticated"] is True
                 current_token[0] = "token-account-B"
                 account_a_signed_in[0] = False
-                # 已绑定账号 A 退出登录，即使账号 B 已选中，/health 仍如实报告绑定账号不可用。
                 health_logged_out = await client.get("/health")
                 assert health_logged_out.json()["authenticated"] is False
                 assert health_logged_out.json()["plan_usage_enabled"] is False
@@ -661,17 +652,14 @@ def test_macos_chatgpt_bridge_rebuilds_clients_when_system_proxy_changes():
                 app.router.lifespan_context(app),
                 real_async_client(transport=httpx.ASGITransport(app=app), base_url="http://bridge") as client,
             ):
-                # 启动时无代理，第一次请求复用初始实例并绑定 acct-A。
                 assert (await client.get("/v1/models")).status_code == 200
                 assert created_upstream == 1
                 assert manager_init_accounts == [None]
 
-                # 代理未变化时不重建。
                 assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
                 assert created_upstream == 1
                 assert manager_init_accounts == [None]
 
-                # 模拟用户后续开启系统代理：下次请求自动重建 client 与 manager，并保留已绑定账号。
                 current_proxies["https"] = "http://127.0.0.1:7897"
                 assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
                 assert created_upstream == 2
@@ -779,7 +767,6 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
             assert offline_astra.status_code == 503
             assert offline_astra.json()["detail"]["error_code"] == "CHATGPT_BRIDGE_OFFLINE"
 
-        # 非法桥接 URL 不得导致 GET /api/models 整页 500，DeepSeek 仍应正常返回。
         monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:badport")
         res_bad_url = client.get("/api/models")
         assert res_bad_url.status_code == 200
@@ -788,7 +775,6 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
         assert by_id_bad["gpt-6.3-astra"]["ready"] is False
         assert by_id_bad["gpt-6.3-astra"]["error_code"] == "BRIDGE_URL_INVALID"
 
-        # 显式保存 api_reasoning_effort=low 必须覆盖环境中的 TRIVAE_REASONING_EFFORT=high。
         from trivae.config.runtime_control import (
             ModelControlConfig,
             RuntimeControlConfig,
@@ -801,7 +787,6 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
         )
         assert resolved_low.reasoning_effort == "low"
 
-        # 旧版 models.yaml（未包含 capabilities 字段）升级后仍应保留已保存的通道与环境显式档位，不静默失效。
         legacy_path = tmp_path / "legacy-models.yaml"
         legacy_path.write_text(
             "models:\n"
@@ -844,7 +829,6 @@ def test_chat_models_endpoint_and_stream_model_override_validation(tmp_path: Pat
         )
         assert legacy_env.reasoning_effort == "low"
 
-        # GET /api/models 须按各模型实际解析结果投影 effective_reasoning_effort，避免前端展示与后端执行不一致。
         monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(legacy_path))
         models_body = client.get("/api/models").json()
         proj_by_id = {p["id"]: p for p in models_body["profiles"]}
@@ -906,7 +890,6 @@ def test_admin_digest_model_config_and_resolution(tmp_path: Path, monkeypatch):
         assert body["effective_models"]["digest"]["profile_id"] == "deepseek-flash"
         revision = body["catalog_revision"]
 
-        # 拒绝将不可选 profile 设为日报模型。
         rejected = client.patch(
             "/api/admin/config",
             json={
@@ -916,7 +899,6 @@ def test_admin_digest_model_config_and_resolution(tmp_path: Path, monkeypatch):
         )
         assert rejected.status_code == 400
 
-        # 保存独立日报模型：网页用 deepseek-flash，日报用 office-fast。
         saved = client.patch(
             "/api/admin/config",
             json={
@@ -934,14 +916,12 @@ def test_admin_digest_model_config_and_resolution(tmp_path: Path, monkeypatch):
         assert saved_body["effective_models"]["web"]["profile_id"] == "deepseek-flash"
         assert saved_body["effective_models"]["digest"]["profile_id"] == "office-fast"
 
-        # _resolve_digest_settings 未传 CLI --model 时走后台日报配置；传 --model 时优先覆盖。
         resolved_from_ui = _resolve_digest_settings(None)
         assert resolved_from_ui.model_profile == "office-fast"
         assert resolved_from_ui.model_name == "office-fast-v1"
         resolved_override = _resolve_digest_settings(None, model_id="deepseek-flash")
         assert resolved_override.model_profile == "deepseek-flash"
 
-        # 清空 digest_model_id 后，日报自动跟随网页模型，且不向 models.yaml 写入 null 键以保持旧版兼容。
         follow = client.patch(
             "/api/admin/config",
             json={
@@ -1083,7 +1063,6 @@ def test_macos_chatgpt_bridge_account_switch_login_and_logout():
                 app.router.lifespan_context(app),
                 real_async_client(transport=httpx.ASGITransport(app=app), base_url="http://bridge") as client,
             ):
-                # 初始调用绑定 acct-A（包含目录拉取返回 account_id）。
                 models_resp = await client.get("/v1/models")
                 assert models_resp.status_code == 200
                 assert models_resp.json()["account_id"] == "acct-A"
@@ -1096,7 +1075,6 @@ def test_macos_chatgpt_bridge_account_switch_login_and_logout():
                 assert gen0 == 1
                 assert health0["active_account"] == "acct-A"
 
-                # 非法 JSON 请求必须返回 400，不得静默退化为退出当前账号或发起登录。
                 bad_logout = await client.post("/auth/logout", content=b"{bad", headers={"content-type": "application/json"})
                 assert bad_logout.status_code == 400
                 assert accounts_state["acct-A"]["signed_in"] is True
@@ -1104,9 +1082,6 @@ def test_macos_chatgpt_bridge_account_switch_login_and_logout():
                 assert bad_login.status_code == 400
                 assert (await client.get("/auth/status")).json()["login_in_progress"] is False
 
-                # 通过 /auth/select 热切换到 acct-B：
-                # - 已在途的 acct-A 查询后续轮次携带 X-Trivae-Account-Id: acct-A 仍保持用 acct-A 凭据；
-                # - 新查询不带旧账号头（或带新账号头）立即使用 acct-B。
                 sw = await client.post("/auth/select", json={"account_id": "acct-B"})
                 assert sw.status_code == 200
                 assert sw.json()["active_account"] == "acct-B"
@@ -1117,7 +1092,6 @@ def test_macos_chatgpt_bridge_account_switch_login_and_logout():
                 assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
                 assert seen_auth == ["Bearer token-acct-A", "Bearer token-acct-A", "Bearer token-acct-B"]
 
-                # 发起异步新增账号登录，期间并发 select/login 均返回 409。
                 login_start = await client.post("/auth/login", json={"new_account": True})
                 assert login_start.status_code == 202
                 assert login_start.json()["login_in_progress"] is True
@@ -1125,7 +1099,6 @@ def test_macos_chatgpt_bridge_account_switch_login_and_logout():
                 assert (await client.post("/auth/select", json={"account_id": "acct-A"})).status_code == 409
                 assert (await client.post("/auth/login", json={"new_account": True})).status_code == 409
 
-                # 放行浏览器授权完成后自动热切换到 acct-C。
                 login_gate[-1].set()
                 for _ in range(20):
                     st = (await client.get("/auth/status")).json()
@@ -1137,14 +1110,12 @@ def test_macos_chatgpt_bridge_account_switch_login_and_logout():
                 assert (await client.post("/v1/responses", json={"model": "gpt-6.3-astra"})).status_code == 200
                 assert seen_auth[-1] == "Bearer token-acct-C"
 
-                # 退出 acct-B 触发 AUTH_REVOCATION warning，但仍正常返回 200 和最新账号状态。
                 out = await client.post("/auth/logout", json={"account_id": "acct-B"})
                 assert out.status_code == 200
                 assert "warning" in out.json()
                 acct_b = next(a for a in out.json()["accounts"] if a["account_id"] == "acct-B")
                 assert acct_b["signed_in"] is False
 
-            # 模拟 CLI 切号并重启桥接进程：新实例必须继续暴露持久化的 auth_generation 与 active_account，而非重置为 0。
             restarted_app = mod.create_bridge_app()
             async with (
                 restarted_app.router.lifespan_context(restarted_app),
@@ -1167,14 +1138,12 @@ def test_admin_chatgpt_account_routes_bridge_local_and_runtime_invalidation(tmp_
 
     app_core = create_application(tmp_path / "trivae.sqlite3")
     try:
-        # 1. 管理门禁保护：需要密码且未登录时拒绝访问 ChatGPT 账号接口。
         secured = TestClient(create_web_app(app_core, admin_password="secret-password"))
         assert secured.get("/api/admin/chatgpt/accounts").status_code == 401
         assert secured.post("/api/admin/chatgpt/accounts/select", json={"account_id": "acct-A"}).status_code == 401
 
         client = TestClient(create_web_app(app_core))
 
-        # 2. 桥接模式：离线时优雅返回 bridge_online=False；切号时淘汰 ChatGPT Runtime 缓存但保留 DeepSeek 缓存。
         monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
         with patch(
             "trivae.interfaces.web.admin_chatgpt.bridge_auth_status",
@@ -1222,7 +1191,6 @@ def test_admin_chatgpt_account_routes_bridge_local_and_runtime_invalidation(tmp_
         assert ("chatgpt-plan", "gpt-6.3-astra") not in app_core._runtime_manager._cache
         assert ("deepseek", "deepseek-flash") in app_core._runtime_manager._cache
 
-        # 同账号重新授权完成（active_account 仍为 acct-B，但 auth_generation 递增）必须淘汰旧缓存。
         app_core._runtime_manager._cache[("chatgpt-plan", "gpt-6.3-astra")] = (StubRuntime("gpt-reauth"), object())  # type: ignore[assignment]
         with patch(
             "trivae.interfaces.web.admin_chatgpt.bridge_auth_status",
@@ -1232,7 +1200,6 @@ def test_admin_chatgpt_account_routes_bridge_local_and_runtime_invalidation(tmp_
             assert polled.status_code == 200
         assert closed_runtimes == ["gpt", "gpt-reauth"]
 
-        # 3. 本机直连模式：无桥接变量时直接操作本地 ChatGPTAuthStore（异步切号）。
         monkeypatch.delenv("TRIVAE_CHATGPT_BRIDGE_URL", raising=False)
         local_store_state = {"selected": "acct-1", "gen": 0}
 
@@ -1272,7 +1239,6 @@ def test_async_select_account_no_deadlock_and_runtime_lease_defers_close(tmp_pat
     from trivae.capabilities.registry import CapabilityRegistry
     from trivae.config.runtime_control_store import RuntimeControlStore
 
-    # 1. 真实文件锁并发验证：在途刷新持有 async_locked() 时，async_select_account 让出事件循环不死锁。
     store = ChatGPTAuthStore(tmp_path / "chatgpt-store")
     store._prepare()
     store._write(
@@ -1320,7 +1286,6 @@ def test_async_select_account_no_deadlock_and_runtime_lease_defers_close(tmp_pat
     assert st["selected_account"] == "acct-B"
     assert st["auth_generation"] == 2
 
-    # 2. 在途查询租借保护 + 无轮询 auth_generation 自动换新。
     monkeypatch.setenv("TRIVAE_CHATGPT_BRIDGE_URL", "http://127.0.0.1:18715")
     control_store = RuntimeControlStore.for_canonical_database(tmp_path / "trivae.sqlite3")
     control_store.update_config({"models": {"web_model_id": "gpt-6.2-sol"}}, validate_models=False)
@@ -1351,7 +1316,6 @@ def test_async_select_account_no_deadlock_and_runtime_lease_defers_close(tmp_pat
                 patch("trivae.bootstrap.runtime_manager.chatgpt_auth_epoch", side_effect=lambda: ("bridge", "http://127.0.0.1:18715", current_gen[0])),
                 patch("trivae.query.runtime.openai_adapter.OpenAIAgentsRuntimeAdapter", TrackedRuntime),
             ):
-                # 正在执行查询 1（持有 rt-1）期间触发 invalidate_chatgpt，rt-1 不得立即关闭。
                 async with manager.lease_runtime_and_orchestrator() as (rt1, _):
                     assert rt1.tag == "rt-1"
                     current_gen[0] = 2
@@ -1359,15 +1323,12 @@ def test_async_select_account_no_deadlock_and_runtime_lease_defers_close(tmp_pat
                     assert rt1.closed is False
                     assert closed_tags == []
 
-                    # 并发的新查询 2（即使没有触发后台轮询）自动拿到全新的 rt-2。
                     async with manager.lease_runtime_and_orchestrator() as (rt2, _):
                         assert rt2.tag == "rt-2"
                         assert rt1.closed is False
 
-                # 查询 1 结束后，已淘汰的 rt-1 立即关闭，rt-2 仍保持活跃。
                 assert closed_tags == ["rt-1"]
 
-                # 模拟用户离开管理页、Mac 后台同号重登完成（gen 2 -> 3），下次查询直接拿到 rt-3，无需轮询。
                 current_gen[0] = 3
                 async with manager.lease_runtime_and_orchestrator() as (rt3, _):
                     assert rt3.tag == "rt-3"
@@ -1378,3 +1339,94 @@ def test_async_select_account_no_deadlock_and_runtime_lease_defers_close(tmp_pat
 
     asyncio.run(exercise_lease())
     assert closed_tags == ["rt-1", "rt-2", "rt-3"]
+
+
+def test_legacy_channels_answer_calibration_enabled_loads_and_cleans_on_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import yaml
+
+    from trivae.config.runtime_control import RuntimeControlConfig, resolve_effective_model_settings
+    from trivae.interfaces.web.admin_models import save_models
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-fixture")
+
+    db_path = tmp_path / "trivae.sqlite3"
+    models_path = tmp_path / "models.yaml"
+    base_doc = {
+        "models": {
+            "deepseek-flash": {
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "base_url": "https://api.deepseek.com",
+                "auth": {"type": "api_key", "env": "DEEPSEEK_API_KEY"},
+            }
+        },
+        "defaults": {"query": "deepseek-flash", "web": "deepseek-flash"},
+        "evaluation": {"agent": "deepseek-flash", "judge": "deepseek-flash"},
+        "channels": {
+            "web_model_id": "deepseek-flash",
+            "onebot_model_id": None,
+            "max_tool_rounds": 6,
+            "reasoning_effort": None,
+            "answer_calibration_enabled": False,
+        },
+    }
+    models_path.write_text(yaml.safe_dump(base_doc, sort_keys=False), encoding="utf-8")
+
+    catalog = load_model_catalog(models_path)
+    assert catalog.channels is not None
+    assert catalog.channels.web_model_id == "deepseek-flash"
+
+    settings = resolve_effective_model_settings(
+        RuntimeControlConfig(),
+        channel="web",
+        environ={"DEEPSEEK_API_KEY": "sk-fixture"},
+        database_path=db_path,
+    )
+    assert settings.model_name == "deepseek-flash"
+
+    bad_doc = {**base_doc, "channels": {**base_doc["channels"], "unexpected_key": 1}}
+    bad_path = tmp_path / "bad_models.yaml"
+    bad_path.write_text(yaml.safe_dump(bad_doc, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ModelConfigurationError, match="invalid channels"):
+        load_model_catalog(bad_path)
+
+    save_models(
+        RuntimeControlConfig(),
+        {
+            "revision": catalog.revision,
+            "models": {
+                "web_model_id": "deepseek-flash",
+                "max_tool_rounds": 5,
+                "answer_calibration_enabled": True,
+            },
+        },
+        profile=False,
+        database_path=db_path,
+    )
+    saved_after_channel = yaml.safe_load(models_path.read_text(encoding="utf-8"))
+    assert "answer_calibration_enabled" not in saved_after_channel["channels"]
+    assert saved_after_channel["channels"]["max_tool_rounds"] == 5
+
+    saved_after_channel["channels"]["answer_calibration_enabled"] = True
+    models_path.write_text(yaml.safe_dump(saved_after_channel, sort_keys=False), encoding="utf-8")
+    reloaded = load_model_catalog(models_path)
+    save_models(
+        RuntimeControlConfig(),
+        {
+            "revision": reloaded.revision,
+            "edit": True,
+            "profile": {
+                "id": "deepseek-flash",
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "",
+            },
+        },
+        profile=True,
+        database_path=db_path,
+    )
+    saved_after_profile = yaml.safe_load(models_path.read_text(encoding="utf-8"))
+    assert "answer_calibration_enabled" not in saved_after_profile["channels"]

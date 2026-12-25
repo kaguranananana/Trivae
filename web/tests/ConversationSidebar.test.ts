@@ -103,7 +103,6 @@ describe('ConversationSidebar scope lifecycle', () => {
     await flushPromises()
     expect(chat.currentKey).toBe('conv-s1')
 
-    // 通过 ··· 菜单触发重命名
     const row = wrapper.get('[data-testid="conversation-conv-s1"]')
     await row.get('[aria-label="更多操作"]').trigger('click')
     await row.findAll('[role="menuitem"]').find((btn) => btn.text() === '重命名')!.trigger('click')
@@ -113,7 +112,6 @@ describe('ConversationSidebar scope lifecycle', () => {
     await flushPromises()
     expect(currentTitle).toBe('新版产品讨论')
 
-    // 通过 ··· 菜单触发删除
     await row.get('[aria-label="更多操作"]').trigger('click')
     await row.findAll('[role="menuitem"]').find((btn) => btn.text() === '删除')!.trigger('click')
     await flushPromises()
@@ -146,7 +144,6 @@ describe('ConversationSidebar scope lifecycle', () => {
     expect(conversationsStore.conversations.map((c) => c.conversation_id)).toEqual(['conv-old'])
     expect(wrapper.emitted('archived')).toEqual([[{ conversationId: 'conv-s1', title: '产品讨论' }]])
 
-    // 切入已归档视图并恢复
     await wrapper.get('[data-testid="toggle-archived"]').trigger('click')
     await flushPromises()
     expect(conversationsStore.showArchived).toBe(true)
@@ -156,7 +153,6 @@ describe('ConversationSidebar scope lifecycle', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="conversation-conv-s1"]').exists()).toBe(false)
 
-    // 返回常规列表可见已恢复对话
     await wrapper.get('[data-testid="exit-archived"]').trigger('click')
     await flushPromises()
     expect(conversationsStore.showArchived).toBe(false)

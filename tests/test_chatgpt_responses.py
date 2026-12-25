@@ -1,5 +1,3 @@
-"""公开 Responses 协议和真实 SDK Runner 的回归测试，不使用用户凭证。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -32,8 +30,6 @@ def read_artifact(path):
 
 
 class ProviderCallBudget:
-    """在 mock httpx request hook 计数并拒绝超额请求。"""
-
     def __init__(self, maximum: int, *, total_ledger=None, total_maximum: int | None = None):
         self.maximum = maximum
         self.requests: list[dict[str, object]] = []
@@ -59,8 +55,6 @@ class ProviderCallBudget:
 
 
 class FakeAuth:
-    """模型目录和短期凭证的本地 fake，模拟刷新后读取新 token。"""
-
     def __init__(self, models=None):
         self.models = [{"slug": MODEL}] if models is None else models
         self.closed = False
@@ -81,8 +75,6 @@ class FakeAuth:
 
 
 def completed(output, *, status="completed", event_type="response.completed"):
-    """生成真实 OpenAI typed SSE 可验证的 terminal envelope。"""
-
     return {
         "type": event_type,
         "sequence_number": 1,
@@ -226,7 +218,6 @@ def test_actual_sdk_runner_dispatches_namespaced_tool_and_replays_full_input():
     assert requests[0]["tools"][0]["name"] == "trivae"
     assert requests[0]["tools"][0]["tools"][0]["name"] == "read_evidence"
     replay = requests[1]["input"]
-    # 完整旧历史逐项保留，主 Agent 默认采用原生文本格式不注入 JSON mode 前缀。
     assert replay[: len(requests[0]["input"])] == requests[0]["input"]
     assert [item["content"] for item in requests[0]["input"]] == ["prior question", "prior answer", "alpha"]
     assert sum(item.get("role") == "developer" for item in replay) == 0
@@ -286,8 +277,6 @@ def test_get_response_and_completions_use_same_stream_json_transport():
 
 @pytest.mark.parametrize("terminal_output", [[], [message('{"ok":true}')]])
 def test_completion_preserves_finished_items_when_terminal_has_only_metadata(terminal_output):
-    """真实订阅流已证实终态 output 为空，正文来自完成的 output_item.done。"""
-
     async def run():
         done = {"type": "response.output_item.done", "sequence_number": 0,
                 "output_index": 0, "item": message('{"ok":true}')}
@@ -363,8 +352,6 @@ def test_unauthorized_model_rejected_before_inference():
 
 
 class BlockingStream(httpx.AsyncByteStream):
-    """模拟网络仍连接但 Provider 不发送终态；关闭事实可被直接断言。"""
-
     def __init__(self):
         self.started = asyncio.Event()
         self.closed = False
@@ -528,8 +515,6 @@ def test_auth_scope_failure_preserves_structured_root_cause_and_stops_inference(
 
 
 def test_tls_eof_context_is_visible_redacted_and_keeps_original_http_budget(tmp_path):
-    """复现 AnyIO 隐藏 EOF 上下文的实际异常形状；不能只遍历显式 cause。"""
-
     sent = []
 
     async def handler(request):
@@ -538,7 +523,6 @@ def test_tls_eof_context_is_visible_redacted_and_keeps_original_http_budget(tmp_
             raise ssl.SSLEOFError(8, f"UNEXPECTED_EOF_WHILE_READING {TOKEN}")
         except ssl.SSLEOFError:
             try:
-                # 对应 AnyIO standard_compatible=False，故意隐藏 traceback 上下文。
                 raise anyio.EndOfStream from None
             except anyio.EndOfStream as stream_error:
                 try:
@@ -568,7 +552,6 @@ def test_tls_eof_context_is_visible_redacted_and_keeps_original_http_budget(tmp_
             assert observations[0]["transport_exception_chain"] == chain
             assert len(sent) == len(budget.requests) == 1
             assert read_artifact(tmp_path / "total.json") == {"maximum": 1, "provider_calls": 1}
-            # 诊断记录不得引入重试；预算耗尽仍在下一次实际发送前拒绝。
             with pytest.raises(ChatGPTResponsesError, match="maximum provider calls exhausted"):
                 await model.get_response(**sdk_args())
             assert len(sent) == len(budget.requests) == 1
@@ -632,7 +615,6 @@ def test_sdk_event_validation_diagnostic_keeps_field_locations_without_private_i
     async def run():
         event = completed([message("{}")])
         del event["response"]["id"]
-        # 非 schema 字段含 replay 秘密；字段诊断不得复制完整 provider input。
         event["private_replay"] = {"encrypted_content": "opaque-private-encrypted-state", "secret": TOKEN}
         model = ChatGPTResponsesModel(
             MODEL,
@@ -662,7 +644,6 @@ def test_real_arguments_done_shape_maps_names_by_distinct_added_item_ids():
     first["id"] = "item-alpha"
     second = function("count_messages", {"session": "beta"}, call_id="call-beta")
     second["id"] = "item-beta"
-    # done 事件顺序与 added 不同，证明按 item_id 关联，而不是使用最近的函数名。
     events = [
         {"type": "response.output_item.added", "item": first, "output_index": 0, "sequence_number": 1},
         {"type": "response.output_item.added", "item": second, "output_index": 1, "sequence_number": 2},
@@ -737,7 +718,6 @@ def test_arguments_done_without_associated_added_function_is_explicit_failure():
 
 @pytest.mark.parametrize("effort", ["medium", "high"])
 def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
-    """真实 HTTP body 证明三条路径使用同一显式档位，失败请求也计入同一预算。"""
     from dataclasses import replace
 
     sent = []
@@ -760,11 +740,10 @@ def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
             event_hooks={"request": [budget.before_request]},
         )
         try:
-            # Runtime SDK Model 与 completion 共用同一序列化入口。
             await runtime._model.get_response(**sdk_args())
             await runtime.complete_text_with_observation("Return JSON.")
             with pytest.raises(ChatGPTResponsesError, match="test_failure"):
-                await runtime.complete_calibration_text_with_observation("Return JSON.")
+                await runtime.complete_recovery_text_with_observation("Return Markdown.")
             assert len(sent) == len(budget.requests) == 3
             assert all(body["reasoning"] == {"effort": effort, "summary": "auto"} for body in sent)
             assert runtime.safe_configuration()["protocol"]["reasoning_effort"] == effort
@@ -775,7 +754,6 @@ def test_effort_serialization_is_shared_by_runtime_router_and_planner(effort):
 
 
 def metadata_event(**updates):
-    """脱敏复现实际 envelope：审核旁路元数据，不是模型输出或终态。"""
     event = {"type": "response.metadata", "response_id": "resp-test", "sequence_number": 28,
              "metadata": {"openai_chatgpt_moderation_metadata": {
                  "prompt": {"omnimod": {"protection_type": "omnimod", "outputs": [{
@@ -785,7 +763,6 @@ def metadata_event(**updates):
 
 
 def nested_quota_event():
-    """回放真实 HTTP 200 SSE 的订阅额度错误 envelope，不含用户输出。"""
     return {"type": "error", "sequence_number": 3, "error": {
         "type": "invalid_request_error", "code": "subscription_sharing_usage_limit_exceeded",
         "message": "The ChatGPT user has reached their Subscription Sharing usage limit. "
@@ -794,8 +771,6 @@ def nested_quota_event():
 
 
 def test_metadata_then_nested_quota_preserves_leaf_code_and_stops_without_usage(tmp_path):
-    """HTTP 200 和 metadata 不是成功；嵌套叶子额度必须触发既有推理硬停。"""
-
     async def run():
         event = nested_quota_event()
         event["error"]["message"] += f" {TOKEN}"
@@ -839,7 +814,6 @@ def test_metadata_then_nested_quota_preserves_leaf_code_and_stops_without_usage(
     {"extra_output": "must not be accepted"},
 ])
 def test_nested_error_malformed_envelope_is_rejected_instead_of_classifying_quota(override):
-    """严格验证已证实的嵌套 envelope，不能凭模糊字段猜额度或放行额外输出。"""
     async def run():
         event = {**nested_quota_event(), **override}
         model = ChatGPTResponsesModel(MODEL, FakeAuth(), client=httpx.AsyncClient(
@@ -869,7 +843,6 @@ def test_nested_error_malformed_envelope_is_rejected_instead_of_classifying_quot
     (metadata_event(), 'STREAM_INTERRUPTED'),
 ])
 def test_metadata_invalid_unknown_and_without_terminal_remain_explicit(event, code):
-    """新增已知类型不放宽未知类型、字段形状或终态要求。"""
     async def run():
         model = ChatGPTResponsesModel(MODEL, FakeAuth(), client=httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: httpx.Response(200,
@@ -885,7 +858,6 @@ def test_metadata_invalid_unknown_and_without_terminal_remain_explicit(event, co
 
 
 def test_metadata_sdk_tool_loop_keeps_reasoning_replay_and_each_turn_usage():
-    """真实SDK两轮工具调用，每轮均有metadata，隐藏replay和Usage仍来自原终态。"""
     requests = []
     observations = []
     invocations = []
@@ -946,7 +918,6 @@ def test_metadata_sdk_tool_loop_keeps_reasoning_replay_and_each_turn_usage():
      'METADATA_RESPONSE_MISMATCH'),
 ])
 def test_metadata_does_not_hide_failure_or_wrong_response_identity(terminal, expected):
-    """metadata不是成功信号，之后的失败/关联错误继续显式上报。"""
     async def run():
         model = ChatGPTResponsesModel(MODEL, FakeAuth(), client=httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: httpx.Response(200,
@@ -963,8 +934,6 @@ def test_metadata_does_not_hide_failure_or_wrong_response_identity(terminal, exp
 
 
 def test_keepalive_events_are_ignored_before_completion_and_counted():
-    """长耗时流中的 keepalive 心跳应被严格校验后跳过，不得中断流式补全。"""
-
     async def run():
         observations = []
         stream_body = sse(
@@ -1005,8 +974,6 @@ def test_keepalive_events_are_ignored_before_completion_and_counted():
     ],
 )
 def test_keepalive_invalid_payload_or_without_terminal_remains_explicit(event, code):
-    """keepalive 不放宽额外字段/非法序号，且单独出现绝不算流完成。"""
-
     async def run():
         model = ChatGPTResponsesModel(
             MODEL,
@@ -1029,8 +996,6 @@ def test_keepalive_invalid_payload_or_without_terminal_remains_explicit(event, c
 
 
 def test_chatgpt_responses_validates_live_catalog_reasoning_efforts():
-    """订阅 Responses 模型支持实时目录返回的全部高档位（如 xhigh/persistent），并拒绝目录外档位。"""
-
     sent: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

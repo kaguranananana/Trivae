@@ -1,5 +1,3 @@
-"""日报分批初筛与综合编辑的通用 Prompt 构造，不写死任何个人领域偏好。"""
-
 from __future__ import annotations
 
 import json

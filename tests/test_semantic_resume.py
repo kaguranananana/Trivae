@@ -1,5 +1,3 @@
-"""语义索引在已持久化 batch 后中断的确定性续建回归。"""
-
 from __future__ import annotations
 
 import tempfile
@@ -29,8 +27,6 @@ from trivae.retrieval.structured import MessageQuery
 
 
 class _ResumeProvider:
-    """按正文确定向量，并在指定 batch 显式失败以复现部分持久化。"""
-
     identity = EmbeddingModelIdentity(
         provider="test-provider",
         model="resume-regression",
@@ -48,14 +44,10 @@ class _ResumeProvider:
         self.documents: list[str] = []
 
     def preload(self) -> None:
-        """记录校验拒绝发生在模型加载前。"""
-
         self.preload_count += 1
 
     @staticmethod
     def _vector(text: str) -> tuple[float, ...]:
-        """每段文本使用稳定向量，便于与不中断构建逐字节比较。"""
-
         if "远程连接" in text:
             return 1.0, 0.0, 0.0
         if "情感锚点" in text:
@@ -74,8 +66,6 @@ class _ResumeProvider:
 
 
 def _import_fixture(application: TrivaeApplication, root: Path) -> None:
-    """导入一个三 child 原生 Parent 和一个四 child 转发容器。"""
-
     raw = root / "raw"
     raw.mkdir()
     timestamp = 1_768_435_200_000
@@ -109,8 +99,6 @@ def _import_fixture(application: TrivaeApplication, root: Path) -> None:
 
 
 def _configure_chunks(application: TrivaeApplication) -> None:
-    """只给回归使用小分块，让一个 Parent 必须跨越多个持久 batch。"""
-
     assert application._semantic_builder is not None
     application._semantic_builder.chunker = SemanticChunker(
         SemanticChunkConfig(
@@ -121,14 +109,11 @@ def _configure_chunks(application: TrivaeApplication) -> None:
             semantic_void_skip_threshold=0,
         )
     )
-    # Builder 与 Retrieval 必须共享同一 chunker identity，避免测试自身制造 stale。
     assert application.semantic_retrieval is not None
     application.semantic_retrieval.chunker = application._semantic_builder.chunker
 
 
 def _rows(index: SQLiteSemanticIndex) -> tuple[tuple[object, ...], ...]:
-    """在测试中比较全部 metadata 和原始向量，防止复用造成重复或错配。"""
-
     return tuple(
         tuple(row)
         for row in index._connection.execute(
@@ -142,11 +127,7 @@ def _rows(index: SQLiteSemanticIndex) -> tuple[tuple[object, ...], ...]:
 
 
 class SemanticResumeTests(unittest.TestCase):
-    """显式续建复用同源已存块，拒绝 stale、损坏和不可恢复的状态。"""
-
     def test_resume_only_embeds_missing_chunks_and_matches_clean_build(self) -> None:
-        """分别中断原生 Parent 和跨 native/forward batch，重开后输出完全一致。"""
-
         for fail_batch in (2, 3):
             with self.subTest(fail_batch=fail_batch), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -163,7 +144,6 @@ class SemanticResumeTests(unittest.TestCase):
                     saved_count = state.chunk_count
                     self.assertEqual(state.status, "failed")
                     self.assertEqual(saved_count, (fail_batch - 1) * 2)
-                    # 第一种仅完成部分 Parent；第二种已跨流写入，但 flush 未返回时水位仍是零。
                     self.assertEqual(state.indexed_message_count, 0)
 
                 resumed_provider = _ResumeProvider()
@@ -216,7 +196,6 @@ class SemanticResumeTests(unittest.TestCase):
                         ExecutionScope(allowed_session_ids=("qq:100",), max_results=1),
                     ).data
                     assert isinstance(clean_result, SemanticRetrievalResult)
-                    # 检索耗时自然不同；命中、恢复正文、来源和覆盖事实必须全部一致。
                     self.assertEqual(actual_result.hits, clean_result.hits)
                     self.assertEqual(actual_result.expanded_messages, clean_result.expanded_messages)
                     self.assertEqual(actual_result.primary_message_ids, clean_result.primary_message_ids)
@@ -225,8 +204,6 @@ class SemanticResumeTests(unittest.TestCase):
                     self.assertEqual(actual_result.truncated, clean_result.truncated)
 
     def test_resume_accepts_committed_rows_ahead_of_building_progress(self) -> None:
-        """模拟强停窗口：批次原子写入，但 progress 事务还未开始。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             with create_application(root / "app.sqlite3", semantic_provider=_ResumeProvider()) as application:
@@ -234,7 +211,6 @@ class SemanticResumeTests(unittest.TestCase):
                 _configure_chunks(application)
                 assert application._semantic_index is not None
                 index = application._semantic_index
-                # 让 write 后的 progress 中断，再把状态还原成强停留下的 building。
                 with patch.object(index, "update_progress", side_effect=KeyboardInterrupt):
                     with self.assertRaises(KeyboardInterrupt):
                         application.rebuild_semantic_index()
@@ -246,14 +222,11 @@ class SemanticResumeTests(unittest.TestCase):
                 application._semantic_builder.provider = provider
                 stats = application.rebuild_semantic_index(resume=True)
                 self.assertEqual(stats.status, "completed")
-                # 一个 flush 先提交三批共六块，再统一写 progress；强停时六块均可复用。
                 self.assertEqual(stats.reused_chunk_count, 6)
                 self.assertEqual(stats.embedding_count, 1)
                 self.assertEqual(application.validate_semantic_index().status, "valid")
 
     def test_resume_rejects_source_or_identity_changes_without_mutation(self) -> None:
-        """identity、revision、原生/转发计数漂移都必须在模型加载与写入前拒绝。"""
-
         for changed in ("identity", "revision", "canonical_count", "forwarded_count"):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -286,8 +259,6 @@ class SemanticResumeTests(unittest.TestCase):
                     self.assertEqual(provider.preload_count, 1)
 
     def test_missing_and_completed_resume_are_rejected(self) -> None:
-        """显式续建不隐式创建新索引，也不重新计算已完成索引。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             provider = _ResumeProvider()
@@ -306,8 +277,6 @@ class SemanticResumeTests(unittest.TestCase):
                 self.assertEqual(provider.preload_count, 1)
 
     def test_empty_failed_index_and_partial_index_can_resume(self) -> None:
-        """首次模型失败没有 vec 表，partial 的全部旧块也允许显式复用。"""
-
         for status in ("failed", "partial"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -332,8 +301,6 @@ class SemanticResumeTests(unittest.TestCase):
                     self.assertEqual(len(resumed_provider.documents), stats.embedding_count)
 
     def test_resume_exposes_metadata_vector_corruption(self) -> None:
-        """孤立 metadata/vector、错误 metadata 与夸大水位都不能静默继续。"""
-
         mutations = {
             "missing_vector": "DELETE FROM semantic_vectors_3 WHERE vector_id = 1",
             "orphan_vector": "DELETE FROM semantic_chunks WHERE vector_id = 1",
@@ -361,11 +328,7 @@ class SemanticResumeTests(unittest.TestCase):
 
 
 class SemanticResumeCLITests(unittest.TestCase):
-    """CLI 仅透传显式 resume 选择，错误保留统一 SemanticError 投影。"""
-
     def test_cli_rebuild_passes_resume_to_application(self) -> None:
-        """解析和真正执行 resume 都经过 Application facade。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             database = root / "app.sqlite3"
@@ -384,8 +347,6 @@ class SemanticResumeCLITests(unittest.TestCase):
                 self.assertIn('"embedding_count": 5', output.getvalue())
 
     def test_cli_missing_resume_is_an_explicit_error(self) -> None:
-        """缺失索引的 resume 返回 typed 非零错误，不触发默认重建。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             output = StringIO()
             with redirect_stdout(output):

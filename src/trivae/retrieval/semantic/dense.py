@@ -1,5 +1,3 @@
-"""在同一快照内处理 sqlite-vec 按物理顺序截断的并列候选。"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -17,8 +15,6 @@ def ranked_vector_rows(
     connection: sqlite3.Connection, table: str, vector: bytes, limit: int, *,
     session_ids: Sequence[str] | None, start_timestamp: int | None, end_timestamp: int | None,
 ) -> list[sqlite3.Row]:
-    """先限制群与时间，再按距离和稳定 chunk ID 选 Top-K。"""
-
     clauses = []
     params: list[object] = []
     if session_ids is not None:
@@ -35,7 +31,6 @@ def ranked_vector_rows(
     scope = " AND ".join(clauses)
     restriction = f"AND v.vector_id IN (SELECT vector_id FROM semantic_chunks WHERE {scope})" if scope else ""
     with read_snapshot(connection):
-        # 多取少量候选吸收小规模并列。只有末名仍与第 K 名并列且池已满时才可能遗漏更小的 chunk ID。
         k = min(limit + 8, _VEC0_MAX_K)
         rows = connection.execute(
             f"""SELECT {_COLUMNS}, v.distance FROM {table} v
@@ -48,7 +43,6 @@ def ranked_vector_rows(
             limit < k and rows[-1]["distance"] is not None and rows[limit - 1]["distance"] != rows[-1]["distance"]
         ):
             return rows[:limit]
-        # vec0 已在 SQL ORDER BY 前截断。仅这个边界需要在同一范围用相同的 cosine 函数完整排序。
         return connection.execute(
             f"""SELECT {_COLUMNS}, vec_distance_cosine(v.embedding, ?) AS distance
                 FROM {table} v JOIN semantic_chunks c ON c.vector_id = v.vector_id

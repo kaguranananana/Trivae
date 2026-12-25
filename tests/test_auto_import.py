@@ -1,5 +1,3 @@
-"""自动导入的隔离 SQLite、真实进程中断及 CLI 回归。"""
-
 from __future__ import annotations
 
 import contextlib
@@ -36,8 +34,6 @@ from trivae.interfaces.cli import main
 
 @dataclass
 class RecordingUpdater:
-    """只验证索引交接与重放，不把测试替身当成真实检索验收。"""
-
     fail_kind: str | None = None
     calls: list[tuple[IndexKind, tuple[IndexWork, ...]]] = field(default_factory=list)
 
@@ -55,8 +51,6 @@ def raw(tmp_path: Path) -> Path:
 
 
 def export(raw: Path, name: str = "chat.json", *, ids: tuple[str, ...] = ("m1",)) -> Path:
-    """沿用既有 QQ fixture，全部写入 pytest 临时目录。"""
-
     return write_export(
         raw,
         name,
@@ -87,7 +81,6 @@ def test_empty_directory_records_success_without_index_work(tmp_path: Path, raw:
     assert report.files == ()
     assert updater.calls == []
     assert read_import_status(database)["last_run"]["status"] == "completed"
-    # 轻量入口不初始化 Query/Evaluation 等其他数据库。
     assert sorted(path.name for path in tmp_path.glob("*.sqlite3")) == ["store.sqlite3"]
 
 
@@ -140,14 +133,12 @@ def test_same_size_rewrite_with_preserved_mtime_records_conflict(tmp_path: Path,
     updater = RecordingUpdater()
     run(database, raw, updater)
     before = source.stat()
-    # 模拟保留 mtime 的同长覆盖；ctime 变化仍必须使文件重新进入导入器。
     source.write_text(source.read_text().replace("消息", "变化"))
     os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert source.stat().st_size == before.st_size
     report = run(database, raw, updater)
     assert report.batches[0].inserted_count == 0
     assert report.batches[0].conflict_count == 1
-    # 既有 Store 将同一 canonical occurrence 的冲突记在 batch，避免改变原 provenance 契约。
     assert scalar(database, "SELECT SUM(conflict_count) FROM import_batches") == 1
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT content_text FROM messages").fetchone()[0] == "消息 m1"
@@ -208,7 +199,6 @@ def test_source_can_change_after_snapshot_without_losing_next_version(tmp_path: 
 
     def parse_and_replace(self, path):
         parsed = original_parse(self, path)
-        # Parser 读的是不可变快照；QCE 后续版本留到下一轮。
         assert path != source
         export(raw, ids=("m1", "m2"))
         return parsed
@@ -279,8 +269,6 @@ def test_unknown_import_error_rolls_back_file_and_continues(tmp_path: Path, raw:
 
 
 def _crash_process(database: Path, raw: Path, *, after_commit: bool) -> subprocess.CompletedProcess:
-    """真实子进程退出，验证 SQLite durable state 而不只模拟内存异常。"""
-
     injection = (
         "runner.state.finish_file = lambda *a, **k: os._exit(92)"
         if after_commit
@@ -375,7 +363,6 @@ def test_first_run_adopts_proven_history_and_imports_unknown_history(tmp_path: P
     known = export(raw, "known.json")
     with SQLiteCanonicalStore(database) as store:
         SharedImporter(store).import_paths((known,))
-        # 历史 fixture 的导入时间明确晚于文件，避免毫秒精度舍入的不确定性。
         store.connection.execute("UPDATE import_batches SET started_at = '2099-01-01T00:00:00+00:00'")
         store.connection.commit()
     export(raw, "unknown.json", ids=("m2",))
@@ -397,7 +384,6 @@ def test_first_run_adopts_proven_history_and_imports_unknown_history(tmp_path: P
         patch.object(QQExportParser, "iter_normalized_messages", record_normalize),
     ):
         report = run(database, raw)
-    # 首次历史接管必须核验 JSON/provenance；已证明历史不再逐条规范化或重写。
     assert parsed_names == ["known.json", "unknown.json"]
     assert normalized_names == ["unknown.json"]
     assert [item.status for item in report.files] == ["adopted", "completed"]
@@ -409,8 +395,6 @@ def test_first_run_adopts_proven_history_and_imports_unknown_history(tmp_path: P
 def test_history_changed_after_parse_before_batch_start_is_not_skipped(
     tmp_path: Path, raw: Path, current_ids: tuple[str, ...]
 ) -> None:
-    """回归复核复现：文件时间早于 batch.started_at 仍可能包含未导入记录。"""
-
     database = tmp_path / "store.sqlite3"
     source = export(raw)
     original_parse = QQExportParser.parse
@@ -418,7 +402,6 @@ def test_history_changed_after_parse_before_batch_start_is_not_skipped(
     def parse_then_qce_overwrites(self, path):
         parsed = original_parse(self, path)
         export(raw, ids=current_ids)
-        # 确保覆盖发生在批次时间之前，复现旧时间判定能够接管的竞争窗口。
         time.sleep(0.01)
         return parsed
 
@@ -547,10 +530,7 @@ def test_invalid_timing_arguments_fail_before_database_creation(tmp_path: Path, 
 
 
 def test_cli_to_canonical_and_agent_tools_exposes_pending_indexes(tmp_path: Path, raw: Path) -> None:
-    """真实 CLI 到 Agent 工具；旧索引必须显式 stale，不能伪装新消息可搜索。"""
-
     database = tmp_path / "store.sqlite3"
-    # 语义 chunker 会过滤过短文本；先建立确实有向量的基线，才能验证 count 漂移。
     write_export(
         raw,
         "baseline.json",
@@ -595,12 +575,10 @@ def test_cli_to_canonical_and_agent_tools_exposes_pending_indexes(tmp_path: Path
         assert {message.source_message_id for message in recent.data.messages} == {"m1", "m2"}
         lexical = application.invoke_tool("lexical_search", SearchMessagesInput(keyword="m2", limit=5), scope)
         assert lexical.status == "error"
-        # Tool 层把 LexicalIndexError 明确投影为既有 CAPABILITY_UNAVAILABLE。
         assert lexical.error.code == "CAPABILITY_UNAVAILABLE"
         assert "stale" in lexical.error.message
         semantic = application.invoke_tool("semantic_search", SemanticSearchInput(query="m2", limit=5), scope)
         assert semantic.status == "error"
         assert semantic.error.code == "SEMANTIC_INDEX_STALE"
         assert application.semantic_index_status().status == "stale"
-    # 验证无人值守命令没有暗中重建旧索引。
     assert scalar(database, "SELECT COUNT(*) FROM messages_fts") == 1

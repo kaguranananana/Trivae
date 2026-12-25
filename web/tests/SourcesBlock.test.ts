@@ -124,12 +124,10 @@ describe('SourcesBlock & SourceSidePanel', () => {
     expect(wrapper.text()).toContain('@JoyeBot 现在 agent 趋势是什么？')
     expect(wrapper.text()).toContain('转发后的群聊对话')
     expect(wrapper.text()).toContain('这个总结很有启发')
-    // 命中原消息高亮，未命中上下文浅色弱化，且不再把旧摘录重复展示一遍。
     expect(wrapper.get('.source-ctx-msg.is-target [data-source-content]').text()).toBe('完整原消息正文，包含全部细节。')
     expect(wrapper.findAll('.source-ctx-msg.is-context')).toHaveLength(3)
     expect(wrapper.text()).not.toContain('canonical source excerpt')
 
-    // 切换到来源 [2] 后自动加载 [2]，切回 [1] 命中缓存不重复请求。
     await wrapper.findAll('[role="tab"]')[1]!.trigger('click')
     expect(wrapper.emitted('select')).toEqual([[2]])
     await wrapper.setProps({ target: makeTarget({ sources: [messageSource, { ...messageSource, index: 2 }], selectedIndex: 2 }) })
@@ -216,14 +214,12 @@ describe('SourcesBlock & SourceSidePanel', () => {
     expect(text).toContain('来源文件：group(100).json · messages[6235].content.elements[0]')
     expect(text).not.toContain('raw/group(100).json')
 
-    // 切换到结构化来源
     await wrapper.setProps({
       target: makeTarget({ sources: [forwarded, structuredSource], selectedIndex: 2, conversationId: null, traceId: null }),
     })
     expect(wrapper.text()).toContain('aggregate:total_count')
     expect(wrapper.text()).toContain('42')
 
-    // 未展开转发节点提示
     const missing: SourceItem = {
       ...messageSource,
       snapshot: {

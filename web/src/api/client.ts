@@ -1,4 +1,3 @@
-/** Backend HTTP/NDJSON client；所有数据都来自正式 Web API，不直接触碰 SQLite。 */
 
 import type {
   ChatModelsResponseDTO,
@@ -21,7 +20,6 @@ export interface StreamHandlers {
   onEvent: (event: StreamEvent | StreamEnvelope) => void
 }
 
-/** GET /api/conversations 的 bounded selector；与后端编译契约一一对应。 */
 export interface ConversationListSelector {
   scopeMode: 'all' | 'sessions'
   sessionId?: string
@@ -34,7 +32,7 @@ async function parseError(response: Response): Promise<string> {
     if (detail?.message) return String(detail.message)
     if (detail?.error_code) return String(detail.error_code)
   } catch {
-    // 非 JSON body 时回退到状态文本
+    return `${response.status} ${response.statusText}`
   }
   return `${response.status} ${response.statusText}`
 }

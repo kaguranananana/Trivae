@@ -1,4 +1,3 @@
-"""Fetch sanitized failures via SSH. Acknowledge only after triage, preserving interrupted runs."""
 import argparse
 import json
 import os

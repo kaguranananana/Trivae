@@ -1,5 +1,3 @@
-"""独立 sqlite-vec derived index 的 schema、状态和 dense candidate 读取。"""
-
 from __future__ import annotations
 
 import importlib
@@ -42,8 +40,6 @@ _INSERT_CHUNK = (
 
 
 class SQLiteSemanticIndex:
-    """把 semantic vectors 放在 canonical store 之外，并用 state 表作为可用性事实来源。"""
-
     def __init__(self, database_path: Path) -> None:
         self._changes: VectorChanges | None = None
         self._scheduled: ScheduledValidation | None = None
@@ -54,9 +50,7 @@ class SQLiteSemanticIndex:
         try:
             self._connection = sqlite3.connect(self.database_path, check_same_thread=False)
             configure_sqlite_connection(self._connection, readonly=False)
-            # 定时增量会跨多批向量持有事务；WAL 让 Web 读端继续读取上次已提交快照。
             journal = self._connection.execute("PRAGMA journal_mode = WAL").fetchone()
-            # SQLite 不支持 WAL 时可能只返回旧模式，必须明确暴露而不能悄悄继续互斥读写。
             if journal is None or str(journal[0]).lower() != "wal":
                 raise SemanticIndexStorageError("semantic index requires WAL for concurrent scheduled updates")
             self._load_sqlite_vec(self._connection)
@@ -81,8 +75,6 @@ class SQLiteSemanticIndex:
         return self._read_pool.get()
 
     def _load_sqlite_vec(self, connection: sqlite3.Connection | None = None) -> None:
-        """显式加载 sqlite-vec；缺失时失败，不退回 Python 全表扫描。"""
-
         target = self._connection if connection is None else connection
         try:
             module = importlib.import_module("sqlite_vec")
@@ -110,8 +102,6 @@ class SQLiteSemanticIndex:
             raise SemanticIndexStorageError(f"{action}{suffix}") from exc
 
     def _create_schema(self) -> None:
-        """创建只包含 metadata/vector derived rows 的 schema。"""
-
         with self._storage_errors("failed to create semantic index schema"):
             self._connection.executescript(
                 """
@@ -148,7 +138,6 @@ class SQLiteSemanticIndex:
                     ON semantic_chunks(session_id, start_timestamp, end_timestamp);
                 """
             )
-            # 既有派生文件只迁移 metadata 列；旧 identity 仍由查询主链路明确判为 stale。
             migrations = (
                 ("semantic_index_state", "canonical_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("semantic_index_state", "forwarded_message_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -167,18 +156,13 @@ class SQLiteSemanticIndex:
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
-        """全量批次独立提交；增量的所有写操作由外层发布事务统一提交。"""
-
         if self._changes is not None:
-            # connection 上下文会提交已有事务，因此增量期间只能复用当前事务。
             yield
         else:
             with self._connection:
                 yield
 
     def supports_incremental(self) -> bool:
-        """仅完整的新格式快照可作增量基线，打开旧文件不会伪造输入凭据。"""
-
         state = self.state()
         if (
             state is None
@@ -190,8 +174,6 @@ class SQLiteSemanticIndex:
         return self._has_input_format() and (self._scheduled is not None or self._inputs_complete())
 
     def has_replay_inputs(self) -> bool:
-        """空旧索引与失败旧构建同样必须先迁移，不能伪造输入比较事实。"""
-
         return self._has_input_format() and self._inputs_complete()
 
     def _has_input_format(self) -> bool:
@@ -208,7 +190,6 @@ class SQLiteSemanticIndex:
     def scheduled_update(
         self, update: Callable[[], SemanticBuildStats], validate: Callable[[], SemanticIndexIntegrityReport],
     ) -> tuple[SemanticBuildStats, dict[str, object]]:
-        """只有定时入口可消费上轮凭据。无变化与重建也必须在同一快照下确认结果。"""
         with self._storage_errors("semantic scheduled validation failed"):
             cycle = ScheduledValidation(self._connection, self.state, validate)
             self._scheduled = cycle
@@ -231,13 +212,10 @@ class SQLiteSemanticIndex:
         canonical_revision: int,
         forwarded_message_count: int,
     ) -> Iterator[None]:
-        """持有写锁后校验旧快照，原子发布新快照；异常与强停均回滚。"""
-
         if self._changes is not None:
             raise SemanticIndexStorageError("semantic incremental transaction is already active")
         entered = False
         try:
-            # 写锁必须先于基线读取，第二个 builder 等待后不能提交已经过期的计划。
             self._connection.execute("BEGIN IMMEDIATE")
             state = self.state()
             if state is None or not self.supports_incremental():
@@ -255,7 +233,6 @@ class SQLiteSemanticIndex:
                         f"state={state.chunk_count}, metadata={metadata}, vectors={vectors}, "
                         f"missing={missing}, orphan={orphan}"
                     )
-            # 临时表属于本次事务；旧输入与 float32 blob 留在 SQLite，避免 Python 持有整段向量。
             self._connection.execute(
                 "CREATE TEMP TABLE semantic_incremental_reuse (embedding_input TEXT PRIMARY KEY, embedding BLOB NOT NULL)"
             )
@@ -271,7 +248,6 @@ class SQLiteSemanticIndex:
             self._changes = VectorChanges(state.chunk_count)
             entered = True
             yield
-            # 调用方须明确完成 coverage，再允许事务发布，避免遗漏 finish 时半成品被提交。
             completed = self.state()
             if (
                 completed is None
@@ -287,12 +263,10 @@ class SQLiteSemanticIndex:
             self._connection.execute("DROP TABLE semantic_incremental_reuse")
             self._connection.commit()
         except BaseException as exc:
-            # KeyboardInterrupt/SystemExit 同样回滚 vec0 和 metadata，旧版 revision 仍是可追踪事实。
             self._connection.rollback()
             self._changes = None
             if entered:
                 with self._connection:
-                    # 只记录错误，不把未提交的新 revision 标成 completed 或破坏旧 coverage。
                     self._connection.execute(
                         "UPDATE semantic_index_state SET last_error = ?, updated_at = ? WHERE state_id = 1",
                         (f"{type(exc).__name__}: {exc}".rstrip(": "), _now_ms()),
@@ -308,8 +282,6 @@ class SQLiteSemanticIndex:
     def prepare_incremental_ranges(
         self, ranges: Sequence[tuple[str, int | None, int | None]],
     ) -> int:
-        """暂存旧块，重放期间只替换变化块，完成时删除未再出现的块。"""
-
         if self._changes is None:
             raise SemanticIndexStorageError("semantic incremental ranges require an active transaction")
         state = self.state()
@@ -319,8 +291,6 @@ class SQLiteSemanticIndex:
             return self._changes.prepare_ranges(self._connection, table, ranges)
 
     def reusable_vectors(self, chunks: Sequence[SemanticChunk]) -> dict[str, tuple[float, ...]]:
-        """按输入全文等值查询本次旧向量池；chunk ID 不参与向量正确性判定。"""
-
         if self._changes is None:
             raise SemanticIndexStorageError("semantic vector reuse requires an active transaction")
         state = self.state()
@@ -344,8 +314,6 @@ class SQLiteSemanticIndex:
         canonical_revision: int = 0,
         forwarded_message_count: int = 0,
     ) -> None:
-        """原子清空旧 vectors，写入新 identity，并进入 building。"""
-
         if canonical_message_count < 0:
             raise ValueError("canonical_message_count must be non-negative")
         with self._storage_errors("failed to start semantic rebuild"), self._write_transaction():
@@ -376,8 +344,6 @@ class SQLiteSemanticIndex:
             )
 
     def insert_chunks(self, chunks: Sequence[tuple[SemanticChunk, Sequence[float]]]) -> None:
-        """在同一事务写入 chunk metadata 与对应 vec0 row。"""
-
         if not chunks:
             return
         state = self.state()
@@ -410,8 +376,6 @@ class SQLiteSemanticIndex:
         canonical_revision: int = 0,
         forwarded_message_count: int = 0,
     ) -> int:
-        """只续建相同源快照的未完成索引，任何校验失败都保留原 rows/state。"""
-
         state = self.state()
         if state is None:
             raise SemanticIndexUnavailable("semantic index is missing; cannot resume it")
@@ -426,21 +390,18 @@ class SQLiteSemanticIndex:
         if state.status == "completed":
             raise SemanticIndexUnavailable("semantic index is completed; there is no unfinished build to resume")
         with self._storage_errors("failed to begin semantic resume"):
-            # 同批 metadata 与 vector 必须完整配对；不把真实损坏当作可复用缓存。
             metadata_count, vector_count, missing, orphan = self._vector_row_counts(identity.embedding.dimension)
             if metadata_count != vector_count or missing or orphan:
                 raise SemanticIndexStorageError(
                     "semantic resume metadata/vector mismatch: "
                     f"metadata={metadata_count}, vectors={vector_count}, missing={missing}, orphan={orphan}"
                 )
-            # insert 与 progress 分属两个事务，强停允许 state 水位落后已经原子提交的 rows。
             if metadata_count < state.chunk_count:
                 raise SemanticIndexStorageError(
                     "semantic resume chunk count is below saved progress: "
                     f"state={state.chunk_count}, metadata={metadata_count}"
                 )
             with self._write_transaction():
-                # 进度由确定性重放恢复；此处只校正 chunk 事实并显式开启新一次执行。
                 self._connection.execute(
                     """
                     UPDATE semantic_index_state
@@ -452,8 +413,6 @@ class SQLiteSemanticIndex:
             return metadata_count
 
     def reusable_chunk_ids(self, chunks: Sequence[SemanticChunk]) -> frozenset[str]:
-        """有界检查重放 chunk 的全部持久 metadata，返回可以直接复用的 ID。"""
-
         if not chunks:
             return frozenset()
         state = self.state()
@@ -482,7 +441,6 @@ class SQLiteSemanticIndex:
             key = int(row["vector_id"])
             mismatch = next((f for f in _CHUNK_FIELDS if row[f] != getattr(chunk, f)), None)
             if self._changes is not None:
-                # 增量允许变化，保留原行则必须完全一致。向量按主键在发布前复核。
                 if self._changes.pending.get(chunk.chunk_id) != key:
                     raise SemanticIndexStorageError(f"unexpected semantic incremental chunk: {chunk.chunk_id}")
                 if mismatch is not None:
@@ -503,8 +461,6 @@ class SQLiteSemanticIndex:
         return int(self._connection.execute("SELECT COUNT(*) FROM semantic_chunks").fetchone()[0])
 
     def update_progress(self, indexed_message_count: int, *, indexed_forwarded_message_count: int = 0) -> None:
-        """更新 canonical processed watermark，不把 chunk 数冒充 coverage。"""
-
         if indexed_message_count < 0:
             raise ValueError("indexed_message_count must be non-negative")
         with self._storage_errors("failed to update semantic progress"), self._write_transaction():
@@ -520,8 +476,6 @@ class SQLiteSemanticIndex:
                 raise SemanticIndexStorageError("semantic rebuild state is not writable")
 
     def finish(self, status: SemanticIndexStatus, error: str | None = None) -> None:
-        """写入显式终态；failed 也保留错误信息，不伪装成 completed。"""
-
         if status == "building":
             raise ValueError("finish status must be a terminal status")
         with self._storage_errors("failed to finish semantic rebuild", include_detail=False), self._write_transaction():
@@ -543,15 +497,12 @@ class SQLiteSemanticIndex:
             if cursor.rowcount != 1:
                 raise SemanticIndexStorageError("semantic rebuild state does not exist")
             if status == "completed" and self._scheduled is not None and self._changes is None:
-                # 重建批次已持久化，只有全检通过才允许读端看到 completed。
                 state = self.state()
                 assert state is not None
                 self._scheduled.reason = "rebuild"
                 self._scheduled.check_before_commit(state, self.has_replay_inputs)
 
     def state(self) -> SemanticIndexState | None:
-        """读取可追踪 state；损坏 metadata 直接暴露为 storage error。"""
-
         row = self._read_connection().execute(
             """
             SELECT identity_json, status, canonical_message_count, indexed_message_count,
@@ -587,8 +538,6 @@ class SQLiteSemanticIndex:
             raise SemanticIndexStorageError(f"semantic index state metadata is invalid: {type(exc).__name__}: {exc}") from exc
 
     def size_bytes(self) -> int:
-        """返回 derived database 主文件大小，供 rebuild report 记录。"""
-
         try:
             return self.database_path.stat().st_size
         except OSError as exc:
@@ -600,8 +549,6 @@ class SQLiteSemanticIndex:
         *,
         sample_size: int = 16,
     ) -> SemanticIndexIntegrityReport:
-        """验证 metadata/vector 对应关系，并抽样检查持久化向量范数。"""
-
         if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size <= 0:
             raise ValueError("semantic integrity sample_size must be positive")
         state = self._readable_state(identity)
@@ -619,7 +566,6 @@ class SQLiteSemanticIndex:
                 (sample_size,),
             ).fetchall()
 
-        # sqlite-vec 返回 float32 blob；只抽样计算，不把原始向量放进 report。
         max_norm_deviation = 0.0
         for row in vector_rows:
             vector = self._unpack_vector(row["embedding"], dimension)
@@ -656,8 +602,6 @@ class SQLiteSemanticIndex:
         *,
         sample_size: int = 16,
     ) -> tuple[SemanticChunkRange, ...]:
-        """从索引首尾抽取 bounded range，用于跨库 canonical recovery 校验。"""
-
         if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size <= 0:
             raise ValueError("semantic range sample_size must be positive")
         self._readable_state(identity)
@@ -707,8 +651,6 @@ class SQLiteSemanticIndex:
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
     ) -> tuple[SemanticIndexCandidate, ...]:
-        """执行 sqlite-vec ANN 查询并按 chunk range 过滤，不做 Python 全表相似度计算。"""
-
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("semantic dense search limit must be positive")
         if self._readable_state(identity).chunk_count <= 0:
@@ -723,7 +665,6 @@ class SQLiteSemanticIndex:
             )
         candidates = []
         for rank, row in enumerate(rows, start=1):
-            # 旧索引可能有零向量。两种排序都把未定义距离放在末尾，进入结果时显式报告索引错误。
             if row["distance"] is None or not math.isfinite(row["distance"]):
                 raise SemanticIndexStorageError("semantic candidate has an undefined cosine distance")
             candidates.append(
@@ -746,15 +687,11 @@ class SQLiteSemanticIndex:
         return tuple(candidates)
 
     def close(self) -> None:
-        """释放独立 derived connection 与线程只读连接池。"""
-
         if self._read_pool is not None:
             self._read_pool.close()
         self._connection.close()
 
     def _readable_state(self, identity: SemanticIndexIdentity) -> SemanticIndexState:
-        """集中处理 missing/building/failed/stale，避免 retrieval 偷偷改变策略。"""
-
         state = self.state()
         if state is None:
             raise SemanticIndexUnavailable("semantic index is unavailable; build it first")
@@ -768,17 +705,12 @@ class SQLiteSemanticIndex:
         return state
 
     def _vector_row_counts(self, dimension: int) -> tuple[int, int, int, int]:
-        """续建与完整性检查共享 metadata/vector 一一对应检查，不读取向量正文。"""
-
         table = self._vector_table(dimension)
         exists = self._connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
         ).fetchone()
         if exists is None and self._connection.execute("SELECT 1 FROM semantic_chunks LIMIT 1").fetchone() is None:
-            # 模型首次调用前失败时，vec 表尚未创建，零块是合法未完成状态。
             return 0, 0, 0, 0
-        # 两侧 vector_id 都是唯一主键。只顺序读取编号做交集，避免对 vec0 逐块随机查向量。
-        # 时间索引覆盖 rowid（即 vector_id），无需遍历存放 embedding_input 的宽表。
         metadata_count, vector_count, paired = self._connection.execute(
             f"""
             WITH vectors AS MATERIALIZED (SELECT vector_id FROM {table})
@@ -801,8 +733,6 @@ class SQLiteSemanticIndex:
             )
 
     def _drop_vector_tables(self) -> None:
-        """按 vec0 主表删除向量表；主表删除时 sqlite-vec 会一并清理 shadow tables。"""
-
         rows = self._connection.execute(
             """
             SELECT name FROM sqlite_master
@@ -812,23 +742,17 @@ class SQLiteSemanticIndex:
         for row in rows:
             name = str(row["name"])
             suffix = name.removeprefix("semantic_vectors_")
-            # vec0 为每个主表生成 *_chunks、*_info 等 shadow tables；这里只删除
-            # 由本类创建且 suffix 为 dimension 的主虚拟表，避免先删 shadow table。
             if suffix.isdigit():
                 self._connection.execute(f"DROP TABLE {name}")
 
     @staticmethod
     def _vector_table(dimension: int) -> str:
-        """dimension 已由 EmbeddingModelIdentity 校验为正整数，因此 identifier 可安全生成。"""
-
         if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0:
             raise ValueError("embedding dimension must be positive")
         return f"semantic_vectors_{dimension}"
 
     @staticmethod
     def _validate_vector(values: Sequence[float], dimension: int) -> tuple[float, ...]:
-        """写入和查询共用 shape/finite 校验，避免 vec0 接收不可诊断数据。"""
-
         try:
             vector = tuple(float(item) for item in values)
         except (TypeError, ValueError) as exc:
@@ -854,14 +778,10 @@ class SQLiteSemanticIndex:
 
     @staticmethod
     def _pack_vector(vector: Sequence[float]) -> bytes:
-        """使用 sqlite-vec 要求的 little-endian float32 二进制表示，不生成 hash。"""
-
         return struct.pack(f"<{len(vector)}f", *vector)
 
     @staticmethod
     def _unpack_vector(value: object, dimension: int) -> tuple[float, ...]:
-        """把 sqlite-vec 的 float32 blob 恢复为仅供完整性检查的数值。"""
-
         if not isinstance(value, (bytes, bytearray, memoryview)):
             raise SemanticIndexStorageError("semantic vector sample is not a float32 blob")
         payload = bytes(value)
@@ -874,6 +794,4 @@ class SQLiteSemanticIndex:
 
 
 def _now_ms() -> int:
-    """统一使用毫秒时间保存 derived state 更新时间。"""
-
     return int(time.time() * 1000)

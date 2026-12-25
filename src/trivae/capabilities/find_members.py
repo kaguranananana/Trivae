@@ -1,5 +1,3 @@
-"""find_members Capability：通过现有 UserIdentity/Membership 查询候选。"""
-
 from __future__ import annotations
 
 from trivae.capabilities.contracts import (
@@ -15,8 +13,6 @@ from trivae.retrieval.structured import ScopeFilters
 
 
 class FindMembersCapability:
-    """返回稳定 UserIdentity 候选，不把昵称歧义强行解析成唯一人物。"""
-
     metadata = CapabilityMetadata(
         name="find_members",
         description=(
@@ -29,13 +25,9 @@ class FindMembersCapability:
     )
 
     def __init__(self, repository: MemberReadRepository) -> None:
-        """复用 Canonical read adapter 的身份查询 port。"""
-
         self.repository = repository
 
     def execute(self, request: FindMembersInput, scope: ExecutionScope) -> FindMembersResult:
-        """先合并 trusted session/time scope，再执行 bounded identity lookup。"""
-
         if not isinstance(request, FindMembersInput):
             raise CapabilityContractError("find_members received an invalid request type")
         effective_maximum = min(scope.max_results, MAX_MEMBER_RESULT_LIMIT)

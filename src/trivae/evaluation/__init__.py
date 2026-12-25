@@ -1,5 +1,3 @@
-"""Trivae Evaluation / Regression public contracts and services."""
-
 from .checks import (
     build_evaluation_result,
     operational_measurements,

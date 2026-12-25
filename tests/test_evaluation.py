@@ -1,5 +1,3 @@
-"""M7 Evaluation contract、生产链路复用与独立 Store 回归。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -44,8 +42,6 @@ from trivae.query.runtime.contracts import RuntimeResult, RuntimeToolCall
 
 
 def _snapshot(snapshot_id: str = "snapshot:test") -> DatasetSnapshot:
-    """构造不含聊天正文的确定性测试 Snapshot。"""
-
     return DatasetSnapshot(
         snapshot_id=snapshot_id,
         canonical_database_identity="sqlite-canonical:test",
@@ -60,8 +56,6 @@ def _snapshot(snapshot_id: str = "snapshot:test") -> DatasetSnapshot:
 
 
 def _case(snapshot: DatasetSnapshot | None = None, case_id: str = "case-test") -> EvaluationCaseBundle:
-    """建立带多态 Reference Finding 的最小 Case Bundle。"""
-
     effective_snapshot = snapshot or _snapshot()
     scope = ExecutionScope(allowed_session_ids=("session:test",), max_results=5)
     provenance = ReferenceProvenance(
@@ -105,8 +99,6 @@ def _case(snapshot: DatasetSnapshot | None = None, case_id: str = "case-test") -
 
 
 def _variant(route: str | None = None, variant_id: str = "variant-test") -> ControlledVariant:
-    """构造不含 secret 的 Variant。"""
-
     return ControlledVariant(
         variant_id=variant_id,
         code_version="commit:test",
@@ -124,8 +116,6 @@ def _variant(route: str | None = None, variant_id: str = "variant-test") -> Cont
 
 
 def _trace(trace_id: str = "trace:test", status: str = "failed") -> TraceProjection:
-    """构造最小 Trace projection，明确 terminal 与 QueryResult 对齐。"""
-
     return TraceProjection(
         trace_id=trace_id,
         request_id="request:test",
@@ -141,8 +131,6 @@ def _trace(trace_id: str = "trace:test", status: str = "failed") -> TraceProject
 
 
 class _FailedExecutor:
-    """只返回显式失败，验证 Runner 不会把 Query failure 包装成成功。"""
-
     def __init__(self) -> None:
         self.requests = []
 
@@ -161,8 +149,6 @@ class _FailedExecutor:
 
 
 class _RecordingRuntime:
-    """Application 集成测试使用的生产 Runtime 替身。"""
-
     def __init__(self) -> None:
         self.requests = []
 
@@ -178,8 +164,6 @@ class _RecordingRuntime:
 
 
 class EvaluationContractTests(unittest.TestCase):
-    """验证 Case、Snapshot、Variant 和 Suite 的稳定身份。"""
-
     def test_case_round_trip_and_version_identity(self) -> None:
         case = _case()
         with tempfile.TemporaryDirectory() as directory:
@@ -269,8 +253,6 @@ class EvaluationContractTests(unittest.TestCase):
             )
 
     def test_agent_tool_behavior_is_recorded_as_observation_not_quality_judgement(self) -> None:
-        """Evaluation 保存 visible/selected sequence，preferred tool 仍留给诊断与 Review。"""
-
         result = QueryResult(
             runtime_result=RuntimeResult(
                 final_answer=None,
@@ -315,8 +297,6 @@ class EvaluationContractTests(unittest.TestCase):
         self.assertNotIn("human_verified", measurements["agent_tool_behavior"])
 
     def test_structured_sql_measurements_record_schema_rows_truncation_and_scope(self) -> None:
-        """Evaluation 从公开 Trace 摘要保存 Stage C SQL 行为，而不保存 SQL 正文。"""
-
         trace = replace(
             _trace(status="completed"),
             timeline=(
@@ -368,8 +348,6 @@ class EvaluationContractTests(unittest.TestCase):
 
 
 class EvaluationRunnerTests(unittest.TestCase):
-    """验证 Runner 只调用生产 callable、保存单次 Run 并保留失败。"""
-
     def test_case_as_of_reaches_router_and_runtime_without_changing_query(self) -> None:
         from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
@@ -561,8 +539,6 @@ class EvaluationRunnerTests(unittest.TestCase):
         self.assertEqual(citation_check.severity, "hard")
 
     def test_degraded_artifact_is_deliverable_but_not_grounded_pass(self) -> None:
-        """Evaluation 区分可交付性与 citation grounded quality，不把 degraded 当作通过。"""
-
         case = _case()
         result = QueryResult(
             runtime_result=RuntimeResult(
@@ -604,8 +580,6 @@ class EvaluationRunnerTests(unittest.TestCase):
 
 
 class ApplicationEvaluationTests(unittest.TestCase):
-    """验证 Evaluation facade 进入生产 QueryOrchestrator，而非第二套 Runtime。"""
-
     def test_application_evaluation_runs_runtime_and_keeps_evaluation_tables_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "canonical.sqlite3"
@@ -628,8 +602,6 @@ class ApplicationEvaluationTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
-    """比较只接受同 Case/Snapshot/Scope，并保留单次 Run identity。"""
-
     def test_same_case_snapshot_scope_comparison_persists_blind_assignment(self) -> None:
         executor = _FailedExecutor()
         case = _case()
@@ -677,11 +649,7 @@ class ComparisonTests(unittest.TestCase):
 
 
 class ReviewTests(unittest.TestCase):
-    """验证 Evaluation Trace 投影与在线 Query 的边界。"""
-
     def test_evaluation_projection_keeps_tool_categories_and_finalization_facts(self) -> None:
-        """Evaluation 从同一 Trace 投影结果计数、coverage、scope 和 Finalizer 状态。"""
-
         def item(sequence: int, *, stage: str, operation: str, operation_id: str, payload: dict[str, object],
                  parent_operation_id: str | None = None, outcome: str = "ok") -> TraceTimelineItem:
             return TraceTimelineItem(

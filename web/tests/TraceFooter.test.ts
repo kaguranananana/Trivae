@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import TraceFooter from '@/components/chat/TraceFooter.vue'
 
-/** 调试入口收起后仍使用真实 API 契约，复制失败必须可见。 */
 describe('TraceFooter details', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 

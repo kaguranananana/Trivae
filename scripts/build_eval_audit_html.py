@@ -1,11 +1,3 @@
-"""Build a self-contained offline HTML audit workstation for eval@v2 24x2 A/B experiments.
-
-Generates a single offline HTML file inside the ignored experiment directory so reviewers
-can inspect all 48 runs (24 cases x Baseline/Candidate), system answers with interactive
-citation traceability, LLM Judge v3 / v2.1 scores & diagnostics, position-swapped
-pairwise comparisons, and the exact System Prompt + User Context passed to the Judge.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -34,7 +26,6 @@ def _read_json_optional(path: Path) -> Any | None:
 
 
 def _escape_for_script_tag(json_text: str) -> str:
-    """Safely escape JSON for embedding inside <script type="application/json">."""
     return (
         json_text.replace("</", "<\\/")
         .replace("<!--", "<\\!--")
@@ -92,7 +83,6 @@ def _merge_evidence_meta(
     v3_answer: dict[str, Any] | None,
     artifact: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Keep the exact v3 answer payload, plus optional criterion/finding lookup from answer_artifact."""
     if v3_answer is None and artifact is None:
         return None
     base = dict(v3_answer or {})
@@ -121,10 +111,6 @@ def _load_arm_record(
     arm: str,
     case_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Load one arm's run, answer, judge-v3, and judge-v2.1 records.
-
-    Returns (arm_payload, shared_case_context_if_available).
-    """
     case_dir = experiment_dir / arm / "cases" / case_id
     summary = _read_json(case_dir / "summary.json")
     run_data = _read_json_optional(case_dir / "run.json")

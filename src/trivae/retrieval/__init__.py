@@ -1,5 +1,3 @@
-"""Retrieval Core 的稳定业务契约与实现入口。"""
-
 from trivae.retrieval.context import ContextExpander, ContextExpansionResult, MessageContextResult
 from trivae.retrieval.identity import (
     FindMembersResult,

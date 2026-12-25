@@ -1,5 +1,3 @@
-"""回答 finalization 优雅降级、结构化恢复与 JSON 引号修复回放。"""
-
 from __future__ import annotations
 
 import json
@@ -58,8 +56,6 @@ _FATAL_GRACEFUL_CODES = frozenset({
 
 @dataclass
 class _FinalizationRecoveryState:
-    """graceful recovery 过程中的 bounded 计数器，不会离开 Evidence 层。"""
-
     dropped_field_count: int = 0
     dropped_field_paths: list[str] = field(default_factory=list)
     dropped_citation_count: int = 0
@@ -348,8 +344,6 @@ def finalize_answer_gracefully(
     scope: ExecutionScope,
     accepted_run_ids: tuple[str, ...] = (),
 ) -> FinalizationResult:
-    """先走 strict finalizer，局部错误才进入有界 deterministic recovery。"""
-
     repaired_quotes_count = 0
     try:
         decoded = decode_answer_output(output)

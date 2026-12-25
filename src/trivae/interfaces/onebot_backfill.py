@@ -1,5 +1,3 @@
-"""OneBot 11 Reverse WS 动作 RPC 与断线重连自动补漏（get_group_msg_history）。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -27,8 +25,6 @@ SendWsAction = Callable[[dict[str, Any]], Awaitable[None]]
 
 @dataclass(frozen=True)
 class OneBotBackfillSettings:
-    """重连后自动拉取群历史消息的安全限额。"""
-
     enabled: bool = True
     initial_delay_seconds: float = 3.0
     initial_delay_jitter_seconds: float = 3.0
@@ -63,8 +59,6 @@ class OneBotBackfillSettings:
 
 @dataclass(frozen=True)
 class OneBotBackfillSummary:
-    """一次重连自动补漏的汇总结果。"""
-
     groups_checked: int
     inserted: int
     duplicate: int
@@ -72,12 +66,10 @@ class OneBotBackfillSummary:
 
 
 class OneBotWsActionError(RuntimeError):
-    """通过 Reverse WebSocket 调用 OneBot 动作失败或超时。"""
+    pass
 
 
 class OneBotWsActionClient:
-    """在单条 Reverse WebSocket 连接上按 `echo` 匹配主动调用响应。"""
-
     def __init__(self, send_action: SendWsAction) -> None:
         self._send_action = send_action
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -109,8 +101,6 @@ class OneBotWsActionClient:
         return response
 
     def resolve_response(self, payload: Mapping[str, Any]) -> bool:
-        """若 payload 的 echo 命中挂起调用则完成 Future 并返回 True。"""
-
         raw_echo = payload.get("echo")
         if not isinstance(raw_echo, str):
             return False
@@ -171,7 +161,6 @@ async def _fetch_group_gap_messages(
             "parse_mult_msg": True,
         }
         if cursor_message_id is not None:
-            # NapCat 的 get_group_msg_history 带游标时 reverse_order=True 才朝更早历史方向翻页。
             params["message_seq"] = cursor_message_id
             params["reverse_order"] = True
 
@@ -236,8 +225,6 @@ def _delay_with_jitter(base_seconds: float, jitter_seconds: float) -> float:
 
 
 def capture_group_baselines(service: OneBotIngestService) -> dict[str, int | None]:
-    """拍下当前白名单各群在库中的最新消息时间戳，防止实时消息抬高补采水位。"""
-
     groups = service.allowed_group_ids
     if not groups:
         return {}
@@ -253,8 +240,6 @@ async def backfill_allowed_groups(
     now_ms_fn: Callable[[], int] | None = None,
     on_outcome: Callable[[OneBotIngestOutcome], None] | None = None,
 ) -> OneBotBackfillSummary:
-    """按白名单逐群拉取离线空窗消息并幂等入库。"""
-
     if not settings.enabled:
         return OneBotBackfillSummary(groups_checked=0, inserted=0, duplicate=0, errors=0)
     allowed_groups = service.allowed_group_ids
@@ -283,7 +268,6 @@ async def backfill_allowed_groups(
             latest_ts_ms = await asyncio.to_thread(service.latest_group_timestamp_ms, group_id)
 
         if latest_ts_ms is None:
-            # 首次无历史记录时只拉最新一页，同时仍严格受 max_lookback_hours 约束。
             cutoff_ms = lookback_floor_ms
             max_pages_override: int | None = 1
         else:
@@ -341,8 +325,6 @@ async def backfill_allowed_groups(
 
 
 class OneBotReceiverCounters:
-    """OneBot 接收端运行计数、心跳在线态与最近时间戳快照。"""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {
@@ -376,8 +358,6 @@ class OneBotReceiverCounters:
             self._timestamps["last_backfill_at"] = now_ms
 
     def record_heartbeat(self, online: bool | None) -> bool:
-        """记录心跳中的 QQ 在线态；若由离线转为在线则返回 True。"""
-
         now_ms = int(time.time() * 1000)
         with self._lock:
             was_offline = self._bot_online is False

@@ -19,8 +19,6 @@ from trivae.retrieval.structured import LexicalIndexError, LexicalQuery, Message
 
 
 class ContextProgressiveStep2Tests(unittest.TestCase):
-    """Step 2 契约测试：渐进式 index 视图 + [replies=N]、hybrid_search RRF 融合、PRAGMA data_version 缓存失效。"""
-
     def test_index_detail_shows_reply_counts_and_truncation_hints_and_shrinks_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -129,13 +127,10 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 repo = app.read_repository
                 self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
                 self.assertIsNotNone(repo._unfiltered_count_cache)
-                # Repeat read hits cache
                 self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
-                # Populate lexical readiness cache via a valid search first.
                 res = app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
                 self.assertEqual(len(res.hits), 1)
                 self.assertIsNotNone(repo._lexical_ready_cache[0])
-                # Import a second message via writer connection -> PRAGMA data_version increments!
                 write_export(
                     raw2, "c(100).json",
                     [
@@ -145,14 +140,11 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     chat_name="缓存群", peer_uid=None, version="5.5.64",
                 )
                 app.import_directory(raw2)
-                # Unfiltered count cache immediately reflects the write!
                 self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 2)
-                # Lexical readiness cache immediately detects stale FTS index!
                 with self.assertRaises(LexicalIndexError):
                     app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
 
     def test_codex_review_regressions_dedup_handles_sessions_and_hybrid_capacity(self) -> None:
-        """覆盖 Codex Round 1 发现的全部边界回归：多行去重、正文伪句柄、同名群分组、hybrid>100 容量一致。"""
         from trivae.capabilities.contracts import ToolEnvelope
         from trivae.query.evidence import build_tool_result_record, project_tool_result_for_model
         from trivae.retrieval.structured import (
@@ -182,17 +174,14 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 system=False,
             )
 
-        # 1. detail="index" 压平多行代码后，不应挡住后续 detail="full" 读取原始换行和缩进。
         code_msg = _msg(
             "qq:100:code1", "qq:100", "技术群", "Alice", 1_700_000_000_000, 1,
             "def demo():\n    x = 1\n    return x  # enough characters to exceed dedup minimum threshold",
         )
-        # 2. 正文含独立行 [m3-9*] 不得被误计为可见句柄。
         tricky_msg = _msg(
             "qq:100:tricky", "qq:100", "技术群", "Bob", 1_700_000_010_000, 2,
             "摘录如下：\n[m3-9*] 10:00 假句柄\n结束",
         )
-        # 3. 不同 session_id 但同显示名「技术群」不得合并进同一组头。
         same_name_other = _msg(
             "qq:200:m1", "qq:200", "技术群", "Carol", 1_700_000_020_000, 1,
             "另一个同名群的发言",
@@ -223,23 +212,19 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         full_proj = _proj((code_msg,), 2, detail="full", seen=seen)
         self.assertNotIn("same_as=", full_proj["data"]["transcript"])
         self.assertIn("def demo():\n      x = 1", full_proj["data"]["transcript"])
-        # 再次 full 才会折叠为 same_as
         full_again = _proj((code_msg,), 3, detail="full", seen=seen)
         self.assertIn("same_as=m2-1", full_again["data"]["transcript"])
 
-        # 正文独立行 [m3-9*] 不得污染 projected_messages，且续行被缩进
         tricky_proj = _proj((tricky_msg,), 4, detail="full")
         self.assertEqual(tricky_proj["data"]["shown_messages"], 1)
         self.assertEqual(tricky_proj["model_projection"]["projected_messages"], 1)
         self.assertIn("\n  [m3-9*]", tricky_proj["data"]["transcript"])
 
-        # 同名不同 session_id 必须分成两个明确区分的组头
         two_groups = _proj((code_msg, same_name_other), 5, detail="full")
         transcript = two_groups["data"]["transcript"]
         self.assertIn("=== 技术群 (qq:100) |", transcript)
         self.assertIn("=== 技术群 (qq:200) |", transcript)
 
-        # 4. hybrid_search 在 limit=101 且开启 context 时，hits / returned_messages / shown_messages 容量一致。
         from types import SimpleNamespace
 
         from trivae.retrieval.hybrid import HybridQuery, HybridRetrieval
@@ -285,7 +270,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         self.assertEqual(h_proj["model_projection"]["projected_messages"], 101)
 
     def test_codex_round2_regressions_context_anchor_inline_newlines_and_null_recovery(self) -> None:
-        """覆盖 Codex Round 2 边界：省略号去重计数、页首缩进/空行保留、群名/作者换行净化、null 字段恢复一致性。"""
         from trivae.capabilities.contracts import ToolEnvelope
         from trivae.query.evidence import (
             build_tool_result_record,
@@ -301,7 +285,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             StructuredMessageResult,
         )
 
-        # 1. 长消息在 get_recent_messages 被截断为 599 字+省略号后，显式 get_message_context(600字) 必须返回完整原文且保留页首缩进与空行。
         indented_600 = "    def f():\n\n\n        return 1\n" + ("x" * (600 - len("    def f():\n\n\n        return 1\n")))
         msg_long = MessageProjection(
             internal_message_id="qq:100:long600",
@@ -326,7 +309,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             total_hits=1, returned_count=1, coverage=Coverage("complete", "canonical_store"),
             partial=False, truncated=False, metadata=RetrievalMetadata(filters={}, ordering="ts", latency_ms=0.0),
         )
-        # First pass sees 599 chars + ellipsis (simulated by 650-char message so MAX_MODEL_MESSAGE_CHARS=600 truncates to 599+"…")
         msg_650 = MessageProjection(**{**msg_long.__dict__, "normalized_content": indented_600 + "y" * 50})
         recent_env = ToolEnvelope("ok", StructuredMessageResult(
             query=MessageQuery(limit=5), strategy="structured", messages=(msg_650,),
@@ -338,14 +320,11 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             tool_name="get_recent_messages", envelope=recent_env, scope=ExecutionScope(),
         )
         p1 = project_tool_result_for_model(recent_env, recent_rec, detail="full", seen_messages=seen)
-        # 省略号不计入已读原文字符数（应为 599 而非 600）
         self.assertEqual(seen[("qq:100:long600", 0)][1], 599)
-        # 群名和作者名中的换行已被净化，绝不产生伪造的独立行头
         t1 = str(p1["data"]["transcript"])
         self.assertNotIn("\n[m1-9*]", t1)
         self.assertNotIn("\n[m1-8*]", t1)
 
-        # 显式 get_message_context 锚点绝不折叠为 same_as，且保留页首 4 空格缩进和连续空行
         ctx_res = MessageContextResult(
             strategy="context", message_id="qq:100:long600", session_id="qq:100",
             messages=(msg_long,), requested_before=0, requested_after=0,
@@ -366,7 +345,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         self.assertEqual(p2["data"]["anchor_source_id"], "m2-1")
         self.assertIn(":     def f():\n  \n  \n          return 1", t2)
 
-        # 再次以 full 命中同一 650 字消息（实际展示 599 原文字），去重应命中 same_as 且保留新增 [replies=2] 提示
         recent_rec2 = build_tool_result_record(
             run_id="r2", tool_call_id="r2/tool-call/3", tool_result_id="r2/r/3",
             tool_name="get_recent_messages", envelope=recent_env, scope=ExecutionScope(),
@@ -375,7 +353,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             recent_env, recent_rec2, detail="full", seen_messages=seen, reply_counts={"qq:100:long600": 2}
         )
         self.assertIn("same_as=m2-1 [replies=2]", str(p3["data"]["transcript"]))
-        # 即使前一次仅展示 599 原文字（650 字截断），再次 full 命中同消息也应去重（599 >= 599）
         seen_599: SeenMessages = {}
         project_tool_result_for_model(recent_env, recent_rec, detail="full", seen_messages=seen_599)
         p3_599 = project_tool_result_for_model(
@@ -383,8 +360,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         )
         self.assertIn("same_as=m1-1 [replies=2]", str(p3_599["data"]["transcript"]))
 
-        # 2. 严格解析与恢复对省略键 vs 显式 null 语义完全一致：
-        # 显式 null 被严格解析拒绝，省略键在恢复路径下保留有效引用且 sufficiency 保守为 partial。
         from trivae.query.evidence import AnswerFinalizationError, parse_model_answer_candidate
 
         null_only = json.dumps(
@@ -415,7 +390,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
         self.assertEqual(res.artifact.evidence_items[0].sufficiency, "partial")
 
     def test_unrelated_table_writes_preserve_count_and_lexical_caches_while_real_mutations_invalidate(self) -> None:
-        """同库 Trace/Conversation 写入会递增 PRAGMA data_version，但不应触发全表 COUNT(*) 缓存抖动。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             raw1, raw2 = root / "raw1", root / "raw2"
@@ -433,7 +407,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 1)
 
                 dv_before = repo._connection.execute("PRAGMA data_version").fetchone()[0]
-                # 同库写入无关表（conversations），模拟每轮工具调用前后的 trace/会话写入。
                 app.create_conversation()
                 dv_after = repo._connection.execute("PRAGMA data_version").fetchone()[0]
                 self.assertNotEqual(dv_before, dv_after)
@@ -455,7 +428,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     f"unrelated write should not rescan messages: {sql_log}",
                 )
 
-                # 在 canonical 未变时直接原子 rebuild_lexical_index()，schema_version 变化须触发重新核验计数。
                 app.rebuild_lexical_index()
                 rebuild_sql: list[str] = []
                 repo._connection.set_trace_callback(rebuild_sql.append)
@@ -468,13 +440,11 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     f"atomic rebuild should re-verify lexical counts: {rebuild_sql}",
                 )
 
-                # 删除派生索引仍须立刻暴露不可用。
                 assert app._lexical_index is not None
                 app._lexical_index.drop()
                 with self.assertRaises(LexicalIndexError):
                     app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
 
-                # 重建后恢复可用，模拟并发导入在只读快照内提交：count_messages 保持单快照一致，不污染缓存。
                 app.rebuild_lexical_index()
                 self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 1)
                 write_export(
@@ -501,14 +471,12 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
                 finally:
                     repo.canonical_revision = orig_rev  # type: ignore[method-assign]
-                # 并发提交不得污染缓存；下一次读取（及写入无关表后）必须看到最新计数 2。
                 self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 2)
                 app.create_conversation()
                 self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 2)
                 with self.assertRaises(LexicalIndexError):
                     app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
 
-                # 热缓存分支 + 单快照事务：count 后并发导入提交，read_lexical_hits 的新快照立即抛出 LexicalIndexError。
                 app.rebuild_lexical_index()
                 self.assertEqual(len(app.lexical_retrieval.search(LexicalQuery(keyword="缓存")).hits), 2)
                 raw3 = root / "raw3"
@@ -543,7 +511,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     lex_read_mod._connection_data_version = orig_dv
 
     def test_order_boundary_pushes_timestamp_range_into_session_time_index(self) -> None:
-        """_order_boundary 必须将 timestamp 区间下推至 idx_messages_session_time，且保持同毫秒/空 seq 排序精确。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             raw = root / "raw"
@@ -561,7 +528,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 app.import_directory(raw)
                 repo = app.read_repository
 
-                # 验证同毫秒与 NULL seq 的范围与上下文排序完全精确。
                 ranged = repo.read_message_range("qq:100", "qq:100:m2", "qq:100:m4", 10)
                 self.assertEqual(
                     [m.internal_message_id for m in ranged],
@@ -573,7 +539,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                     ["qq:100:m1", "qq:100:m2", "qq:100:m3", "qq:100:m4", "qq:100:m5"],
                 )
 
-                # 验证 EXPLAIN QUERY PLAN 使用 idx_messages_session_time 做 timestamp 区间下推。
                 start_sql, start_p = repo._order_boundary("m", ">=", ts_base + 1_000, 0, 2, "qq:100:m2")
                 end_sql, end_p = repo._order_boundary("m", "<=", ts_base + 1_000, 1, 0, "qq:100:m4")
                 range_plan = "\n".join(

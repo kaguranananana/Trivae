@@ -1,4 +1,3 @@
-"""Fixed execution conditions for eval@v1."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -22,19 +21,16 @@ FORMAL_RUNTIME = {
 
 
 def effective_model_treatment(settings: ModelSettings) -> dict[str, object]:
-    """Capture provider-specific request differences that settings alone do not show."""
     adapter = OpenAIAgentsRuntimeAdapter(model=object(), settings=settings)
     subscription = settings.provider == "chatgpt-plan"
     agent_effort = settings.chatgpt_reasoning_effort if subscription else adapter._resolved_reasoning_effort()
-    calibration_effort = settings.chatgpt_reasoning_effort if subscription else adapter._calibration_reasoning_effort()
-    return {"agent_reasoning_effort": agent_effort, "calibration_reasoning_effort": calibration_effort,
+    return {"agent_reasoning_effort": agent_effort,
             "tool_transport": "namespace" if subscription else "direct",
             "agent_max_tokens_sent": not subscription}
 
 
 def validate_formal_conditions(variant: ControlledVariant, runtime: Mapping[str, object],
                                router: Mapping[str, object], *, allow_prompt_variant: bool = False) -> None:
-    """Reject drift; only model/provider and an explicitly allowed prompt may vary."""
     del router
     mismatches = [name for name, expected in FORMAL_RUNTIME.items() if runtime.get(name) != expected]
     if mismatches:

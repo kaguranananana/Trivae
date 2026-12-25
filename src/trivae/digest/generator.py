@@ -1,5 +1,3 @@
-"""按群完整分批阅读文字，再综合为有原文依据的每日精选。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -40,8 +38,6 @@ logger = logging.getLogger(__name__)
 
 
 def make_excerpts(snapshot: DigestSnapshot, *, excerpt_chars: int = 12000) -> tuple[DigestExcerpt, ...]:
-    """保留有效文字正文与被其引用的上下文/转发树；跳过无人回复的纯媒体占位和孤立旧前情。"""
-
     if excerpt_chars <= 0:
         raise ValueError("excerpt_chars must be positive")
     substantive_current = [
@@ -53,7 +49,6 @@ def make_excerpts(snapshot: DigestSnapshot, *, excerpt_chars: int = 12000) -> tu
         reply_key(message, message.reply_to_source_message_id)
         for message in substantive_current if message.reply_to_source_message_id
     }
-    # 仅保留确实被本期有效新增消息直接回复的旧前情根消息及其完整转发树。
     kept_context_root_ids: set[str] = {
         message.internal_message_id for message in snapshot.messages
         if (message.internal_message_id in snapshot.context_ids and message.forward is None
@@ -84,7 +79,6 @@ def make_excerpts(snapshot: DigestSnapshot, *, excerpt_chars: int = 12000) -> tu
             message.source_message_id is None or reply_key(message, message.source_message_id) not in reply_targets
         ):
             continue
-        # 各片段共同覆盖全文，偏移供引用重新定位，不能用固定预览替代长正文。
         for offset in range(0, len(message.normalized_content), excerpt_chars):
             excerpts.append(DigestExcerpt(
                 f"m{len(excerpts) + 1}", message, offset,
@@ -95,8 +89,6 @@ def make_excerpts(snapshot: DigestSnapshot, *, excerpt_chars: int = 12000) -> tu
 
 
 def _build_batch_handles(batch: list[DigestExcerpt]) -> dict[ReplyKey, str]:
-    """按完整回复容器身份构建批内句柄映射，隔离不同合并转发内的重复来源 ID。"""
-
     handles: dict[ReplyKey, str] = {}
     for excerpt in batch:
         source_id = excerpt.message.source_message_id
@@ -112,8 +104,6 @@ def _format_excerpt_line(
     prev_date: str | None,
     prev_hm: str | None,
 ) -> tuple[str, str, str]:
-    """无损紧凑渲染单条片段：按日分组、同分钟省略时间、批内回复直连短句柄、零偏移省略。"""
-
     message = excerpt.message
     timestamp = local_time(message.timestamp)
     day, hm = timestamp[:10], timestamp[11:16]
@@ -136,8 +126,6 @@ def _format_excerpt_line(
 
 
 def _render_batch_text(batch: list[DigestExcerpt]) -> str:
-    """与 make_batches 共用同一批内身份映射与渲染规则，支持批内后置父消息回复。"""
-
     batch_handles = _build_batch_handles(batch)
     lines: list[str] = []
     prev_date: str | None = None
@@ -151,8 +139,6 @@ def _render_batch_text(batch: list[DigestExcerpt]) -> str:
 
 
 def make_batches(excerpts: tuple[DigestExcerpt, ...], *, batch_chars: int = 60000) -> list[list[DigestExcerpt]]:
-    """按群和实际紧凑渲染体量分页，消息顺序保持，与 _render_batch_text 逐字节一致。"""
-
     batches: list[list[DigestExcerpt]] = []
     batch: list[DigestExcerpt] = []
     batch_handles: dict[ReplyKey, str] = {}
@@ -203,8 +189,6 @@ def _sort_digest_items(
     source_map: dict[str, DigestExcerpt],
     priority_sessions: frozenset[str],
 ) -> list[dict[str, Any]]:
-    """确定性排序：重点关注群置顶，其次跨群汇总速递，最后普通群；同档内保持原序。"""
-
     def _rank(item: dict[str, Any]) -> int:
         sessions = [source_map[ref["id"]].message.session_id for ref in item["sources"]]
         return classify_digest_item(sessions, merged=bool(item.get("merged")), priority_session_ids=priority_sessions)[2]
@@ -213,8 +197,6 @@ def _sort_digest_items(
 
 
 class DigestGenerator:
-    """复用现有 provider completion；输入、结果、用量及失败均写入日报本地记录。"""
-
     def __init__(
         self,
         completion: CompletionCallback,
@@ -235,8 +217,6 @@ class DigestGenerator:
         resume: bool = False, priority_session_ids: Collection[str] = (), preferences: str = "",
         on_progress: DigestProgressCallback | None = None,
     ) -> dict[str, Any]:
-        """先完整整理各批次，再按群综合；数据选择与群排序由主程序确定，不交给模型猜关键词。"""
-
         def _emit(payload: dict[str, object]) -> None:
             if on_progress is not None:
                 on_progress(payload)
@@ -257,7 +237,6 @@ class DigestGenerator:
         self.completed.clear()
         self.reused_stages.clear()
         if resume:
-            # 真实HTTP520发生在最后综合阶段；显式续跑只重用同一快照、同一输入的成功批次。
             previous = json.loads((directory / "inventory.json").read_text(encoding="utf-8"))
             previous_normalized = (
                 {"revision": previous.get("revision"), "after_revision": previous.get("after_revision"),
@@ -376,8 +355,6 @@ class DigestGenerator:
         *, priority_sessions: frozenset[str] = frozenset(), preferences: str = "",
         on_retry: Callable[[int, int, float, str], None] | None = None,
     ) -> list[dict[str, Any]]:
-        """综合已核验候选与对应原文；正式生成和人工改版使用相同的编辑契约。"""
-
         references: dict[str, dict[str, str]] = {}
         numbered_candidates = []
         for candidate in candidates:
@@ -415,14 +392,11 @@ class DigestGenerator:
                         references: dict[str, dict[str, str]] | None = None,
                         use_reasoning: bool = False,
                         on_retry: Callable[[int, int, float, str], None] | None = None) -> list[dict[str, Any]]:
-        """请求前先落输入，响应先落原文再解析；仅在校验失败时带原因纠错重试一次。"""
-
         trace = directory / "trace.jsonl"
         if stage in self.completed:
             previous_prompt, content = self.completed[stage]
             if previous_prompt != prompt:
                 raise ValueError(f"日报阶段输入已经变化，不能重用旧输出：{stage}")
-            # 仅重用重新校验通过的历史响应（兼容旧版 Trace）；先前校验失败的批次落入下方重新请求。
             try:
                 items = parse_items(content, sources)
             except ValueError:
@@ -486,7 +460,6 @@ class DigestGenerator:
                 if attempt == 2:
                     raise
                 logger.warning("日报阶段 %s 首次校验失败（%s），带错误原因重试一次", stage, exc)
-                # 复用原 prompt 前缀以保持 Provider Prompt Cache 命中，仅在尾部追加纠错提示。
                 current_prompt = (
                     f"{prompt}\n\n[校验失败重试] 上一次输出未通过校验：{exc}。"
                     "请仅修正该问题并重新输出完整合法 JSON，确保所有引用编号有效、quote 为对应原文连续子串；"

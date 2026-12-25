@@ -1,5 +1,3 @@
-"""no-result finalization contract：合法空窗放行与 hallucination bypass 防护。"""
-
 from __future__ import annotations
 
 import json
@@ -40,8 +38,6 @@ BYPASS_NO_RESULT = '{"kind": "no_result", "summary": "最近大家在讨论 Agen
 
 
 class NoResultFinalizationTests(unittest.TestCase):
-    """zero-result 是合法 query outcome，但必须 Host 可验证且不可成为 citation bypass。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         directory = Path(self.temporary.name)
@@ -95,7 +91,6 @@ class NoResultFinalizationTests(unittest.TestCase):
             self.assertEqual(result.artifact.citation_bindings, ())
             self.assertIn("没有找到任何消息", result.artifact.answer_text or "")
 
-    # ---- positive-proof 收紧：error/partial/incomplete coverage/empty/schema 一律拒绝 no_result ----
 
     def _record_with_envelope(self, *, status: str, data: object, tool_call_id: str) -> ToolResultRecord:
         from trivae.capabilities.contracts import ToolEnvelope, ToolError
@@ -193,7 +188,6 @@ class NoResultFinalizationTests(unittest.TestCase):
                 self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
 
     def test_complete_empty_window_with_sql_statistics_is_accepted(self) -> None:
-        # 真实回归：时间窗已完整确认为空，COUNT(*) 的一行 0 与全局统计不代表当日消息。
         recent = self._record(empty_window=True, tool_call_id="tc-recent")
         start = recent.query_scope_snapshot["start_timestamp"]
         end = recent.query_scope_snapshot["end_timestamp"]
@@ -218,7 +212,6 @@ class NoResultFinalizationTests(unittest.TestCase):
         self.assertIsInstance(artifact, AnswerArtifact)
 
     def test_sql_statistics_cannot_replace_or_contradict_empty_retrieval(self) -> None:
-        # 只有 SQL COUNT=0 仍缺少完整候选集的正证明；同窗正数与消息行均拒绝。
         recent = self._record(empty_window=True, tool_call_id="tc-recent")
         start = recent.query_scope_snapshot["start_timestamp"]
         end = recent.query_scope_snapshot["end_timestamp"]
@@ -256,7 +249,6 @@ class NoResultFinalizationTests(unittest.TestCase):
     def _sql_record(
         self, sql: str, row: dict[str, object], *, call_id: str = "tc-sql"
     ) -> ToolResultRecord:
-        # 构造与 SQL Tool provenance 相同的 query/row 投影，不依赖付费模型。
         return ToolResultRecord(
             run_id="run-x",
             tool_call_id=call_id,
@@ -298,7 +290,6 @@ class NoResultFinalizationTests(unittest.TestCase):
 
 
 def test_next_model_input_receives_actual_finalizer_eligibility(tmp_path) -> None:
-    """辅助数值聚合可并存，日期行和单独 COUNT 不能冒充合法 no_result，且动态提示与 Finalizer 一致。"""
     import asyncio
 
     import pytest

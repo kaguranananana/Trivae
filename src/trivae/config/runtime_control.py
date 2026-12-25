@@ -1,5 +1,3 @@
-"""运行时控制面契约、校验与模型解析（Web/OneBot 共用的单一真相源）。"""
-
 from __future__ import annotations
 
 import re
@@ -34,12 +32,10 @@ DEFAULT_ONEBOT_MONITOR_STATE_PATH = Path("data/onebot-monitor-state.json")
 
 
 class RuntimeControlError(ValueError):
-    """控制面配置非法或存储读写异常。"""
+    pass
 
 
 def default_control_database_path(canonical_database_path: Path) -> Path:
-    """派生与 Canonical Store 同目录的伴生控制库路径。"""
-
     return canonical_database_path.with_name(f"{canonical_database_path.name}.control.sqlite3")
 
 
@@ -109,22 +105,18 @@ def _validate_optional_bool(raw: Any, *, field_name: str) -> bool | None:
 
 @dataclass(frozen=True)
 class ModelControlConfig:
-    """网页、QQ 与每日日报的模型与推理参数。未单独指定时跟随网页模型。"""
-
     web_model_id: str | None = None
     onebot_model_id: str | None = None
     digest_model_id: str | None = None
     max_tool_rounds: int | None = None
     reasoning_effort: str | None = None
     api_reasoning_effort: str | None = None
-    answer_calibration_enabled: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
             "web_model_id": self.web_model_id, "onebot_model_id": self.onebot_model_id,
             "digest_model_id": self.digest_model_id, "max_tool_rounds": self.max_tool_rounds,
             "reasoning_effort": self.reasoning_effort, "api_reasoning_effort": self.api_reasoning_effort,
-            "answer_calibration_enabled": self.answer_calibration_enabled,
         }
 
     @classmethod
@@ -145,17 +137,11 @@ class ModelControlConfig:
             max_tool_rounds=_validate_optional_int(data.get("max_tool_rounds"), field_name="models.max_tool_rounds", minimum=_MIN_TOOL_ROUNDS, maximum=_MAX_TOOL_ROUNDS),
             reasoning_effort=effort,
             api_reasoning_effort=api_effort,
-            answer_calibration_enabled=_validate_optional_bool(data.get("answer_calibration_enabled"), field_name="models.answer_calibration_enabled"),
         )
 
 
 @dataclass(frozen=True)
 class GroupControlRule:
-    """单个 QQ 群的采集、@小号 回复权限、冷却、配额与模型覆盖规则。
-
-    ``ingest_enabled=None`` 表示沿用启动期 ``TRIVAE_ONEBOT_GROUP_IDS`` 白名单，避免只改回复策略时误开采集。
-    """
-
     ingest_enabled: bool | None = None
     digest_enabled: bool | None = None
     digest_priority: DigestPriority | None = None
@@ -215,8 +201,6 @@ class GroupControlRule:
 
 @dataclass(frozen=True)
 class OneBotControlConfig:
-    """OneBot 实时采集与群聊/私聊问答全局规则。"""
-
     reply_paused: bool = False
     admin_user_ids: tuple[str, ...] = ()
     private_reply_enabled: bool = True
@@ -277,8 +261,6 @@ class OneBotControlConfig:
 
 @dataclass(frozen=True)
 class DigestControlConfig:
-    """每日日报定时调度与阅读偏好（不影响手动运行）。"""
-
     schedule_paused: bool = False
     preferences: str = ""
 
@@ -307,8 +289,6 @@ class DigestControlConfig:
 
 @dataclass(frozen=True)
 class RuntimeControlConfig:
-    """统一控制面快照。"""
-
     models: ModelControlConfig = ModelControlConfig()
     onebot: OneBotControlConfig = OneBotControlConfig()
     digest: DigestControlConfig = DigestControlConfig()
@@ -337,7 +317,6 @@ class RuntimeControlConfig:
 def validate_model_references(
     config: RuntimeControlConfig, *, environ: Mapping[str, str] | None = None, database_path: Path | None = None,
 ) -> None:
-    """校验配置中引用的模型 profile ID 是否登记在模型目录中。"""
     catalog = load_model_catalog(models_config_path(environ, database_path=database_path))
     refs: list[tuple[str, str | None]] = [
         ("models.web_model_id", config.models.web_model_id),
@@ -363,8 +342,6 @@ def resolve_effective_model_settings(
     model_id_override: str | None = None,
     reasoning_effort_override: str | None = None,
 ) -> ModelSettings:
-    """解析给定通道的实际生效 ModelSettings，并应用动态运行参数或单次对话覆盖。"""
-
     try:
         catalog = catalog or load_model_catalog(models_config_path(environ, database_path=database_path))
     except ModelConfigurationError as exc:
@@ -388,15 +365,12 @@ def resolve_effective_model_settings(
     else:
         selected_id = models.web_model_id
 
-    # 保存通道前保留旧部署的显式选择。channels 要求指定网页模型，保存后两端均不再自动选型。
     base = load_settings(environ=environ, model_id=selected_id, role="web", catalog=catalog)
     updates: dict[str, Any] = {}
     if models.max_tool_rounds is not None:
         updates["max_tool_rounds"] = models.max_tool_rounds
         if base.max_turns < models.max_tool_rounds + 2:
             updates["max_turns"] = models.max_tool_rounds + 2
-    if models.answer_calibration_enabled is not None:
-        updates["answer_calibration_enabled"] = models.answer_calibration_enabled
     is_chatgpt = base.provider == "chatgpt-plan"
     supported_efforts = base.supported_reasoning_efforts
     effort_field = "chatgpt_reasoning_effort" if is_chatgpt else "reasoning_effort"
@@ -412,8 +386,6 @@ def resolve_effective_model_settings(
 
 
 def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]:
-    """仅展示开放给交互入口的配置，本机凭据状态不保证模型远端可用。"""
-
     from trivae.bootstrap.status import ProviderReadiness
     from trivae.config.model_capabilities import resolve_context_window
 
@@ -457,7 +429,6 @@ def list_model_profiles_status(catalog: ModelCatalog) -> list[dict[str, object]]
 def is_group_ingest_enabled(
     group_id: str, *, control_store: RuntimeControlStore | None, startup_allowed_group_ids: Collection[str] | None,
 ) -> bool:
-    """单一真相源：判断某个群当前是否允许实时入库。"""
     groups = control_store.read_config().onebot.groups if control_store else {}
     return groups.get(group_id, GroupControlRule()).should_ingest(group_id, startup_allowed_group_ids)
 
@@ -465,21 +436,18 @@ def is_group_ingest_enabled(
 def effective_ingest_group_ids(
     *, control_store: RuntimeControlStore | None, startup_allowed_group_ids: Collection[str] | None,
 ) -> frozenset[str]:
-    """补采和实时写入共用群授权规则，缺省不采集。"""
     groups = control_store.read_config().onebot.groups if control_store else {}
     candidates = set(startup_allowed_group_ids or ()) | groups.keys()
     return frozenset(gid for gid in candidates if groups.get(gid, GroupControlRule()).should_ingest(gid, startup_allowed_group_ids))
 
 
 def excluded_digest_session_ids(config: RuntimeControlConfig | None) -> frozenset[str]:
-    """返回在控制面显式关闭日报的 QQ 群会话 ID 集合。"""
     if config is None:
         return frozenset()
     return frozenset(f"qq:{gid}" for gid, rule in config.onebot.groups.items() if not rule.should_digest())
 
 
 def priority_digest_session_ids(config: RuntimeControlConfig | None) -> frozenset[str]:
-    """返回在控制面设为重点关注且参与日报的 QQ 群会话 ID 集合。"""
     if config is None:
         return frozenset()
     return frozenset(

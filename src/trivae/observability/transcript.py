@@ -1,5 +1,3 @@
-"""从 canonical StoredTrace 派生人工可读的 Agent execution transcript。"""
-
 from __future__ import annotations
 
 import ast
@@ -30,8 +28,6 @@ _CAPABILITY_SECTION_SPECS: tuple[tuple[str, str, tuple[tuple[str, str], ...], tu
 
 
 def format_trace_summary(trace: StoredTrace) -> str:
-    """从 canonical events 生成顶部摘要，不对执行质量做未经证实的归因。"""
-
     events = trace.events
     retrieval_events = tuple(e for e in events if e.operation.startswith("retrieval.search.") and e.phase in {"completed", "failed", "skipped"})
     completed = lambda op: sum(1 for e in events if e.operation == op and e.phase == "completed")  # noqa: E731
@@ -48,7 +44,6 @@ def format_trace_summary(trace: StoredTrace) -> str:
         f"event_count: {len(events)}",
         f"model_turns: {sum(1 for e in events if e.operation == 'model.turn' and e.phase == 'started')}",
         f"tool_calls: {sum(_model_action_count(e.payload.get('observable_output')) for e in events if e.operation == 'model.output')}",
-        f"planner_failures: {sum(1 for e in events if e.operation == 'planner.failed')}",
         f"retrieval_partial_events: {sum(1 for e in retrieval_events if e.outcome == 'partial' or e.payload.get('partial') is True)}",
         f"retrieval_truncated_events: {sum(1 for e in retrieval_events if e.payload.get('truncated') is True)}",
         f"explicit_context_calls: {completed('context.expansion.completed')}",
@@ -61,8 +56,6 @@ def format_trace_summary(trace: StoredTrace) -> str:
 
 
 def format_execution_transcript(trace: StoredTrace, *, context_mode: TranscriptContextMode = "delta") -> str:
-    """按 Trace sequence 渲染 execution facts，不访问其他数据源。"""
-
     if context_mode not in {"delta", "full"}:
         raise ValueError(f"unsupported transcript context mode: {context_mode!r}")
     events = trace.events
@@ -85,17 +78,6 @@ def format_execution_transcript(trace: StoredTrace, *, context_mode: TranscriptC
                 ("conversation_id", _display_identity(payload.get("conversation_id"))),
                 ("prior_context_count", _pretty_value(payload.get("prior_context_count"))),
             ))
-        elif op == "router.decision":
-            _payload_section(lines, "[ROUTER]", payload, ("route", "confidence", "source", "reason", "degraded", "degradation_code"))
-        elif op == "router.degraded":
-            _kv_section(lines, "[ROUTER DEGRADATION]", (
-                ("code", _pretty_value(payload.get("degradation_code"))),
-                ("handling", _failure_field(event, "handling", "static_route_retained")),
-            ))
-        elif op == "planner.started":
-            _render_planner_started(lines, event)
-        elif op in {"planner.completed", "planner.failed", "planner.skipped"}:
-            _render_planner(lines, event)
         elif op == "model.turn" and event.phase == "started" and event.operation_id not in rendered_turns:
             turn_number += 1
             previous_context = _render_model_turn_with_context(
@@ -161,72 +143,6 @@ def _render_query(lines: list[str], event: NormalizedQueryEvent) -> None:
             ("end_timestamp", _pretty_value(scope.get("end_timestamp"))),
             ("max_results", _pretty_value(scope.get("max_results"))),
         ))
-
-
-def _render_planner(lines: list[str], event: NormalizedQueryEvent) -> None:
-    payload = event.payload
-    if event.operation == "planner.completed":
-        steps = payload.get("steps")
-        criteria = payload.get("success_criteria")
-        body = [
-            "status: completed",
-            *_planner_observation_lines(payload),
-            f"title: {_pretty_value(payload.get('title'))}",
-            f"intent: {_pretty_value(payload.get('intent'))}",
-            "steps:",
-            *([f"  {i}. {_pretty_value(s)}" for i, s in enumerate(steps, 1)] if isinstance(steps, (list, tuple)) and steps else ["  -"]),
-            "success criteria:",
-            *([f"  - {_pretty_value(c)}" for c in criteria] if isinstance(criteria, (list, tuple)) and criteria else [f"  {_pretty_value(payload.get('criterion_count', '-'))}"]),
-        ]
-        _section(lines, "[PLANNER]", tuple(body))
-        return
-    failure = event.failure
-    _section(lines, "[PLANNER]", (
-        "status: failed" if event.operation == "planner.failed" else "status: skipped",
-        *_planner_observation_lines(payload),
-        f"error_code: {_pretty_value(payload.get('error_code') or _failure_value(failure, 'error_code'))}",
-        f"failure category: {_pretty_value(payload.get('failure_category') or _failure_value(failure, 'category'))}",
-        f"failure detail: {_pretty_value(payload.get('failure_detail_code'))}",
-        f"parse stage: {_pretty_value(payload.get('parse_stage'))}",
-        f"diagnostic: {_pretty_value(payload.get('diagnostic'))}",
-        f"handling: {_failure_value(failure, 'handling') or '-'}",
-        f"fallback: {'executed_without_plan' if 'executed_without_plan' in event.limitations else '-'}",
-    ))
-
-
-def _render_planner_started(lines: list[str], event: NormalizedQueryEvent) -> None:
-    payload = event.payload
-    req = payload.get("completion_request") if isinstance(payload.get("completion_request"), Mapping) else {}
-    assert isinstance(req, Mapping)
-    _section(lines, "[PLANNER]", (
-        "status: started",
-        f"route: {_pretty_value(payload.get('route'))}",
-        f"provider: {_pretty_value(req.get('provider'))}",
-        f"model: {_pretty_value(req.get('model'))}",
-        f"completion timeout_seconds: {_pretty_value(payload.get('completion_timeout_seconds'))}",
-        f"request max_tokens: {_pretty_value(req.get('max_tokens'))}",
-        f"json mode: {_pretty_value(req.get('json_mode'))}",
-    ))
-
-
-def _planner_observation_lines(payload: Mapping[str, object]) -> tuple[str, ...]:
-    req = payload.get("completion_request") if isinstance(payload.get("completion_request"), Mapping) else {}
-    assert isinstance(req, Mapping)
-    lines = [
-        f"provider: {_pretty_value(payload.get('provider') or req.get('provider'))}",
-        f"model: {_pretty_value(payload.get('model') or req.get('model'))}",
-        f"planner latency_ms: {_pretty_value(payload.get('planner_latency_ms'))}",
-        f"provider latency_ms: {_pretty_value(payload.get('provider_latency_ms'))}",
-        f"request max_tokens: {_pretty_value(req.get('max_tokens'))}",
-        f"json mode: {_pretty_value(req.get('json_mode'))}",
-        f"finish_reason: {_pretty_value(payload.get('finish_reason'))}",
-        f"usage: {_pretty_value(payload.get('usage'))}",
-        f"output_tokens: {_pretty_value(payload.get('output_tokens'))}",
-        f"response length: {_pretty_value(payload.get('response_length'))}",
-    ]
-    if isinstance(content := payload.get("response_content"), str):
-        lines.extend(("output:", content))
-    return tuple(lines)
 
 
 def _render_model_turn_with_context(

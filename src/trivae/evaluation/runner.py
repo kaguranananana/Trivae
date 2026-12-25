@@ -1,5 +1,3 @@
-"""Evaluation Runner：只编排输入、生产 Query 调用、Trace 读取和持久化。"""
-
 from __future__ import annotations
 
 import uuid
@@ -38,8 +36,6 @@ SnapshotResolver = Callable[[], DatasetSnapshot]
 
 
 class EvaluationRunner:
-    """通过 Application-level callable 执行 Evaluation，不拥有 Runtime/Router 实例。"""
-
     def __init__(
         self,
         *,
@@ -60,8 +56,6 @@ class EvaluationRunner:
         self._snapshot_resolver = snapshot_resolver
 
     def resolve_snapshot(self, case: EvaluationCaseBundle) -> DatasetSnapshot:
-        """解析当前 Canonical DB，并拒绝 Case 指向漂移/不可用 Snapshot。"""
-
         if case.dataset_snapshot.status != "available":
             raise EvaluationContractError(
                 f"Case Snapshot {case.dataset_snapshot.snapshot_id} is {case.dataset_snapshot.status}"
@@ -85,8 +79,6 @@ class EvaluationRunner:
         suite_version: int = 1,
         repetitions: int = 1,
     ) -> tuple[EvaluationRun, ...]:
-        """执行一个 Case；repetitions 由调用方控制，默认只执行一次。"""
-
         if isinstance(repetitions, bool) or not isinstance(repetitions, int) or repetitions <= 0:
             raise EvaluationContractError("repetitions must be a positive integer")
         if isinstance(suite_version, bool) or not isinstance(suite_version, int) or suite_version <= 0:
@@ -113,7 +105,6 @@ class EvaluationRunner:
             )
             runs.append(run)
             if raised is not None:
-                # 运行事实已经保存；原始 Query 异常继续向调用方暴露，不伪造成功。
                 raise raised
         return tuple(runs)
 
@@ -126,8 +117,6 @@ class EvaluationRunner:
         repetitions: int = 1,
         selected_cases: Sequence[str] | None = None,
     ) -> tuple[EvaluationRun, ...]:
-        """按 Suite 的 versioned references 执行 Case，不复制 Case Truth。"""
-
         if not isinstance(suite, EvaluationSuite):
             raise EvaluationContractError("run_suite requires an EvaluationSuite")
         selected: list[EvaluationCaseBundle] = []
@@ -180,7 +169,6 @@ class EvaluationRunner:
                 raise EvaluationContractError("case time_context.as_of must have a timezone")
             latest = resolved_snapshot.relevant_time_range[1]
             cutoff = case.data_access_scope.end_timestamp
-            # 名义时钟只影响日历。无日期搜索、上下文与 SQL 都必须由同一可信范围挡住未来消息。
             exclusive = int(parsed.timestamp() * 1000) + 1
             if latest is not None and latest >= exclusive and (cutoff is None or cutoff > exclusive):
                 raise EvaluationContractError("historical case requires end_timestamp at or before as_of + 1 ms")
@@ -215,12 +203,10 @@ class EvaluationRunner:
         exception_type: str | None = None
         exception_message: str | None = None
         try:
-            # 生产 execution 的唯一入口；Runner 不接触 Runtime/Tool/Retrieval 实例。
             result = await self._query_executor(request)
         except Exception as exc:
             raised = exc
             exception_type = type(exc).__name__
-            # 仅 Provider-neutral 已脱敏异常可保存根因，未知 callback 仍不复制正文。
             exception_message = (
                 str(exc) if isinstance(exc, CompletionProviderError)
                 else "query executor raised before returning QueryResult"
@@ -230,14 +216,12 @@ class EvaluationRunner:
                 try:
                     trace = self._trace_reader(trace_id)
                 except Exception:
-                    # Trace Store failure 作为缺失 Trace 的 deterministic check 保存；不伪造完整性。
                     trace = None
         else:
             if result.trace_id is not None:
                 try:
                     trace = self._trace_reader(result.trace_id)
                 except Exception as exc:
-                    # 读取失败不改变已经返回的 QueryResult，只把 diagnosability 事实标为不可用。
                     exception_type = type(exc).__name__
                     exception_message = "trace reader failed after QueryResult returned"
 
@@ -309,15 +293,11 @@ class EvaluationRunner:
 
     @staticmethod
     def _trace_profile(variant: ControlledVariant) -> TraceProfile:
-        """从受控 Runtime config 读取 profile；非法值显式交给 QueryRequest 拒绝。"""
-
         value = variant.runtime_configuration.get("trace_profile", "normal")
         return cast(TraceProfile, value if isinstance(value, str) else "invalid")
 
 
 def _is_terminal_runtime_failure(run: EvaluationRun) -> bool:
-    """Stop a Suite after a terminal provider/runtime failure instead of repeating it on more Cases."""
-
     if run.terminal_status != "failed" or run.query_result is None:
         return False
     runtime = run.query_result.get("runtime")

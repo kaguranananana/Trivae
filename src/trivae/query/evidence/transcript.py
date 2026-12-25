@@ -1,5 +1,3 @@
-"""面向模型的紧凑时间线聊天记录投影（Progressive Disclosure: index / full）。"""
-
 from __future__ import annotations
 
 import re
@@ -36,8 +34,6 @@ _KEEP_META_DETAIL_KEYS = frozenset({
 
 
 def extract_transcript_source_ids(transcript: str) -> set[str]:
-    """从紧凑聊天记录中提取当前可见的消息 handle（mN-K）。"""
-
     return {match.group("handle") for match in _TRANSCRIPT_HANDLE_RE.finditer(transcript)}
 
 
@@ -49,7 +45,6 @@ def _clean_content(text: str, *, single_line: bool) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if single_line:
         return re.sub(r"\s+", " ", normalized.strip())
-    # 完整视图保留页首缩进与原始空行；续行统一缩进两空格，防止正文行首 [mN-K] 与消息头混淆。
     return normalized.replace("\n", "\n  ")
 
 
@@ -65,7 +60,6 @@ class SeenMessage(NamedTuple):
         old, new = self.item.message, item.message
         if old == new:
             return True
-        # 回读分页和普通搜索可能截取不同长度。只复用相同前缀，作者、转发、回复等属性也须一致。
         return (
             len(old.normalized_content) != len(new.normalized_content)
             and (old.normalized_content.startswith(new.normalized_content)
@@ -79,8 +73,6 @@ SeenMessages = dict[tuple[str, int], SeenMessage]
 
 @dataclass(slots=True)
 class TranscriptLine:
-    """保留同一消息的位置和当前预览。试算预算只重排可见集合，不再反复复制整份消息。"""
-
     handle: str
     item: ToolMessageItem
     parent: str | None
@@ -151,7 +143,6 @@ class TranscriptLine:
         qualifiers = " " + " ".join(parts) if parts else ""
         self.body = f"{qualifiers}: {content}{suffix}"
         self.same_as = None
-        # 试算缩短预览后才可能命中。放大预览时也要重新判断，不能由旧编号挡住新内容。
         if self.previous is not None and self.previous.shown >= shown:
             alias = f" same_as={self.previous.handle}" + (f" [replies={self.replies}]" if self.replies else "")
             if len(alias) < len(self.body):
@@ -159,8 +150,6 @@ class TranscriptLine:
 
 
 def render_compact_transcript(ordered: Sequence[TranscriptLine], visible: Mapping[str, TranscriptLine]) -> str:
-    """消息头只来自真实槽位。裁掉父消息后不留下悬空回复编号。"""
-
     displays: dict[str, set[str]] = {}
     for line in ordered:
         if line.handle in visible:
@@ -205,8 +194,6 @@ def render_compact_transcript(ordered: Sequence[TranscriptLine], visible: Mappin
 
 
 def project_resolved_time_range_for_model(raw: object) -> object:
-    """将面向模型的已解析时间窗投影为北京时间展示，保留毫秒精度与底层边界语义。"""
-
     if not isinstance(raw, Mapping):
         return raw
     projected: dict[str, object] = {}
@@ -244,8 +231,6 @@ def build_compact_message_data(
     visible_count: int,
     anchor_source_id: str | None = None,
 ) -> dict[str, object]:
-    """构造精简后的消息工具 data 容器：仅保留核心计数/分页/覆盖事实 + transcript。"""
-
     out: dict[str, object] = {}
     strategy = canonical_data.get("strategy")
     if isinstance(strategy, str):

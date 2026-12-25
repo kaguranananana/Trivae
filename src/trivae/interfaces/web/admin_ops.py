@@ -1,5 +1,3 @@
-"""后台运维与分群看板操作：分群入库/索引聚合、手动补采、后台向量增量更新与邮件告警检测。"""
-
 from __future__ import annotations
 
 import json
@@ -48,8 +46,6 @@ def _parse_env_ids(env_name: str) -> frozenset[str] | None:
 
 
 def _read_synced_session_counts(conn: sqlite3.Connection) -> dict[str, int] | None:
-    """仅当分群计数表与 canonical_revision 同快照对齐时启用 O(1) 读取，否则回退实时统计。"""
-
     try:
         meta = dict(
             conn.execute(
@@ -69,8 +65,6 @@ def _read_per_session_canonical_stats(
     canonical_db_path: Path,
     today_start_ms: int,
 ) -> dict[str, dict[str, int | None]]:
-    """优先复用 O(1) 分群计数表 + 独立 MIN/MAX B-Tree 端点定位 + 今日增量范围扫描，避免冷盘全索引 COUNT(*)。"""
-
     if not canonical_db_path.is_file():
         return {}
     uri = f"file:{quote(str(canonical_db_path.resolve()), safe='/')}?mode=ro"
@@ -171,7 +165,6 @@ def collect_groups_dashboard(
     include_stats: bool = True,
     directory: dict[str, Any] | None = None,
 ) -> dict[str, object]:
-    """目录只读会话元数据与策略，实时目录成功时以接收端的启动参数为准。"""
     config = control_store.read_config()
     daily_counts = control_store.daily_reply_counts(today_date_key())
     if directory is None:
@@ -235,7 +228,6 @@ def collect_groups_dashboard(
 def onebot_admin_action(
     health_url: str | None, action: Literal["backfill", "groups"],
 ) -> tuple[int, dict[str, Any]]:
-    """仅向配置的本机接收服务发送凭证，禁用代理及重定向。"""
     token = os.environ.get(ENV_ONEBOT_TOKEN, "").strip()
     if not health_url and action == "groups" and token:
         health_url = DEFAULT_ONEBOT_HEALTH_URL
@@ -281,8 +273,6 @@ _SEMANTIC_MODE_LABELS: dict[str, str] = {
 
 
 class SemanticUpdateRunner:
-    """后台异步执行单实例向量索引任务（增量更新 / 断点续建 / 全量重建）。"""
-
     def __init__(self, database_path: Path, control_store: RuntimeControlStore) -> None:
         self._database_path = database_path
         self._semantic_path = database_path.with_name(f"{database_path.stem}.semantic.sqlite3")
@@ -387,22 +377,17 @@ def _resolve_mail_env_map(
     for candidate_name in env_files:
         candidate = Path.cwd() / candidate_name
         if candidate.is_file():
-            # 配置文件存在但语法损坏时必须显式报错，绝不静默退化到另一用途的发件配置。
             load_environment_file(candidate, environ=env_map)
             return env_map, candidate_name
     return env_map, None
 
 
 def resolve_mail_settings(*, env_files: tuple[str, ...] = (".env.alert", ".env.digest")) -> MailSettings:
-    """解析邮件 SMTP 配置；日报与告警按各自隔离的文件列表加载，不串用收件人。"""
-
     env_map, _ = _resolve_mail_env_map(env_files=env_files)
     return MailSettings.from_environment(env_map)
 
 
 def collect_notifications_status() -> dict[str, object]:
-    """读取邮件告警/晚报配置摘要（不暴露任何密码）及最近巡检状态。"""
-
     mail_configured = False
     source_file: str | None = None
     recipient: str | None = None
@@ -438,8 +423,6 @@ def collect_notifications_status() -> dict[str, object]:
 
 
 def send_admin_test_mail(control_store: RuntimeControlStore) -> dict[str, object]:
-    """复用 Trivae 正式 SMTP 通道发送一封后台测试邮件。"""
-
     env_map, _ = _resolve_mail_env_map()
     settings = MailSettings.from_environment(env_map)
     now_str = datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")

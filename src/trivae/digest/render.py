@@ -1,5 +1,3 @@
-"""从已核验的日报数据生成邮件正文，不让模型生成 HTML 或来源链接。"""
-
 from __future__ import annotations
 
 import html
@@ -10,14 +8,10 @@ from typing import Any
 
 from trivae.digest.contracts import CATEGORIES, classify_digest_item, normalize_speaker_name
 
-# 裸网址的域名或 IP、端口与后接中文分开识别，路径和查询仍保留原文字面内容。
 _RESOURCE_URL = re.compile(r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:[/?#][^\s<>\"'\]\)。，；、！？：）】]*)?")
 
 
 def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
-    """按真实群归属排版；资源链接靠前，详细正文与可展开原始发言分层。"""
-
-    # 时间窗右边界不包含在本期内，午夜结束的样稿属于前一个自然日。
     window_day = (datetime.fromisoformat(report["window_end"]) - timedelta(milliseconds=1)).date().isoformat()
     day = report.get("delivery_day", window_day)
     prefix = "【补发】" if day != window_day else ""
@@ -25,7 +19,6 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
     lines = [f"# {subject}", "", f"本期读取范围：{report['window_start']} 至 {report['window_end']}",
              f"新增或补齐 {report['root_message_count']} 条群消息，涉及 {report['group_count']} 个群。",
              "内容来自已入库的 QCE 记录，晚于本轮导出的聊天将在后续入库后纳入。", ""]
-    # 群名与分组完全沿用实际引用；复用统一分类规则确定重点关注群置顶与跨群汇总分区。
     priority_sessions = set(report.get("priority_session_ids") or ())
     group_names = {source["session_id"]: source["group"] for source in report["sources"].values()}
     grouped: dict[tuple[str, ...], list[dict[str, Any]]] = {}
@@ -65,7 +58,6 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
             group_meta = (" · 来源群：" + "、".join(item_groups)) if (sessions == ("__merged__",) and item_groups) else ""
             speaker_meta = (" · 发言人：" + "、".join(f"@{s}" for s in item_speakers)) if item_speakers else ""
             lines.extend((f"### {item['title']}", f"方向：{CATEGORIES[item['category']]}{merged_tag}{group_meta}{speaker_meta}", ""))
-            # 只展示该话题明确选中的原文链接，避免夹带同一长消息中其他主题的网址。
             urls = [url.rstrip(".,;，。；、") for reference in item["sources"]
                     for url in _RESOURCE_URL.findall(reference["quote"])]
             unique_urls = list(dict.fromkeys(urls))
@@ -101,7 +93,6 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
                               f"<p style='font-size:12px;color:#61736d;margin:0'>{_escape(prefix_label)}"
                               f"{_speaker_pill_html(speaker)}{_escape(suffix_label)}</p>"
                               f"<p style='font-size:13px;margin:4px 0'>{_escape(reference['quote'])}</p></blockquote>")
-            # 原文保持完整可核对，但默认不展开，不再用大段摘录挤占讨论正文。
             evidence = ("<details style='margin-top:18px;color:#61736d'>"
                         "<summary style='cursor:pointer;min-height:44px;line-height:44px;font-size:13px'>"
                         f"展开原始发言（{len(item['sources'])} 条引用）</summary>" + "".join(quotes) + "</details>")
@@ -148,8 +139,6 @@ def render_digest(report: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def write_digest_files(report: dict[str, Any], directory: Path) -> tuple[str, str, str]:
-    """邮件与本地样稿使用同一份正文，便于核对实际发送内容。"""
-
     subject, text, document = render_digest(report)
     (directory / "report.md").write_text(text, encoding="utf-8")
     (directory / "report.html").write_text(document, encoding="utf-8")
@@ -157,8 +146,6 @@ def write_digest_files(report: dict[str, Any], directory: Path) -> tuple[str, st
 
 
 def _escape(value: str) -> str:
-    """普通文本在 HTML 中保持字面含义和换行，不解释消息里的标签。"""
-
     return html.escape(value).replace("\n", "<br>")
 
 
@@ -176,8 +163,6 @@ def _speaker_pill_html(name: str) -> str:
 
 
 def _split_text_with_speakers(value: str, speakers: list[str]) -> list[tuple[str, bool]]:
-    """在完整原始文本上先跳过代码片段并按左右边界识别已核验 `@昵称`，返回 `(text, is_speaker)` 列表。"""
-
     ordered = sorted({s for s in speakers if s and s != "未知发言人"}, key=lambda s: (-len(s), s))
     if not ordered or "@" not in value:
         return [(value, False)] if value else []
@@ -228,8 +213,6 @@ def _split_text_with_speakers(value: str, speakers: list[str]) -> list[tuple[str
 
 
 def _format_text_with_speakers(value: str, speakers: list[str]) -> str:
-    """在未转义的原始文本上按已核验发言人集合识别 `@昵称`，逐段安全转义。"""
-
     return "".join(
         _speaker_pill_html(text) if is_speaker else _escape(text)
         for text, is_speaker in _split_text_with_speakers(value, speakers)
@@ -237,8 +220,6 @@ def _format_text_with_speakers(value: str, speakers: list[str]) -> str:
 
 
 def _paragraphs(value: str, speakers: list[str] | None = None) -> str:
-    """先在完整摘要上识别代码范围与 `@昵称`，再按空行切分自然段，防止含空行的围栏代码被拆断。"""
-
     speaker_list = speakers or []
     paragraphs: list[list[tuple[str, bool]]] = [[]]
     for text, is_speaker in _split_text_with_speakers(value, speaker_list):

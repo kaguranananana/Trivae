@@ -1,5 +1,3 @@
-"""SQLite 连接 PRAGMA 配置与线程隔离只读连接池。"""
-
 from __future__ import annotations
 
 import os
@@ -39,8 +37,6 @@ def configure_sqlite_connection(
     mmap_bytes: int = DEFAULT_MMAP_BYTES,
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> None:
-    """统一配置 SQLite 连接性能与并发 PRAGMA。"""
-
     effective_cache_kb, cache_overridden = _env_non_negative_cap(ENV_SQLITE_CACHE_KB, int(cache_kb))
     effective_mmap_bytes, _ = _env_non_negative_cap(ENV_SQLITE_MMAP_BYTES, int(mmap_bytes))
     connection.row_factory = sqlite3.Row
@@ -61,8 +57,6 @@ def configure_sqlite_connection(
 
 @contextmanager
 def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
-    """在只读连接上开启可重入 WAL 快照事务，保证多次读取共享同一已提交快照。"""
-
     if connection.in_transaction:
         yield
         return
@@ -75,8 +69,6 @@ def read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
 
 
 class _ThreadConnectionHandle:
-    """绑定到 threading.local；工作线程退出时由 CPython local_clear 确定性关闭并回收连接。"""
-
     __slots__ = ("_pool_ref", "_key", "connection")
 
     def __init__(
@@ -101,8 +93,6 @@ class _ThreadConnectionHandle:
 
 
 class ThreadLocalReadConnectionPool:
-    """按线程维护独立只读 SQLite 连接及连接级缓存；线程退出自动回收，并支持主线程统一关闭。"""
-
     def __init__(self, factory: Callable[[], sqlite3.Connection]) -> None:
         self._factory = factory
         self._local = threading.local()
@@ -112,8 +102,6 @@ class ThreadLocalReadConnectionPool:
         self._closed = False
 
     def get(self) -> sqlite3.Connection:
-        """返回当前线程专属连接；已关闭时抛出标准 sqlite3 错误。"""
-
         if self._closed:
             raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
         handle: _ThreadConnectionHandle | None = getattr(self._local, "handle", None)
@@ -132,8 +120,6 @@ class ThreadLocalReadConnectionPool:
         return created
 
     def state(self) -> dict[str, Any]:
-        """返回当前线程连接绑定的可变缓存字典（与连接 data_version 生命周期对齐）。"""
-
         self.get()
         state: dict[str, Any] | None = getattr(self._local, "state", None)
         if state is None:
@@ -151,8 +137,6 @@ class ThreadLocalReadConnectionPool:
                 pass
 
     def close(self) -> None:
-        """关闭所有存活线程的连接；允许在任意线程幂等调用。"""
-
         with self._lock:
             if self._closed:
                 return

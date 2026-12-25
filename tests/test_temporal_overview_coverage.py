@@ -1,5 +1,3 @@
-"""Temporal overview 的容量、分页、覆盖、时间事实与模型投影回归。"""
-
 from __future__ import annotations
 
 import json
@@ -58,8 +56,6 @@ WINDOW_END = BASE_TIMESTAMP + 20_000
 
 
 def _bulk_message(index: int, content: str) -> MessageProjection:
-    """构造 bounded canonical projection，专门验证大批次模型投影。"""
-
     return MessageProjection(
         internal_message_id=f"{SESSION}:bulk-{index}",
         session_id=SESSION,
@@ -80,8 +76,6 @@ def _bulk_message(index: int, content: str) -> MessageProjection:
 
 
 class TemporalOverviewContractTests(unittest.TestCase):
-    """验证 recent retrieval 不再复用 structured 100 条边界。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         directory = Path(self.temporary.name)
@@ -121,8 +115,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def _first_request(self, limit: int = 3) -> GetRecentMessagesInput:
-        """构造固定 absolute 窗口，避免分页测试重新解析 archive_latest。"""
-
         return GetRecentMessagesInput(
             start_timestamp=BASE_TIMESTAMP,
             end_timestamp=WINDOW_END,
@@ -130,8 +122,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
         )
 
     def _page(self, cursor: object | None, limit: int = 3):
-        """执行一页 recent 请求，并让后续页只从 Host-issued cursor 继续。"""
-
         request = (
             self._first_request(limit)
             if cursor is None
@@ -269,8 +259,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
         )
 
     def test_recent_messages_sender_filter_is_preserved_by_cursor(self) -> None:
-        """成员分页必须继续使用第一页的 canonical sender scope。"""
-
         first = self.capability.execute(
             GetRecentMessagesInput(
                 start_timestamp=BASE_TIMESTAMP,
@@ -285,18 +273,14 @@ class TemporalOverviewContractTests(unittest.TestCase):
         assert isinstance(cursor, dict)
         self.assertEqual(cursor["sender_user_ids"], ("qq:uid:u_a",))
 
-        # continuation 不重复传 sender filter 时，Host 从 cursor 恢复原成员范围。
         second = self.capability.execute(GetRecentMessagesInput(cursor=cursor, limit=2), self.scope)
         self.assertEqual(second.query.sender_user_ids, ("qq:uid:u_a",))
         self.assertTrue(all(message.sender_user_id == "qq:uid:u_a" for message in second.messages))
 
-        # 显式切换成员必须在输入 contract 层失败，不能改变 cursor 的分页集合。
         with self.assertRaises(CapabilityContractError):
             GetRecentMessagesInput(cursor=cursor, sender_user_ids=("qq:uid:u_b",), limit=2)
 
     def test_legacy_cursor_without_sender_scope_remains_unfiltered(self) -> None:
-        """旧版不含 sender scope 的 cursor 仍按原有全成员窗口继续。"""
-
         first = self._page(None, limit=3)
         cursor = first.metadata.details["next_cursor"]
         self.assertIsNotNone(cursor)
@@ -463,8 +447,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "COVERAGE_MISMATCH")
 
     def test_independent_smaller_root_query_does_not_reduce_complete_coverage(self) -> None:
-        """同窗独立 root 查询只能补充事实，不能覆盖更强的 complete 证明。"""
-
         complete_envelope = self.tool.invoke(self._first_request(limit=1_000), self.scope)
         smaller_envelope = self.tool.invoke(self._first_request(limit=3), self.scope)
         complete_record = build_tool_result_record(
@@ -521,7 +503,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
             },
         )
 
-        # 最大 coverage 只解决独立 root 的调用顺序问题；Host scope 事实冲突仍必须显式失败。
         conflicting_coverage = dict(smaller_record.query_scope_snapshot["coverage"])
         conflicting_coverage["eligible_units"] = 13
         conflicting_snapshot = {
@@ -561,15 +542,12 @@ class TemporalOverviewContractTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "TIME_RANGE_MISMATCH")
 
     def test_independent_time_windows_finalize_with_separate_coverage(self) -> None:
-        """复现同一运行查询多窗；各窗独立覆盖事实必须能够提交并持久化。"""
-
         for first_end, second_start, second_end, first_count in (
             (WINDOW_END, BASE_TIMESTAMP + 5_000, WINDOW_END, 12),
             (WINDOW_END, BASE_TIMESTAMP + 5_000, BASE_TIMESTAMP + 8_000, 12),
             (BASE_TIMESTAMP + 4_000, BASE_TIMESTAMP + 5_000, BASE_TIMESTAMP + 8_000, 6),
         ):
             with self.subTest(second_start=second_start, second_end=second_end):
-                # 第一窗分别取完整页和较小 root，验证多窗支持不破坏同窗最强覆盖。
                 requests = (
                     replace(self._first_request(limit=1_000), end_timestamp=first_end),
                     replace(self._first_request(limit=3), end_timestamp=first_end),
@@ -586,7 +564,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
                     )
                     for index, request in enumerate(requests, start=1)
                 )
-                # 引用来自两个不同窗口，走实际 Finalizer 的 source hydration 与时间校验。
                 output = json.dumps(
                     {
                         "claims": [
@@ -624,7 +601,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
                 replay = deserialize_answer_artifact(serialize_answer_artifact(artifact))
                 self.assertEqual(replay.retrieval_windows, artifact.retrieval_windows)
 
-                # 即使时间戳落入另一个合法窗口，引用也必须属于自己的工具窗口。
                 invalid_item = replace(
                     records[2].message_items[0],
                     message=replace(records[2].message_items[0].message, timestamp=second_end),
@@ -804,8 +780,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
             trace_store.close()
 
     def test_same_window_unfiltered_and_min_chars_sweep_finalize_without_coverage_mismatch(self) -> None:
-        """同时间窗先全量探查(limit=10)再按 min_chars=80 扫长帖，收尾必须分别保留覆盖事实而非误报 COVERAGE_MISMATCH。"""
-
         with tempfile.TemporaryDirectory() as tmpdir:
             directory = Path(tmpdir)
             db_path = directory / "dense-window.sqlite3"
@@ -891,7 +865,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
                         artifact.retrieval_windows,
                     )
 
-                    # 同 min_chars 筛选条件下若 eligible_units 真实冲突，仍必须拒绝。
                     conflicting_cov = dict(sweep_record.query_scope_snapshot["coverage"])
                     conflicting_cov["eligible_units"] = 9
                     conflicting_sweep = replace(
@@ -913,7 +886,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
                         )
                     self.assertEqual(raised.exception.code, "COVERAGE_MISMATCH")
 
-                    # 同候选集仅 sender_user_ids 顺序不同，必须聚合为同一覆盖窗口并保留顶层 coverage。
                     sender_ab = build_tool_result_record(
                         run_id="run-sender-set",
                         tool_call_id="run-sender-set/tool-call/1",

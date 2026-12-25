@@ -26,8 +26,6 @@ const digest = ref('')
 const rounds = ref<number | ''>('')
 const chatgptEffort = ref('')
 const apiEffort = ref('')
-const calibration = ref<boolean>(false)
-const calibrationTouched = ref(false)
 const editor = ref<ModelProfileInput | null>(null)
 const editing = ref(false)
 const testingProfileId = ref<string | null>(null)
@@ -64,7 +62,6 @@ const defaultApiEffort = computed(() => {
   return defaults.length === 1 ? defaults[0]! : null
 })
 const defaultToolRounds = computed(() => data.value?.service_defaults?.max_tool_rounds ?? 6)
-const defaultCalibration = computed(() => data.value?.service_defaults?.answer_calibration_enabled ?? false)
 const webDisplayName = computed(() => {
   const matched = available.value.find(p => p.id === web.value)
   if (matched) return matched.id !== matched.model ? `${matched.id} · ${matched.model}` : matched.model
@@ -283,11 +280,6 @@ function hydrate(res: AdminConfigResponseDTO) {
   rounds.value = m.max_tool_rounds ?? ''
   chatgptEffort.value = m.reasoning_effort ?? ''
   apiEffort.value = m.api_reasoning_effort ?? ''
-  calibration.value = m.answer_calibration_enabled
-    ?? res.effective_models.web.answer_calibration_enabled
-    ?? res.service_defaults?.answer_calibration_enabled
-    ?? false
-  calibrationTouched.value = false
   if (!res.catalog_revision) error.value = res.effective_models.web.error ?? '无法读取模型配置文件'
 }
 
@@ -320,11 +312,6 @@ function save() {
     const resolvedApiEffort = apiEfforts.value.length
       ? (apiEffort.value && apiEfforts.value.includes(apiEffort.value) ? apiEffort.value : null)
       : (existing?.api_reasoning_effort ?? null)
-    const resolvedCalibration = (
-      calibrationTouched.value || existing?.answer_calibration_enabled != null
-        ? calibration.value
-        : null
-    )
     hydrate(await adminApi.patchConfig({
       revision,
       models: {
@@ -334,7 +321,6 @@ function save() {
         max_tool_rounds: rounds.value === '' ? null : rounds.value,
         reasoning_effort: resolvedChatgptEffort,
         api_reasoning_effort: resolvedApiEffort,
-        answer_calibration_enabled: resolvedCalibration,
       },
     }))
     if (data.value) emit('selected', data.value)
@@ -662,10 +648,6 @@ onUnmounted(stopLoginPolling)
             <dt>当前每日日报</dt>
             <dd>{{ effectiveSummary('digest') }}</dd>
           </div>
-          <div>
-            <dt>引用复核</dt>
-            <dd>{{ data.effective_models.web.answer_calibration_enabled ? '已开启' : '已关闭' }}</dd>
-          </div>
         </dl>
         <form @submit.prevent="save">
           <fieldset class="admin-form" :disabled="busy || !!editor || !data.catalog_revision">
@@ -720,13 +702,6 @@ onUnmounted(stopLoginPolling)
                 <option v-for="option in chatgptEfforts" :key="option" :value="option">
                   {{ option }}
                 </option>
-              </select>
-            </label>
-            <label class="admin-field">
-              <span>回答后再次核验引用</span>
-              <select v-model="calibration" data-testid="admin-calibration-select" @change="calibrationTouched = true">
-                <option :value="false">关闭{{ !defaultCalibration ? '（默认）' : '' }}</option>
-                <option :value="true">开启，会增加等待时间和用量{{ defaultCalibration ? '（默认）' : '' }}</option>
               </select>
             </label>
             <div class="admin-actions-row">

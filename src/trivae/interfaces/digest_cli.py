@@ -1,5 +1,3 @@
-"""日报命令入口：样稿、正式运行、显式发送及只读状态。"""
-
 from __future__ import annotations
 
 import argparse
@@ -21,8 +19,6 @@ from trivae.digest.mail import MailSettings
 
 
 def configure_digest_parser(subparsers: argparse._SubParsersAction) -> None:
-    """help 与状态检查不读取模型凭据，也不初始化 Canonical 数据库。"""
-
     parser = subparsers.add_parser("digest", help="Generate and email the daily group-chat digest")
     commands = parser.add_subparsers(dest="digest_command", required=True)
     for name in ("preview", "run", "resume", "send", "status"):
@@ -57,8 +53,6 @@ def resolve_scheduled_delivery_day(
     delivery_day: date | None = None,
     scheduled_hour: int | None = None,
 ) -> date | None:
-    """定时任务跨日补跑归属：若在计划触发小时前补跑，归属前一日，避免占用当天晚间发送名额。"""
-
     if delivery_day is not None and scheduled_hour is not None:
         raise ValueError("--delivery-day 与 --scheduled-hour 不能同时指定")
     if delivery_day is not None:
@@ -70,15 +64,12 @@ def resolve_scheduled_delivery_day(
 
 
 def run_digest_command(args: argparse.Namespace) -> int:
-    """失败保留 stderr traceback 和非零退出；不把未发出的样稿报告为推送完成。"""
-
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     state_path = args.state_database or args.database.with_name(args.database.stem + ".digest.sqlite3")
     if args.digest_command == "status":
         if not state_path.is_file():
             print(json.dumps({"status": "not_initialized"}, ensure_ascii=False))
             return 0
-        # 状态入口只查询已有表，不调用会建表的状态写入器。
         import sqlite3
         from contextlib import closing
 
@@ -107,7 +98,6 @@ def run_digest_command(args: argparse.Namespace) -> int:
     else:
         if args.mail_env_file is not None:
             load_environment_file(args.mail_env_file)
-        # 发件配置先于任何收费生成校验，缺授权码时仍可独立运行 preview。
         settings = MailSettings.from_environment()
         model_kwargs = {"model_id": args.model} if args.model is not None else {}
         if args.digest_command == "run":

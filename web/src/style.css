@@ -18,7 +18,6 @@
   --background-color-elevated: #f2efe9;
 }
 
-/* 暖白纸感极简体系：暖宣纸画布 + 亚麻石侧栏 + 深墨正文字体 + 克制的松墨绿点缀 */
 :root {
   --paper-canvas: #faf8f4;
   --paper-sidebar: #f2efe9;
@@ -81,7 +80,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   outline: 2px solid var(--accent);
 }
 
-/* ==================== 外层壳体与侧栏 ==================== */
 .chat-shell {
   display: flex;
   height: 100%;
@@ -419,7 +417,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   flex-shrink: 0;
 }
 
-/* ==================== 侧栏底部系统运行状态条与扫码弹层 ==================== */
 .system-status-bar {
   padding: 8px 10px 12px;
   border-top: 1px solid var(--border-subtle);
@@ -724,7 +721,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .system-qr-hint.text-danger { color: var(--danger); }
 
-/* ==================== 主内容区与顶栏 ==================== */
 .chat-main {
   position: relative;
   display: flex;
@@ -775,7 +771,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   max-width: 70%;
 }
 
-/* ==================== 群聊范围下拉切换器 ==================== */
 .scope-switcher { position: relative; min-width: 0; }
 
 .scope-chip {
@@ -908,7 +903,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   flex-shrink: 0;
 }
 
-/* ==================== 滚动区与空态居中舞台 ==================== */
 .chat-scroll {
   position: relative;
   min-height: 0;
@@ -1040,7 +1034,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   font-size: 12.5px;
 }
 
-/* ==================== 对话消息流 ==================== */
 .user-turn {
   display: flex;
   justify-content: flex-end;
@@ -1088,7 +1081,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   color: var(--ink-secondary);
 }
 
-/* 极轻的执行过程折叠条 */
 .process-segment { margin-bottom: 14px; }
 .process-trigger {
   display: inline-flex;
@@ -1141,26 +1133,14 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   font-size: 12.5px;
 }
 
-.answer-calibrating {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: var(--paper-sidebar);
-  color: var(--ink-secondary);
-  font-size: 12px;
-}
-.answer-calibrating-dot {
+.assistant-live-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--accent);
-  animation: calibrating-pulse 1.2s ease-in-out infinite;
+  animation: live-status-pulse 1.2s ease-in-out infinite;
 }
-@keyframes calibrating-pulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
+@keyframes live-status-pulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
 
 .turn-status-row {
   margin-top: 10px;
@@ -1180,7 +1160,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .retry-inline-btn:hover { background: var(--paper-sidebar); }
 
-/* 回答底部操作栏：来源胶囊 + 复制按钮 */
 .answer-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1244,7 +1223,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .follow-tail-button:hover { color: var(--ink-primary); border-color: var(--border-strong); }
 
-/* ==================== 输入框 ==================== */
 .composer-footer {
   flex-shrink: 0;
   padding: 8px 24px 18px;
@@ -1357,7 +1335,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  animation: calibrating-pulse 1.2s ease-in-out infinite;
+  animation: live-status-pulse 1.2s ease-in-out infinite;
 }
 
 .send-button {
@@ -1381,7 +1359,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .stop-button:hover { background: #38352f; }
 .stop-square { width: 10px; height: 10px; background: currentColor; border-radius: 2px; }
 
-/* ==================== 撤销归档轻提示 ==================== */
 .undo-toast {
   position: fixed;
   left: 50%;
@@ -1418,7 +1395,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 
 .sidebar-backdrop { display: none; }
 
-/* ==================== Markdown 长文排版 ==================== */
 .answer-blocks {
   display: flex;
   flex-direction: column;
@@ -1523,7 +1499,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .md-body hr { margin: 22px 0; border-color: var(--border-subtle); }
 
-/* ==================== 引用角标与阅读提示 ==================== */
 .citation-links {
   display: flex;
   flex-wrap: wrap;
@@ -1580,7 +1555,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .answer-limitations > span { font-weight: 550; color: var(--ink-secondary); }
 .answer-limitations ul { margin: 4px 0 0; padding-left: 16px; list-style: disc; }
 
-/* ==================== 运行详情（折叠） ==================== */
 .trace-details {
   margin-top: 6px;
   color: var(--ink-muted);
@@ -1615,7 +1589,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .trace-actions button:hover { background: var(--paper-canvas); border-color: var(--border-strong); }
 
-/* ==================== 右侧来源分栏检视器 ==================== */
 .source-pane-backdrop { display: none; }
 .source-pane {
   width: clamp(360px, 38vw, 490px);
@@ -1838,7 +1811,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .load-more { width: 100%; margin-top: 8px; }
 .retry-list { display: block; margin-top: 6px; }
 
-/* ==================== 响应式布局 ==================== */
 @media (max-width: 960px) {
   .source-pane-backdrop {
     display: block;
@@ -1922,7 +1894,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-pulse, .answer-calibrating-dot, .composer-live-dot { animation: none; }
+  .animate-pulse, .assistant-live-dot, .composer-live-dot { animation: none; }
 }
 
 .model-picker {
@@ -2078,7 +2050,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   .scope-popover { position: fixed; top: 54px; right: 12px; }
 }
 
-/* ==================== 侧栏入口、联网开关与网页来源卡 ==================== */
 .sidebar-brand-actions {
   margin-left: auto;
   display: inline-flex;
@@ -2164,7 +2135,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   overflow-wrap: anywhere;
 }
 
-/* ==================== 每日精选日报前台视图 ==================== */
 .digest-shell {
   min-height: 100%;
   min-height: 100dvh;

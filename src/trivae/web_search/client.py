@@ -1,5 +1,3 @@
-"""TinyFish Search/Fetch 与 fxtwitter 单推文快通道客户端。"""
-
 from __future__ import annotations
 
 import ipaddress
@@ -34,23 +32,17 @@ _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-local
 
 
 class WebSearchError(RuntimeError):
-    """联网搜索或正文抓取异常，携带稳定错误码。"""
-
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.error_code = code
 
 
 def tinyfish_api_key() -> str | None:
-    """读取环境变量中的 TinyFish API Key；未配置时返回 None。"""
-
     raw = os.environ.get(ENV_TINYFISH_API_KEY, "").strip()
     return raw or None
 
 
 def validate_public_http_url(raw_url: str) -> str:
-    """校验公开 http(s) URL，拒绝凭据、非法端口、本地回环及私网字面 IP，防 SSRF。"""
-
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise WebSearchError("INVALID_WEB_URL", "URL must be a non-empty http(s) string")
     url = raw_url.strip()
@@ -91,8 +83,6 @@ def _iso_utc(timestamp_ms: int) -> str:
 
 @dataclass(frozen=True)
 class WebSearchHit:
-    """单条联网搜索结果。"""
-
     position: int
     title: str
     url: str
@@ -115,8 +105,6 @@ class WebSearchHit:
 
 @dataclass(frozen=True)
 class WebSearchResult:
-    """联网搜索结构化返回。"""
-
     query: str
     hits: tuple[WebSearchHit, ...]
     provider: str = "tinyfish"
@@ -134,8 +122,6 @@ class WebSearchResult:
 
 @dataclass(frozen=True)
 class WebFetchResult:
-    """单页抓取（或命中本地缓存）的结构化正文结果。"""
-
     url: str
     final_url: str
     title: str
@@ -161,8 +147,6 @@ class WebFetchResult:
         }
 
     def structured_summary(self) -> dict[str, object]:
-        """用于 Evidence/SourceSidePanel 的有界摘要，不含超大全文。"""
-
         from trivae.query.evidence.types import extract_urls
 
         excerpt = self.text[:MAX_EXCERPT_CHARS]
@@ -249,8 +233,6 @@ def _format_fxtwitter_tweet(payload: dict[str, Any], original_url: str) -> tuple
 
 
 class WebSearchClient:
-    """面向外部网页检索与抓取的异步客户端（TinyFish + fxtwitter 快通道）。"""
-
     def __init__(
         self,
         *,
@@ -271,8 +253,6 @@ class WebSearchClient:
         return bool(key)
 
     async def search(self, query: str, *, limit: int = 5) -> WebSearchResult:
-        """调用 TinyFish Search API 返回公开网页线索列表。"""
-
         key = self._require_key()
         url = f"{TINYFISH_SEARCH_URL}?query={quote(query)}"
         try:
@@ -370,8 +350,6 @@ class WebSearchClient:
         )
 
     async def fetch(self, url: str, *, max_chars: int = 12000) -> WebFetchResult:
-        """抓取单个公开网页或 X 推文正文（X 推文优先走 fxtwitter 快通道，失败回落 TinyFish Fetch）。"""
-
         safe_url = validate_public_http_url(url)
         fx = await self._try_fetch_fxtwitter(safe_url)
         if fx is not None:

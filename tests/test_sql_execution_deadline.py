@@ -1,5 +1,3 @@
-"""真实SQLite计算超过执行期限时须返回显式错误，不能由max_rows冒充计算上限。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -25,7 +23,6 @@ from trivae.query.runtime.openai_tools import ExecuteSQLSDKToolAdapter
 
 
 def test_expired_sql_is_interrupted_and_next_query_still_works(tmp_path, monkeypatch):
-    """模拟时间越过期限，走VM中断和真实Tool错误映射；随后普通查询不受影响。"""
     raw = tmp_path / "raw"
     raw.mkdir()
     write_export(raw, "deadline(100).json", [
@@ -34,7 +31,6 @@ def test_expired_sql_is_interrupted_and_next_query_still_works(tmp_path, monkeyp
     with create_application(tmp_path / "messages.sqlite3") as application:
         application.import_directory(raw)
         ticks = iter((0.0, 10.0))
-        # 仅替换SQL adapter本地时钟，使VM回调第一次检查时就超过5秒，测试无需真等5秒。
         monkeypatch.setattr(sqlite_read, "perf_counter", lambda: next(ticks, 10.0))
         envelope = application.invoke_tool("execute_sql", ExecuteSQLInput(
             sql="SELECT COUNT(*) AS n FROM messages a CROSS JOIN messages b", max_rows=1,
@@ -42,7 +38,6 @@ def test_expired_sql_is_interrupted_and_next_query_still_works(tmp_path, monkeyp
         assert envelope.status == "error", "expired SQL computation completed without a deadline error"
         assert envelope.error.code == "SQL_EXECUTION_TIMEOUT"
         assert envelope.data is None
-        # 恢复正常时间后，新连接可继续提供真实统计，超时不能污染后续请求。
         monkeypatch.setattr(sqlite_read, "perf_counter", perf_counter)
         following = application.invoke_tool("execute_sql", ExecuteSQLInput(
             sql="SELECT COUNT(*) AS n FROM messages", max_rows=1,
@@ -52,13 +47,11 @@ def test_expired_sql_is_interrupted_and_next_query_still_works(tmp_path, monkeyp
 
 
 def test_sdk_sql_yields_event_loop_and_keeps_trace_on_owner_thread(tmp_path, monkeypatch):
-    """同一 SDK 慢 SQL 期间其他回调须能执行，真实 SQLite Trace 仍可写入并保留超时。"""
     raw = tmp_path / "raw"
     raw.mkdir()
     write_export(raw, "responsive(100).json", [
         make_message(f"m{i}", i, 1_700_000_000_000 + i, "SQL响应性") for i in range(1000)
     ], chat_name="SQL响应性", peer_uid=None, version="5.5.64")
-    # 只缩短同一 VM 期限让回归快速结束；仍运行真实四表交叉计算，不用 sleep 冒充 SQL。
     monkeypatch.setattr(sqlite_read, "SQL_QUERY_TIMEOUT_SECONDS", 0.25)
     with create_application(tmp_path / "messages.sqlite3") as application:
         application.import_directory(raw)
@@ -78,7 +71,6 @@ def test_sdk_sql_yields_event_loop_and_keeps_trace_on_owner_thread(tmp_path, mon
             tool = ExecuteSQLSDKToolAdapter(application.capability_registry).as_sdk_tool()
             finished = False
             seen = []
-            # 断言回调发生时 SQL 仍在运行，避免依赖机器快慢的绝对毫秒阈值。
             asyncio.get_running_loop().call_later(0.01, lambda: seen.append(finished))
             envelope = await tool.on_invoke_tool(wrapper, arguments)
             finished = True
@@ -93,7 +85,6 @@ def test_sdk_sql_yields_event_loop_and_keeps_trace_on_owner_thread(tmp_path, mon
 
 
 def test_web_stop_and_readiness_work_during_real_sdk_sql(tmp_path, monkeypatch):
-    """同一 ASGI 事件循环执行真实 SQL 时，readiness 和 Stop 仍能在计算结束前处理。"""
     raw = tmp_path / "raw"
     raw.mkdir()
     write_export(raw, "web-sql(100).json", [
@@ -119,7 +110,6 @@ def test_web_stop_and_readiness_work_during_real_sdk_sql(tmp_path, monkeypatch):
         execute = application.read_repository.execute_readonly_sql
 
         def observe_sql(query, scope):
-            # 只观察实际计算入口；事件循环唤醒后继续调用原 SQLite 实现。
             loop.call_soon_threadsafe(entered.set)
             try:
                 return execute(query, scope)

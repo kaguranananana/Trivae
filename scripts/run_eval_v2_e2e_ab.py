@@ -1,15 +1,3 @@
-"""End-to-end A/B evaluation harness for eval@v2 (24 real-user cases on frozen-20261028-validated).
-
-Compares:
-  - baseline: pre-ce553277 dual-layer semantic time truncation (R2 + R6 reverted) and strict JSON
-    parsing without unescaped-quote repair.
-  - candidate: current main (R2 + R6 rank-preserving semantic retention + observable JSON quote repair).
-
-Both arms share the exact same frozen snapshot, DeepSeek Flash model, current SYSTEM_PROMPT,
-7 retrieval tools, and fixed 128K context / 32K shared tool-evidence budget, and run in isolated
-APFS workspaces via EvaluationWorkspace.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -62,9 +50,6 @@ def _git_head() -> str:
 
 
 def _install_baseline_patches() -> None:
-    """Revert R2, R6, and JSON quote repair inside the isolated baseline subprocess ONLY."""
-
-    # 1. Disable JSON unescaped-quote repair across all call sites.
     import trivae.query.evidence as evidence_mod
     import trivae.query.json_repair as json_repair_mod
 
@@ -73,7 +58,6 @@ def _install_baseline_patches() -> None:
 
     json_repair_mod.repair_unescaped_json_quotes = _disabled_repair  # type: ignore[assignment]
 
-    # 2. Revert R2 (SemanticRetrieval capacity truncation to pre-ce553277 time order).
     source = subprocess.run(
         ["git", "show", f"{PRE_FIX_COMMIT}:src/trivae/retrieval/semantic/retrieval.py"],
         cwd=ROOT,
@@ -94,7 +78,6 @@ def _install_baseline_patches() -> None:
     semantic_pkg.SemanticRetrieval = baseline_semantic_cls  # type: ignore[misc]
     retrieval_pkg.SemanticRetrieval = baseline_semantic_cls  # type: ignore[misc]
 
-    # 3. Revert R6 (Host budget hit pruning back to canonical time order for SemanticRetrievalResult).
     from trivae.retrieval.semantic.contracts import SemanticRetrievalResult
 
     orig_project = evidence_mod.project_tool_result_for_model
@@ -115,8 +98,6 @@ def _install_baseline_patches() -> None:
 
 
 def _verify_arm_wiring(arm: str) -> None:
-    """Zero-API-cost self-check confirming baseline/candidate execute their exact intended code paths."""
-
     import trivae.bootstrap.application as app_mod
     import trivae.query.evidence as evidence_mod
     import trivae.query.runtime.openai_tools as tools_mod
@@ -246,7 +227,6 @@ def _is_transient_transport_error(exc: BaseException) -> bool:
 
 
 async def _run_arm_async(arm: str, record_dir: Path, case_filter: list[str] | None) -> None:
-    # Apply formal budget overrides BEFORE loading settings.
     for key, val in FORMAL_BUDGET_ENV.items():
         os.environ[key] = val
 
@@ -264,7 +244,6 @@ async def _run_arm_async(arm: str, record_dir: Path, case_filter: list[str] | No
 
     _verify_arm_wiring(arm)
     load_environment_file(None)
-    # Re-apply formal budget overrides after dotenv load so local .env (e.g. 200K shared) never leaks.
     for key, val in FORMAL_BUDGET_ENV.items():
         os.environ[key] = val
 
@@ -374,7 +353,6 @@ async def _run_arm_async(arm: str, record_dir: Path, case_filter: list[str] | No
                                 )
                             await asyncio.sleep(5 * attempt)
                             continue
-                        # Find the persisted run recorded before exception was re-raised.
                         store = cast(SQLiteEvaluationStore, app.evaluation_store)
                         matching = store.list_runs(case_id=case.case_id)
                         if matching:
@@ -459,7 +437,6 @@ def _build_blind_judge_payload(
     con: sqlite3.Connection,
     rubric_version: str = "eval-rubric-v3",
 ) -> dict[str, Any]:
-    """Delegate directly to capability_judge.build_review_payload (single source of truth)."""
     from trivae.evaluation.capability_judge import build_review_payload
 
     return build_review_payload(
@@ -516,7 +493,6 @@ async def _run_judge_async(
         allowed = set(case_filter)
         target_ids = [cid for cid in target_ids if cid in allowed]
 
-    # Interleave baseline & candidate per case so both arms share identical temporal conditions.
     queue: list[tuple[str, Path, str]] = []
     for cid in target_ids:
         queue.append(("baseline", baseline_dir, cid))
@@ -636,7 +612,6 @@ async def _run_pairwise_async(
     case_filter: list[str] | None,
     judge_model: str = "gpt-plus",
 ) -> None:
-    """Run position-swapped blind pairwise comparisons (A=baseline,B=candidate and swapped) on paired completed cases."""
     from trivae.config.dotenv import load_environment_file
     from trivae.config.settings import load_settings
     from trivae.evaluation.capability_judge import (
@@ -1021,7 +996,7 @@ def _generate_report(
 def main() -> int:
     from trivae.evaluation.capability_judge import RUBRIC_VERSION_V3, RUBRIC_VERSIONS
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run-arm")

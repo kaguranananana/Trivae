@@ -1,5 +1,3 @@
-"""后台 Trace 检索、思考/工具调用详情投影与用量统计（只读读取伴生 Trace 库）。"""
-
 from __future__ import annotations
 
 import json
@@ -25,8 +23,6 @@ _SUMMARY_OPS = (
 
 
 def parse_trace_source(request_id: str) -> dict[str, str | None]:
-    """从 request_id 约定前缀派生提问来源渠道与群/用户标识。"""
-
     if request_id.startswith("onebot-group:"):
         parts = request_id.split(":")
         return {
@@ -181,8 +177,6 @@ def list_traces_summary(
     group_id: str | None = None,
     query_text: str | None = None,
 ) -> dict[str, object]:
-    """分页筛选全局 Trace 列表（覆盖 Web、QQ 群聊与 QQ 私聊）。"""
-
     bounded_limit = max(1, min(limit, 100))
     bounded_offset = max(0, offset)
     conn = _open_readonly_trace_db(canonical_database_path)
@@ -234,8 +228,6 @@ def list_traces_summary(
 
 
 def _extract_model_steps(events: tuple[NormalizedQueryEvent, ...]) -> list[dict[str, object]]:
-    """从规范化 Trace 事件提取人可读的思考、工具调用与校准时间线。"""
-
     tool_results: dict[str, dict[str, object]] = {}
     for ev in events:
         if ev.operation in {"runtime.tool.completed", "tool.call.completed", "tool.call.failed"}:
@@ -257,19 +249,7 @@ def _extract_model_steps(events: tuple[NormalizedQueryEvent, ...]) -> list[dict[
     seen_calls: set[str] = set()
     for ev in events:
         op, payload = ev.operation, ev.payload
-        if op == "router.decision":
-            steps.append({
-                "sequence": ev.sequence, "kind": "route", "title": f"路由决策：{payload.get('route') or 'standard'}",
-                "detail": {k: payload.get(k) for k in ("route", "confidence", "reason", "source") if k in payload},
-                "duration_ms": ev.duration_ms, "outcome": ev.outcome,
-            })
-        elif op in {"planner.completed", "planner.failed"}:
-            steps.append({
-                "sequence": ev.sequence, "kind": "plan", "title": "查询规划" if op == "planner.completed" else "查询规划失败",
-                "detail": {k: payload.get(k) for k in ("goal", "steps", "sub_questions", "guidance", "plan_guidance") if k in payload},
-                "duration_ms": ev.duration_ms, "outcome": ev.outcome,
-            })
-        elif op == "model.output" and isinstance(raw_observable := payload.get("observable_output"), list):
+        if op == "model.output" and isinstance(raw_observable := payload.get("observable_output"), list):
             for item in raw_observable:
                 if not isinstance(item, Mapping):
                     continue
@@ -310,12 +290,6 @@ def _extract_model_steps(events: tuple[NormalizedQueryEvent, ...]) -> list[dict[
                 "detail": {k: payload.get(k) for k in ("query", "returned_messages", "returned_count", "total_hits", "partial", "truncated") if k in payload},
                 "duration_ms": ev.duration_ms, "outcome": ev.outcome,
             })
-        elif op.startswith("answer.calibration.") and ev.phase in {"completed", "failed", "skipped"}:
-            steps.append({
-                "sequence": ev.sequence, "kind": "calibration", "title": f"证据核验校准：{ev.phase}",
-                "detail": {k: payload.get(k) for k in ("changed", "reason", "status", "error_code") if k in payload},
-                "duration_ms": ev.duration_ms, "outcome": ev.outcome,
-            })
         elif ev.failure is not None:
             steps.append({
                 "sequence": ev.sequence, "kind": "error", "title": f"异常：{ev.failure.error_code}",
@@ -329,8 +303,6 @@ def _read_conversation_thinking_steps(
     canonical_database_path: Path | None,
     trace_id: str,
 ) -> list[dict[str, object]]:
-    """读取 conversation_messages 中由 TurnProcessCollector 落盘的公开思考摘要。"""
-
     if canonical_database_path is None or not canonical_database_path.is_file():
         return []
     uri = f"file:{quote(str(canonical_database_path.resolve()), safe='/')}?mode=ro"
@@ -366,8 +338,6 @@ def project_trace_admin_detail(
     *,
     canonical_database_path: Path | None = None,
 ) -> dict[str, object]:
-    """将 StoredTrace 投影为后台可透视的完整思考、工具与消耗详情。"""
-
     projection = project_trace(stored)
     source = parse_trace_source(stored.request_id)
     query_text = ""
@@ -396,7 +366,6 @@ def project_trace_admin_detail(
             if isinstance(raw_ans, str) and raw_ans.strip():
                 runtime_candidate_answer = raw_ans
 
-    # 绝不将引用/来源核验失败的候选文本标成已交付的最终回复。
     final_answer = validated_final_answer
     if final_answer is None and projection.terminal_status == "completed" and not has_finalization_failure:
         final_answer = runtime_candidate_answer
@@ -428,8 +397,6 @@ def project_trace_admin_detail(
 
 
 def summarize_trace_usage(canonical_database_path: Path, *, days: int = 7) -> dict[str, object]:
-    """按天、渠道、模型与群聊汇总近期查询次数、Token 消耗与 Prompt Cache 命中率。"""
-
     bounded_days = max(1, min(days, 30))
     cutoff_iso = (datetime.now(TIMEZONE) - timedelta(days=bounded_days - 1)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     conn = _open_readonly_trace_db(canonical_database_path)

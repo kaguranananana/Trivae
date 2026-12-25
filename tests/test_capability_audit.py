@@ -1,4 +1,3 @@
-"""Capability reference and reporting boundaries with small local fixtures."""
 from __future__ import annotations
 
 import sqlite3

@@ -30,8 +30,6 @@ from trivae.retrieval.sql import SchemaResult, SQLQueryResult
 
 
 class StageCToolsTests(unittest.TestCase):
-    """验证 Stage C schema/SQL Tool 的 public schema、scope、Evidence 和 Runtime 链路。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
@@ -72,8 +70,6 @@ class StageCToolsTests(unittest.TestCase):
 
     @staticmethod
     def _message(source_id: str, timestamp: int, text: str, user_id: str, name: str) -> dict:
-        """构造含稳定 sender identity 的 SQL fixture。"""
-
         message = make_message(source_id, timestamp, timestamp, text, sender_uid=user_id)
         message["sender"].update(
             {
@@ -87,8 +83,6 @@ class StageCToolsTests(unittest.TestCase):
         return message
 
     def _execute(self, sql: str, *, scope: ExecutionScope | None = None, max_rows: int | None = None):
-        """通过 Application 的正式 Tool facade 执行 SQL，不直接访问底层 connection。"""
-
         return self.application.invoke_tool(
             "execute_sql",
             ExecuteSQLInput(sql, max_rows=max_rows),
@@ -96,8 +90,6 @@ class StageCToolsTests(unittest.TestCase):
         )
 
     def test_get_schema_exposes_only_public_physical_projection(self) -> None:
-        """schema 返回 canonical public 表，并隐藏 ingestion/raw/derived implementation 表。"""
-
         envelope = self.application.invoke_tool(
             "get_schema",
             GetSchemaInput(),
@@ -119,8 +111,6 @@ class StageCToolsTests(unittest.TestCase):
         self.assertNotIn("canonical_projection_json", columns)
 
     def test_execute_sql_supports_count_group_time_sender_session_and_join(self) -> None:
-        """结构化统计由 SQL 完成，覆盖 count、分组、时间半开区间和 public JOIN。"""
-
         count = self._execute("SELECT COUNT(*) AS total FROM messages")
         self.assertEqual(count.status, "ok")
         self.assertIsInstance(count.data, SQLQueryResult)
@@ -164,8 +154,6 @@ class StageCToolsTests(unittest.TestCase):
         )
 
     def test_execute_sql_no_rows_and_result_bound_are_explicit(self) -> None:
-        """零行是成功结果，超过 bound 只记录 truncation，不改变 SQL。"""
-
         empty = self._execute(
             "SELECT internal_message_id FROM messages WHERE internal_message_id = 'missing'"
         )
@@ -197,8 +185,6 @@ class StageCToolsTests(unittest.TestCase):
         self.assertEqual(over_bound.error.code, "INVALID_ARGUMENT")
 
     def test_execute_sql_blocks_write_ddl_internal_schema_and_pragma(self) -> None:
-        """read-only、public schema 和内部实现边界由 driver/adapter 显式拒绝。"""
-
         statements = (
             ("INSERT INTO messages(internal_message_id) VALUES ('x')", "SQL_READ_ONLY_VIOLATION"),
             ("UPDATE messages SET content_text = 'x'", "SQL_READ_ONLY_VIOLATION"),
@@ -222,8 +208,6 @@ class StageCToolsTests(unittest.TestCase):
         self.assertEqual(malformed.error.code, "SQL_MALFORMED")
 
     def test_scope_is_hard_boundary_even_when_sql_omits_where(self) -> None:
-        """模型不写 WHERE 也不能看到 scope 外数据，显式 main escape 继续失败。"""
-
         scope = ExecutionScope(allowed_session_ids=("qq:100",), max_results=20)
         scoped_count = self._execute("SELECT COUNT(*) AS total FROM messages", scope=scope)
         self.assertIsInstance(scoped_count.data, SQLQueryResult)
@@ -286,8 +270,6 @@ class StageCToolsTests(unittest.TestCase):
         self.assertEqual(time_scoped.data.rows, ({"total": 3},))
 
     def test_sql_rows_use_existing_structured_evidence_and_trace(self) -> None:
-        """SQL row citation、schema/SQL Trace 和 transcript 都沿用现有正式链路。"""
-
         scope = ExecutionScope(max_results=10)
         envelope = self._execute("SELECT COUNT(*) AS total FROM messages", scope=scope)
         self.assertIsInstance(envelope.data, SQLQueryResult)
@@ -368,8 +350,6 @@ class StageCToolsTests(unittest.TestCase):
         self.assertIn("[SQL EXECUTION]", transcript)
 
     def test_schema_then_sql_uses_one_runtime_and_default_agent_has_all_six_tools(self) -> None:
-        """schema→SQL 由同一 Runtime 完成，生产 Query 默认 surface 包含六个 canonical tools。"""
-
         runtime = OpenAIAgentsRuntimeAdapter(
             self.application.capability_registry,
             model=ScriptedModel(
@@ -435,7 +415,6 @@ class StageCToolsTests(unittest.TestCase):
         self.assertIn("get_schema", next(tool for tool in agent.tools if tool.name == "execute_sql").description)
 
     def test_execute_sql_rejects_second_statement_and_allows_literal_semicolon(self) -> None:
-        """真实 SDK→Capability→SQLite 拒绝多语句，同时允许字面量与尾分号。"""
         import json
 
         from agents.tool_context import ToolContext

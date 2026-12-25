@@ -1,5 +1,3 @@
-"""Trivae CLI 参数解析器构建。"""
-
 from __future__ import annotations
 
 import argparse
@@ -149,21 +147,17 @@ def _add_import_diagnostics_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造 CLI parser，不在 import 时初始化数据库或外部服务。"""
-
     parser = argparse.ArgumentParser(prog="trivae", description="Trivae high-noise chat intelligence system")
     subparsers = parser.add_subparsers(dest="command")
 
     from trivae.interfaces.auth_cli import configure_auth_parser
     from trivae.interfaces.digest_cli import configure_digest_parser
     from trivae.interfaces.import_once_cli import configure_import_once_parser
-    from trivae.interfaces.memory_cli import configure_memory_parser
     from trivae.interfaces.onebot_cli import configure_onebot_parser
 
     configure_auth_parser(subparsers)
     configure_import_once_parser(subparsers)
     configure_digest_parser(subparsers)
-    configure_memory_parser(subparsers)
     configure_onebot_parser(subparsers)
 
     import_parser = subparsers.add_parser("import", help="Import QQ chat exports into the Canonical Store")

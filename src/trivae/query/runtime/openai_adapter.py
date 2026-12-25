@@ -1,5 +1,3 @@
-"""OpenAI Agents SDK 的 OpenAI-compatible Chat Completions 流式运行时适配器。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -25,11 +23,6 @@ from trivae.config.limits import (
 )
 from trivae.config.model_capabilities import ReasoningEffort, resolve_context_window
 from trivae.config.settings import ModelSettings, load_settings
-from trivae.query.calibration import (
-    CalibrationAborted,
-    extract_provider_error_details,
-    recover_empty_final_output,
-)
 from trivae.query.completion import CompletionProviderError, CompletionResult, abort_is_set
 from trivae.query.evidence import (
     ToolResultProjectionError,
@@ -53,7 +46,11 @@ from trivae.query.runtime.contracts import (
     RuntimeResult,
     RuntimeToolCall,
 )
-from trivae.query.runtime.memory_tool import SearchMemorySDKToolAdapter
+from trivae.query.runtime.empty_recovery import (
+    CompletionAborted,
+    extract_provider_error_details,
+    recover_empty_final_output,
+)
 from trivae.query.runtime.openai_tools import (
     ExecuteSQLSDKToolAdapter,
     FindMembersSDKToolAdapter,
@@ -89,8 +86,6 @@ from trivae.query.runtime.web_tools import web_tool_specs
 
 
 class OpenAIAgentsRuntimeAdapter(AgentRuntime):
-    """把 Trivae Runtime contract 接到 SDK 的唯一 streamed Agent loop。"""
-
     def __init__(
         self,
         capability_registry: CapabilityRegistry | None = None,
@@ -103,8 +98,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         max_tool_rounds: int | None = None,
         chatgpt_auth: ChatGPTAuth | None = None,
     ) -> None:
-        """真实 provider 延迟到 runtime 构造时创建；注入模型不需要密钥。"""
-
         self.capability_registry = capability_registry
         self._provider_client: AsyncOpenAI | None = None
         self._closed = False
@@ -156,18 +149,13 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         )
 
     def _build_openai_compatible_model(self, settings: ModelSettings) -> tuple[Any, AsyncOpenAI | None]:
-        """构造并保留兼容 Chat Completions 的 client，供 runtime 和 aclose 共用。"""
-
-        # M4 没有 Trivae Trace backend；显式关闭 hosted tracing，避免产生额外外部依赖。
         set_tracing_disabled(True)
         if settings.provider == "chatgpt-plan":
-            # OAuth 只存在独立认证管理器或回环桥接，不放进 Settings、Agent 或 hosted tracing。
             bridge_url: str | None = None
             if self._chatgpt_auth is None:
                 from trivae.auth import resolve_chatgpt_runtime_auth
                 self._chatgpt_auth, bridge_url = resolve_chatgpt_runtime_auth()
             def observe(observation: Mapping[str, object]) -> None:
-                # 每次读取当前任务的 ContextVar，避免复用 Runtime 时串联 Query。
                 observer = _PROVIDER_RESPONSE_OBSERVER.get()
                 if observer is not None:
                     observer(observation)
@@ -191,8 +179,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return model, client
 
     def safe_configuration(self) -> dict[str, object]:
-        """返回实际 Runtime 配置的安全快照，供 Trace/Evaluation 同源记录。"""
-
         settings = self._runtime_settings
         configuration: dict[str, object] = {
             "identity": {"provider": self._provider_name, "model_name": self._model_name,
@@ -202,7 +188,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                               "completion_max_tokens": self.completion_max_tokens},
         }
         if settings is not None:
-            # 将原配置分组，避免 normal Trace 的集合边界截掉协议身份或预算事实。
             safe = settings.to_safe_dict()
             configuration["tool_result_budget"] = {
                 name: value for name, value in safe.items()
@@ -220,8 +205,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return configuration
 
     async def run(self, request: AgentRunRequest) -> RuntimeResult:
-        """完整消费 stream，并返回其中最后一个 terminal result。"""
-
         terminal: RuntimeResult | None = None
         async for event in self.stream(request):
             if event.result is not None and event.type in {"completed", "failed", "aborted"}:
@@ -235,8 +218,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         request: AgentRunRequest,
         abort_event: object | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
-        """启动一次 streamed run；只有完整消费 SDK stream 后才产生 completed。"""
-
         return self._stream(request, abort_event)
 
     async def _stream(
@@ -244,8 +225,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         request: AgentRunRequest,
         abort_event: object | None,
     ) -> AsyncIterator[RuntimeEvent]:
-        """流式主链路：SDK loop、hook queue、取消和 terminal projection。"""
-
         if self._closed:
             raise RuntimeError("runtime is closed; create a new runtime before running")
         state = _RunState(self._provider_name, self._model_name)
@@ -264,19 +243,13 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         try:
             context = self._build_context(request, abort_event, state.run_id)
             agent = self._build_agent(request, context, state)
-            # RunConfig 与全局 tracing 设置同时显式关闭，保证本地运行不依赖 tracing key。
             set_tracing_disabled(True)
 
             def observe_provider_response(observation: Mapping[str, object]) -> None:
-                """保存当前 provider attempt 的 bounded transport facts，不保存响应正文。"""
-
                 state.provider_transport_observations.append(dict(observation))
 
-            # ContextVar 避免 Application 复用同一个 Runtime 时，不同 Query 之间串联 observer。
             provider_observer_token = _PROVIDER_RESPONSE_OBSERVER.set(observe_provider_response)
             def filter_model_input(call_data: CallModelData[RuntimeContext]) -> ModelInputData:
-                """将每轮动态预算与终态资格附在末尾，避免破坏前置系统提示和历史工具前缀缓存。"""
-
                 note = self._build_dynamic_instructions(context, state)
                 return ModelInputData(
                     instructions=call_data.model_data.instructions,
@@ -298,7 +271,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             abort_task = self._start_abort_watcher(abort_event, streamed_result, state)
 
             async for sdk_event in streamed_result.stream_events():
-                # hook 事件先进入稳定队列，按 SDK 观察到的顺序投影出去。
                 for event in self._flush_pending_events(state):
                     yield event
                 if state.aborted:
@@ -307,7 +279,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 if stream_delta is not None:
                     delta_type, delta = stream_delta
                     if delta_type == "thinking_summary":
-                        # 只有 provider 明确给出的 summary 才开启公开 Process 段。
                         state.thinking_active = True
                         yield self._event(
                             state,
@@ -316,8 +287,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                             thinking_visibility="public_summary",
                         )
                     elif delta_type == "reasoning_text":
-                        # provider 实际下发的 raw reasoning text 按 provider_reasoning 可见性透传；
-                        # adapter 不解释内容，下游按各自的 visibility policy 决定展示。
                         state.thinking_active = True
                         yield self._event(
                             state,
@@ -326,7 +295,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                             thinking_visibility="provider_reasoning",
                         )
                     else:
-                        # SDK 没有显式 reasoning done 时，正文首 token 仍是可靠的段落边界。
                         if state.thinking_active:
                             yield self._event(state, "thinking_completed")
                             state.thinking_active = False
@@ -335,11 +303,9 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                     yield self._event(state, "thinking_completed")
                     state.thinking_active = False
 
-            # SDK stream iterator 完整结束后，再清空最后一批 hook 事件。
             for event in self._flush_pending_events(state, skip_aborted_terminal=True):
                 yield event
 
-            # reasoning 后若没有正文或 hook 事件，SDK stream 结束本身就是最后的真实边界。
             if state.thinking_active:
                 yield self._event(state, "thinking_completed")
                 state.thinking_active = False
@@ -355,7 +321,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 isinstance(final_output, str)
                 and not final_output.strip()
                 and context.tool_results
-                and (self._supports_provider_completion or self.supports_answer_calibration)
+                and self._supports_provider_completion
                 and not abort_is_set(abort_event)
             ):
                 try:
@@ -370,7 +336,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                     )
                     if recovered_text is not None:
                         final_output = recovered_text
-                except CalibrationAborted:
+                except CompletionAborted:
                     state.aborted = True
             if state.aborted or abort_is_set(abort_event):
                 state.aborted = True
@@ -378,8 +344,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 yield self._event(state, "aborted", result=result)
                 return
             if not isinstance(final_output, str) or not final_output.strip():
-                # Provider/compatibility repair 返回空正文时，必须在 Runtime 层标成失败；
-                # 不能把“completed + 空字符串”交给 Finalizer 再伪装成正常完成。
                 empty_output = isinstance(final_output, str)
                 result = self._failed_result(
                     context,
@@ -410,7 +374,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 result = self._aborted_result(context, state)
                 yield self._event(state, "aborted", result=result)
                 return
-            # SDK absolute backstop 是显式失败，不与产品 tool budget finalization 混淆。
             result = self._failed_result(
                 context,
                 state,
@@ -430,14 +393,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 return
             for event in self._flush_pending_events(state, skip_aborted_terminal=True):
                 yield event
-            # ChatGPT 与 CompletionProviderError 已在 HTTP 边界脱敏，保留 Provider 的真实错误代码和原因。
             safe_provider_error = exc if isinstance(exc, CompletionProviderError) else None
             provider_error_code = (
                 extract_provider_error_details(safe_provider_error)[0]
                 if safe_provider_error is not None
                 else None
             )
-            # SDK UserError 使用异常链包装 Function Tool 错误；沿链保留最早预算归因。
             budget_cause: BaseException | None = exc
             while budget_cause is not None and not isinstance(
                 budget_cause, (ToolResultBudgetError, ToolResultProjectionError),
@@ -478,8 +439,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         abort_event: object | None = None,
         run_id: str | None = None,
     ) -> RuntimeContext:
-        """把 trusted registry/scope 放入 SDK local context，而不是 prompt/tool 参数。"""
-
         if self.capability_registry is None:
             raise RuntimeError("capability_registry is required to run the Trivae agent")
         registered = set(self.capability_registry.names())
@@ -504,8 +463,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return context
 
     def _build_agent(self, request: AgentRunRequest, context: RuntimeContext, state: _RunState) -> Any:
-        """按 request 白名单注册工具，并动态追加 soft plan/final synthesis instructions。"""
-
         tool_specs: tuple[tuple[str, type[Any], bool], ...] = (
             ("search_messages", SearchMessagesSDKToolAdapter, True),
             ("lexical_search", LexicalSearchSDKToolAdapter, True),
@@ -514,7 +471,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             ("get_recent_messages", GetRecentMessagesSDKToolAdapter, True),
             ("get_message_context", GetMessageContextSDKToolAdapter, False),
             ("find_members", FindMembersSDKToolAdapter, True),
-            ("search_memory", SearchMemorySDKToolAdapter, True),
             ("get_schema", GetSchemaSDKToolAdapter, False),
             ("execute_sql", ExecuteSQLSDKToolAdapter, True),
             *web_tool_specs(),
@@ -527,15 +483,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             if name in context.available_capabilities
         ]
 
-        # 仅透传显式配置的档位，并用 model_construct 保留服务商动态档位（如 max/ultra/persistent）。
         effort = self._resolved_reasoning_effort()
         reasoning = None if effort is None else Reasoning.model_construct(effort=cast(Any, effort))
 
         for tool in tools:
-            # 所有工具共用同一预算协议边界，Capability 本身无需了解 SDK 或控制结果。
             protect_tool_result_budget(tool)
         if self._provider_name == "chatgpt-plan":
-            # SDK 的公开 namespace API 同时约束 payload 与 Runner dispatch，不拼接函数名。
             tools = tool_namespace(name="trivae", description="Trivae local evidence tools", tools=tools)
         sdk_settings = (
             SDKModelSettings(store=False, reasoning={"summary": "auto"})
@@ -558,8 +511,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         context: RuntimeContext,
         state: _RunState,
     ) -> str:
-        """统一生成当前轮次的动态预算与终态资格提示。"""
-
         return build_runtime_dynamic_instructions(
             consumed_tool_rounds=state.tool_rounds,
             max_tool_rounds=self.max_tool_rounds,
@@ -570,24 +521,12 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
     @staticmethod
     def _build_input(request: AgentRunRequest) -> list[dict[str, str]]:
-        """把有限历史和 query 编译成普通消息；scope 永远不在该列表中。"""
-
         items = [{"role": message.role, "content": message.content} for message in request.model_context]
         items.append({"role": "user", "content": request.query})
         return items
 
     @staticmethod
     def _stream_delta(event: Any) -> tuple[Literal["thinking_summary", "reasoning_text", "content"], str] | None:
-        """只把 provider 实际下发的 reasoning 与 answer text 归一化，不做业务猜测。
-
-        - ``response.output_text.delta``：最终 answer 正文。
-        - ``response.reasoning_summary_text.delta``：provider 公开 reasoning summary。
-        - ``response.reasoning_text.delta``：兼容 provider 实际下发的 raw reasoning text；
-          该事件由 SDK 公开 stream 传递，属于应用层合法可获得的内容，按
-          ``provider_reasoning`` 可见性透传。provider 没有给出时不存在该事件，
-          Runtime 不反推、不模拟 hidden CoT。
-        """
-
         data = getattr(event, "data", None)
         event_type = getattr(data, "type", None)
         if event_type == "response.output_text.delta":
@@ -605,15 +544,11 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
     @staticmethod
     def _is_thinking_done(event: Any) -> bool:
-        """识别 SDK public reasoning done，不依赖 provider-specific response 字段。"""
-
         data = getattr(event, "data", None)
         return getattr(data, "type", None) == "response.reasoning_summary_text.done"
 
     @staticmethod
     def _drain_pending(state: _RunState) -> list[_PendingEvent]:
-        """原子取出 hook 队列，避免同一事件重复投影。"""
-
         pending = state.pending
         state.pending = []
         return pending
@@ -624,8 +559,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         *,
         skip_aborted_terminal: bool = False,
     ) -> list[RuntimeEvent]:
-        """将队列中的 hook 事件统一投影为 RuntimeEvent，避免正常路径与异常路径重复。"""
-
         events: list[RuntimeEvent] = []
         for pending in self._drain_pending(state):
             if skip_aborted_terminal and state.aborted and pending.type in {"finalizing", "turn_completed"}:
@@ -671,12 +604,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         provider_observation: Mapping[str, object] | None = None,
         budget_kind: Literal["tool_rounds", "tool_result_tokens"] | None = None,
     ) -> RuntimeEvent:
-        """为每个事件分配进程内 sequence，不暴露 provider 原始 sequence。"""
-
         if (provider_observation is None and state.provider_transport_observations
                 and event_type in {"failed", "aborted", "completed"}):
-            # provider 在 on_llm_end 之前断流时没有 model_output 事件；失败终态仍必须带上
-            # 已经观察到的 status/chunk/finish facts，避免把 provider failure 变成不可诊断黑洞。
             provider_observation = {
                 "transport_attempts": [
                     dict(item) for item in state.provider_transport_observations
@@ -718,8 +647,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         exception_type: str | None = None,
         usage: dict[str, int | float] | None = None,
     ) -> RuntimeResult:
-        """构造不含原始异常正文的 terminal result。"""
-
         state.settled = True
         return RuntimeResult(
             final_answer=None,
@@ -764,8 +691,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         streamed_result: Any,
         state: _RunState,
     ) -> asyncio.Task[None] | None:
-        """监听 cancellation event，并使用 SDK immediate cancel 结束当前 stream。"""
-
         if abort_event is None:
             return None
         wait = getattr(abort_event, "wait", None)
@@ -781,11 +706,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return asyncio.create_task(watch())
 
     async def complete_text(self, prompt: str) -> str:
-        """为 Router/Planner 提供同一 provider client 的纯文本 completion。"""
-
-        # 兼容 Router 等只需要文本的调用者，同时让 Planner 使用下方 metadata-aware 方法。
         result = await self.complete_text_with_observation(prompt)
-        # Provider 空 content 继续显式失败，避免把空字符串交给 JSON parser 猜测。
         if not isinstance(result.content, str) or not result.content.strip():
             raise RuntimeError("provider completion returned no text")
         return result.content.strip()
@@ -797,12 +718,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         max_tokens_override: int | Literal["omit"] | None = None,
         json_mode: bool = True,
     ) -> dict[str, object]:
-        """返回 Router/Planner/Calibration completion 的 provider-facing 安全请求投影。"""
-
         if isinstance(self._model, ChatGPTResponsesModel):
             return self._model.request_projection(json_mode=json_mode)
-        # 这些字段是实际发送给 Chat Completions 的非敏感参数，不包含 API key/header。
-        # override 只用于已验证的 Planner treatment；默认 Router 仍使用模型 registry 档位。
         effort = self._resolved_reasoning_effort() if reasoning_effort_override is None else reasoning_effort_override
         projection: dict[str, object] = {
             "provider": self._provider_name, "model": self._model_name,
@@ -817,48 +734,23 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return projection
 
     def fast_completion_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
-        """轻量结构化提取/核验阶段对 DeepSeek Flash 关闭长链思考，其余模型保持自身配置。"""
         if self._provider_name == "deepseek" and self._model_name == "deepseek-flash":
             return "none"
         return self._resolved_reasoning_effort()
-    _calibration_reasoning_effort = fast_completion_reasoning_effort
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:
-        """仅返回显式配置的 reasoning 档位；未配置时不注入人为默认强度。"""
         return None if self._runtime_settings is None else self._runtime_settings.reasoning_effort
 
     @property
     def _supports_provider_completion(self) -> bool:
-        """真实 Provider Runtime 未关闭时支持无工具确定性补全（如空白终态恢复）。"""
-
         return not self._closed and (
             isinstance(self._model, ChatGPTResponsesModel) or self._provider_client is not None
         )
 
-    @property
-    def supports_answer_calibration(self) -> bool:
-        """真实 Provider Runtime 且显式开启校准开关时支持二次答案核验校准。"""
-
-        if not self._supports_provider_completion:
-            return False
-        return False if self._runtime_settings is None else self._runtime_settings.answer_calibration_enabled
-
-    async def complete_calibration_text_with_observation(self, prompt: str) -> CompletionResult:
-        """使用与最终答案一致的输出预算执行无工具证据核验校准（JSON patch）。"""
-
-        return await self.complete_text_with_observation(
-            prompt,
-            reasoning_effort_override=self._calibration_reasoning_effort(),
-            max_tokens_override=self.max_output_tokens,
-            json_mode=True,
-        )
-
     async def complete_recovery_text_with_observation(self, prompt: str) -> CompletionResult:
-        """无工具纯空白终态恢复：输出原生 Markdown，不开启 JSON mode。"""
-
         return await self.complete_text_with_observation(
             prompt,
-            reasoning_effort_override=self._calibration_reasoning_effort(),
+            reasoning_effort_override=self.fast_completion_reasoning_effort(),
             max_tokens_override=self.max_output_tokens,
             json_mode=False,
         )
@@ -871,8 +763,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         max_tokens_override: int | Literal["omit"] | None = None,
         json_mode: bool = True,
     ) -> CompletionResult:
-        """执行一次无工具 completion，并返回安全的 request/response/usage/finish 投影。"""
-
         if self._closed:
             raise RuntimeError("runtime is closed")
         if isinstance(self._model, ChatGPTResponsesModel):
@@ -887,8 +777,6 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         return await complete_chat_text(self._provider_client, prompt, request_projection)
 
     async def aclose(self) -> None:
-        """幂等关闭 model 和 provider client，确保连接不会跨越 Application。"""
-
         if self._closed:
             return
         self._closed = True
@@ -905,10 +793,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
     def _project_usage(
         result: Any, *, observed: list[dict[str, int | float] | None] | None = None,
     ) -> dict[str, int | float] | None:
-        """将 SDK usage 聚合为普通数字；SDK usage 类型不越过 runtime boundary。"""
-
         if observed:
-            # hooks 包含当前在途响应；SDK raw_responses 仅包含已接收终态的响应。
             return aggregate_usage(observed)
         if result is None or not getattr(result, "raw_responses", None):
             return None

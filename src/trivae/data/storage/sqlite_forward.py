@@ -1,5 +1,3 @@
-"""合并转发派生投影的 schema 与 canonical 变更版本，不拥有原始消息事实。"""
-
 from __future__ import annotations
 
 import json
@@ -11,10 +9,8 @@ from trivae.data.ingestion.qq_forward import _own_content_text
 from trivae.data.storage.sqlite_pragmas import read_snapshot as _read_snapshot
 from trivae.retrieval.structured import RetrievalError
 
-# Canonical parser 固定采用紧凑 JSON；按 element type 扫描，不能依赖外层 message_type。
 FORWARD_CONTENT_PREDICATE = """instr(m.content_json, '"type":"forward"') > 0"""
 
-# 词法索引和补读都以发言者实际写下的正文为准，转发预览不占后文名额。
 OWN_CONTENT_SQL = f"""CASE WHEN {FORWARD_CONTENT_PREDICATE}
     THEN trivae_forward_own_text(m.content_json) ELSE m.content_text END"""
 
@@ -55,8 +51,6 @@ def _normalize_sql(sql: str) -> str:
 
 
 def _ensure_trigger(connection: sqlite3.Connection, name: str, create_sql: str) -> bool:
-    """仅在触发器缺失或定义变更时重建，避免每次启动触发排他锁与 schema_version 递增；返回是否发生了重建。"""
-
     row = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
         (name,),
@@ -96,8 +90,6 @@ def _session_counts_in_sync(connection: sqlite3.Connection) -> bool:
 
 
 def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
-    """安装单调版本追踪与 O(1) 全局/分群消息计数；相同消息数量的正文或来源修改也必须使索引失效。"""
-
     connection.execute(
         "CREATE TABLE IF NOT EXISTS trivae_derived_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
@@ -113,9 +105,7 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
             message_count INTEGER NOT NULL
         )"""
     )
-    # 只在首次初始化写 0；删除派生索引、重新打开数据库或 rebuild 都不能重置版本。
     connection.execute("INSERT OR IGNORE INTO trivae_derived_meta(key, value) VALUES ('canonical_revision', '0')")
-    # 首次安装记录当前水位；旧索引若早于此水位，必须显式重建，不能猜测缺失历史。
     connection.execute(
         """INSERT OR IGNORE INTO trivae_derived_meta(key, value)
            SELECT 'semantic_changes_baseline_revision', value FROM trivae_derived_meta
@@ -130,10 +120,8 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
             new_timestamp INTEGER
         )"""
     )
-    # UPDATE 只有字段真实变化才推进版本，避免幂等写入制造无用索引义务。
     columns = [str(row[1]) for row in connection.execute("PRAGMA table_info(messages)")]
     changed = " OR ".join(f'OLD."{column}" IS NOT NEW."{column}"' for column in columns)
-    # 仅当计数水位与递增前的 canonical_revision 连续对齐时才推进，防止回滚期间旧触发器写入后被群名触发器误标为同步。
     prev_rev_subquery = "(SELECT CAST(value AS INTEGER) - 1 FROM trivae_derived_meta WHERE key = 'canonical_revision')"
     sync_count_rev_stmt = (
         "UPDATE trivae_derived_meta "
@@ -173,7 +161,6 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
     }
     rebuilt_trigger = False
     for operation, (location, count_delta) in locations.items():
-        # 替换旧版仅计数 trigger；修订、全局/分群计数、同步水位与位置记录始终由同一个 trigger 原子推进。
         trigger = f"trivae_canonical_revision_{operation.lower()}"
         condition = f"WHEN {changed}" if operation == "UPDATE" else ""
         count_stmt = (
@@ -201,7 +188,6 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
             END
         """
         rebuilt_trigger = _ensure_trigger(connection, trigger, create_sql) or rebuilt_trigger
-    # 群名进入 embedding header；时间摘要或相同群名的重复 upsert 不属于语义变更。
     rebuilt_trigger = (
         _ensure_trigger(
             connection,
@@ -224,7 +210,6 @@ def ensure_canonical_revision(connection: sqlite3.Connection) -> None:
         session_counts_table_missing or rebuilt_trigger or not _session_counts_in_sync(connection)
     )
     need_global_backfill = rebuilt_trigger or not _count_meta_in_sync(connection)
-    # 仅在首次建表、触发器变更（含回滚旧版本后重新升级）或计数水位失步时重算 O(1) 计数，且只扫一次索引。
     if need_session_backfill:
         connection.execute("DELETE FROM session_message_counts")
         connection.execute(
@@ -264,8 +249,6 @@ def _semantic_connected_boundary(
     *,
     reverse: bool,
 ) -> int:
-    """将已删除的旧时间戳作为虚拟连接点，避免删除桥接消息后漏掉原 parent 的另一半。"""
-
     operator, ordering = ("<=", "DESC") if reverse else (">=", "ASC")
     cursor = connection.execute(
         f"""SELECT DISTINCT timestamp FROM messages
@@ -294,8 +277,6 @@ def read_semantic_change_ranges(
     since_revision: int,
     gap_seconds: int,
 ) -> tuple[tuple[str, int | None, int | None], ...]:
-    """用持久旧、新位置与当前消息合并连通段，只扫描受影响时间邻域。"""
-
     if isinstance(since_revision, bool) or not isinstance(since_revision, int) or since_revision < 0:
         raise ValueError("since_revision must be non-negative")
     if isinstance(gap_seconds, bool) or not isinstance(gap_seconds, int) or gap_seconds < 0:
@@ -356,8 +337,6 @@ def read_append_only_session_min_timestamps(
     since_revision: int,
     current_revision: int,
 ) -> dict[str, int] | None:
-    """确认 (since_revision, current_revision] 内全为纯 INSERT 且无日志缺口，并返回各群最小新增时间戳。"""
-
     if since_revision < 0 or current_revision <= since_revision:
         return None
     try:
@@ -403,8 +382,6 @@ def read_session_change_min_timestamps(
     since_revision: int,
     current_revision: int,
 ) -> dict[str, int] | None:
-    """确认 (since_revision, current_revision] 无缺口且无整群改名，返回各群受影响的最小时间戳。"""
-
     if since_revision < 0 or current_revision <= since_revision:
         return None
     try:

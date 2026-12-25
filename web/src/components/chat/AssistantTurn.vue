@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/**
- * 一轮 assistant 回答：
- * 运行中 = timeline 模式，过程块实时出现；完成后收拢为极轻的「执行过程」折叠条。
- * 支持点击统一引用角标打开右侧分栏来源，以及静默划词引用追问。
- */
 import { computed, ref, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import type { AssistantItem, ProcessBlock } from '@/stores/chat'
@@ -15,8 +10,6 @@ import {
   isActiveProcessSegment,
 } from '@/components/chat/processSegments'
 import ProcessHeader from '@/components/chat/ProcessHeader.vue'
-import BlockRoute from '@/components/chat/BlockRoute.vue'
-import BlockPlan from '@/components/chat/BlockPlan.vue'
 import BlockThinking from '@/components/chat/BlockThinking.vue'
 import BlockTool from '@/components/chat/BlockTool.vue'
 import SourcesBlock from '@/components/chat/SourcesBlock.vue'
@@ -385,9 +378,9 @@ const statusLabel = computed(() => {
 
 <template>
   <article ref="turnEl" class="assistant-turn" aria-label="Trivae 的回答">
-    <div v-if="item.calibrating || (isStreaming && !showAnswer && segments.length === 0)" class="assistant-live-status" role="status">
-      <span class="answer-calibrating-dot" aria-hidden="true" />
-      <span>{{ item.calibrating ? '正在核验来源与表述…' : '正在整理…' }}</span>
+    <div v-if="isStreaming && !showAnswer && segments.length === 0" class="assistant-live-status" role="status">
+      <span class="assistant-live-dot" aria-hidden="true" />
+      <span>正在整理…</span>
     </div>
 
     <template v-for="(segment, index) in segments" :key="`seg-${index}`">
@@ -422,9 +415,7 @@ const statusLabel = computed(() => {
 
         <div v-if="isOpen(index)" class="process-steps">
           <template v-for="(block, blockIndex) in segment.blocks" :key="blockIndex">
-            <BlockRoute v-if="block.kind === 'route'" :block="block" />
-            <BlockPlan v-else-if="block.kind === 'plan'" :block="block" />
-            <BlockThinking v-else-if="block.kind === 'thinking'" :block="block" />
+            <BlockThinking v-if="block.kind === 'thinking'" :block="block" />
             <BlockTool v-else-if="block.kind === 'tool'" :block="block" />
             <div v-else-if="block.kind === 'narration'" class="process-narration">
               <span class="whitespace-pre-wrap">{{ block.text }}</span>
@@ -498,11 +489,6 @@ const statusLabel = computed(() => {
       >
         引用追问
       </button>
-    </div>
-
-    <div v-if="item.calibrating" class="answer-calibrating" role="status">
-      <span class="answer-calibrating-dot" aria-hidden="true" />
-      <span>正在核验来源与链接…</span>
     </div>
 
     <div v-if="statusLabel" class="turn-status-row">

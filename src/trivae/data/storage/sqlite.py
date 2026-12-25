@@ -1,10 +1,3 @@
-"""SQLite Canonical Store。
-
-SQLite 只负责保存已经规范化的 Canonical Model，不理解 QQ V5/0.1.0 的
-source-specific 字段。所有重复、冲突和错误都写入可查询的记录，避免一次
-导入结束后只剩一个“成功/失败”布尔值。
-"""
-
 from __future__ import annotations
 
 import json
@@ -188,40 +181,29 @@ CREATE INDEX IF NOT EXISTS idx_import_batches_source
 
 @dataclass(frozen=True)
 class MessageWriteResult:
-    """单条消息写入后返回给 Shared Importer 的结果。"""
-
     inserted: bool
     conflict: bool
     enriched: bool = False
 
 
 def utc_now() -> str:
-    """统一用带 offset 的 UTC 文本记录 ingestion 生命周期。"""
-
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 class SQLiteCanonicalStore:
-    """管理 Canonical Store 连接、schema 和 ingestion 写入事务。"""
-
     def __init__(self, database_path: Path) -> None:
-        # 只让 Composition Root 创建 Store；Store 本身不在 import 时创建全局连接。
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
         self.connection = sqlite3.connect(str(database_path), check_same_thread=False)
         configure_sqlite_connection(self.connection, readonly=False)
-        # 定时入库和 FTS 重建与 Web 共用此库；WAL 保留读端已提交快照，避免缓存写出锁读。
         journal = self.connection.execute("PRAGMA journal_mode = WAL").fetchone()
-        # 模式切换失败会返回旧模式；直接报错，不能让调度继续阻塞线上读取。
         if journal is None or str(journal[0]).lower() != "wal":
             self.connection.close()
             raise IngestionError("Canonical Store requires WAL for concurrent scheduled imports")
         self.connection.executescript(SCHEMA_SQL)
-        # 新批次指标需要同步升级已有数据库；历史版本未做正文补齐，旧行的真实值为零。
         batch_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(import_batches)")}
         if "enriched_count" not in batch_columns:
             self.connection.execute("ALTER TABLE import_batches ADD COLUMN enriched_count INTEGER NOT NULL DEFAULT 0")
-        # 单调派生版本与消息写入同事务推进，不修改 canonical payload 或身份语义。
         ensure_canonical_revision(self.connection)
         self.connection.commit()
 
@@ -232,23 +214,15 @@ class SQLiteCanonicalStore:
         self.close()
 
     def close(self) -> None:
-        """显式关闭 SQLite 资源，交由 Application lifecycle 调用。"""
-
         self.connection.close()
 
     def begin(self) -> None:
-        """开始一个文件级 transaction。"""
-
         self.connection.execute("BEGIN")
 
     def commit(self) -> None:
-        """提交一个文件级 transaction。"""
-
         self.connection.commit()
 
     def rollback(self) -> None:
-        """回滚当前文件 transaction，不删除其他已提交批次。"""
-
         self.connection.rollback()
 
     def create_batch(
@@ -259,8 +233,6 @@ class SQLiteCanonicalStore:
         status: str = "running",
         error_message: str | None = None,
     ) -> str:
-        """创建 ImportBatch，并返回不依赖消息内容的 batch identity。"""
-
         batch_id = uuid.uuid4().hex
         self.connection.execute(
             """
@@ -284,8 +256,6 @@ class SQLiteCanonicalStore:
         error_message: str | None = None,
         enriched_count: int = 0,
     ) -> ImportBatchSummary:
-        """保存 batch 终态，并从同一条记录返回可序列化摘要。"""
-
         self.connection.execute(
             """
             UPDATE import_batches
@@ -337,8 +307,6 @@ class SQLiteCanonicalStore:
         error_code: str,
         error_message: str,
     ) -> ImportBatchSummary:
-        """为文件级解析失败建立显式 failed batch，而不是静默跳过文件。"""
-
         self.begin()
         try:
             batch_id = self.create_batch(
@@ -369,13 +337,10 @@ class SQLiteCanonicalStore:
             self.commit()
             return summary
         except Exception:
-            # failed batch 自身写入失败时保留原始异常，不伪造失败摘要。
             self.rollback()
             raise
 
     def upsert_source(self, source: SourceDescriptor) -> None:
-        """登记来源文件，并阻止同名文件悄悄映射到另一个群。"""
-
         existing = self.connection.execute(
             "SELECT * FROM sources WHERE file_name = ?",
             (source.file_name,),
@@ -415,8 +380,6 @@ class SQLiteCanonicalStore:
         )
 
     def upsert_session(self, source: SourceDescriptor, session: ChatSession) -> None:
-        """按稳定群身份创建 session，并保留可变名称的最新观察值。"""
-
         existing = self.connection.execute(
             "SELECT * FROM chat_sessions WHERE session_id = ?",
             (session.session_id,),
@@ -440,7 +403,6 @@ class SQLiteCanonicalStore:
             )
             return
 
-        # session identity 已由主键保证；这里检查平台/群号不被同名错误覆盖。
         if (
             existing["platform"] != session.platform
             or existing["external_chat_id"] != session.external_chat_id
@@ -448,8 +410,6 @@ class SQLiteCanonicalStore:
             raise IngestionError(f"Session identity conflict: {session.session_id}")
 
     def observe_message_metadata(self, message: CanonicalMessage, chat_name: str | None = None) -> None:
-        """用消息时间更新 session、user 和群内 membership 的可变观察字段。"""
-
         session_row = self.connection.execute(
             "SELECT * FROM chat_sessions WHERE session_id = ?",
             (message.session_id,),
@@ -473,7 +433,6 @@ class SQLiteCanonicalStore:
         )
 
         if message.sender_user_id is None:
-            # 系统消息没有稳定作者身份，只保留 message.sender_name snapshot。
             return
 
         platform_user_id = message.sender_platform_id or f"uin:{message.sender_uin}"
@@ -580,8 +539,6 @@ class SQLiteCanonicalStore:
                 )
 
     def write_message(self, message: CanonicalMessage) -> MessageWriteResult:
-        """按 session + stable source ID 写入或归并一条 Canonical Message。"""
-
         projection_json = json.dumps(
             message.canonical_projection(),
             ensure_ascii=False,
@@ -637,7 +594,6 @@ class SQLiteCanonicalStore:
             )
             return MessageWriteResult(inserted=True, conflict=False)
 
-        # 先记录每次输入出现的位置，即使它最终被识别为重复消息。
         existing_message_id = existing["internal_message_id"]
         self._record_message_source(
             message_internal_id=existing_message_id,
@@ -650,7 +606,6 @@ class SQLiteCanonicalStore:
         if existing["content_json"] != message.content_json and (
             '"type":"forward"' in existing["content_json"] or '"type":"forward"' in message.content_json
         ):
-            # 根消息稳定事实先一致，再比较真实转发正文；预览变化不能阻止已知空节点补齐。
             previous_core, incoming_core = json.loads(existing["canonical_projection_json"]), message.canonical_projection()
             previous_core.pop("content_text")
             incoming_core.pop("content_text")
@@ -659,12 +614,10 @@ class SQLiteCanonicalStore:
                     message, json.loads(existing["content_json"]), json.loads(message.content_json),
                 )
         if forward_change == "enriched":
-            # 覆盖前保存旧 Canonical 的原始来源，之后仍可追溯首次不完整导出。
             self._record_message_variant(
                 existing_message_id, existing["canonical_source_id"], existing["canonical_source_record_index"],
                 "superseded_forward", existing["canonical_projection_json"], existing["raw_payload_json"],
             )
-            # 整份 incoming 保留全部已知事实，来源可以准确指向这一次完整度更高的导出。
             self.connection.execute(
                 """UPDATE messages SET content_text=?, content_json=?, raw_payload_json=?,
                    canonical_projection_json=?, canonical_source_id=?, canonical_source_record_index=?
@@ -672,7 +625,6 @@ class SQLiteCanonicalStore:
                 (message.content_text, message.content_json, message.raw_payload_json, projection_json,
                  message.canonical_source_id, message.canonical_source_record_index, existing_message_id),
             )
-            # 真实 UPDATE 在原事务内推进 revision，既有索引队列据此发布转发和语义增量。
             self.connection.execute("UPDATE message_sources SET is_canonical=0 WHERE internal_message_id=?",
                                     (existing_message_id,))
             self.connection.execute(
@@ -688,7 +640,6 @@ class SQLiteCanonicalStore:
         )
         if not is_same_canonical_occurrence or forward_change == "conflict":
             if conflict:
-                # 冲突 variant 保留 incoming raw，便于定位旧/新版 exporter 的真实差异。
                 self._record_message_variant(
                     message_internal_id=existing_message_id,
                     source_id=message.canonical_source_id,
@@ -698,7 +649,6 @@ class SQLiteCanonicalStore:
                     raw_payload_json=message.raw_payload_json,
                 )
             else:
-                # 完全相同的重复仍保留 variant provenance，但不重复存 raw payload。
                 self._record_message_variant(
                     message_internal_id=existing_message_id,
                     source_id=message.canonical_source_id,
@@ -718,8 +668,6 @@ class SQLiteCanonicalStore:
         error_message: str,
         raw_locator: str,
     ) -> None:
-        """保存单条 record 的错误定位信息。"""
-
         self.connection.execute(
             """
             INSERT INTO import_errors(
@@ -730,8 +678,6 @@ class SQLiteCanonicalStore:
         )
 
     def count(self, table_name: str) -> int:
-        """为测试和真实导入核验提供有限的表计数读取。"""
-
         allowed_tables = {
             "sources",
             "chat_sessions",
@@ -749,8 +695,6 @@ class SQLiteCanonicalStore:
         return int(row["count"])
 
     def batch_rows(self) -> list[sqlite3.Row]:
-        """返回按开始时间排序的批次，供 CLI/测试复核。"""
-
         return list(
             self.connection.execute(
                 "SELECT * FROM import_batches ORDER BY started_at, source_file, batch_id"
@@ -758,8 +702,6 @@ class SQLiteCanonicalStore:
         )
 
     def _find_existing_message(self, message: CanonicalMessage) -> sqlite3.Row | None:
-        """稳定 ID 优先，fallback internal ID 作为缺失 source ID 的查找路径。"""
-
         if message.source_message_id is not None:
             row = self.connection.execute(
                 """
@@ -782,8 +724,6 @@ class SQLiteCanonicalStore:
         source_record_index: int,
         is_canonical: bool,
     ) -> None:
-        """以来源文件+记录索引建立幂等 provenance occurrence。"""
-
         self.connection.execute(
             """
             INSERT OR IGNORE INTO message_sources(
@@ -802,8 +742,6 @@ class SQLiteCanonicalStore:
         canonical_projection_json: str,
         raw_payload_json: str | None,
     ) -> None:
-        """记录重复或冲突 variant；同一来源位置重跑时不膨胀数据库。"""
-
         self.connection.execute(
             """
             INSERT INTO message_variants(

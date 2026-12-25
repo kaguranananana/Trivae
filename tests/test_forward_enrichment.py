@@ -1,5 +1,3 @@
-"""真实重复导入回归：后一次导出的转发正文必须补齐，并继续同步正式索引。"""
-
 from __future__ import annotations
 
 import copy
@@ -23,7 +21,6 @@ from trivae.retrieval.structured import LexicalQuery, ScopeFilters
 
 
 def versions(nested: bool):
-    """两个版本只有真实内部正文不同；根消息身份、时间和预览保持一致。"""
     empty = make_forward_message("outer", 10_000, [])
     full = make_forward_message("outer", 10_000, [
         make_message("inner", None, 100, "远程连接的真实补齐正文 " * 8),
@@ -36,7 +33,6 @@ def versions(nested: bool):
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_later_forward_body_is_preserved_and_reimport_is_idempotent(tmp_path, nested):
-    """根层和嵌套空节点均须补齐；再次导入相同正文不能再推进 Canonical revision。"""
     empty, full = versions(nested)
     sources = [write_export(tmp_path, f"input-{i}(100).json", [message],
                             chat_name="测试群", peer_uid="100", version="0.1.0")
@@ -56,14 +52,12 @@ def test_later_forward_body_is_preserved_and_reimport_is_idempotent(tmp_path, ne
         published = reader.canonical_revision()
         assert importer.import_paths([sources[1]]).batches[0].enriched_count == 0
         assert reader.canonical_revision() == published
-        # 老的空导出再出现也不能抹掉已知正文。
         importer.import_paths([sources[0]])
         assert reader.canonical_revision() == published
         assert reader.count_lexical_hits(LexicalQuery(keyword="远程连接", limit=50)) == 1
 
 
 def test_changed_known_forward_body_is_a_recorded_conflict(tmp_path):
-    """同一已知子消息改写正文属于冲突，保留原文和 incoming raw，不能算完全相同。"""
     _, original = versions(False)
     changed = copy.deepcopy(original)
     changed["content"]["elements"][0]["data"]["messages"][0]["content"]["text"] = "另一个冲突正文"
@@ -81,7 +75,6 @@ def test_changed_known_forward_body_is_a_recorded_conflict(tmp_path):
 
 
 def test_auto_import_publishes_forward_enrichment_to_both_indexes(tmp_path):
-    """同文件二次导出补齐后，原索引队列必须按 revision 发布 FTS 与语义增量。"""
     database, raw = tmp_path / "messages.sqlite3", tmp_path / "raw"
     raw.mkdir()
     provider = _DeterministicProvider()

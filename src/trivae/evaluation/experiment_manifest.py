@@ -1,4 +1,3 @@
-"""Record reproducibility conditions around the existing EvaluationRunner."""
 from __future__ import annotations
 
 import json
@@ -27,8 +26,6 @@ from .variant import ControlledVariant
 
 
 def _git_commit() -> str:
-    """Capture HEAD commit; fail explicitly if git is unavailable or worktree is dirty."""
-
     try:
         status = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=all"],

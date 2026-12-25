@@ -1,5 +1,3 @@
-"""Semantic Retrieval vertical slice public components."""
-
 from trivae.retrieval.semantic.builder import SemanticIndexBuilder
 from trivae.retrieval.semantic.chunking import (
     DEFAULT_SEMANTIC_CHUNK_CONFIG,

@@ -1,5 +1,3 @@
-"""受后台鉴权保护的单文件导入。只处理本次上传，不扫描本机目录。"""
-
 import hashlib
 import sqlite3
 import tempfile
@@ -50,7 +48,6 @@ def _ingest(database: Path, path: Path) -> dict[str, object]:
                 raise HTTPException(422, "请选择包含消息的 QQ 群聊 JSON。")
             with SQLiteCanonicalStore(database) as store:
                 batch = SharedImporter(store).import_parsed_export(parsed)
-            # 文件事务已提交。索引失败时保留真实入库计数，允许单独补建。
             result: dict[str, object] = {
                 "session_id": batch.session_id,
                 "name": parsed.session.name,
@@ -77,7 +74,6 @@ def _ingest(database: Path, path: Path) -> dict[str, object]:
 
 
 async def upload_qce(request: Request, database: Path) -> dict[str, object]:
-    # 自定义头和 JSON 媒体类型防止跨站表单在回环免密模式下发起写入。
     if request.headers.get("content-type", "").partition(";")[0].lower() != "application/json":
         raise HTTPException(415, "只支持 JSON 文件。")
     filename = unquote(request.headers.get("x-trivae-filename", ""))
@@ -95,7 +91,6 @@ async def upload_qce(request: Request, database: Path) -> dict[str, object]:
                     raise HTTPException(413, "单文件不能超过 32 MiB，请按日期分段导出。")
                 digest.update(chunk)
                 stream.write(chunk)
-        # 同名增量文件保留独立来源。原始后缀仍供 V5 解析群号。
         path = tmp.with_name(f"web-{digest.hexdigest()[:24]}-{filename}")
         tmp.rename(path)
         return await run_in_threadpool(_ingest, database, path)

@@ -1,5 +1,3 @@
-"""验证真实 SDK 工具参数边界、Typed Input 契约与 Host 上界拒绝（零 Provider 成本）。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -37,8 +35,6 @@ INVALID_NON_NEGATIVE_INTS = (True, "2", 2.0, -1)
 
 
 class RecordingHandler:
-    """仅记录到达 registry 的 typed request，不创建网络或检索。"""
-
     def __init__(self, name: str) -> None:
         self.name = name
         self.calls: list[object] = []
@@ -142,7 +138,6 @@ _INVALID_SDK_ARG_CASES = [
 
 @pytest.mark.parametrize("adapter,name,arguments", _INVALID_SDK_ARG_CASES)
 def test_sdk_rejects_invalid_raw_arguments_before_registry(adapter, name, arguments):
-    """SDK 必须先拒绝原始非法类型与空数组，避免转换后绕过 typed input 契约。"""
     tool, wrapper, handler = sdk_boundary(adapter, name, arguments)
     with pytest.raises(ModelBehaviorError):
         asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
@@ -150,7 +145,6 @@ def test_sdk_rejects_invalid_raw_arguments_before_registry(adapter, name, argume
 
 
 def test_typed_inputs_reject_invalid_values():
-    """直接业务输入类也执行相同正整数与非空数组契约，不只依赖 Schema。"""
     for value in INVALID_POSITIVE_INTS:
         with pytest.raises(CapabilityContractError):
             SemanticSearchInput(query="Agent后训练", dense_top_k=value)
@@ -172,7 +166,6 @@ def test_typed_inputs_reject_invalid_values():
     "adapter,name", [(FindMembersSDKToolAdapter, "find_members"), (SemanticSearchSDKToolAdapter, "semantic_search")]
 )
 def test_whitespace_only_query_remains_host_invalid_argument(adapter, name):
-    """minLength 不证明非空白；Host typed input 继续拒绝纯空白 query。"""
     tool, wrapper, handler = sdk_boundary(adapter, name, {"query": "  "})
     response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
     assert response["status"] == "error" and response["error"]["code"] == "INVALID_ARGUMENT"
@@ -204,7 +197,6 @@ def test_get_schema_invalid_json_preserves_decode_cause():
 
 
 def test_scalar_schemas_and_legal_arguments_preserve_defaults():
-    """各工具标量参数 Schema 默认值/上下界与合法值透传保持一致。"""
     for adapter, name in LEXICAL_ADAPTERS:
         tool, wrapper, handler = sdk_boundary(
             adapter, name, {"keyword": "anchor", "limit": 5, "context_before": 0, "context_after": 20}
@@ -317,7 +309,6 @@ def test_scalar_schemas_and_legal_arguments_preserve_defaults():
 )
 @pytest.mark.parametrize("form", ["omitted", "null", "non_empty"])
 def test_optional_non_empty_filter_schemas_and_legal_forms(adapter, name, base_args, filter_values, form):
-    """可选过滤数组 Schema 公开 minItems=1 且支持省略/null/非空数组。"""
     extra = {} if form == "omitted" else {k: (None if form == "null" else v) for k, v in filter_values.items()}
     tool, wrapper, handler = sdk_boundary(adapter, name, {**base_args, **extra})
     response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
@@ -344,7 +335,6 @@ def test_optional_non_empty_filter_schemas_and_legal_forms(adapter, name, base_a
 def test_host_rejects_limit_above_trusted_maximum_before_backend(
     monkeypatch, adapter, name, arguments, target_attr, method_name, limit_field
 ):
-    """Schema maximum 不是执行保障；Host Capability 必须在进入存储/检索前拒绝越界。"""
     from tests import test_stage_b_tools as fixtures
 
     fixture = fixtures.StageBToolsTests()

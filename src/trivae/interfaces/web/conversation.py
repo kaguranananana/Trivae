@@ -1,9 +1,3 @@
-"""Conversation 管理与来源查看的 route 实现。
-
-数据全部来自正式 Conversation Store / Application facade；
-删除只影响 AI conversation 聚合，canonical chat 数据不可通过本接口触碰。
-"""
-
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -37,15 +31,11 @@ MAX_CONVERSATION_CONTEXT_AFTER = 5
 
 
 def _conversation_http_error(exc: Exception, status_code: int, error_code: str) -> HTTPException:
-    """把 Conversation Store 的分类异常映射为稳定 API 错误信封。"""
-
     return HTTPException(status_code=status_code, detail={"error_code": error_code, "message": str(exc)})
 
 
 @contextmanager
 def _map_conversation_store_errors() -> Iterator[None]:
-    """把 Conversation Store 常见异常统一映射为稳定的 HTTP 错误。"""
-
     try:
         yield
     except ConversationNotFoundError as exc:
@@ -58,12 +48,6 @@ def compile_conversation_list_selector(
     scope_mode: str | None,
     session_id: str | None,
 ) -> ConversationScopeSelector:
-    """把 GET /api/conversations 的 bounded selector 编译为 domain selector。
-
-    只接受 ``scope_mode``/``session_id``；start/end/max_results 等 ExecutionScope
-    字段不属于 list selector，无法通过 query params 穿透。
-    """
-
     if scope_mode == "all":
         if session_id is not None:
             raise WebScopeError("scope_mode 'all' does not accept session_id")
@@ -85,8 +69,6 @@ def list_conversations(
     offset: int = 0,
     archived: bool = False,
 ) -> list[dict[str, object]]:
-    """当前 scope 的侧栏 conversation 列表（filter → order → limit）。"""
-
     try:
         selector = compile_conversation_list_selector(scope_mode, session_id)
     except WebScopeError as exc:
@@ -95,8 +77,6 @@ def list_conversations(
             detail={"error_code": "CONVERSATION_SCOPE_SELECTOR_INVALID", "message": str(exc)},
         ) from exc
     if selector.allowed_session_ids is not None:
-        # selector 的 session 必须是 canonical catalog 中的真实 Source Session；
-        # 历史遗留的未知 ID 不能通过列表接口伪装成合法导航范围。
         catalog_ids = {session.session_id for session in application.list_sessions()}
         requested = selector.allowed_session_ids
         missing = next((item for item in requested if item not in catalog_ids), None)
@@ -116,8 +96,6 @@ def list_conversations(
 
 
 def create_conversation(application: TrivaeApplication, payload: ConversationCreateRequest) -> dict[str, object]:
-    """New Chat：先创建带 trusted scope 的 conversation，再在其上发送 query。"""
-
     try:
         with _map_conversation_store_errors():
             scope = payload.scope.to_scope()
@@ -128,8 +106,6 @@ def create_conversation(application: TrivaeApplication, payload: ConversationCre
 
 
 def read_conversation(application: TrivaeApplication, conversation_id: str) -> dict[str, object]:
-    """Open/Resume conversation：完整历史 + sources + trace 引用。"""
-
     with _map_conversation_store_errors():
         conversation = application.read_conversation(conversation_id)
     return project_conversation(conversation)
@@ -140,8 +116,6 @@ def rename_conversation(
     conversation_id: str,
     payload: ConversationRenameRequest,
 ) -> dict[str, object]:
-    """更新 AI conversation 的 title 与/或 archived 状态。"""
-
     with _map_conversation_store_errors():
         conversation = None
         if payload.title is not None:
@@ -154,8 +128,6 @@ def rename_conversation(
 
 
 def delete_conversation(application: TrivaeApplication, conversation_id: str) -> dict[str, object]:
-    """Delete 只删除 AI conversation；绝不触碰 canonical chat messages。"""
-
     with _map_conversation_store_errors():
         application.delete_conversation(conversation_id)
     return {"status": "deleted", "conversation_id": conversation_id}
@@ -166,8 +138,6 @@ def _load_scoped_assistant_message(
     conversation_id: str,
     ordinal: int,
 ) -> tuple[ExecutionScope, Any]:
-    """在 trusted scope 内加载指定 ordinal 的 assistant 消息与 artifact。"""
-
     try:
         get_message = getattr(application.conversation_store, "get_message_with_scope", None)
         if callable(get_message):
@@ -201,8 +171,6 @@ def inspect_source_context(
     before: int = 2,
     after: int = 2,
 ) -> dict[str, object]:
-    """来源上下文 drill-down：在 conversation 的 trusted scope 内重读 canonical 消息。"""
-
     scope, message = _load_scoped_assistant_message(application, conversation_id, ordinal)
     summary = next(
         (item for item in answer_source_summaries(message.answer_artifact) if item.index == source_index),
@@ -245,8 +213,6 @@ def inspect_source_messages(
     conversation_id: str,
     ordinal: int,
 ) -> dict[str, object]:
-    """批量读取一条回答全部引用来源消息的完整 canonical 正文（供复制回答与消息使用）。"""
-
     scope, message = _load_scoped_assistant_message(application, conversation_id, ordinal)
     items: list[dict[str, object]] = []
     for summary in answer_source_summaries(message.answer_artifact):
@@ -280,8 +246,6 @@ def _read_forward_outer_neighbors(
     before: int,
     after: int,
 ) -> tuple[tuple[MessageProjection, ...], tuple[MessageProjection, ...]]:
-    """命中转发子消息时，顺带读取外层转发消息在群聊里的前后邻居，便于看清触发上下文。"""
-
     snapshot = source.snapshot
     if snapshot is None or snapshot.forward is None:
         return (), ()
@@ -314,8 +278,6 @@ def build_follow_up_exploration_hint(
     quote: FollowUpQuoteRequest | None,
     scope: ExecutionScope,
 ) -> str | None:
-    """将划词引用追问解析为可信消息锚点探索提示；不绕过本轮工具核验约束。"""
-
     if quote is None or not conversation_id:
         return None
     message = None

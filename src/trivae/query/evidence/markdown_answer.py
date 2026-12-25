@@ -1,5 +1,3 @@
-"""原生 Markdown 最终回答的确定性切块、旧 JSON 信封识别与行内引用编译。"""
-
 from __future__ import annotations
 
 import json
@@ -34,15 +32,11 @@ _STRUCTURED_ENVELOPE_KINDS = (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND)
 _STRUCTURED_ENVELOPE_PREFIX_RE = re.compile(
     r'^\{\s*(?:"(?:claims|content_blocks|answer)"\s*:|"kind"\s*:\s*"(?:no_result|insufficient_evidence)")'
 )
-# 预留行内句柄 [mN-K] 编译为 [[cite:N]] 后的长度余量，避免近上限分块编译后越过 MAX_FIELD_CHARS。
 _SAFE_BLOCK_SPLIT_CHARS = MAX_FIELD_CHARS - 400
-# 仅将紧贴首个标题前的短小无引用总领导语并入首节校验，不放行大段无来源论述或独立无引用章节。
 _MAX_UNCITED_LEAD_CHARS = 400
 
 
 def decode_answer_output(output: str) -> str | Mapping[str, Any]:
-    """识别旧版 JSON 信封，其余内容（包括配置示例）保持 Markdown 原文。"""
-
     if not isinstance(output, str) or not output.strip():
         raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
     normalized = output.strip()
@@ -60,8 +54,6 @@ def decode_answer_output(output: str) -> str | Mapping[str, Any]:
 
 
 def _update_fence_state(line: str, fence: tuple[str, int] | None) -> tuple[str, int] | None:
-    """按 CommonMark 围栏规则跟踪当前是否位于代码块内部，避免代码块内标题或空行误切。"""
-
     if fence is None:
         if (match := _FENCE_OPEN_RE.match(line)) is not None:
             marker = match.group(1)
@@ -76,8 +68,6 @@ def _update_fence_state(line: str, fence: tuple[str, int] | None) -> tuple[str, 
 
 
 def _split_paragraphs_outside_fences(text: str) -> list[str]:
-    """按代码块外的空行拆分为段落，保留代码块完整性。"""
-
     paragraphs: list[str] = []
     current: list[str] = []
     fence: tuple[str, int] | None = None
@@ -104,8 +94,6 @@ def _split_oversized_paragraph(
     *,
     first_chunk_limit: int | None = None,
 ) -> list[str]:
-    """将超出单块字符或引用上限的长段落按行（超长单行再按字符）稳定切分。"""
-
     effective_first = limit if first_chunk_limit is None else max(256, min(limit, first_chunk_limit))
     if (
         len(paragraph) <= effective_first
@@ -157,8 +145,6 @@ def _split_oversized_paragraph(
 
 
 def _merge_small_tail_blocks(blocks: list[str]) -> list[str]:
-    """块数超过上限时仅合并放得下字符与引用上限的相邻块，绝不拼出超长坏块。"""
-
     merged = list(blocks)
     while len(merged) > MAX_CONTENT_BLOCKS:
         combined_index: int | None = None
@@ -178,8 +164,6 @@ def _merge_small_tail_blocks(blocks: list[str]) -> list[str]:
 
 
 def _pack_section_pieces(pieces: list[str]) -> list[str]:
-    """在单块字符与引用上限内贪心合段，避免跨过 20 引用阈值时拆出孤立引导句或粗体小标题。"""
-
     grouped: list[str] = []
     idx = 0
     while idx < len(pieces):
@@ -226,8 +210,6 @@ def _pack_section_pieces(pieces: list[str]) -> list[str]:
 
 
 def split_markdown_sections(text: str) -> tuple[str, ...]:
-    """按一级至三级 ATX 标题切分 Markdown；单节字符或引用超限时再按空行/行边界细分。"""
-
     normalized = text.strip()
     if not normalized:
         return ()
@@ -300,8 +282,6 @@ def split_markdown_sections(text: str) -> tuple[str, ...]:
 def compile_markdown_answer(
     output: str, *, has_tool_results: bool, allow_uncited_sections: bool = False
 ) -> AnswerArtifact:
-    """将原生 Markdown 回答确定性编译为 AnswerArtifact；联网综合模式允许无引用的分析建议段。"""
-
     if not isinstance(output, str) or not output.strip():
         raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
     sections = split_markdown_sections(output)
@@ -342,8 +322,6 @@ def build_recovered_markdown_artifact(
     *,
     has_tool_results: bool,
 ) -> tuple[AnswerArtifact, tuple[tuple[str, str], ...], tuple[str, ...], tuple[str, ...]]:
-    """为 graceful recovery 构造 Markdown 产物，返回 (artifact, binding_targets, dropped_fields, overflow_evidence_ids)。"""
-
     sections = split_markdown_sections(normalized)
     if not sections:
         raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")

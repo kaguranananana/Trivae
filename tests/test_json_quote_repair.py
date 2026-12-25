@@ -1,5 +1,3 @@
-"""Tests for narrowly scoped unescaped ASCII quote repair in structured final answers."""
-
 from __future__ import annotations
 
 import asyncio
@@ -158,7 +156,6 @@ def test_finalize_answer_gracefully_repairs_quotes_without_weakening_strict_vali
         '"criterion":"原消息支持","sufficiency":"sufficient","sources":["m1-1"],"limitations":[]}],'
         '"limitations":[]}'
     )
-    # Strict finalize_answer remains strict.
     with pytest.raises(AnswerFinalizationError) as error:
         finalize_answer(raw, run_id=record.run_id, tool_results=(record,), scope=ExecutionScope())
     assert error.value.code == "INVALID_ANSWER_ARTIFACT"
@@ -172,7 +169,6 @@ def test_finalize_answer_gracefully_repairs_quotes_without_weakening_strict_vali
     assert result.diagnostics.validated_citation_count == 1
     assert result.artifact.answer_text == '关键不是"不断提醒"，而是进度文档'
 
-    # Forged citation must still fail / degrade strictly even after quote repair.
     forged = raw.replace('"m1-1"', '"m9-999"')
     forged_result = finalize_answer_gracefully(forged, run_id=record.run_id, tool_results=(record,), scope=ExecutionScope())
     assert forged_result.diagnostics.status == "degraded"

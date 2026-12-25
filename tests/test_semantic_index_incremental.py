@@ -1,5 +1,3 @@
-"""真实 sqlite-vec 存储事务、精确输入凭据和旧格式迁移回归。"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -28,8 +26,6 @@ IDENTITY = SemanticIndexIdentity(
 
 
 def chunk(name: str, timestamp: int, text: str) -> SemanticChunk:
-    """范围元数据与输入独立构造，验证相同 ID 不能证明输入相同。"""
-
     return SemanticChunk(
         chunk_id=name, parent_id=f"parent-{name}", session_id="session",
         parent_start_message_id=name, parent_end_message_id=name,
@@ -40,8 +36,6 @@ def chunk(name: str, timestamp: int, text: str) -> SemanticChunk:
 
 
 def seed(index: SQLiteSemanticIndex) -> tuple[SemanticChunk, SemanticChunk]:
-    """两个远隔块形成完整旧快照，后续只修改第一块。"""
-
     first, last = chunk("first", 1000, "旧正文"), chunk("last", 10000, "保留正文")
     index.start_rebuild(IDENTITY, 2, canonical_revision=7)
     index.insert_chunks(((first, (1.0, 0.0, 0.0)), (last, (0.0, 1.0, 0.0))))
@@ -51,8 +45,6 @@ def seed(index: SQLiteSemanticIndex) -> tuple[SemanticChunk, SemanticChunk]:
 
 
 def stored_rows(index: SQLiteSemanticIndex) -> tuple[tuple[object, ...], ...]:
-    """读取真实 metadata、内部 ID 和原始 float32，用于断言回滚及未受影响行。"""
-
     return tuple(tuple(row) for row in index._connection.execute(
         """
         SELECT c.*, v.embedding FROM semantic_chunks AS c
@@ -63,8 +55,6 @@ def stored_rows(index: SQLiteSemanticIndex) -> tuple[tuple[object, ...], ...]:
 
 @pytest.mark.parametrize("interruption", [RuntimeError, KeyboardInterrupt, SystemExit])
 def test_incremental_failure_rolls_back_vectors_state_and_ids(tmp_path: Path, interruption: type[BaseException]) -> None:
-    """写入多批后失败或强停，重开仍保留旧 revision、coverage 和所有原始字节。"""
-
     path = tmp_path / "index.sqlite3"
     index = SQLiteSemanticIndex(path)
     first, _ = seed(index)
@@ -79,7 +69,6 @@ def test_incremental_failure_rolls_back_vectors_state_and_ids(tmp_path: Path, in
             index.insert_chunks(((replace(first, embedding_input="新正文"), (0.0, 0.0, 1.0)),))
             index.update_progress(2)
             index.finish("completed")
-            # 即使调用方已经 finish，也必须等外层事务成功结束后才发布。
             raise interruption("interrupt fixture")
     index.close()
     reopened = SQLiteSemanticIndex(path)
@@ -91,7 +80,6 @@ def test_incremental_failure_rolls_back_vectors_state_and_ids(tmp_path: Path, in
         assert after.last_error == f"{interruption.__name__}: interrupt fixture"
         assert reopened.supports_incremental()
         assert reopened.integrity_report(IDENTITY).status == "valid"
-        # 失败重开后的下一次事务必须能重新建池并正常发布，不留下临时表污染。
         with reopened.incremental_transaction(
             IDENTITY, 2, base_revision=7, canonical_revision=8, forwarded_message_count=0,
         ):
@@ -102,8 +90,6 @@ def test_incremental_failure_rolls_back_vectors_state_and_ids(tmp_path: Path, in
 
 
 def test_incremental_reuses_exact_input_and_preserves_unaffected_row(tmp_path: Path) -> None:
-    """旧输入可跨 chunk 身份复用；同 ID 的新正文必须重新 embedding。"""
-
     index = SQLiteSemanticIndex(tmp_path / "index.sqlite3")
     try:
         first, _ = seed(index)
@@ -113,7 +99,6 @@ def test_incremental_reuses_exact_input_and_preserves_unaffected_row(tmp_path: P
         with index.incremental_transaction(
             IDENTITY, 3, base_revision=7, canonical_revision=8, forwarded_message_count=0,
         ):
-            # 重叠范围不会重复计数；两端均为 inclusive。
             assert index.prepare_incremental_ranges((("session", 1000, 1000), ("session", 0, 1000))) == 1
             assert index.reusable_vectors((renamed, edited)) == {"renamed": (1.0, 0.0, 0.0)}
             index.insert_chunks(((renamed, (1.0, 0.0, 0.0)),))
@@ -171,8 +156,6 @@ def test_legacy_zero_vector_cannot_displace_finite_top_k(tmp_path: Path, valid_c
 
 
 def test_stale_builder_cannot_publish_a_plan_for_an_old_base(tmp_path: Path) -> None:
-    """两个连接从相同基线规划，较晚获得锁的 builder 必须拒绝旧计划。"""
-
     path = tmp_path / "index.sqlite3"
     first = SQLiteSemanticIndex(path)
     seed(first)
@@ -196,8 +179,6 @@ def test_stale_builder_cannot_publish_a_plan_for_an_old_base(tmp_path: Path) -> 
 
 
 def test_incomplete_transaction_cannot_commit(tmp_path: Path) -> None:
-    """缺少完成 coverage 的调用错误显式暴露，并回滚范围删除。"""
-
     index = SQLiteSemanticIndex(tmp_path / "index.sqlite3")
     try:
         seed(index)
@@ -215,8 +196,6 @@ def test_incomplete_transaction_cannot_commit(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_legacy_format_requires_one_explicit_rebuild(tmp_path: Path, empty: bool) -> None:
-    """打开旧 schema 只补 nullable 列，新旧空索引也由格式标记明确区分。"""
-
     path = tmp_path / "index.sqlite3"
     index = SQLiteSemanticIndex(path)
     if empty:
@@ -226,7 +205,6 @@ def test_legacy_format_requires_one_explicit_rebuild(tmp_path: Path, empty: bool
         seed(index)
     assert index.supports_incremental()
     with index._connection:
-        # 直接还原旧物理 schema，确保 reopen 的真实迁移不会填充虚假输入。
         index._connection.execute("ALTER TABLE semantic_chunks DROP COLUMN embedding_input")
         index._connection.execute("ALTER TABLE semantic_index_state DROP COLUMN embedding_input_format")
     index.close()
@@ -252,8 +230,6 @@ def test_legacy_format_requires_one_explicit_rebuild(tmp_path: Path, empty: bool
     "UPDATE semantic_chunks SET embedding_input = NULL WHERE chunk_id = 'first'",
 ])
 def test_incomplete_or_unverifiable_baseline_does_not_support_incremental(tmp_path: Path, mutation: str) -> None:
-    """旧版覆盖不全、未完成状态或缺失凭据都只能显式续建/重建。"""
-
     index = SQLiteSemanticIndex(tmp_path / "index.sqlite3")
     try:
         seed(index)
@@ -265,7 +241,6 @@ def test_incomplete_or_unverifiable_baseline_does_not_support_incremental(tmp_pa
 
 
 def test_live_reader_keeps_committed_snapshot_during_incremental_publish(tmp_path: Path) -> None:
-    """定时写索引期间，已打开的 Web 读连接必须可读旧快照，提交后才看到新版本。"""
     path = tmp_path / 'concurrent.sqlite3'
     writer = SQLiteSemanticIndex(path)
     reader = None
@@ -273,7 +248,6 @@ def test_live_reader_keeps_committed_snapshot_during_incremental_publish(tmp_pat
         first, _ = seed(writer)
         reader = SQLiteSemanticIndex(path)
         before = stored_rows(reader)
-        # 小页缓存使真实写事务发生 spill，稳定复现线上读端 database is locked。
         writer._connection.execute('PRAGMA cache_size = 10')
         reader._connection.execute('PRAGMA busy_timeout = 1')
         with writer.incremental_transaction(
@@ -285,7 +259,6 @@ def test_live_reader_keeps_committed_snapshot_during_incremental_publish(tmp_pat
             ))
             writer.update_progress(302)
             writer.finish('completed')
-            # 即使 writer 已 finish，正式发布前也只允许读到上次成功的完整版本。
             assert reader.state().canonical_revision == 7
             assert stored_rows(reader) == before
         assert reader.state().canonical_revision == 8
@@ -298,7 +271,6 @@ def test_live_reader_keeps_committed_snapshot_during_incremental_publish(tmp_pat
 
 
 def test_wal_upgrade_preserves_an_already_open_legacy_reader(tmp_path: Path) -> None:
-    """已有 Web 连接仍在 DELETE 模式时，新调度连接启用 WAL 后可继续读同一文件。"""
     path = tmp_path / 'legacy.sqlite3'
     legacy = SQLiteSemanticIndex(path)
     writer = None
@@ -326,8 +298,6 @@ def test_wal_upgrade_preserves_an_already_open_legacy_reader(tmp_path: Path) -> 
 
 
 def test_vector_pair_check_avoids_per_chunk_lookups_and_rejects_disjoint_ids(tmp_path: Path) -> None:
-    """校验成本不能包含逐行 vec0 点查。两表等长但缺失和孤立同时存在也要拒绝。"""
-
     index = SQLiteSemanticIndex(tmp_path / "paired.sqlite3")
     try:
         index.start_rebuild(IDENTITY, 128, canonical_revision=7)
@@ -342,11 +312,9 @@ def test_vector_pair_check_avoids_per_chunk_lookups_and_rejects_disjoint_ids(tmp
             assert index._vector_row_counts(3) == (128, 128, 0, 0)
         finally:
             connection.set_trace_callback(None)
-        # 包括 sqlite-vec 内部执行的 SQL，允许固定开销和按块扫描。
         assert len(statements) < 32, len(statements)
 
         with connection:
-            # 仅移动两个编号，保持两侧行数与状态表一致，排除数量不符导致的拒绝。
             connection.execute("UPDATE semantic_chunks SET vector_id = vector_id + 128 WHERE vector_id IN (1, 2)")
         assert index._vector_row_counts(3) == (128, 128, 2, 2)
         report = index.integrity_report(IDENTITY)

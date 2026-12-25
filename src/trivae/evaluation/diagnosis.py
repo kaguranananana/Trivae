@@ -1,4 +1,3 @@
-"""Compare message provenance with grouped case references, independently of answer judging."""
 from __future__ import annotations
 
 import hashlib
@@ -67,7 +66,6 @@ def _read_body(db: CanonicalReadRepository, case: EvaluationCaseBundle, mid: str
     return body
 
 
-# 保守提示，同单位、不同数值才提请核对。跳过序数、连写的概数和复杂中文数词。
 _QUANTITY = re.compile(
     r"(?<![第.至到~–—～%\-\d零一二两三四五六七八九十百千万])"
     r"(?P<number>\d+(?:\.\d+)?|[零一二两三四五六七八九])\s*"
@@ -78,19 +76,16 @@ _CITES = re.compile(r"(?:\[\[cite:\d+\]\])+")
 
 
 def _quantities(text: str) -> list[re.Match[str]]:
-    # 序数和范围的分隔符与数字间可能留有空格。仅对匹配用的副本去空格。
     compact = re.sub(r"(第|(?<=[\d零一二两三四五六七八九十])[ \t]*[至到~–—～-])[ \t]+", r"\1", text)
     return list(_QUANTITY.finditer(compact))
 
 
 def _quantity_review(db: CanonicalReadRepository, case: EvaluationCaseBundle, answer: str,
                      evidence: dict[str, Any], cited: set[str] | None) -> list[dict[str, Any]] | None:
-    """Only reconstruct inline numbering for a complete, message-only evidence projection."""
     sources = evidence.get("sources")
     if (not sources or evidence.get("omitted") != 0 or evidence.get("total") != len(sources)
             or any(s.get("structured_locator_kinds") != [] for s in sources)):
         return None
-    # 同 answer_source_summaries 的首次出现顺序。跨工具重复引用同一原消息仍占一个编号。
     ids = list(dict.fromkeys(mid for source in sources for mid in source["message_ids"]))
     if not cited or set(ids) != cited or not _CITES.search(answer):
         return None
@@ -98,7 +93,6 @@ def _quantity_review(db: CanonicalReadRepository, case: EvaluationCaseBundle, an
     offset = 0
     for group in _CITES.finditer(answer):
         fragment = answer[offset:group.start()].rsplit("\n", 1)[-1]
-        # 仅在后面还有正文时分句，保留句末标点、引号或 Markdown 闭合符。
         claim = re.split(r"[。！？；](?=[^。！？；]*\w)", fragment)[-1].strip()
         offset = group.end()
         indices = [int(i) for i in re.findall(r"\d+", group[0])]
@@ -170,7 +164,6 @@ def finding_record(db: CanonicalReadRepository, case: EvaluationCaseBundle, find
 
 
 def diagnosis(finding: dict[str, Any], *, delivered: bool, structured: bool) -> str:
-    """Only name observable gaps. An incomplete reference list cannot prove root cause."""
     if not delivered:
         return "undelivered"
     state = finding.get("verdict", {}).get("state")
@@ -194,7 +187,6 @@ def diagnosis(finding: dict[str, Any], *, delivered: bool, structured: bool) -> 
 
 
 def evidence_records(record_dir: Path, freeze_manifest: Path) -> list[dict[str, Any]]:
-    """Read only a validated clone. Reject swapped cases/runs before any paid request."""
     manifest = json.loads((record_dir / "experiment.json").read_text(encoding="utf-8"))
     runs = [EvaluationRun.from_dict(row) for row in json.loads((record_dir / "runs.json").read_text(encoding="utf-8"))]
     cases = {case.identity: case for case in map(EvaluationCaseBundle.from_dict, manifest["cases"])}
@@ -231,7 +223,6 @@ def evidence_records(record_dir: Path, freeze_manifest: Path) -> list[dict[str, 
                 if delivered and isinstance(answer, str) and "answer_continuation" in result:
                     answer += "".join(result["answer_continuation"])
                 elif delivered:
-                    # Historical answer snapshots may have been truncated.
                     answer = None
                 rows.append({
                     "case": identity, "run_id": run.run_id, "trace_id": run.trace_id, "question": case.query,

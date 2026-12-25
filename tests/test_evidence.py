@@ -68,8 +68,6 @@ def _message(
     content: str = "canonical content",
     session_display: str = "Trusted Session",
 ) -> MessageProjection:
-    """构造只包含 Retrieval projection 的 deterministic message。"""
-
     return MessageProjection(
         internal_message_id=internal_message_id,
         session_id=session_id,
@@ -96,8 +94,6 @@ def _record(
     message: MessageProjection | None = None,
     status: str = "ok",
 ) -> ToolResultRecord:
-    """创建包含 message 与 aggregate locator 的 current-run Tool Result。"""
-
     effective_scope = scope or ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
     effective_message = message or _message()
     return ToolResultRecord(
@@ -115,8 +111,6 @@ def _record(
 
 
 def _message_source(record: ToolResultRecord, *, snapshot: MessageDisplaySnapshot | None = None) -> MessageSource:
-    """只使用 Tool Result 给模型的 locator，snapshot 仅用于验证会被 trusted hydrate 覆盖。"""
-
     return MessageSource(
         run_id=record.run_id,
         tool_call_id=record.tool_call_id,
@@ -129,8 +123,6 @@ def _message_source(record: ToolResultRecord, *, snapshot: MessageDisplaySnapsho
 
 
 def _artifact(source: MessageSource | StructuredSource, *, sufficiency: str = "sufficient") -> AnswerArtifact:
-    """构造一个 claim→Evidence→Source 的最小 Artifact。"""
-
     return AnswerArtifact(
         content_blocks=(AnswerContentBlock("claim-1", "The finding is grounded."),),
         citation_bindings=(CitationBinding("claim-1", ("e1",)),),
@@ -147,11 +139,7 @@ def _artifact(source: MessageSource | StructuredSource, *, sufficiency: str = "s
 
 
 class EvidenceContractTests(unittest.TestCase):
-    """验证 Evidence/Citation domain contract 的 good/base/bad cases。"""
-
     def test_model_provenance_entries_use_short_handles(self) -> None:
-        """模型只拿到 scope 与 structured handles；冗余 message_sources 不再发给模型。"""
-
         record = _record()
         provenance = record.to_model_provenance()
 
@@ -171,8 +159,6 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertNotIn("run_id", provenance)
 
     def test_identity_only_structured_source_hydrates_exact_tool_value(self) -> None:
-        """模型只引用 source identity 时，Finalizer 仍从 current Tool Result 取可信值。"""
-
         record = _record()
         payload = {
             "content_blocks": [{"block_id": "claim-1", "text": "共有 182 条。"}],
@@ -217,8 +203,6 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(reference.source_id, "aggregate:total_count")
 
     def test_model_candidate_preserves_independent_answer_prose_and_citations(self) -> None:
-        """独立 finding 的用户正文保持完整，Host 生成 Artifact IDs 并按 claim 绑定完整消息来源。"""
-
         first_record = _record()
         second_message = _message(
             internal_message_id="qq:100:m2",
@@ -283,8 +267,6 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(len(artifact.evidence_items[1].sources), 1)
 
     def test_model_candidate_unknown_handle_fails_with_source_path(self) -> None:
-        """未知 handle 必须显式失败，不能被 Host 删除或猜测成另一条来源。"""
-
         record = _record()
         output = json.dumps(
             {
@@ -313,8 +295,6 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(context.exception.path, "evidence_items[0].sources[0].source")
 
     def test_expanded_messages_receive_current_run_provenance(self) -> None:
-        """命中消息和 bounded context 都必须成为可验证的 source entry。"""
-
         hit = _message(
             internal_message_id="qq:100:hit",
             content="alpha " + ("long evidence " * 70),
@@ -414,15 +394,12 @@ class EvidenceContractTests(unittest.TestCase):
             f"[{format_timestamp_beijing(1_765_274_400_000, include_ms=True)}, "
             f"{format_timestamp_beijing(1_765_360_800_001, include_ms=True)}) (北京时间)",
         )
-        # 翻页 next_cursor 作为 Host 校验令牌必须保持原样不改字段。
         self.assertEqual(
             compact_window["next_cursor"]["resolved_time_range"]["resolved_start_utc"],
             "2025-12-09T10:00:00.000Z",
         )
 
     def test_semantic_projection_preserves_core_and_omits_context(self) -> None:
-        """semantic range 核心是命中，邻近消息只能作为可省略 context。"""
-
         messages = tuple(
             _message(
                 internal_message_id=f"qq:100:semantic-{index}",
@@ -484,7 +461,6 @@ class EvidenceContractTests(unittest.TestCase):
         transcript = projected["data"]["transcript"]
         shown = projected["data"]["shown_messages"]
 
-        # 新规则仅省略超额邻居；核心必须全保留，仍装得下的普通上下文无需整批删除。
         self.assertIn("[m1-1*]", transcript)
         self.assertIn("[m1-2*]", transcript)
         self.assertGreater(shown, 2)
@@ -595,15 +571,11 @@ class EvidenceContractTests(unittest.TestCase):
 
 
 class GracefulFinalizationTests(unittest.TestCase):
-    """验证 strict contract 发现问题后，用户侧仍能获得安全的 bounded 结果。"""
-
     def setUp(self) -> None:
         self.scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         self.record = _record(scope=self.scope)
 
     def _candidate(self, *, sources: list[str] | None = None, **claim_fields: object) -> str:
-        """构造 semantic candidate；测试只改变一个最终化故障变量。"""
-
         claim: dict[str, object] = {
             "text": "当前答案保留了可读结论。",
             "finding": "当前 Tool Result 中存在匹配事实。",
@@ -752,8 +724,6 @@ class GracefulFinalizationTests(unittest.TestCase):
 
 
 class ProvenanceValidationTests(unittest.TestCase):
-    """验证 current-run provenance、scope、locator 与 trusted hydration。"""
-
     def setUp(self) -> None:
         self.scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         self.record = _record(scope=self.scope)
@@ -875,8 +845,6 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "UNRESOLVED_STRUCTURED_SOURCE")
 
     def test_message_snapshot_keeps_trusted_urls_before_excerpt_truncation(self) -> None:
-        """URL 从完整 canonical message 提取，即使出现在 1,000 字截断点之后也不能丢失。"""
-
         message = _message(
             content=(("x" * 1_200) + " 资源 https://github.com/example/project，后面有补充。")
         )
@@ -999,8 +967,6 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertIn("tool_result_partial", partial_record.limitations)
 
     def test_slim_model_claim_omits_finding_criterion_sufficiency_and_rejects_explicit_empty(self) -> None:
-        """精简后的最终输出允许省略 finding/criterion/sufficiency，但显式传空串仍被拒绝。"""
-
         raw = json.dumps(
             {
                 "claims": [
@@ -1038,7 +1004,6 @@ class ProvenanceValidationTests(unittest.TestCase):
             parse_model_answer_candidate(explicit_empty)
 
     def test_more_than_twenty_claims_finalize_valid_and_compile_contract_errors_stay_structured(self) -> None:
-        """21..40 条 claims 应正常完成编译校验，其余编译期合同溢出应转为 AnswerFinalizationError 而非未捕获异常。"""
         raw_25 = json.dumps(
             {
                 "claims": [
@@ -1061,7 +1026,6 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(len(res.artifact.content_blocks), 25)
         self.assertEqual(len(res.artifact.evidence_items), 25)
 
-        # 总字数超过 MAX_ANSWER_CHARS 时，应返回结构化 finalization error，而非泄漏未捕获 AnswerContractError。
         raw_too_long = json.dumps(
             {
                 "claims": [
@@ -1089,8 +1053,6 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertEqual(graceful.diagnostics.status, "failed")
 
     def test_cross_call_seen_messages_dedup_handles_same_as_expansion_and_budget_omission(self) -> None:
-        """跨工具调用消息去重：重复消息返回 same_as，更长全文展开不折叠，被预算裁掉的不标记已见。"""
-
         msg_a = _message(internal_message_id="qq:100:a", content="甲" * 600)
         msg_b = _message(internal_message_id="qq:100:b", content="乙" * 600)
 
@@ -1118,7 +1080,6 @@ class ProvenanceValidationTests(unittest.TestCase):
             return env, rec
 
         seen: SeenMessages = {}
-        # First call: msg_a is a hit, msg_b is an expanded neighbor omitted by budget → msg_b must NOT be marked seen.
         search1 = RetrievalResult(
             query=LexicalQuery(keyword="甲"),
             filters={},
@@ -1153,7 +1114,6 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertIn(("qq:100:a", 0), seen)
         self.assertNotIn(("qq:100:b", 0), seen)
 
-        # Second call returns both msg_a and msg_b: msg_a collapses to same_as, msg_b renders in full!
         env2, rec2 = _make_structured((msg_a, msg_b), 2)
         full: set[str] = set()
         proj2 = project_tool_result_for_model(env2, rec2, token_budget=16_000, seen_messages=seen, full_message_handles=full)
@@ -1162,7 +1122,6 @@ class ProvenanceValidationTests(unittest.TestCase):
         self.assertNotIn("甲" * 600, proj2["data"]["transcript"])
         self.assertIn("乙" * 600, proj2["data"]["transcript"])
 
-        # Third call is get_message_context anchor with longer 900-char page: must NOT collapse!
         from trivae.retrieval.context import MessageContextResult
 
         msg_a_long = _message(internal_message_id="qq:100:a", content="甲" * 900)
@@ -1193,11 +1152,7 @@ class ProvenanceValidationTests(unittest.TestCase):
 
 
 class RuntimeEvidenceIntegrationTests(unittest.TestCase):
-    """验证 SQLite search_messages 到 Validated Answer Artifact 的完整 M5 主链。"""
-
     def test_multi_window_query_commits_answer_and_trace_facts(self) -> None:
-        """经过真实 SDK 工具回合的多窗答案必须完成提交，并在 Trace 保存逐窗事实。"""
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             raw = root / "raw"
@@ -1216,7 +1171,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             application = create_application(root / "runtime.sqlite3")
             try:
                 application.import_directory(raw)
-                # 第一窗口完整，第二窗口只有一条；使用同回合多工具调用复现生产路径。
                 model = ScriptedModel(
                     [
                         ModelStep(
@@ -1286,7 +1240,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
                 self.assertEqual(
                     conversation.messages[-1].answer_artifact.retrieval_windows, artifact.retrieval_windows
                 )
-                # 最终 Trace 与持久化使用同一投影，不能只保存空的单窗字段。
                 event = next(
                     event
                     for event in application.read_trace(result.trace_id).timeline
@@ -1423,8 +1376,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(result.finalization_diagnostics.dropped_citation_count, 0)
 
     def test_orchestrator_keeps_malformed_json_as_finalization_failure(self) -> None:
-        """Provider 非法 JSON 不能被 Evaluation 或 Finalizer 修补成成功。"""
-
         record = _record()
 
         class MalformedJsonRuntime:
@@ -1458,8 +1409,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(result.finalization_error.code, "INVALID_ANSWER_ARTIFACT")
 
     def test_real_query_trace_keeps_structured_failure_path_and_degrades_without_commit_failure(self) -> None:
-        """真实 Application 主链保留 citation path，并且只丢弃不匹配的结构化 citation。"""
-
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         record = _record(scope=scope)
         payload = {
@@ -1534,7 +1483,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
                 application.close()
 
     def test_projection_compaction_emits_defaults_and_preserves_non_default_fields(self) -> None:
-        """投影精简通过 message_defaults 去除重复默认值，但保留非默认字段和完整引用身份。"""
         base = _message()
         messages = tuple(
             replace(
@@ -1597,8 +1545,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         )
 
     def test_traced_fatal_finalization_failure_records_citation_error_events(self) -> None:
-        """有消息证据时声称 no_result 会触发致命 finalization_error，并在 debug trace 中落盘失败事件。"""
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             raw = root / "raw"
@@ -1659,7 +1605,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
                 application.close()
 
     def test_source_summaries_are_deterministic_and_deduplicated(self) -> None:
-        """同一 canonical message 即使来自不同 tool provenance 也只显示一次。"""
         from dataclasses import replace
 
         from trivae.query.evidence import (
@@ -1708,11 +1653,8 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(summaries[0].evidence_ids, ("e1", "e2", "e3"))
         self.assertEqual(summaries[0].relations, ("supports", "context"))
 
-    def test_inline_citations_compile_valid_handles_strip_unknown_and_restore(self) -> None:
-        from trivae.query.evidence.inline_citations import (
-            compile_inline_citations_text,
-            restore_inline_citation_handles,
-        )
+    def test_inline_citations_compile_valid_handles_and_strip_unknown(self) -> None:
+        from trivae.query.evidence.inline_citations import compile_inline_citations_text
 
         compiled = compile_inline_citations_text(
             "群友提到「跟里面的大牛交流」[m3-5]，并分享 https://github.com/a/m3-5-demo （m3-5、m3-6），忽略 (m99-9) 与 m88-1。",
@@ -1722,14 +1664,10 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             compiled,
             "群友提到「跟里面的大牛交流」[[cite:1]]，并分享 https://github.com/a/m3-5-demo[[cite:1]][[cite:2]]，忽略 与 。",
         )
-        restored = restore_inline_citation_handles(compiled, {1: "m3-5", 2: "m3-6"})
-        self.assertIn("[m3-5]", restored)
-        self.assertIn("[m3-5, m3-6]", restored)
 
     def test_inline_only_claims_without_sources_pass_strict_finalization_and_compile_message_and_structured(self) -> None:
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         record = _record(scope=scope)
-        # 复现真实线上故障：正文带未转义英文双引号 + 行内 [m1-1, s1-1]，完全省略 sources 字段。
         raw = '{"claims":[{"text":"群友说"Agent 进入工程化阶段" [m1-1, s1-1]。"}],"limitations":[]}'
 
         result = finalize_answer_gracefully(raw, run_id=record.run_id, tool_results=(record,), scope=scope)
@@ -1747,7 +1685,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         record = _record(scope=scope)
 
-        # 1. 纯伪造行内 handle：strict 拒绝；degraded 丢弃引用且正文 0 残留 [m99-9]
         forged_only = json.dumps({"claims": [{"text": "据称存在某方案 [m99-9]。"}], "limitations": []}, ensure_ascii=False)
         with self.assertRaises(AnswerFinalizationError) as raised:
             finalize_answer(forged_only, run_id=record.run_id, tool_results=(record,), scope=scope)
@@ -1761,7 +1698,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(degraded.artifact.answer_text, "据称存在某方案。")
         self.assertNotIn("m99-9", degraded.artifact.answer_text)
 
-        # 2. 合法 + 伪造混合行内 handle：degraded 保留合法来源编译为 [[cite:1]]，伪造 handle 被清理
         mixed = json.dumps({"claims": [{"text": "实测结论 [m1-1, m99-9]。"}], "limitations": []}, ensure_ascii=False)
         mixed_res = finalize_answer_gracefully(mixed, run_id=record.run_id, tool_results=(record,), scope=scope)
         self.assertEqual(mixed_res.diagnostics.status, "degraded")
@@ -1773,7 +1709,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
     def test_degraded_zero_evidence_artifact_never_leaks_raw_inline_handles(self) -> None:
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         record = _record(scope=scope)
-        # 无效 finding 导致 recovery 放弃该 evidence，唯一出口仍必须剥离正文中的 [m1-1]
         raw = json.dumps(
             {
                 "claims": [{"text": "保留正文 [m1-1]。", "finding": None, "sources": ["m1-1"], "limitations": []}],
@@ -1827,101 +1762,19 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         )
         artifact = finalize_answer(raw, run_id=record.run_id, tool_results=(record,), scope=scope)
         self.assertEqual(artifact.content_blocks[0].text, "See https://example.com/guide[[cite:1]].")
-        # 紧贴 URL+句号的预写 [[cite:1]] 必须剥离，同时代码块内双空格、缩进和行尾硬换行全部原样保留
         self.assertEqual(
             artifact.content_blocks[1].text,
             '示例：\n\n    printf "a  b"\n        return 1  \n- See https://example.com/guide.[[cite:2]]。',
         )
 
-        # 无工具结果时也剥离预写 [[cite:1]]；正文仅剩 [[cite:1]] 时拒绝而不是回退泄露
         no_tool = finalize_answer("结论 [[cite:1]] 说明。", run_id=None, tool_results=(), scope=scope)
         self.assertEqual(no_tool.answer_text, "结论 说明。")
         cite_only = finalize_answer_gracefully("[[cite:1]]", run_id=None, tool_results=(), scope=scope)
         self.assertEqual(cite_only.diagnostics.status, "failed")
         self.assertIsNone(cite_only.artifact)
 
-    def test_url_citation_and_multipage_same_message_survive_calibration_roundtrip(self) -> None:
-        from trivae.query.calibration_evidence import build_calibration_evidence_pack
-        from trivae.query.calibration_patch import apply_calibration_patch
-
-        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
-        page1_msg = _message(internal_message_id="qq:100:long", content="page-1 https://example.com/resource")
-        page2_msg = _message(internal_message_id="qq:100:long", content="page-2 counterexample")
-        record1 = ToolResultRecord(
-            run_id="run-current",
-            tool_call_id="run-current/tool-call/1",
-            tool_result_id="run-current/tool-call/1/result",
-            tool_name="get_message_context",
-            status="ok",
-            scope_snapshot=scope_snapshot(scope),
-            query_scope_snapshot={"session_ids": ("qq:100",)},
-            message_items=(ToolMessageItem("message/qq:100:long", page1_msg, content_offset=0, content_total_chars=200),),
-        )
-        record2 = ToolResultRecord(
-            run_id="run-current",
-            tool_call_id="run-current/tool-call/2",
-            tool_result_id="run-current/tool-call/2/result",
-            tool_name="get_message_context",
-            status="ok",
-            scope_snapshot=scope_snapshot(scope),
-            query_scope_snapshot={"session_ids": ("qq:100",)},
-            message_items=(ToolMessageItem("message/qq:100:long", page2_msg, content_offset=100, content_total_chars=200),),
-        )
-        raw = json.dumps(
-            {
-                "claims": [
-                    {"text": "详见 https://example.com/resource [m1-1]", "limitations": []},
-                    {
-                        "text": "后半页存在反例 [m2-1]。",
-                        "sources": [{"source_id": "m2-1", "relation": "contradicts"}],
-                        "limitations": [],
-                    },
-                    {
-                        "text": "同条消息两页引用 [m2-1]。",
-                        "sources": [{"source_id": "m1-1", "relation": "context"}],
-                        "limitations": [],
-                    },
-                ],
-                "limitations": [],
-            },
-            ensure_ascii=False,
-        )
-        first = finalize_answer(raw, run_id="run-current", tool_results=(record1, record2), scope=scope)
-        self.assertEqual(first.content_blocks[0].text, "详见 https://example.com/resource[[cite:1]]")
-        self.assertEqual(first.content_blocks[1].text, "后半页存在反例[[cite:1]]。")
-
-        _, draft_payload, _, _, _ = build_calibration_evidence_pack(first, (record1, record2))
-        claims = draft_payload["claims"]
-        assert isinstance(claims, list)
-        # URL 还原后必须保留空格，跨 claim 与同 claim 多分页均不丢页
-        self.assertEqual(claims[0]["text"], "详见 https://example.com/resource [m1-1]")
-        self.assertEqual(claims[1]["text"], "后半页存在反例[m2-1]。")
-        self.assertEqual(claims[2]["text"], "同条消息两页引用[m1-1, m2-1]。")
-
-        # 模拟校准器沿用草稿正文并省略 sources 发起 replace，两页与 context 关系都必须保留
-        patch_raw = json.dumps(
-            {"ok": False, "replace": [{"index": 2, "text": f"补充说明：{claims[2]['text']}"}], "limitations": ["补充范围说明"]},
-            ensure_ascii=False,
-        )
-        patch_kind, patched_json, _ = apply_calibration_patch(patch_raw, draft_payload)
-        self.assertEqual(patch_kind, "patched")
-        assert patched_json is not None
-        second = finalize_answer(patched_json, run_id="run-current", tool_results=(record1, record2), scope=scope)
-        self.assertEqual(second.content_blocks[0].text, "详见 https://example.com/resource[[cite:1]]")
-        self.assertEqual(second.content_blocks[1].text, "后半页存在反例[[cite:1]]。")
-        self.assertEqual(len(second.evidence_items[1].sources), 1)
-        self.assertEqual(second.evidence_items[1].sources[0].relation, "contradicts")
-        self.assertEqual(second.evidence_items[1].sources[0].reference.tool_result_id, record2.tool_result_id)
-        self.assertEqual(
-            [(s.reference.tool_result_id, s.relation) for s in second.evidence_items[2].sources],
-            [(record1.tool_result_id, "context"), (record2.tool_result_id, "supports")],
-        )
-
-    def test_structured_markdown_sections_survive_streaming_finalization_and_calibration(self) -> None:
-        from trivae.query.calibration_evidence import build_calibration_evidence_pack
-        from trivae.query.calibration_patch import apply_calibration_patch
+    def test_structured_markdown_sections_survive_streaming_and_finalization(self) -> None:
         from trivae.query.runtime.contracts import RuntimeEvent
-        from trivae.query.runtime.prompt import CALIBRATION_AUDIT_PROMPT
         from trivae.query.streaming import QueryStreamAdapter, QueryStreamEvent
 
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
@@ -1953,7 +1806,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         )
         raw = f"\n  {block0}\n\n{block1}  \n"
 
-        # 原生 Markdown 流式透传：跨任意分片边界保留标题、引号与代码块，绝不触发 JSON 解析失败
         stream_events: list[QueryStreamEvent] = []
         adapter = QueryStreamAdapter(stream_events.append, provisional_answer_streaming=True)
         adapter.handle_runtime_event(RuntimeEvent("turn_started", "deepseek", "deepseek-flash", 1))
@@ -1965,32 +1817,12 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         streamed = "".join(ev.content or "" for ev in stream_events if ev.type == "answer.delta")
         self.assertEqual(streamed, f"{block0}\n\n{block1}")
 
-        # Finalization 按 ### 确定性切块并编译行内引用，同时保持代码块与列表完整
         artifact = finalize_answer(raw, run_id="run-current", tool_results=(record,), scope=scope)
         self.assertEqual(len(artifact.content_blocks), 2)
         self.assertEqual(artifact.content_blocks[1].text.splitlines()[0], "### 架构与运行层分工")
         self.assertIn("- **Harness 变轻**：减少常驻提示词，详见 https://example.com/harness[[cite:1]]", artifact.content_blocks[1].text)
         self.assertIn("- **沙箱变厚**：隔离收敛到 OS 原生原语[[cite:2]]", artifact.content_blocks[1].text)
         self.assertIn("# 代码块里的标题不能被误切分", artifact.content_blocks[1].text)
-
-        # Calibration 证据包往返与提示词模板格式化均保持 Markdown 分节完整
-        evidence_pack, draft_payload, _, _, _ = build_calibration_evidence_pack(artifact, (record,))
-        rendered_prompt = CALIBRATION_AUDIT_PROMPT.format(
-            query="未来趋势",
-            prior_context="(none)",
-            risk_flags="(none)",
-            draft_json=json.dumps(draft_payload, ensure_ascii=False),
-            evidence_pack=evidence_pack,
-        )
-        self.assertIn("### 架构与运行层分工", rendered_prompt)
-        patch_kind, patched_json, _ = apply_calibration_patch(
-            json.dumps({"ok": False, "replace": [{"index": 1, "text": draft_payload["claims"][1]["text"]}]}, ensure_ascii=False),
-            draft_payload,
-        )
-        self.assertEqual(patch_kind, "patched")
-        assert patched_json is not None
-        final_artifact = finalize_answer(patched_json, run_id="run-current", tool_results=(record,), scope=scope)
-        self.assertEqual(final_artifact.content_blocks[1].text, artifact.content_blocks[1].text)
 
     def test_empty_canonical_excerpt_hydrates_deterministic_placeholder_instead_of_crashing(self) -> None:
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
@@ -2040,8 +1872,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(excerpts, ["[未展开合并转发]", "[空消息]"])
 
     def test_native_markdown_finalization_recovery_overflow_and_empty_outcomes(self) -> None:
-        """原生 Markdown 回答的切块、>20 引用自动拆段、伪造引用剥离与空结果归类不变量。"""
-
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=2_000)
         items = tuple(
             ToolMessageItem(
@@ -2061,7 +1891,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             message_items=items,
         )
 
-        # 1. 多节 Markdown：超过 20 个引用的章节自动按空行拆段，每段均有引用时通过 strict 校验
         para_a = "第一批证据：" + " ".join(f"[m1-{i}]" for i in range(1, 13))
         para_b = "第二批证据：" + " ".join(f"[m1-{i}]" for i in range(13, 24))
         md_overflow = f"### 综合梳理\n\n{para_a}\n\n{para_b}"
@@ -2073,11 +1902,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertIn("[[cite:23]]", artifact.content_blocks[1].text)
         self.assertNotIn("[m1-", artifact.answer_text)
 
-        # 1b. 无引用的事实章节绝不能静默通过 strict 校验；graceful recovery 标为 degraded 并保留已有合法引用，且校准补丁可正常应用
-        from trivae.query.calibration import EvidenceAnswerCalibrator
-        from trivae.query.completion import CompletionObservation, CompletionResult
-        from trivae.query.contracts import QueryRequest
-
         md_uncited_section = "### 体验反馈\n\n有群友反馈实际用过 [m1-1]。\n\n### 规模估计\n\n群里至少有 50 人使用。"
         with self.assertRaises(AnswerFinalizationError) as uncited_err:
             finalize_answer(md_uncited_section, run_id="run-md", tool_results=(record,), scope=scope)
@@ -2086,36 +1910,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(degraded_draft.diagnostics.status, "degraded")
         self.assertEqual(degraded_draft.diagnostics.validated_citation_count, 1)
 
-        async def _patch_completion(_prompt: str) -> CompletionResult:
-            patch = json.dumps(
-                {
-                    "ok": False,
-                    "replace": [{"index": 0, "text": "### 体验反馈\n\n有一位群友提到实际用过 [m1-1]。"}],
-                    "drop": [],
-                    "add": [],
-                    "limitations": None,
-                },
-                ensure_ascii=False,
-            )
-            return CompletionResult(
-                patch,
-                CompletionObservation(provider="deepseek", model="deepseek-flash", request={}, latency_ms=1.0, finish_reason="stop"),
-            )
-
-        calibrator = EvidenceAnswerCalibrator(completion=_patch_completion)
-        cal_outcome = asyncio.run(
-            calibrator.calibrate(
-                request=QueryRequest("有人用过吗", scope),
-                draft_finalization=degraded_draft,
-                run_id="run-md",
-                tool_results=(record,),
-            )
-        )
-        self.assertEqual(cal_outcome.status, "applied")
-        assert cal_outcome.finalization.artifact is not None
-        self.assertIn("有一位群友提到实际用过", cal_outcome.finalization.artifact.answer_text)
-
-        # 1c. 超过 4000 字的单节 Markdown（含连续无空行长列表）自动拆块且不拆出孤立标题、[[cite:N]] 展开不超 4000 字符上限
         long_bullets = "\n".join(
             f"- 第 {i} 条部署细节：" + ("丙" * 170) + f" [m1-{(i % 23) + 1}]"
             for i in range(26)
@@ -2128,7 +1922,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertTrue(all(len(block.text) <= 4000 for block in long_artifact.content_blocks))
         self.assertIn("[[cite:1]]", long_artifact.answer_text)
 
-        # 1d. 以原样 JSON 配置片段（含常见 "kind": "Deployment"）开头的 Markdown 不被误判为旧版结构化 JSON 信封
         for snippet in (
             '{"mode": "sandbox"}\n\n群友分享的沙箱配置示例 [m1-1]。',
             '{"kind": "Deployment", "apiVersion": "apps/v1"}\n\n群友分享的 K8s 配置示例 [m1-1]。',
@@ -2137,7 +1930,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
             self.assertIn("[[cite:1]]", snippet_artifact.answer_text)
             self.assertEqual(len(snippet_artifact.evidence_items), 1)
 
-        # 2. 伪造引用 [m99-99] 在 strict 下必败，在 graceful recovery 下必须被丢弃并从正文彻底剥离，同时保留合法 [m1-1]
         md_forged = "### 结论\n\n合法证据 [m1-1] 与伪造证据 [m99-99]。"
         with self.assertRaises(AnswerFinalizationError) as strict_err:
             finalize_answer(md_forged, run_id="run-md", tool_results=(record,), scope=scope)
@@ -2151,7 +1943,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertIn("[[cite:1]]", recovered.artifact.answer_text)
         self.assertNotIn("m99-99", recovered.artifact.answer_text)
 
-        # 3. 经 Host 验证的完整空检索窗口：纯 Markdown 无句柄归类为合法 no_result
         empty_complete = ToolResultRecord(
             run_id="run-md",
             tool_call_id="run-md/tool-call/2",
@@ -2167,7 +1958,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(no_res.content_blocks[0].block_id, "answer")
         self.assertEqual(no_res.evidence_items, ())
 
-        # 4. 不完整空检索：纯 Markdown 无句柄归类为合法 insufficient_evidence
         empty_partial = ToolResultRecord(
             run_id="run-md",
             tool_call_id="run-md/tool-call/3",
@@ -2184,7 +1974,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertEqual(insuff.content_blocks[0].block_id, "insufficient-evidence")
         self.assertIn("insufficient_evidence", insuff.limitations)
 
-        # 5. 超 20 引用无标题长答复：贪心合段并把粗体小标题与收尾总结绑定到相邻有引用段落，不误触发 MISSING_EVIDENCE
         md_over_20 = (
             "先说结论：群里反馈比较集中，下面分两块整理。\n\n"
             "**群里实际用过的几类问法**\n\n"
@@ -2201,7 +1990,6 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertIn("按具体岗位临场调整即可", packed_artifact.content_blocks[1].text)
         self.assertEqual(sum(len(ev.sources) for ev in packed_artifact.evidence_items), 23)
 
-        # 6. 首个标题前的短小无引用总领导语并入紧随的有引用首节；独立无引用章节与超长无引用导语仍严格拒绝
         md_with_lead = (
             "本周没有新讨论，最近一轮相关聊天集中在 12 月上旬。\n\n"
             "## 最近这轮的评价\n\n"

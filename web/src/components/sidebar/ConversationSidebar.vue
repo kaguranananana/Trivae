@@ -1,7 +1,4 @@
 <script setup lang="ts">
-/**
- * AI 对话侧栏：单行极简排版，支持全文搜索、重命名、一键静默归档与「已归档」视图切换。
- */
 import { computed, nextTick, ref, watch } from 'vue'
 import { useEventListener, watchDebounced } from '@vueuse/core'
 import { storeToRefs } from 'pinia'

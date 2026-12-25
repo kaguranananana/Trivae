@@ -1,4 +1,3 @@
-"""Temporary, isolated APFS workspaces for repeatable evaluation runs."""
 from __future__ import annotations
 
 import errno
@@ -86,8 +85,6 @@ def cleanup_stale_workspaces(
     max_age: timedelta = DEFAULT_RETENTION,
     now: datetime | None = None,
 ) -> dict[str, list[str]]:
-    """Remove only expired workspaces below the validated freeze's private workspace root."""
-
     if max_age < timedelta(0):
         raise ValueError("max_age must not be negative")
     _validated_master(freeze_manifest_path)
@@ -129,8 +126,6 @@ def cleanup_stale_workspaces(
 
 
 class EvaluationWorkspace:
-    """One validated isolated data clone with a lease and explicit persistence boundary."""
-
     def __init__(
         self,
         *,
@@ -165,8 +160,6 @@ class EvaluationWorkspace:
         keep_debug_copy: bool = False,
         retention: timedelta = DEFAULT_RETENTION,
     ) -> EvaluationWorkspace:
-        """Validate a frozen master, clear expired work, then create two APFS database clones."""
-
         manifest_path = freeze_manifest_path.resolve(strict=True)
         data, _, _ = _validated_master(manifest_path)
         cleanup_report = cleanup_stale_workspaces(manifest_path, max_age=retention)
@@ -196,7 +189,6 @@ class EvaluationWorkspace:
             }
             _write_marker(directory, marker)
             clone_frozen(manifest_path, directory / "data")
-            # Revalidate the input and both copies immediately before exposing the workspace to a runner.
             _validated_master(manifest_path)
             return cls(
                 freeze_manifest_path=manifest_path,
@@ -236,8 +228,6 @@ class EvaluationWorkspace:
         return self
 
     def mark_results_persisted(self) -> None:
-        """Declare that Evaluation DB, Run projections, Trace projections and final manifest are durable."""
-
         if not self._entered or self._closed:
             raise RuntimeError("evaluation workspace is not active")
         self._results_persisted = True
@@ -299,7 +289,6 @@ class EvaluationWorkspace:
 
         _write_marker(self.directory, self.marker)
         try:
-            # Keep the lease held through removal so a concurrent reaper cannot claim the same path.
             _remove_managed_workspace(self.root, self.directory)
         except Exception as cleanup_error:
             self._release()

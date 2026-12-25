@@ -1,5 +1,3 @@
-"""合并转发的模型可见事实、可信 Citation、历史回放和来源复核回归。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -46,8 +44,6 @@ from trivae.retrieval.structured import (
 
 
 def _child(*, root_id: str = "qq:100:outer", missing: bool = False):
-    """原始时间在 scope 外，转发时间在 scope 内，固定两种时间不可混用。"""
-
     path = "content.elements[0].data.messages[1].content.elements[0].data.messages[2]"
     return replace(
         _message(internal_message_id=f"{root_id}#forward:0.1.0.2", timestamp=10_000, content="远程连接"),
@@ -69,8 +65,6 @@ def _child(*, root_id: str = "qq:100:outer", missing: bool = False):
 
 
 def _envelope(messages, *, semantic=False):
-    """两条已有检索路径使用同一种 canonical 子消息 projection。"""
-
     metadata = RetrievalMetadata(filters={}, ordering="test", latency_ms=0.0)
     if semantic:
         result = SemanticRetrievalResult(
@@ -105,8 +99,6 @@ def _envelope(messages, *, semantic=False):
 
 
 def _record(envelope, scope):
-    """通过生产 builder 创建当前 run record，不能手工省掉 provenance 校验。"""
-
     return build_tool_result_record(
         run_id="forward-run",
         tool_call_id="forward-run/tool-call/1",
@@ -119,8 +111,6 @@ def _record(envelope, scope):
 
 @pytest.mark.parametrize("token_budget", [1500, 16000])
 def test_semantic_literal_source_survives_model_budget_after_late_timestamp(token_budget: int) -> None:
-    """重排后的真实子消息必须穿过 Host handle 与模型预算，不能再次按时间被裁掉。"""
-
     earlier = tuple(
         replace(
             _child(root_id=f"qq:100:earlier-{index}"),
@@ -129,7 +119,6 @@ def test_semantic_literal_source_survives_model_budget_after_late_timestamp(toke
         )
         for index in range(99)
     )
-    # 复现真实 52 字正文、查询词位于 offset 40 的形态，不把私人聊天正文写入测试。
     child = replace(_child(), normalized_content="背景" * 20 + "情感锚点" + "补充说明" * 2)
     original = _envelope((*earlier, child), semantic=True)
     result = replace(
@@ -147,11 +136,9 @@ def test_semantic_literal_source_survives_model_budget_after_late_timestamp(toke
     )
     envelope = replace(original, data=result)
     record = _record(envelope, ExecutionScope(allowed_session_ids=(child.session_id,)))
-    # canonical 返回仍按时间排列；只有模型 acquisition 的优先序按实际命中调整。
     assert result.expanded_messages[-1] == child
     assert record.message_items[0].message.internal_message_id == child.internal_message_id
     projected = project_tool_result_for_model(envelope, record, token_budget=min(token_budget, 900))
-    # 容量真实触发 hit 省略后，具体子消息及双时间来源仍在可引用正文中。
     assert projected["model_projection"]["omitted_hit_messages"] > 0
     transcript = projected["data"]["transcript"]
     assert child.normalized_content in transcript
@@ -163,8 +150,6 @@ def test_semantic_literal_source_survives_model_budget_after_late_timestamp(toke
 
 
 def _answer(*sources):
-    """模型只提交当前 Tool Result 的短 handle，不构造父子来源。"""
-
     return json.dumps({
         "claims": [{
             "text": "内部作者讨论了远程连接。",
@@ -180,8 +165,6 @@ def _answer(*sources):
 
 @pytest.mark.parametrize("semantic", [False, True])
 def test_model_projection_and_finalization_preserve_forward_provenance(semantic):
-    """lexical/semantic 都让模型看见内部作者、双时间和精确父子链。"""
-
     message = _child()
     scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=9_000, end_timestamp=11_000)
     envelope = _envelope((message,), semantic=semantic)
@@ -202,7 +185,6 @@ def test_model_projection_and_finalization_preserve_forward_provenance(semantic)
     assert reference.snapshot.sender_platform_id == "u-original"
     assert reference.snapshot.sender_uin == "12345"
     assert reference.snapshot.timestamp_ms == 10_000
-    # 提交者伪造 snapshot 时，Finalizer 仍从当前 Tool Result 覆盖全部转发来源。
     fake_snapshot = replace(reference.snapshot, forward=replace(message.forward, root_message_id="qq:200:forged"))
     evidence = artifact.evidence_items[0]
     fake_artifact = replace(artifact, evidence_items=(replace(evidence, sources=(
@@ -213,8 +195,6 @@ def test_model_projection_and_finalization_preserve_forward_provenance(semantic)
 
 
 def test_missing_nodes_survive_model_snapshot_and_history(tmp_path):
-    """空节点的限制不依赖模型自觉填写，可信快照和重启回放均保留缺失位置。"""
-
     message = _child(missing=True)
     scope = ExecutionScope(allowed_session_ids=("qq:100",))
     envelope = _envelope((message,))
@@ -239,7 +219,6 @@ def test_missing_nodes_survive_model_snapshot_and_history(tmp_path):
     assert snapshot.unexpanded_forward_paths == message.unexpanded_forward_paths
     assert snapshot.forward.source_record_index == 6235
     assert project_source_snapshot(snapshot)["forward"]["root_message_id"] == "qq:100:outer"
-    # 已保存来源只能回放；新的 run 必须重新取得 Tool Result 才能使用该子消息引用。
     with pytest.raises(AnswerFinalizationError) as error:
         validate_answer_artifact(restored, run_id="new-run", tool_results=(), scope=scope)
     assert error.value.code == "INVALID_PROVENANCE"
@@ -247,8 +226,6 @@ def test_missing_nodes_survive_model_snapshot_and_history(tmp_path):
 
 @pytest.mark.parametrize("semantic", [False, True])
 def test_scope_missing_content_is_retained_even_when_the_hit_has_no_missing_descendants(semantic):
-    """命中叶子与缺失节点是兄弟分支时，scope coverage 仍明确限制最终回答。"""
-
     scope = ExecutionScope(allowed_session_ids=("qq:100",))
     envelope = _envelope((_child(),), semantic=semantic)
     result = replace(envelope.data, coverage=Coverage(
@@ -265,8 +242,6 @@ def test_scope_missing_content_is_retained_even_when_the_hit_has_no_missing_desc
 
 
 def test_dedup_keeps_repeated_and_cross_session_forward_occurrences():
-    """同一原始子消息跨父消息或群聊出现时，各 occurrence 都是独立可引用来源。"""
-
     first = _child()
     repeated = _child(root_id="qq:100:outer-again")
     cross_session = replace(_child(root_id="qq:200:outer"), session_id="qq:200")
@@ -285,8 +260,6 @@ def test_dedup_keeps_repeated_and_cross_session_forward_occurrences():
 
 @pytest.mark.parametrize("changes", [{"session_id": "qq:200"}, {"timestamp": 12_000}])
 def test_forward_citation_cannot_bypass_current_group_or_forwarded_time(changes):
-    """原始时间或父子定位都不能让当前群/转发时间范围之外的证据获得引用。"""
-
     scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=9_000, end_timestamp=11_000)
     message = replace(_child(), **changes)
     record = _record(_envelope((message,)), scope)
@@ -296,8 +269,6 @@ def test_forward_citation_cannot_bypass_current_group_or_forwarded_time(changes)
 
 
 def test_long_json_position_does_not_expand_source_identity_and_plain_messages_stay_plain():
-    """完整 JSON 路径可以长于 locator bound，短数字链仍保留精确 provenance。"""
-
     message = _child()
     forward = replace(message.forward, path="content.elements[0].data.messages[1]." * 20)
     message = replace(message, forward=forward)
@@ -318,8 +289,6 @@ def test_long_json_position_does_not_expand_source_identity_and_plain_messages_s
 
 
 def _write_forward_fixture(directory: Path):
-    """只创建 temporary QCE 输入；内部作者不作为当前群 Membership 写入。"""
-
     child = make_message("inside", 1, 1_000, "远程连接", sender_uid="u-original")
     child["sender"]["name"] = "内部作者"
     missing = {"type": "forward", "data": {"messages": [], "preview": ["不能推断的预览"]}}
@@ -332,8 +301,6 @@ def _write_forward_fixture(directory: Path):
 
 
 def test_production_agent_child_handle_context_citation_inspection_and_replay(tmp_path):
-    """真实 SDK tool loop 贯通 FTS→source handle→context→Citation→来源复核→历史。"""
-
     raw = tmp_path / "raw"
     raw.mkdir()
     _write_forward_fixture(raw)
@@ -361,7 +328,6 @@ def test_production_agent_child_handle_context_citation_inspection_and_replay(tm
         assert reference.snapshot.forward.root_message_id == "qq:100:outer"
         assert reference.snapshot.forward.source_record_index == 0
         assert reference.snapshot.forward.source_file.endswith("forward(100).json")
-        # 当前 run 的短 handle 正常解析到 canonical child，context 不混入外层普通群消息。
         context_messages = result.runtime_result.tool_results[1].message_items
         assert context_messages[0].message.internal_message_id == reference.internal_message_id
         assert all(item.message.forward is not None for item in context_messages)
@@ -384,7 +350,6 @@ def test_production_agent_child_handle_context_citation_inspection_and_replay(tm
         with pytest.raises(SourceInspectionError):
             application.inspect_message_source(reference, ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=9_000))
 
-        # 普通上下文行为与 Canonical 数量不受子消息投影影响。
         assert application.read_repository.count_messages(MessageQuery()) == 2
         ordinary = application.invoke_tool("get_message_context", GetMessageContextInput("qq:100:plain"), scope)
         assert ordinary.status == "ok"

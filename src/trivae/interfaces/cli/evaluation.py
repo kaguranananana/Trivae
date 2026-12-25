@@ -1,5 +1,3 @@
-"""Trivae CLI eval 子命令实现。"""
-
 from __future__ import annotations
 
 import argparse
@@ -27,8 +25,6 @@ from trivae.evaluation.store import EvaluationStoreError
 
 
 def _load_variant(path: Path) -> ControlledVariant:
-    """从 version-controlled JSON 读取 Variant；CLI 不在这里推断配置。"""
-
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -37,8 +33,6 @@ def _load_variant(path: Path) -> ControlledVariant:
 
 
 def _case_paths(path: Path) -> tuple[Path, ...]:
-    """解析单文件或 Case 目录，保持目录顺序确定。"""
-
     if path.is_file():
         return (path,)
     if path.is_dir():
@@ -50,8 +44,6 @@ def _case_paths(path: Path) -> tuple[Path, ...]:
 
 
 def _load_cases(path: Path) -> dict[str, EvaluationCaseBundle]:
-    """加载 Case，并同时建立 identity 与 case_id 索引供 Suite reference 解析。"""
-
     cases: dict[str, EvaluationCaseBundle] = {}
     for case_path in _case_paths(path):
         case = EvaluationCaseBundle.from_json(case_path)
@@ -61,8 +53,6 @@ def _load_cases(path: Path) -> dict[str, EvaluationCaseBundle]:
 
 
 def _write_json_projection(payload: object, output_path: Path | None) -> None:
-    """把 bounded JSON projection 输出到 stdout 或用户明确指定的文件。"""
-
     serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
     if output_path is None:
         print(serialized)
@@ -76,8 +66,6 @@ def _write_json_projection(payload: object, output_path: Path | None) -> None:
 
 
 def _write_json_checkpoint(path: Path, payload: object) -> None:
-    """Atomically refresh a recovery projection while an experiment is still running."""
-
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
@@ -88,8 +76,6 @@ def _write_json_checkpoint(path: Path, payload: object) -> None:
 
 
 def _persist_formal_run_artifacts(application: TrivaeApplication, record_dir: Path) -> tuple[EvaluationRun, ...]:
-    """Copy durable Run and full Trace projections out before a temporary database is removed."""
-
     from trivae.evaluation.store import SQLiteEvaluationStore
 
     store = cast(SQLiteEvaluationStore, application.evaluation_store)
@@ -272,8 +258,6 @@ def _run_eval_suite_subcommand(args: argparse.Namespace) -> int:
 
 
 def _run_evaluation_command(args: argparse.Namespace) -> int:
-    """Evaluation CLI 只调用 Application facade，不直接触碰 Runtime/Tool。"""
-
     try:
         _cli.load_environment_file(getattr(args, "env_file", None))
         cmd = args.evaluation_command

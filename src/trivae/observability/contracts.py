@@ -1,8 +1,3 @@
-"""Trivae-owned Trace 契约与只读投影。
-
-本模块只保存普通 Python 值，不依赖 OpenAI Agents SDK，也不拥有 SQLite 连接。
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -10,7 +5,7 @@ from typing import Literal, Mapping, Protocol, TypeGuard
 
 
 class TraceContractError(ValueError):
-    """Trace 公开契约不合法。"""
+    pass
 
 
 TraceProfile = Literal["normal", "debug"]
@@ -46,8 +41,6 @@ def _require_text(value: object, field_name: str) -> str:
 
 @dataclass(frozen=True)
 class FailureInfo:
-    """一次失败的根因归属、观察层和处理方式。"""
-
     error_code: str
     origin_stage: TraceStage
     observed_stage: TraceStage
@@ -85,8 +78,6 @@ class FailureInfo:
 
 @dataclass(frozen=True)
 class NormalizedQueryEvent:
-    """单条 append-only Trivae Trace 事实。"""
-
     schema_version: int
     event_id: str
     trace_id: str
@@ -148,8 +139,6 @@ class NormalizedQueryEvent:
 
 @dataclass(frozen=True)
 class StoredTrace:
-    """Trace Store 读取出的 metadata 与 canonical ordered events。"""
-
     trace_id: str
     request_id: str
     profile: TraceProfile
@@ -161,8 +150,6 @@ class StoredTrace:
 
 @dataclass(frozen=True)
 class TraceTimelineItem:
-    """面向诊断 UI/CLI 的轻量时间线行。"""
-
     sequence: int
     stage: TraceStage
     operation: str
@@ -177,8 +164,6 @@ class TraceTimelineItem:
 
 @dataclass(frozen=True)
 class TraceFailure:
-    """带事件位置的失败归因记录。"""
-
     sequence: int
     event_id: str
     operation: str
@@ -187,8 +172,6 @@ class TraceFailure:
 
 @dataclass(frozen=True)
 class TraceMetrics:
-    """只表达执行事实，不表达回答质量。"""
-
     total_duration_ms: float | None
     stage_durations_ms: Mapping[str, float]
     providers: tuple[str, ...]
@@ -206,8 +189,6 @@ class TraceMetrics:
 
 @dataclass(frozen=True)
 class TraceProjection:
-    """由 canonical events 确定性派生的可回放 Trace。"""
-
     trace_id: str
     request_id: str
     profile: TraceProfile
@@ -222,8 +203,6 @@ class TraceProjection:
 
 @dataclass(frozen=True)
 class ImportErrorDiagnostic:
-    """现有 import_errors 表的一条稳定读取投影。"""
-
     error_id: int
     error_code: str
     error_message: str
@@ -233,8 +212,6 @@ class ImportErrorDiagnostic:
 
 @dataclass(frozen=True)
 class ImportBatchDiagnostic:
-    """现有 import_batches 表与其 errors 的聚合投影。"""
-
     batch_id: str
     source_file: str
     source_id: str | None
@@ -253,16 +230,12 @@ class ImportBatchDiagnostic:
 
 @dataclass(frozen=True)
 class ImportDiagnosticsProjection:
-    """Application facade 返回的 Import diagnostics read model。"""
-
     source_file: str | None
     batch_id: str | None
     batches: tuple[ImportBatchDiagnostic, ...]
 
 
 class TraceStore(Protocol):
-    """Collector 依赖的最小 Store 端口。"""
-
     def create_trace(self, trace_id: str, request_id: str, profile: TraceProfile, started_at: str) -> None: ...
     def append_event(self, event: NormalizedQueryEvent) -> None: ...
     def mark_terminal(self, trace_id: str, terminal_outcome: str, terminal_at: str) -> None: ...

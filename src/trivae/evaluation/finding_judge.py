@@ -1,4 +1,3 @@
-"""Optional one-call-per-answer semantic checks. No tools, raw chats or retrieval labels in judge input."""
 from __future__ import annotations
 
 import asyncio
@@ -54,7 +53,6 @@ def parse_checks(content: str, ids: list[str], lines: list[str]) -> list[dict[st
 
 
 async def _fill_cache(path: Path, settings: ModelSettings, user: str) -> bool:
-    """Serialize live calls per key. Publish complete JSON only, without overwriting another receipt."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         while True:
@@ -109,7 +107,6 @@ async def _judge(row: dict[str, Any], settings: ModelSettings, cache: Path, live
 
 
 def estimate_cny(usage: dict[str, Any] | None, prices: list[float]) -> float | None:
-    """Count cached input once. Reasoning tokens are already included in output."""
     if not usage:
         return None
     prompt = usage.get("input_tokens", usage.get("prompt_tokens"))
@@ -150,7 +147,6 @@ async def diagnose(record_dir: Path, freeze_manifest: Path, *, judge: ModelSetti
             row["estimated_agent_cny"] = costs[-1]
             receipt = row.get("judge")
             if receipt and receipt["status"] != "skipped":
-                # Repetitions can reuse one receipt. Count it once even on offline replay.
                 key = receipt.get("key")
                 costs.append(0.0 if key in counted else estimate_cny(receipt["usage"], prices))
                 if key is not None:

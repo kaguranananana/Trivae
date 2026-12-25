@@ -1,5 +1,3 @@
-"""合并转发的真实 Failure Case 形态：具体子消息检索、来源恢复与派生失效。"""
-
 from __future__ import annotations
 
 import copy
@@ -31,8 +29,6 @@ def make_forward_message(
     text: str = "",
     sender_uid: str = "u_sender",
 ) -> dict:
-    """QCE 会把 preview 写进 content.text，fixture 必须复现这个事实。"""
-
     message = make_message(message_id, None, timestamp, "预览秘密：摘要不等于完整正文", sender_uid=sender_uid)
     message["content"]["elements"] = [
         {"type": "forward", "data": {"messages": children, "preview": "预览秘密", "messageCount": len(children)}}
@@ -43,8 +39,6 @@ def make_forward_message(
 
 
 def forward_children() -> list[dict]:
-    """同一个内部 ID 在同树重复出现，仍必须保留每个数组位置。"""
-
     remote = make_message("inner-remote", None, 100, "可以通过远程连接排查问题", sender_uid="u_inner")
     anchor = make_message("inner-anchor", None, 200, "这个讨论提到了情感锚点", sender_uid="u_original")
     nested = make_forward_message(
@@ -56,8 +50,6 @@ def forward_children() -> list[dict]:
 
 @dataclass
 class ForwardFixture:
-    """测试资源只存在临时目录，不读写真实聊天或 Evaluation。"""
-
     path: Path
     source: Path
     store: SQLiteCanonicalStore
@@ -103,8 +95,6 @@ def forward_fixture(tmp_path: Path) -> Iterator[ForwardFixture]:
 
 
 def search(fixture: ForwardFixture, keyword: str, **kwargs: object):
-    """只经生产 LexicalRetrieval，包含实际 FTS 与自动 context。"""
-
     return fixture.lexical.search(LexicalQuery(keyword=keyword, limit=50, **kwargs))
 
 
@@ -162,7 +152,6 @@ def test_time_scope_uses_forwarded_at_and_keeps_original_time_separate(forward_f
 
 
 def test_single_han_and_regular_term_preserve_forward_occurrences_and_scope(forward_fixture: ForwardFixture) -> None:
-    """组合词仍逐转发位置恢复正文，单字条件不能扩大外层群聊和转发时间范围。"""
     result = search(forward_fixture, "远程 连", session_ids=("qq:100",),
                     start_timestamp=10_000, end_timestamp=10_001, context_before=0, context_after=0)
     assert result.total_hits == 2
@@ -357,8 +346,6 @@ def test_duplicate_export_keeps_first_canonical_source_and_internal_tree(forward
 
 
 def test_multiple_forward_elements_have_independent_context(forward_fixture: ForwardFixture, tmp_path: Path) -> None:
-    """同一父消息的两个 forward elements 不代表同一份原始会话。"""
-
     fixture = forward_fixture
     root = make_forward_message("two-containers", 50_000, [make_message("left", None, 1, "左侧讨论")])
     root["content"]["elements"].append(
@@ -376,7 +363,6 @@ def test_multiple_forward_elements_have_independent_context(forward_fixture: For
 
 
 def test_single_han_recovers_forward_occurrences_without_preview(forward_fixture: ForwardFixture) -> None:
-    """单字也以真实转发位置恢复；时间按外层过滤，preview不能成为正文。"""
     result = forward_fixture.lexical.search(LexicalQuery(
         keyword="程", session_ids=("qq:100",), end_timestamp=15_000, limit=20,
         context_before=0, context_after=0,

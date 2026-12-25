@@ -13,8 +13,6 @@ from trivae.retrieval.structured import InvalidRetrievalQuery, LexicalIndexError
 
 
 class _LexicalRetrievalFixture(_StructuredRetrievalFixture):
-    """在 Structured fixture 上构建 FTS derived index 与自动 context。"""
-
     def setUp(self) -> None:
         super().setUp()
         self.index = SQLiteLexicalIndex(self.database_path)
@@ -27,8 +25,6 @@ class _LexicalRetrievalFixture(_StructuredRetrievalFixture):
 
 
 class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
-    """在 Structured fixture 上验证 FTS derived index 与自动 context。"""
-
     def test_fts5_rebuild_and_session_scoped_bounded_hits(self) -> None:
         self.assertTrue(self.stats.fts5_available)
         self.assertEqual(self.stats.indexed_messages, 8)
@@ -86,8 +82,6 @@ class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
         self.assertEqual(rebuilt.indexed_messages, 8)
 
     def test_new_canonical_message_requires_explicit_rebuild(self) -> None:
-        """导入新增 canonical fact 后，旧 FTS 必须显式暴露 stale 并 rebuild。"""
-
         new_export = write_export(
             Path(self.temporary.name),
             "session-a-followup(100).json",
@@ -116,8 +110,6 @@ class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
             LexicalQuery(keyword="alpha", limit=None)
 
     def test_missing_derived_meta_reports_lexical_index_error_before_canonical_revision(self) -> None:
-        """缺少 trivae_derived_meta 时，必须先抛出 LexicalIndexError 而非被 canonical_revision 抢先报错。"""
-
         import sqlite3
 
         from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
@@ -137,7 +129,6 @@ class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
             repo.close()
 
     def test_lexical_whitespace_terms_match_nonadjacent_and_reversed_terms(self) -> None:
-        """空格分隔词在 SQLite FTS5 中按非相邻、乱序 AND 匹配，而非整句短语。"""
         from trivae.bootstrap.application import create_application
 
         texts = ["alpha", "beta", "alpha middle beta", "beta alpha"]

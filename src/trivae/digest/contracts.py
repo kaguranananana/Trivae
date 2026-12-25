@@ -1,5 +1,3 @@
-"""日报的普通值契约，不依赖邮件客户端或模型 SDK。"""
-
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
@@ -16,8 +14,6 @@ CATEGORIES = {"tools": "项目与资料", "practice": "实操与踩坑经验", "
 
 @dataclass(frozen=True)
 class DigestSnapshot:
-    """同一 Canonical 读事务取得的数据与修订水位。"""
-
     revision: int
     start_timestamp: int
     end_timestamp: int
@@ -30,8 +26,6 @@ class DigestSnapshot:
 
 @dataclass(frozen=True)
 class DigestExcerpt:
-    """长原文分段后的模型输入；偏移始终指向原始正文。"""
-
     handle: str
     message: MessageProjection
     offset: int
@@ -40,13 +34,9 @@ class DigestExcerpt:
 
     @property
     def speaker_display(self) -> str:
-        """每条片段统一使用自身消息的规范化真实昵称，不跨消息缓存也不暴露内部 user_id。"""
-
         return normalize_speaker_name(self.message.sender_name)
 
     def to_dict(self) -> dict[str, object]:
-        """保留回复与转发归属，避免把上下文误报为今日的新发言。"""
-
         return {
             "id": self.handle,
             "message_id": self.message.internal_message_id,
@@ -68,14 +58,10 @@ class DigestExcerpt:
 
 
 def local_time(timestamp: int) -> str:
-    """邮件统一使用北京时间，不读取执行机器的默认时区。"""
-
     return datetime.fromtimestamp(timestamp / 1000, TIMEZONE).isoformat(timespec="seconds")
 
 
 def normalize_speaker_name(raw: str | None) -> str:
-    """规范化群发言人展示名：保留真实群昵称，折叠换行与多余空白，缺失时回落占位。"""
-
     if not raw:
         return "未知发言人"
     cleaned = " ".join(raw.split())
@@ -88,8 +74,6 @@ def classify_digest_item(
     merged: bool,
     priority_session_ids: Collection[str],
 ) -> tuple[bool, bool, int]:
-    """单一真源判定条目归属：(is_cross_group_merged, is_priority_group_item, sort_rank)。"""
-
     unique_sessions = tuple(dict.fromkeys(sid for sid in session_ids if sid))
     is_cross_group = bool(merged) and len(unique_sessions) > 1
     priority_set = (
@@ -111,8 +95,6 @@ _NON_RETRYABLE_ERROR_CODES = QUOTA_TERMINAL_ERROR_CODES | frozenset({
 
 
 def is_retryable_provider_error(exc: CompletionProviderError) -> bool:
-    """区分可自动退避重试的上游临时限流/5xx/中途断流与不可恢复的鉴权/余额/参数错误。"""
-
     if exc.stops_inference:
         return False
     obs = exc.completion_observation
@@ -133,8 +115,6 @@ def is_retryable_provider_error(exc: CompletionProviderError) -> bool:
 
 
 def retry_after_seconds(exc: CompletionProviderError) -> float | None:
-    """读取上游 HTTP Retry-After 数值秒数并限制在安全退避区间内。"""
-
     response = getattr(exc.__cause__, "response", None)
     headers = getattr(response, "headers", None)
     raw = headers.get("retry-after") if isinstance(headers, Mapping) else None

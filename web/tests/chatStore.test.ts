@@ -26,13 +26,6 @@ const createdConversation = {
 
 const streamLines: object[] = [
   { type: 'stream.started', request_id: 'request-1', conversation_id: 'conv-1' },
-  {
-    type: 'route.completed',
-    sequence: 1,
-    route: 'planned_execution',
-    duration_ms: 12,
-    metadata: { reason: '多阶段调查', confidence: 0.95, source: 'rule' },
-  },
   { type: 'thinking.started', sequence: 2 },
   { type: 'thinking.delta', sequence: 3, content: '分析问题', thinking_visibility: 'public_summary' },
   { type: 'thinking.completed', sequence: 4 },
@@ -71,7 +64,6 @@ const streamLines: object[] = [
 describe('chat store stream routing', () => {
   it('keeps the latest navigation when earlier detail responses arrive late', async () => {
     setActivePinia(createPinia())
-    // A先请求、B后请求，但B先完成；最终仍应显示B。
     let resolveA!: (response: Response) => void
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const id = String(input).split('/').pop()
@@ -118,13 +110,8 @@ describe('chat store stream routing', () => {
     expect(isAssistant && assistant.answer).toBe('最终回答')
     expect(isAssistant && assistant.traceId).toBe('trace-1')
     const blocks: ProcessBlock[] = isAssistant ? assistant.blocks : []
-    expect(blocks.map((block) => block.kind)).toEqual(['route', 'thinking', 'tool'])
-    const route = blocks[0]
-    const routeReason = route?.kind === 'route' ? route.reason : null
-    expect(routeReason).toBe('多阶段调查')
-    const routeConfidence = route?.kind === 'route' ? route.confidence : null
-    expect(routeConfidence).toBe(0.95)
-    const tool = blocks[2]
+    expect(blocks.map((block) => block.kind)).toEqual(['thinking', 'tool'])
+    const tool = blocks[1]
     const toolProjection = tool?.kind === 'tool' ? tool.resultProjection : null
     expect(toolProjection?.result.total_items).toBe(5)
   })
@@ -171,7 +158,6 @@ describe('chat store stream routing', () => {
   it('keeps stream writes in owner buffer when the user switches conversations', async () => {
     const chat = useChatStore()
     chat.newChat({ mode: 'all' })
-    // 模拟另一个 conversation 已打开：send 时事件流慢速到达
     const pending: Array<(event: StreamEvent) => void> = []
     const existing = vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
@@ -197,7 +183,6 @@ describe('chat store stream routing', () => {
     }))
     const sendPromise = chat.send('问题', { mode: 'all' })
     await vi.waitFor(() => expect(chat.buffers['conv-1']).toBeDefined())
-    // 切到别的 buffer（模拟切换 conversation）
     chat.buffers['conv-other'] = {
       key: 'conv-other',
       conversationId: 'conv-other',
@@ -207,16 +192,14 @@ describe('chat store stream routing', () => {
       loaded: true,
     }
     chat.currentKey = 'conv-other'
-    // stream 事件持续写回 owner（conv-1），而不是当前显示的 conv-other
     const push = (event: StreamEvent | StreamEnvelope) => pending[0]?.(event as StreamEvent)
-    push({ type: 'route.completed', sequence: 1, route: 'standard_execution', metadata: { reason: '简单查询' } })
-    // 读循环是异步的；等事件真正写回 owner buffer。
+    push({ type: 'thinking.started', sequence: 1 })
     await vi.waitFor(() => {
       const ownerBuffer = chat.buffers['conv-1']
       const ownerAssistant = ownerBuffer?.items[1]
       const ownerBlocks: ProcessBlock[] =
         ownerAssistant && ownerAssistant.role === 'assistant' ? ownerAssistant.blocks : []
-      expect(ownerBlocks.map((block) => block.kind)).toEqual(['route'])
+      expect(ownerBlocks.map((block) => block.kind)).toEqual(['thinking'])
       expect(chat.buffers['conv-other']?.items).toHaveLength(0)
     })
     push({ type: 'stream.end', request_id: 'x', status: 'completed' })
@@ -257,7 +240,6 @@ describe('chat store stream routing', () => {
     await chat.openConversation('conv-all')
     await chat.send('最近两天大家都在聊什么', selectedScope)
 
-    // selector scope 与旧会话不一致时，创建和查询必须共同使用新 scope 快照。
     expect(requestBodies).toEqual([
       { scope: selectedScope },
       expect.objectContaining({
@@ -274,7 +256,6 @@ describe('chat store stream routing', () => {
     const chat = useChatStore()
     const selectedScope = {
       mode: 'sessions' as const,
-      // 顺序差异不应改变 session 集合语义。
       session_ids: ['qq:2', 'qq:1'],
     }
     const persistedScope = {
@@ -292,7 +273,6 @@ describe('chat store stream routing', () => {
         return new Response(JSON.stringify({
           ...createdConversation,
           conversation_id: 'conv-scoped',
-          // 真实 API 投影的是编译后的 ExecutionScope，包含默认容量和显式 null 时间边界。
           scope: persistedScope,
         }))
       }
@@ -441,7 +421,6 @@ describe('chat store stream routing', () => {
     expect(chat.currentKey).toBe(draftBufferKey({ mode: 'sessions', session_ids: ['s1'] }))
     expect(chat.currentBuffer?.scope).toEqual({ mode: 'sessions', session_ids: ['s1'] })
 
-    // 两个 draft 独立存在；回到 all 时草稿内容与 scope 不被 session 草稿覆写。
     chat.buffers[draftBufferKey({ mode: 'all' })]!.items.push({
       id: 'user-1',
       role: 'user',
@@ -483,7 +462,6 @@ describe('chat store stream routing', () => {
     const sendPromise = chat.send('A 范围的问题', { mode: 'all' })
     await vi.waitFor(() => expect(resolveCreate).not.toBeNull())
 
-    // create await 期间切到 session B：B 拿到自己的 draft，不受 A 的 create 影响。
     chat.newChat({ mode: 'sessions', session_ids: ['s2'] })
     expect(chat.currentKey).toBe(draftBufferKey({ mode: 'sessions', session_ids: ['s2'] }))
     expect(chat.currentBuffer?.scope).toEqual({ mode: 'sessions', session_ids: ['s2'] })
@@ -491,7 +469,6 @@ describe('chat store stream routing', () => {
     resolveCreate!(new Response(JSON.stringify(createdConversation), { status: 201 }))
     await sendPromise
 
-    // A 的 draft 被 rename 为正式 conversation buffer；B draft 保持原样。
     expect(chat.buffers['conv-1']).toBeDefined()
     expect(chat.buffers[draftBufferKey({ mode: 'sessions', session_ids: ['s2'] })]).toBeDefined()
     expect(chat.buffers[draftBufferKey({ mode: 'all' })]).toBeUndefined()
@@ -526,9 +503,7 @@ describe('chat store stream routing', () => {
       created.push(conversationId)
     })
 
-    // create 转正后立刻回调，UI 可在 stream 结束前写入 URL。
     expect(created).toEqual(['conv-1'])
-    // follow-up 复用同一 conversation，不再触发 onCreated。
     await chat.send('第二条消息', { mode: 'all' }, undefined, (conversationId) => {
       created.push(conversationId)
     })

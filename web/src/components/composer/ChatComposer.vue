@@ -1,5 +1,4 @@
 <script setup lang="ts">
-/** 输入框：按对话隔离草稿与引用追问，自动增高，中文组字期间不会发送。 */
 import { computed, nextTick, ref, watch } from 'vue'
 import type { FollowUpQuote, FollowUpQuoteRequestDTO } from '@/types/contracts'
 
@@ -7,7 +6,6 @@ const props = defineProps<{
   disabled?: boolean
   busy?: boolean
   running: boolean
-  calibrating?: boolean
   centered?: boolean
   contextKey?: string | object | null
 }>()
@@ -19,7 +17,6 @@ const draft = ref('')
 const pendingQuote = ref<FollowUpQuote | null>(null)
 const textarea = ref<HTMLTextAreaElement | null>(null)
 const composing = ref(false)
-// 草稿与待发送引用均按 scope draft / conversation key 隔离，切换对话互不串线。
 const drafts = new Map<string | object, string>()
 const quotes = new Map<string | object, FollowUpQuote | null>()
 
@@ -29,9 +26,7 @@ const quickFollowUps = [
 ]
 
 const statusText = computed(() => {
-  if (props.running) {
-    return props.calibrating ? '初稿已生成，正在核验来源与链接…' : '正在检索与整理…'
-  }
+  if (props.running) return '正在检索与整理…'
   if (props.busy) return '正在处理中…'
   if (pendingQuote.value) return '将顺着引用线索继续查找'
   return ''

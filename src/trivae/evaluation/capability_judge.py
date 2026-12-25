@@ -1,4 +1,3 @@
-"""Prepare and parse offline, evidence-aware capability reviews (eval-rubric-v3 and pairwise)."""
 from __future__ import annotations
 
 import json
@@ -283,7 +282,6 @@ def _enrich_reference_evidence(
 
 
 def _compact_answer_for_judge(artifact: Mapping[str, Any], *, strip_run_id: bool = False) -> dict[str, Any]:
-    """Keep lossless user-facing answer blocks and lean evidence links without repeating DB snapshots."""
     evidence_links: list[dict[str, Any]] = []
     for item in artifact.get("evidence_items", ()):
         if not isinstance(item, Mapping):
@@ -335,7 +333,6 @@ def _rehydrate_cited_messages(
     con: sqlite3.Connection,
     check_scope: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Re-read cited messages, ±3 neighbors (including same-ms peers), and far-reply targets from frozen DB."""
     tz = _resolve_timezone(case.time_context)
     user_cache, session_cache = _load_display_caches(con)
     msg_cols = _table_columns(con, "messages")
@@ -437,7 +434,6 @@ def _rehydrate_cited_messages(
                 for ctx_msg in context_msgs:
                     _register_node(ctx_msg, cited=(ctx_msg["internal_message_id"] == mid))
 
-                # Resolve reply target even when it sits far outside the ±3 neighbor window.
                 reply_source_id = record.get("reply_to_source_message_id")
                 if isinstance(reply_source_id, str) and reply_source_id.strip() and has_source_mid:
                     target_msg = next(
@@ -462,7 +458,6 @@ def _rehydrate_cited_messages(
 
                 cited_records[mid] = record
 
-    # Build deduplicated per-session chronological evidence threads for compact v3/pairwise prompts.
     by_session: dict[str, list[dict[str, Any]]] = {}
     for node_id, node in dedup_nodes.items():
         enriched_node = dict(node)
@@ -500,7 +495,6 @@ def build_review_payload(
     rubric_version: str = RUBRIC_VERSION_V3,
     check_scope: bool = True,
 ) -> dict[str, Any]:
-    """Single source of truth for constructing offline eval-rubric-v3 Judge inputs."""
     if rubric_version not in RUBRIC_VERSIONS:
         raise EvaluationContractError(f"unsupported capability judge rubric: {rubric_version}")
     tz = _resolve_timezone(case.time_context)
@@ -540,7 +534,6 @@ def prepare_review_input(
     database: Path,
     rubric_version: str = RUBRIC_VERSION_V3,
 ) -> dict[str, Any]:
-    """Read the complete saved answer and rehydrate its cited messages, including alternatives to GT."""
     if run.terminal_status != "completed" or run.query_result is None:
         raise EvaluationContractError("quality judge requires a completed run")
     if (run.case_id, run.case_version, run.snapshot_id) != (case.case_id, case.version, case.dataset_snapshot.snapshot_id):
@@ -595,7 +588,6 @@ def prepare_pairwise_input(
     con: sqlite3.Connection,
     check_scope: bool = True,
 ) -> dict[str, Any]:
-    """Build an anonymized blind pairwise input sharing one deduplicated frozen evidence timeline."""
     tz = _resolve_timezone(case.time_context)
     user_cache, session_cache = _load_display_caches(con)
     _, threads = _rehydrate_cited_messages(
@@ -629,7 +621,6 @@ def compute_adjudication_priority(
     scores: Mapping[str, int | str],
     diagnostics: Sequence[Mapping[str, object]],
 ) -> str:
-    """Tier human review priority so isolated local moderate issues do not flood the adjudication queue."""
     values = list(scores.values())
     has_unknown = any(v == "unknown" for v in values)
     has_low_score = any(isinstance(v, int) and not isinstance(v, bool) and v <= 1 for v in values)
@@ -657,7 +648,6 @@ def parse_review(
     judge_identity: str,
     rubric_version: str = RUBRIC_VERSION_V3,
 ) -> EvaluationReview:
-    """Validate an eval-rubric-v3 (3-axis) review and preserve concrete issues as structured data."""
     expected_axes = axes_for_rubric(rubric_version)
     try:
         value = json.loads(output)
@@ -744,7 +734,6 @@ def parse_pairwise_judgment(
     arm_b: str,
     judge_identity: str,
 ) -> dict[str, object]:
-    """Validate one blind pairwise A/B judgment and map anonymized A/B choices back to arm names."""
     try:
         value = json.loads(output)
         overall_winner = value["overall_winner"]
@@ -804,7 +793,6 @@ def aggregate_position_swapped_pairwise(
     forward: Mapping[str, Any],
     reverse: Mapping[str, Any],
 ) -> dict[str, object]:
-    """Combine (A=arm1, B=arm2) and (A=arm2, B=arm1) pairwise judgments to cancel position bias."""
     if forward.get("case_id") != reverse.get("case_id"):
         raise EvaluationContractError("position-swapped pairwise judgments must belong to the same case")
     if (forward.get("arm_a"), forward.get("arm_b")) != (reverse.get("arm_b"), reverse.get("arm_a")):

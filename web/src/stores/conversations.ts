@@ -1,10 +1,3 @@
-/**
- * Conversation 侧栏数据（list/rename/delete）。
- *
- * 列表请求是 selector-scoped：后端在 scope 过滤后再排序、limit；
- * 前端不再对全局最近列表做客户端过滤。generation guard 保证 A→B 切换时
- * 延迟到达的 A response 不能覆盖 B 的列表。
- */
 
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
@@ -28,7 +21,6 @@ function groupLabel(updatedAtIso: string): string {
   return '更早'
 }
 
-/** 把合法 ScopeRequest 编译为 bounded list selector；primary navigation 只产生 all 或单 session。 */
 function toListSelector(scope: ScopeRequest): { scopeMode: 'all' | 'sessions'; sessionId?: string } {
   if (scope.mode === 'all') return { scopeMode: 'all' }
   const sessionIds = normalizeSessionIds(scope.session_ids)

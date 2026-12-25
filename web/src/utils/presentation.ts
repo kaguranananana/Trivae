@@ -2,13 +2,10 @@ import type { AssistantItem } from '@/stores/chat'
 import type { AnswerBlockDTO, SourceItem } from '@/types/contracts'
 import { extractInlineCitationIndices, formatInlineCitationsForCopy } from '@/utils/markdown'
 
-/** 已知协议状态的中文展示；原始字段仍保存在运行详情。 */
 const limitationLabels: Record<string, string> = {
   insufficient_evidence: '可恢复文本中未命中，现有材料不足以判断完整范围。',
-  calibration_aborted: '来源核验已中止，以上为核验前的草稿回答。',
 }
 
-/** 屏蔽日常阅读中无意义的防御性覆盖/转发提示（原始字段仍在运行详情 TraceFooter 中保留）。 */
 const HIDDEN_DEFENSIVE_LIMITATIONS = new Set([
   'tool_result_partial',
   'retrieval_partial',
@@ -27,7 +24,6 @@ const SEARCH_TOOL_NAMES = new Set([
 ])
 
 export function readableLimitations(values: readonly string[]): string[] {
-  // 去重与过滤只发生在展示层，原始限制与其顺序仍留在回答对象与运行详情中。
   const readable: string[] = []
   for (const value of values) {
     if (HIDDEN_DEFENSIVE_LIMITATIONS.has(value)) continue
@@ -385,7 +381,7 @@ const toolLabels: Record<string, string> = {
   lexical_search: '搜索关键词', semantic_search: '查找相关讨论', hybrid_search: '混合检索', search_messages: '搜索消息',
   get_recent_messages: '读取近期消息', get_message_context: '查看消息上下文',
   get_schema: '查看数据结构', find_members: '查找群成员', execute_sql: '统计与查询', run_sql: '统计与查询',
-  search_memory: '检索长期记忆', web_search: '联网搜索', web_fetch: '读取网页',
+  web_search: '联网搜索', web_fetch: '读取网页',
 }
 
 export function toolLabel(name: string): string {

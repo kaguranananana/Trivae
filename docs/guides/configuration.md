@@ -50,7 +50,6 @@ Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两�
 | `TRIVAE_RUN_TOOL_EVIDENCE_PERCENT` | `25` | 单次 Run 证据池占 context 的百分比 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_CAP` | `256000` | 单次 Run 证据池预算上限 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_BUDGET` | 未配置 | 显式覆盖单次 Run 的证据池预算 |
-| `TRIVAE_ANSWER_CALIBRATION_ENABLED` | `false` | 可选开启独立二次证据核验校准阶段（设为 `true` 开启；DeepSeek 纯空白终态恢复默认独立生效） |
 | `TRIVAE_REASONING_EFFORT` | 未配置（沿用模型原生默认） | 覆盖已具备思考强度能力的 API key 模型 `reasoning_effort`（按 `models.yaml` 中从 `/models` 拉取的 `capabilities.supported_reasoning_efforts` 校验；对不支持思考强度的模型或订阅模式自动忽略，对超出支持列表的值显式失败） |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。

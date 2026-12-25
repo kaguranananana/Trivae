@@ -38,11 +38,6 @@ vi.mock('@/api/admin', () => ({
     events: vi.fn(),
     notifications: vi.fn(),
     sendTestMail: vi.fn(),
-    memoryEntries: vi.fn(),
-    memoryDetail: vi.fn(),
-    expireMemories: vi.fn(),
-    setMemoryStatus: vi.fn(),
-    rollbackMemoryRevision: vi.fn(),
   },
 }))
 
@@ -87,7 +82,6 @@ const mockOverview = {
       max_tool_rounds: 6,
       reasoning_effort: 'medium',
       api_reasoning_effort: null as string | null,
-      answer_calibration_enabled: true,
     },
     onebot: {
       reply_paused: false,
@@ -101,9 +95,9 @@ const mockOverview = {
     },
   },
   effective_models: {
-    web: { status: 'ready' as const, profile_id: 'gpt-6.2-sol', provider: 'chatgpt-plan', model: 'gpt-6.2-sol', max_tool_rounds: 6, reasoning_effort: 'medium' as string | null, answer_calibration_enabled: true },
-    onebot: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null, answer_calibration_enabled: true },
-    digest: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null, answer_calibration_enabled: true },
+    web: { status: 'ready' as const, profile_id: 'gpt-6.2-sol', provider: 'chatgpt-plan', model: 'gpt-6.2-sol', max_tool_rounds: 6, reasoning_effort: 'medium' as string | null },
+    onebot: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null },
+    digest: { status: 'ready' as const, profile_id: 'deepseek-flash', provider: 'deepseek', model: 'deepseek-flash', max_tool_rounds: 6, reasoning_effort: 'low' as string | null },
   },
   semantic_job: { running: false, last_started_at_ms: null, last_finished_at_ms: null, last_result: null, last_error: null },
   notifications: { mail_configured: true, mail_env_source: '.env.alert', recipient: 'admin@example.com', smtp_host: 'smtp.qq.com', mail_error: null, monitor_state: {} },
@@ -657,7 +651,6 @@ describe('AdminConsole', () => {
     expect(apiSelect.text()).toContain('跟随模型默认（low）')
     expect(apiSelect.text()).toContain('max')
     expect(chatgptSelect.text()).not.toContain('max')
-    expect(wrapper.get('[data-testid="admin-calibration-select"]').text()).toContain('关闭（默认）')
 
     // 未触碰推理强度而仅改工具轮数时，不得将环境继承的 high 冻结写入 models.yaml。
     res.effective_models.onebot.reasoning_effort = 'high'
@@ -690,70 +683,6 @@ describe('AdminConsole', () => {
         }),
       }),
     )
-    wrapper.unmount()
-  })
-
-  it('navigates to long-term memory tab, inspects detail, expires stale entries, and rolls back revision', async () => {
-    const sampleEntry = {
-      entry_id: 'mem_demo_1',
-      session_id: 'qq:31001',
-      session_name: '测试研发群',
-      kind: 'dynamic' as const,
-      title: 'GLM5.4 实测体验',
-      conclusion: '思考耗时偏长且指令遵循有波动。',
-      points: ['实测思考时间长', '参考图配色未遵守'],
-      discussion: null,
-      as_of: '2026-12-03',
-      may_expire: true,
-      ttl_days: 21,
-      stale: false,
-      status: 'active' as const,
-      superseded_by: null,
-      source_message_ids: ['qq:31001:1', 'qq:31001:2'],
-      created_at: '2026-12-15T10:00:00+08:00',
-      updated_at: '2026-12-15T10:00:00+08:00',
-    }
-    vi.mocked(adminApi.memoryEntries).mockResolvedValue({
-      initialized: true,
-      total: 1,
-      sessions: [{ session_id: 'qq:31001', name: '测试研发群' }],
-      items: [sampleEntry],
-      recent_runs: [],
-    })
-    vi.mocked(adminApi.memoryDetail).mockResolvedValue({
-      entry: sampleEntry,
-      revisions: [
-        {
-          revision_id: 7,
-          entry_id: 'mem_demo_1',
-          session_id: 'qq:31001',
-          action: 'create',
-          summary: '新增实测卡片',
-          created_at: '2026-12-15T10:00:00+08:00',
-        },
-      ],
-    })
-    vi.mocked(adminApi.expireMemories).mockResolvedValue({ initialized: true, expired: 1 })
-    vi.mocked(adminApi.rollbackMemoryRevision).mockResolvedValue({
-      status: 'rolled_back',
-      entry: { ...sampleEntry, status: 'archived' },
-    })
-
-    const wrapper = mount(AdminConsole)
-    await flushPromises()
-    await wrapper.get('[data-testid="admin-nav-memory"]').trigger('click')
-    await flushPromises()
-
-    expect(wrapper.find('[data-testid="admin-tab-memory"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="admin-memory-detail"]').text()).toContain('GLM5.4 实测体验')
-
-    await wrapper.get('[data-testid="admin-memory-expire-btn"]').trigger('click')
-    await flushPromises()
-    expect(adminApi.expireMemories).toHaveBeenCalledTimes(1)
-
-    expect(wrapper.get('[data-testid="admin-memory-rollback-7"]').trigger('click')).toBeTruthy()
-    await flushPromises()
-    expect(adminApi.rollbackMemoryRevision).toHaveBeenCalledWith(7)
     wrapper.unmount()
   })
 

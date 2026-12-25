@@ -1,8 +1,4 @@
 <script setup lang="ts">
-/**
- * 顶栏群聊范围下拉切换器：数据只来自 GET /api/source-sessions。
- * 支持点击或键盘展开、搜索过滤、选择「全部群聊」或单个群聊。
- */
 import { computed, nextTick, ref, watch } from 'vue'
 import { onClickOutside, useEventListener } from '@vueuse/core'
 import { storeToRefs } from 'pinia'

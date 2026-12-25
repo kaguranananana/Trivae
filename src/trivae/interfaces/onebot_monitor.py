@@ -1,5 +1,3 @@
-"""OneBot 实时采集掉线巡检与防抖邮件告警（复用 Trivae SMTP 发件通道）。"""
-
 from __future__ import annotations
 
 import argparse
@@ -24,8 +22,6 @@ DEFAULT_OFFLINE_THRESHOLD_MINUTES = 15
 
 @dataclass(frozen=True)
 class OneBotMonitorSettings:
-    """单次巡检与告警配置。"""
-
     health_url: str = DEFAULT_ONEBOT_HEALTH_URL
     state_file: Path = DEFAULT_MONITOR_STATE_PATH
     offline_minutes: int = DEFAULT_OFFLINE_THRESHOLD_MINUTES
@@ -36,8 +32,6 @@ class OneBotMonitorSettings:
 
 @dataclass(frozen=True)
 class OneBotMonitorResult:
-    """一次巡检的可观测结果。"""
-
     status: str
     action: str
     offline_minutes_elapsed: float | None = None
@@ -160,8 +154,6 @@ def check_onebot_health_and_notify(
     probe_fn: Callable[[str], dict[str, Any]] = probe_onebot_health,
     send_mail_fn: Callable[..., str] = send_digest_mail,
 ) -> OneBotMonitorResult:
-    """执行单次健康巡检并在持续断线超阈值时发邮件告警。"""
-
     current = datetime.now(TIMEZONE) if now is None else now.astimezone(TIMEZONE)
     now_ts = current.timestamp()
     state = _load_state(settings.state_file)
@@ -241,8 +233,6 @@ def check_onebot_health_and_notify(
 
 
 def configure_onebot_check_health_parser(subparsers: Any) -> None:
-    """注册 ``trivae onebot check-health`` 子命令。"""
-
     check = subparsers.add_parser(
         "check-health",
         help="Check OneBot receiver health and send an email alert if offline past threshold",

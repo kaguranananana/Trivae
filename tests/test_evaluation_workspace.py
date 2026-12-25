@@ -1,4 +1,3 @@
-"""Managed evaluation workspace lifecycle and cleanup contracts."""
 from __future__ import annotations
 
 import json

@@ -24,7 +24,6 @@ describe('conversation reading position', () => {
     await nextTick()
     expect(element.scrollTop).toBe(1500)
 
-    // 用户上滚后，新数据不能抢走正在阅读的位置。
     element.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }))
     element.scrollTop = 240
     element.dispatchEvent(new Event('scroll'))

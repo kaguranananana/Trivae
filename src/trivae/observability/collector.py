@@ -1,5 +1,3 @@
-"""Trace capture boundary、RuntimeEvent mapper 与 Tool operation context。"""
-
 from __future__ import annotations
 
 import logging
@@ -53,7 +51,7 @@ _TERMINAL_BUDGET_FIELDS = (
 
 
 class TraceCaptureError(ValueError):
-    """payload 无法在 bounded/redacted capture boundary 中安全投影。"""
+    pass
 
 
 def utc_now() -> str:
@@ -62,8 +60,6 @@ def utc_now() -> str:
 
 @dataclass(frozen=True)
 class CapturePolicy:
-    """normal/debug 两档 bounded capture policy，不扩展 Data Access Scope。"""
-
     profile: TraceProfile
     max_string_length: int
     max_items: int
@@ -143,8 +139,6 @@ class CapturePolicy:
 
 
 class TraceCollector:
-    """为单次 Query 分配 event identity/sequence，并持久化安全 payload。"""
-
     schema_version = 1
 
     def __init__(
@@ -204,7 +198,6 @@ class TraceCollector:
         occurred_at: str | None = None,
     ) -> NormalizedQueryEvent | None:
         with self._lock:
-            # 终态事件（completed/failed/aborted）一旦落盘，忽略已取消后台工作线程滞后补写的残余事件。
             if self._terminated:
                 return None
             self._sequence += 1
@@ -265,8 +258,6 @@ class TraceCollector:
 
 @dataclass(frozen=True)
 class TraceOperationContext:
-    """RuntimeContext/Tool 之间传递的本地 operation parent。"""
-
     collector: TraceCollector
     operation_id: str
     parent_operation_id: str | None = None
@@ -281,8 +272,6 @@ class TraceOperationContext:
 
 
 class TraceableAgentRuntime(AgentRuntime):
-    """把 RuntimeEvent 或 run-only runtime 投影进当前 Trace，不改变 Runtime 结果。"""
-
     def __init__(
         self,
         runtime: AgentRuntime,

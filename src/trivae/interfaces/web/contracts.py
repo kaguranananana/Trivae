@@ -1,8 +1,3 @@
-"""Local Web API 的请求/响应 DTO 与 scope 编译。
-
-scope 只能由后端从 bounded DTO 构造，前端不能传任意 ExecutionScope 字段。
-"""
-
 from __future__ import annotations
 
 from typing import Literal
@@ -15,8 +10,6 @@ from trivae.config.model_capabilities import is_valid_reasoning_effort
 
 
 class ScopeRequest(BaseModel):
-    """Web scope 选择；``all`` 表示全部聊天，``sessions`` 必须携带非空 session ids。"""
-
     mode: Literal["all", "sessions"] = "all"
     session_ids: list[str] | None = None
     start_timestamp: int | None = None
@@ -26,8 +19,6 @@ class ScopeRequest(BaseModel):
     @field_validator("session_ids")
     @classmethod
     def _validate_session_ids(cls, value: list[str] | None) -> list[str] | None:
-        """只接受非空字符串 id 列表；禁止伪造通配符。"""
-
         if value is None:
             return None
         normalized = [item.strip() for item in value]
@@ -36,8 +27,6 @@ class ScopeRequest(BaseModel):
         return normalized
 
     def to_scope(self) -> ExecutionScope:
-        """编译为 trusted ExecutionScope；非法取值显式失败，不猜测默认权限。"""
-
         if self.mode == "all":
             allowed: tuple[str, ...] | None = None
         else:
@@ -56,18 +45,14 @@ class ScopeRequest(BaseModel):
 
 
 class WebScopeError(ValueError):
-    """Web scope DTO 无法编译为 trusted ExecutionScope。"""
+    pass
 
 
 class ConversationCreateRequest(BaseModel):
-    """New Chat 请求：先创建 conversation，再在其上发送 query。"""
-
     scope: ScopeRequest
 
 
 class ConversationRenameRequest(BaseModel):
-    """更新会话请求：支持 rename title 与 archive/unarchive。"""
-
     title: str | None = Field(default=None, min_length=1, max_length=120)
     archived: bool | None = None
 
@@ -79,8 +64,6 @@ class ConversationRenameRequest(BaseModel):
 
 
 class FollowUpQuoteRequest(BaseModel):
-    """划词/分块引用追问载荷；仅传文本与历史来源序号，具体消息锚点由后端从可信存储解析。"""
-
     text: str = Field(min_length=1, max_length=2000)
     source_message_ordinal: int | None = Field(default=None, ge=0)
     source_indices: list[int] = Field(default_factory=list, max_length=10)
@@ -106,8 +89,6 @@ class FollowUpQuoteRequest(BaseModel):
 
 
 class QueryStreamRequest(BaseModel):
-    """流式 Query 请求；scope/conversation 与 Application 契约一一对应。"""
-
     query: str = Field(min_length=1)
     scope: ScopeRequest
     conversation_id: str | None = Field(default=None, min_length=1)
@@ -137,6 +118,4 @@ class QueryStreamRequest(BaseModel):
 
 
 class QueryStopRequest(BaseModel):
-    """Stop 请求：按 request_id 取消运行中的 query。"""
-
     request_id: str = Field(min_length=1)

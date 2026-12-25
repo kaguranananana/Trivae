@@ -24,7 +24,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [系统架构总览](architecture/overview.md) | Canonical Store、检索工具矩阵、Router / Planner / Runtime、Calibration、Evidence 与 Trace |
+| [系统架构总览](architecture/overview.md) | Canonical Store、检索工具矩阵、Runtime、Evidence 与 Trace |
 | [Semantic 增量索引](architecture/semantic-incremental-index.md) | 位置变更追踪、安全重切段、精确向量复用与事务发布机制 |
 
 ## 评测体系（`evaluation/`）

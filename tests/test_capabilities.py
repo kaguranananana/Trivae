@@ -19,8 +19,6 @@ from trivae.retrieval.structured import LexicalQuery
 
 
 class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
-    """验证 Tool wrapper 不复制 Retrieval 逻辑，并继承 trusted scope。"""
-
     def setUp(self) -> None:
         super().setUp()
         self.capability = SearchMessagesCapability(self.lexical)
@@ -42,7 +40,6 @@ class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
         envelope = self.registry.invoke("search_messages", request, scope)
 
         self.assertEqual(self.registry.names(), ("search_messages",))
-        # Planner 的用途描述必须来自当前注册的 Capability，而非另一个静态工具表。
         self.assertEqual(self.registry.metadata(), (self.capability.metadata,))
         self.assertEqual(envelope.status, "ok")
         self.assertIsNotNone(envelope.data)
@@ -55,8 +52,6 @@ class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
         self.assertNotIn("raw_payload_json", str(envelope.to_dict()))
 
     def test_default_lexical_search_returns_all_31_hits(self) -> None:
-        """默认查询不能把 31 条命中硬截成 20 条。"""
-
         export = write_export(
             Path(self.temporary.name),
             "limit-regression(100).json",
@@ -73,7 +68,6 @@ class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
             peer_uid=None,
             version="5.5.64",
         )
-        # 重新导入 canonical facts，并显式重建 derived lexical index。
         SharedImporter(self.store).import_paths([export])
         self.index.rebuild()
 
@@ -120,8 +114,6 @@ class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
         self.assertEqual(outside_time.error.code, "SCOPE_VIOLATION")
 
     def test_relative_time_is_resolved_from_archive_latest_and_traced(self) -> None:
-        """模型只提交相对 contract；Capability 根据 archive latest 写入绝对 query snapshot。"""
-
         request = SearchMessagesInput(
             keyword="alpha",
             session_ids=("qq:100",),
@@ -172,8 +164,6 @@ class CapabilityContractTests(_LexicalRetrievalFixture, unittest.TestCase):
         self.assertEqual(over_bound.error.code, "INVALID_ARGUMENT")
 
     def test_provider_shape_violations_are_not_normalized(self) -> None:
-        """DeepSeek 风格的非法字段继续显式失败，不自动修正或扩大 scope。"""
-
         invalid_cases = (
             ("keyword_type", {"keyword": ["alpha"]}),
             ("empty_session_ids", {"keyword": "alpha", "session_ids": ()}),

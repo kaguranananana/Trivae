@@ -1,5 +1,4 @@
 <script setup lang="ts">
-/** 对话框内联模型与推理档位选择器：点开即切，不跳转管理后台。 */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '@/api/client'
 import type { ChatModelProfileDTO, ChatModelSelection, ChatModelsResponseDTO } from '@/types/contracts'
@@ -34,7 +33,6 @@ function readStored(): ChatModelSelection | null {
     const parsed = JSON.parse(raw) as { version?: unknown; profileId?: unknown; reasoningEffort?: unknown } | null
     if (!parsed || typeof parsed !== 'object') return null
     const profileId = typeof parsed.profileId === 'string' && parsed.profileId.trim() ? parsed.profileId.trim() : null
-    // v1 缓存会在选模型时自动写入旧默认档位；升级到 v2 时仅保留模型选择、丢弃旧自动档位，避免继续注入人为默认值。
     const isV2 = parsed.version === STORAGE_VERSION
     if (!isV2) migratedLegacyStorage = true
     const reasoningEffort = isV2 && typeof parsed.reasoningEffort === 'string' && parsed.reasoningEffort.trim()
@@ -54,7 +52,7 @@ function writeStored(selection: ChatModelSelection | null): void {
     }
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: STORAGE_VERSION, ...selection }))
   } catch {
-    // 忽略受限存储环境
+    return
   }
 }
 
@@ -71,7 +69,6 @@ const activeProfile = computed<ChatModelProfileDTO | null>(() => {
     const serverDefault = list.find(p => p.id === catalog.value?.active_profile_id)
     if (serverDefault) return serverDefault
   }
-  // 升级前仅通过环境变量指定的模型没有 profile_id，不得误标目录里的第一个模型为当前模型。
   if (catalog.value?.active_model && !catalog.value.active_profile_id) {
     return null
   }
@@ -159,7 +156,7 @@ async function refresh(): Promise<void> {
     catalog.value = await api.models()
     reconcileWithCatalog()
   } catch {
-    // 非阻塞，保留现有展示
+    return
   } finally {
     loading.value = false
   }

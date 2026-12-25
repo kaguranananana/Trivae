@@ -1,5 +1,3 @@
-"""订阅 Provider 配置、登录状态和独立 Evaluation 工具边界回归测试。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -28,16 +26,11 @@ from trivae.query.runtime.budget import ToolResultBudgetConfig
 
 
 def _settings_env() -> dict[str, str]:
-    """使用目录返回的测试 slug；它不代表任何真实可用模型或能力。"""
-
     return {"TRIVAE_MODEL_PROVIDER": "chatgpt-plan", "TRIVAE_MODEL_NAME": "catalog-slug-fixture"}
 
 
 class ChatGPTSettingsTests(unittest.TestCase):
-    """只测试有实际跨 Provider 混用风险的配置边界。"""
-
     def test_old_key_and_endpoint_do_not_enter_subscription_settings(self) -> None:
-        # 复现用户直接在现有 DeepSeek .env 上切换 Provider 的真实操作方式。
         settings = load_settings({
             **_settings_env(),
             "TRIVAE_MODEL_API_KEY": "old-api-key",
@@ -72,7 +65,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
         self.assertIsNone(resolution.context_window_tokens)
         self.assertEqual(resolution.source, "fallback")
         self.assertIsNone(resolve_reasoning_effort(provider=settings.provider, model_name=settings.model_name))
-        # 未知 context 沿用已有 dynamic shared pool，不伪造 GPT context 大小。
         budget = ToolResultBudgetConfig(
             context_window_tokens=resolution.context_window_tokens, context_window_source=resolution.source,
         )
@@ -107,7 +99,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
                 self.assertEqual(readiness.to_dict()["protocol"], "responses")
 
     def test_readiness_exposes_unreadable_credentials(self) -> None:
-        # 本机存储失败应成为明确 readiness 原因，不把无效会话误报为 ready。
         with patch("trivae.auth.ChatGPTAuthStore") as store:
             store.return_value.status.side_effect = PermissionError("credential file permission denied")
             readiness = ProviderReadiness.from_settings(load_settings(_settings_env()))
@@ -126,7 +117,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
         trace = replace(_trace(), timeline=(item,))
         measurements = operational_measurements(None, trace)
         self.assertEqual(measurements["model_configuration"], configuration)
-        # 历史 Trace 没有配置事件时不捏造当前设置，也不改变 frozen Variant。
         self.assertNotIn("model_configuration", operational_measurements(None, _trace()))
 
     def test_evaluation_preserves_safe_completion_failure_before_runtime(self) -> None:
@@ -148,7 +138,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
         self.assertIsNone(measurements["usage"])
 
         async def query(_request):
-            # 注入的分类错误已符合安全异常契约，Runner 必须落盘后仍向 caller 抛出。
             error = CompletionProviderError(payload["error_message"], stops_inference=True)
             error.trace_id = trace.trace_id
             raise error
@@ -187,8 +176,6 @@ class ChatGPTSettingsTests(unittest.TestCase):
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
 def test_effort_is_explicit_and_rejects_invalid_or_cross_provider_combinations(effort):
-    """订阅模型允许服务商合法推理档位，但跨 provider、非法格式或超出目录支持集合时仍显式拒绝。"""
-
     values = {"TRIVAE_MODEL_PROVIDER": "chatgpt-plan", "TRIVAE_MODEL_NAME": "gpt-6.3-astra",
               "TRIVAE_CHATGPT_REASONING_EFFORT": effort}
     settings = load_settings(values)
@@ -202,7 +189,6 @@ def test_effort_is_explicit_and_rejects_invalid_or_cross_provider_combinations(e
     ):
         with pytest.raises(SettingsError, match="reasoning effort"):
             load_settings({**values, **override})
-    # 从模型目录加载的 profile 携带拉取到的支持集合：超出该模型支持列表时显式拒绝。
     with pytest.raises(SettingsError, match="reasoning effort"):
         load_settings({"TRIVAE_CHATGPT_REASONING_EFFORT": "persistent"}, model_id="gpt-plus")
     with pytest.raises(SettingsError, match="reasoning effort"):

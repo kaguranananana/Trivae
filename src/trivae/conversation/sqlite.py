@@ -1,9 +1,3 @@
-"""SQLite-backed Conversation Store。
-
-该 Store 只拥有 Conversation tables，不修改 Canonical Chat Store，也不向
-Retrieval read repository 暴露写入能力。
-"""
-
 from __future__ import annotations
 
 import json
@@ -73,10 +67,7 @@ MAX_PROCESS_PROJECTION_CHARS = 32_000
 
 
 class SQLiteConversationStore:
-    """拥有 Conversation SQLite connection、schema 和 atomic turn transaction。"""
-
     def __init__(self, database_path: Path) -> None:
-        # Conversation Store 自己打开连接，避免把 Canonical Store 的写权限传播到上层组件。
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
         self._lock = threading.RLock()
@@ -88,8 +79,6 @@ class SQLiteConversationStore:
         self._closed = False
 
     def close(self) -> None:
-        """关闭 Conversation connection；重复 close 不产生额外副作用。"""
-
         with self._lock:
             if self._closed:
                 return
@@ -113,8 +102,6 @@ class SQLiteConversationStore:
                 raise
 
     def create_conversation(self, scope: ExecutionScope | None = None) -> Conversation:
-        """创建并立即提交一个带可选 scope 快照的空 conversation。"""
-
         with self._lock:
             self._ensure_open()
             if scope is not None and not isinstance(scope, ExecutionScope):
@@ -134,23 +121,17 @@ class SQLiteConversationStore:
             return Conversation(conversation_id, timestamp, timestamp, scope=scope)
 
     def get_conversation(self, conversation_id: str) -> Conversation:
-        """按稳定 ordinal 读取 conversation，不重新 hydrate 历史 Evidence。"""
-
         with self._lock:
             self._ensure_open()
             return self._load_conversation(conversation_id)
 
     def get_conversation_scope(self, conversation_id: str) -> ExecutionScope | None:
-        """只读单行 scope 快照，供前置校验使用。"""
-
         with self._lock:
             self._ensure_open()
             normalized_id = self._normalize_identity(conversation_id, "conversation_id")
             return query_conversation_scope(self.connection, normalized_id, decode_scope=self._decode_scope)
 
     def get_summary(self, conversation_id: str) -> ConversationSummary:
-        """按主键单次 SQL 读取单条会话摘要。"""
-
         with self._lock:
             self._ensure_open()
             normalized_id = self._normalize_identity(conversation_id, "conversation_id")
@@ -159,8 +140,6 @@ class SQLiteConversationStore:
     def get_message_with_scope(
         self, conversation_id: str, ordinal: int
     ) -> tuple[ExecutionScope | None, ConversationMessage | None]:
-        """O(1) 读取指定 ordinal 的单条消息，供源消息上下文检查复用。"""
-
         with self._lock:
             self._ensure_open()
             normalized_id = self._normalize_identity(conversation_id, "conversation_id")
@@ -181,8 +160,6 @@ class SQLiteConversationStore:
         offset: int = 0,
         archived: bool = False,
     ) -> tuple[ConversationSummary, ...]:
-        """用单条 CTE SQL 批量读取最近 conversation 摘要，彻底消除 3N+1 查询风暴。"""
-
         with self._lock:
             self._ensure_open()
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0 or limit > 100:
@@ -210,8 +187,6 @@ class SQLiteConversationStore:
         trace_id: str | None = None,
         process_projection: Mapping[str, object] | None = None,
     ) -> int:
-        """原子提交本轮消息并直接返回 assistant ordinal，避免无谓全量重载整个会话。"""
-
         with self._lock:
             self._ensure_open()
             if not isinstance(answer_artifact, AnswerArtifact):
@@ -268,8 +243,6 @@ class SQLiteConversationStore:
         trace_id: str | None = None,
         process_projection: Mapping[str, object] | None = None,
     ) -> Conversation:
-        """在同一 transaction 中追加 User 与 validated Assistant message。"""
-
         with self._lock:
             self.commit_turn_fast(
                 conversation_id,
@@ -281,8 +254,6 @@ class SQLiteConversationStore:
             return self._load_conversation(conversation_id)
 
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
-        """显式 rename 覆盖 title；不触碰消息、scope 或 updated_at 排序事实。"""
-
         with self._lock:
             self._ensure_open()
             normalized_id = self._normalize_identity(conversation_id, "conversation_id")
@@ -299,8 +270,6 @@ class SQLiteConversationStore:
             return self._load_conversation(normalized_id)
 
     def set_archived(self, conversation_id: str, archived: bool) -> Conversation:
-        """归档或取消归档 conversation，不改变消息、scope 或 updated_at。"""
-
         with self._lock:
             self._ensure_open()
             normalized_id = self._normalize_identity(conversation_id, "conversation_id")
@@ -315,8 +284,6 @@ class SQLiteConversationStore:
             return self._load_conversation(normalized_id)
 
     def delete_conversation(self, conversation_id: str) -> None:
-        """只删除 AI conversation 聚合；canonical chat 表不属于本 Store 的 ownership。"""
-
         self._ensure_open()
         normalized_id = self._normalize_identity(conversation_id, "conversation_id")
         with self._transaction("conversation deletion failed", immediate=True):
@@ -326,7 +293,6 @@ class SQLiteConversationStore:
             ).fetchone()
             if cursor is None:
                 raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
-            # 先删子行再删父行；FK 开启且无 cascade，顺序颠倒会违反约束。
             self.connection.execute(
                 "DELETE FROM conversation_messages WHERE conversation_id = ?",
                 (normalized_id,),
@@ -344,8 +310,6 @@ class SQLiteConversationStore:
         trace_id: str | None,
         projection_json: str | None,
     ) -> None:
-        """集中持久化 message，保留可测试的 transaction 中间边界。"""
-
         self.connection.execute(
             """
             INSERT INTO conversation_messages(
@@ -367,8 +331,6 @@ class SQLiteConversationStore:
         )
 
     def _next_ordinal(self, conversation_id: str) -> int:
-        """在已持有写锁时读取下一个 conversation-local ordinal。"""
-
         row = self.connection.execute(
             "SELECT COALESCE(MAX(ordinal), -1) + 1 AS next_ordinal "
             "FROM conversation_messages WHERE conversation_id = ?",
@@ -379,8 +341,6 @@ class SQLiteConversationStore:
         return row["next_ordinal"]
 
     def _load_conversation(self, conversation_id: str) -> Conversation:
-        """在 Store 内部按聚合结构读取 rows，并通过领域构造函数校验一致性。"""
-
         normalized_id = self._normalize_identity(conversation_id, "conversation_id")
         row = self.connection.execute(
             """
@@ -414,8 +374,6 @@ class SQLiteConversationStore:
         )
 
     def _ensure_additive_columns(self) -> None:
-        """为旧版 Conversation 表执行 nullable additive migration。"""
-
         migrations = (
             ("conversations", ("scope_snapshot_json", "title_override", "archived_at")),
             ("conversation_messages", ("trace_id", "process_projection_json")),
@@ -431,16 +389,12 @@ class SQLiteConversationStore:
 
     @staticmethod
     def _encode_scope(scope: ExecutionScope | None) -> str | None:
-        """将 trusted scope 编码为可审计 JSON；旧 conversation 保留 NULL。"""
-
         if scope is None:
             return None
         return json.dumps(scope_snapshot(scope), ensure_ascii=False, sort_keys=True)
 
     @staticmethod
     def _decode_scope(value: object) -> ExecutionScope | None:
-        """严格恢复 scope 快照，损坏数据不猜测默认权限。"""
-
         if value is None:
             return None
         if not isinstance(value, str):
@@ -472,8 +426,6 @@ class SQLiteConversationStore:
             raise ConversationPersistenceError("conversation scope snapshot violates its contract") from exc
 
     def _row_to_message(self, row: sqlite3.Row) -> ConversationMessage:
-        """把 SQL row 解码为领域 message，损坏数据显式失败。"""
-
         role = row["role"]
         artifact_json = row["answer_artifact_json"]
         trace_id = row["trace_id"] if "trace_id" in row.keys() else None
@@ -520,16 +472,12 @@ class SQLiteConversationStore:
 
     @staticmethod
     def _normalize_identity(value: str, name: str) -> str:
-        """Store 入口只接受非空 identity，不把空值映射成默认 conversation。"""
-
         if not isinstance(value, str) or not value.strip():
             raise ConversationPersistenceError(f"{name} must be a non-empty string")
         return value.strip()
 
     @staticmethod
     def _encode_process_projection(process_projection: Mapping[str, object] | None) -> str | None:
-        """把 bounded 过程摘要编码为 JSON；超限显式失败，不静默截断回放数据。"""
-
         if process_projection is None:
             return None
         if not isinstance(process_projection, Mapping):
@@ -545,7 +493,5 @@ class SQLiteConversationStore:
         return encoded
 
     def _ensure_open(self) -> None:
-        """关闭后拒绝静默重建连接，保持 Application lifecycle 显式。"""
-
         if self._closed:
             raise ConversationPersistenceError("conversation store is closed")

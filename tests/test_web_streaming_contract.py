@@ -1,5 +1,3 @@
-"""Web UI 契约扩展测试：reasoning visibility、abort 链路、结构化 Tool Result、Conversation 管理。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -117,8 +115,6 @@ class _EventSink:
 
 
 class ThinkingVisibilityPolicyTests(unittest.TestCase):
-    """provider reasoning delta 按 visibility policy 决定是否进入 live stream。"""
-
     def test_web_policy_passes_provider_reasoning_and_splits_segments(self) -> None:
         default_sink = _EventSink()
         default_adapter = QueryStreamAdapter(default_sink)
@@ -152,7 +148,6 @@ class ThinkingVisibilityPolicyTests(unittest.TestCase):
         started = [event for event in sink.events if event.type == "thinking.started"]
         completed = [event for event in sink.events if event.type == "thinking.completed"]
         deltas = [event for event in sink.events if event.type == "thinking.delta"]
-        # turn_started 开启第一段；visibility 切换把 summary 与 raw reasoning 分成两个段。
         self.assertEqual(len(started), 2)
         self.assertEqual(len(completed), 2)
         self.assertEqual([(event.content, event.thinking_visibility) for event in deltas],
@@ -173,8 +168,6 @@ class ThinkingVisibilityPolicyTests(unittest.TestCase):
 
 
 class StructuredToolResultProjectionTests(unittest.TestCase):
-    """tool.completed 携带结构化 result projection，TUI 文本投影保持不变。"""
-
     def test_transport_truncation_is_explicit(self) -> None:
         projection = project_tool_result_structure(_record(WEB_TOOL_RESULT_MAX_ITEMS + 5))
         result = projection["result"]
@@ -209,8 +202,6 @@ class StructuredToolResultProjectionTests(unittest.TestCase):
 
 
 class _AbortedStreamRuntime:
-    """支持 stream(request, abort_event) 的 fake runtime；abort 立即返回 aborted 终态。"""
-
     def __init__(self) -> None:
         self.seen_abort_events: list[object] = []
 
@@ -241,8 +232,6 @@ class _AbortedStreamRuntime:
 
 
 class ProvisionalAnswerStreamingTests(unittest.TestCase):
-    """provisional_answer_streaming=True 时正文即时流出；Tool 边界显式降级。"""
-
     def _adapter(self, sink: _EventSink) -> QueryStreamAdapter:
         return QueryStreamAdapter(sink, provisional_answer_streaming=True)
 
@@ -253,11 +242,9 @@ class ProvisionalAnswerStreamingTests(unittest.TestCase):
         adapter.handle_runtime_event(_runtime_event("content_delta", text="  你"))
         adapter.handle_runtime_event(_runtime_event("content_delta", text="好  "))
         deltas = [event for event in sink.events if event.type == "answer.delta"]
-        # delta 到达即流出，不等 turn 边界，且首尾空白自动剥离。
         self.assertEqual([event.content for event in deltas], ["你", "好"])
         self.assertTrue(all(event.provisional for event in deltas))
         adapter.handle_runtime_event(_runtime_event("turn_completed"))
-        # turn 边界不重复 flush。
         self.assertEqual(len([event for event in sink.events if event.type == "answer.delta"]), 2)
 
     def test_tool_boundary_supersedes_provisional_text(self) -> None:
@@ -269,7 +256,6 @@ class ProvisionalAnswerStreamingTests(unittest.TestCase):
         superseded = [event for event in sink.events if event.type == "answer.superseded"]
         self.assertEqual(len(superseded), 1)
         self.assertEqual(superseded[0].content, "先说明一下，我需要先查数据")
-        # 后续最终 turn 正文不再被降级。
         adapter.handle_runtime_event(_runtime_event("turn_completed"))
         adapter.handle_runtime_event(_runtime_event("turn_started"))
         adapter.handle_runtime_event(_runtime_event("content_delta", text="最终答案"))
@@ -280,8 +266,6 @@ class ProvisionalAnswerStreamingTests(unittest.TestCase):
 
 
 class GracefulAbortChainTests(unittest.TestCase):
-    """abort_event 从 Orchestrator 到 runtime stream 透传，终态为 aborted。"""
-
     def test_orchestrator_without_trace_still_honors_abort(self) -> None:
         runtime = _AbortedStreamRuntime()
         orchestrator = QueryOrchestrator(runtime)
@@ -314,8 +298,6 @@ class GracefulAbortChainTests(unittest.TestCase):
 
 
 class TurnProcessCollectorTests(unittest.TestCase):
-    """过程摘要只收集真实事件，输出可持久化 bounded mapping。"""
-
     def _collect(self) -> dict[str, object]:
         collector = TurnProcessCollector()
         adapter = QueryStreamAdapter(
@@ -328,8 +310,6 @@ class TurnProcessCollectorTests(unittest.TestCase):
             _runtime_event("thinking_completed"),
         ):
             adapter.handle_runtime_event(event)
-        # tool arguments 通过 normalized tool.call.started 事件进入 live stream；
-        # 随后 runtime tool_completed 携带 canonical ToolResultRecord。
         adapter.handle_normalized_event(
             _normalized(
                 "tool.call.started",
@@ -346,23 +326,11 @@ class TurnProcessCollectorTests(unittest.TestCase):
                 tool_result=_record(2),
             ),
         )
-        adapter.handle_normalized_event(_normalized("router.decision", {
-            "route": "planned_execution",
-            "confidence": 0.92,
-            "source": "rule",
-            "reason": "dependent investigation",
-            "degraded": False,
-            "degradation_code": None,
-        }, stage="router", operation_id="router"))
         adapter.handle_normalized_event(_normalized("query.failed", {"error_code": "X", "error_message": "失败"}))
         return collector.to_projection()
 
-    def test_projection_has_router_plan_steps(self) -> None:
+    def test_projection_has_steps_and_error(self) -> None:
         projection = self._collect()
-        router = projection["router"]
-        assert isinstance(router, dict)
-        self.assertEqual(router["route"], "planned_execution")
-        self.assertEqual(router["reason"], "dependent investigation")
         self.assertEqual(projection["status"], "failed")
         error = projection["error"]
         assert isinstance(error, dict)
@@ -412,13 +380,10 @@ class TurnProcessCollectorTests(unittest.TestCase):
             _ = idx
         adapter.handle_normalized_event(_normalized("query.completed", {}))
         projection = collector.to_projection()
-        # 第一次命中 m0/m1，第二次命中 m0(重复)+m2（m3 为 is_hit=False 上下文），去重后应为 3 条。
         self.assertEqual(projection["search_hit_messages"], 3)
 
 
 class ConversationManagementTests(unittest.TestCase):
-    """rename/delete/preview/process projection 的持久化契约。"""
-
     def test_rename_overrides_title_and_delete_removes_only_conversation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")

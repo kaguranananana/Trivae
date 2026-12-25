@@ -1,5 +1,3 @@
-"""OneBot 11 实时接收端（Reverse WebSocket + HTTP POST）与 ``trivae onebot serve`` CLI。"""
-
 from __future__ import annotations
 
 import argparse
@@ -50,8 +48,6 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class OneBotServerSettings:
-    """``trivae onebot serve`` 启动配置。"""
-
     database_path: Path
     token: str
     host: str = DEFAULT_ONEBOT_HOST
@@ -108,8 +104,6 @@ def create_onebot_app(
     backfill_settings: OneBotBackfillSettings | None = None,
     control_store: RuntimeControlStore | None = None,
 ) -> FastAPI:
-    """构造 OneBot 11 接收端 FastAPI app（支持 Reverse WS 与 HTTP POST）。"""
-
     expected_token = token.strip()
     if not expected_token:
         raise ValueError("OneBot access token must be a non-empty string")
@@ -279,7 +273,6 @@ def create_onebot_app(
         backfill_task: asyncio.Task[None] | None = None
         offline_baselines: dict[str, int | None] | None = None
         if resolved_backfill.enabled and service.allowed_group_ids:
-            # 在消费首条实时消息前拍下各群基线水位，避免新消息抬高水位跳过离线缺口。
             initial_baselines = await asyncio.to_thread(capture_group_baselines, service)
             backfill_task = asyncio.create_task(_run_reconnect_backfill(initial_baselines))
 
@@ -363,8 +356,6 @@ def create_onebot_app(
 
 
 def configure_onebot_parser(subparsers: Any) -> None:
-    """声明 ``trivae onebot`` 子命令参数。"""
-
     onebot_parser = subparsers.add_parser("onebot", help="Receive real-time QQ group messages via OneBot 11")
     sub = onebot_parser.add_subparsers(dest="onebot_command", required=True)
     serve = sub.add_parser("serve", help="Run the OneBot 11 Reverse WS and HTTP POST ingest receiver")
@@ -400,8 +391,6 @@ def configure_onebot_parser(subparsers: Any) -> None:
 
 
 def run_onebot_server(settings: OneBotServerSettings) -> int:
-    """运行 OneBot 11 实时入库接收端。"""
-
     import uvicorn
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -445,8 +434,6 @@ def run_onebot_server(settings: OneBotServerSettings) -> int:
 
 
 def run_onebot_command(args: argparse.Namespace) -> int:
-    """执行 ``trivae onebot`` CLI 子命令。"""
-
     if args.onebot_command == "check-health":
         return run_onebot_check_health(args)
     if args.onebot_command != "serve":

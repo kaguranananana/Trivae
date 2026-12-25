@@ -1,7 +1,4 @@
 <script setup lang="ts">
-/**
- * 回答底部的消息来源胶囊：点击打开右侧分栏检视器。
- */
 import type { SourceItem } from '@/types/contracts'
 
 const props = defineProps<{

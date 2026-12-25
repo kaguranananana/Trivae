@@ -1,5 +1,3 @@
-"""CLI 认证命令只展示安全账号状态和模型目录。"""
-
 from __future__ import annotations
 
 import argparse
@@ -11,7 +9,6 @@ from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, ChatGPTAuthStore
 
 
 def configure_auth_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """将 auth 子命令挂入现有 CLI，不在 parser 构造时读凭证。"""
     parser = subparsers.add_parser("auth", help="Sign in with ChatGPT and manage local accounts")
     commands = parser.add_subparsers(dest="auth_command", required=True)
     for command in ("login", "status", "logout", "models", "select"):
@@ -42,7 +39,6 @@ async def _execute(args: argparse.Namespace) -> dict[str, object] | list[dict[st
 
 
 def run_auth_command(args: argparse.Namespace) -> int:
-    """非零退出明确报告 OAuth 根因，不输出包含 ID hint 的授权 URL。"""
     try:
         result = asyncio.run(_execute(args))
         print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -1,4 +1,3 @@
-"""Regression checks for evidence inventories and replay dates."""
 from dataclasses import replace
 from itertools import chain
 
@@ -225,7 +224,7 @@ def test_live_judges_share_one_receipt_and_never_publish_partial_json(tmp_path, 
     monkeypatch.setattr(finding_judge, "evidence_records", lambda *_: [_judge_input(), _judge_input()])
     report = asyncio.run(finding_judge.diagnose(tmp_path, tmp_path, judge=settings, cache=tmp_path,
                                                live=False, prices=[0.02, 1, 4]))
-    assert report["estimated_run_cny"] == 0.000042  # two queries, one judge receipt
+    assert report["estimated_run_cny"] == 0.000042
     assert report["estimated_new_calls_cny"] == 0
 
     def interrupt(entry, stream, **kwargs):

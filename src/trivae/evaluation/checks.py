@@ -1,5 +1,3 @@
-"""Evaluation 的确定性检查与 operational projection。"""
-
 from __future__ import annotations
 
 import re
@@ -82,8 +80,6 @@ def _answer_form(artifact: AnswerArtifact | None) -> str | None:
 
 
 def _retrieval_calls_projection(result: QueryResult | None) -> dict[str, object]:
-    """分层落盘每次 retrieval call 的 direct hits 与 context expansion IDs。"""
-
     if result is None:
         return {"calls": [], "total": 0, "omitted": 0}
     calls: list[dict[str, object]] = []
@@ -152,7 +148,6 @@ def _evidence_sources_projection(artifact: AnswerArtifact | None) -> dict[str, o
 
 
 def _message_inventory(result: QueryResult, artifact: AnswerArtifact | None) -> dict[str, object]:
-    """保留整次查询的去重 ID。模型可见性只认预算裁剪后的实际投影，引用只认已绑定来源。"""
     returned: set[str] = set()
     direct: set[str] = set()
     visible: set[str] = set()
@@ -181,7 +176,6 @@ def _message_inventory(result: QueryResult, artifact: AnswerArtifact | None) -> 
         }
     stages = {"direct": direct, "returned": returned, "visible": visible, "full": full,
               "unknown_visibility": unknown - visible, "cited": cited}
-    # Run metadata has bounded arrays. Never pass a truncated list off as complete.
     return {
         key: [list(page) for page in batched(sorted(ids), MAX_EVALUATION_ITEMS)]
         if len(ids) <= MAX_EVALUATION_ITEMS ** 2 else None
@@ -190,8 +184,6 @@ def _message_inventory(result: QueryResult, artifact: AnswerArtifact | None) -> 
 
 
 def query_result_snapshot(result: QueryResult | None) -> dict[str, object] | None:
-    """只保存 QueryResult 的 bounded identity/状态，不把完整 Answer/Trace 复制进 Evaluation DB。"""
-
     if result is None:
         return None
     rt, err, artifact = result.runtime_result, result.runtime_result.error, _artifact_of(result)
@@ -242,8 +234,6 @@ def query_result_snapshot(result: QueryResult | None) -> dict[str, object] | Non
 
 
 def agent_tool_behavior_projection(result: QueryResult | None) -> dict[str, object]:
-    """保存 Agent Tool Selection 的公开行为事实，不替模型行为下质量结论。"""
-
     calls = () if result is None else result.runtime_result.tool_calls
     names = [call.name for call in calls]
     return {
@@ -265,8 +255,6 @@ def agent_tool_behavior_projection(result: QueryResult | None) -> dict[str, obje
 
 
 def operational_measurements(result: QueryResult | None, trace: TraceProjection | None) -> dict[str, object]:
-    """从 Runtime/Trace 派生运行事实，保持与回答质量分轴。"""
-
     tool_result_facts = () if trace is None else _tool_result_facts(trace)
     measurements: dict[str, object] = {
         "termination": None if result is None else result.termination,
@@ -462,8 +450,6 @@ def run_deterministic_checks(
     result: QueryResult | None,
     trace: TraceProjection | None,
 ) -> tuple[DeterministicCheck, ...]:
-    """对单次 Run 做 contract checks；不做自然语言质量判断。"""
-
     checks: list[DeterministicCheck] = []
 
     def add(name: str, status: str, severity: str, message: str, *refs: str) -> None:
@@ -574,8 +560,6 @@ def build_evaluation_result(
     result: QueryResult | None,
     trace: TraceProjection | None,
 ) -> EvaluationResult:
-    """把单次 Run 转成不含总分的 Result 投影。"""
-
     hard_failed = any(item.severity == "hard" and item.status == "failed" for item in checks)
     status = "failed" if result is None or not result.is_successful or hard_failed else "not_reviewed"
     return EvaluationResult(

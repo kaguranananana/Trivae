@@ -1,10 +1,3 @@
-"""QQChatExporter V5/0.1.0 Adapter。
-
-这个模块是唯一理解 QQ 导出字段差异的地方。下游只接收
-`ParsedExport` 和 `CanonicalMessage`，因此同群合并不会依赖文件名中的
-“全量/增量”文字或某个导出版本的 source-specific type。
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,17 +22,9 @@ _UNKNOWN_ID_VALUES = {"", "未知", "unknown", "system", "系统消息"}
 
 
 class QQExportParser:
-    """把一个 QQ JSON 文件解析成文件级来源和可规范化消息。"""
-
     adapter_name = "qq_chat_exporter"
 
     def parse(self, path: Path) -> ParsedExport:
-        """读取并验证文件级结构；单条消息的验证留给迭代器。
-
-        文件级错误不能被当成空文件继续导入，否则会让用户误以为该群
-        已经完成 ingestion。
-        """
-
         try:
             with path.open("r", encoding="utf-8") as stream:
                 payload = json.load(stream)
@@ -97,26 +82,16 @@ class QQExportParser:
         parsed: ParsedExport,
         record_index_offset: int = 0,
     ) -> Iterable[tuple[int, CanonicalMessage]]:
-        """逐条把 source message 转成 Canonical Message。
-
-        逐条 yield 让 Importer 能在发现单条坏记录时记录 error 并继续处理
-        同一文件中其他可验证记录，同时不吞掉未知异常。
-        """
-
         for local_index, raw_message in enumerate(parsed.messages):
-            # Importer 在逐条处理时传入原文件 offset，保证 provenance 不被重置为 0。
             record_index = record_index_offset + local_index
-            # 先确认当前记录是 object，后续字段读取才有明确边界。
             if not isinstance(raw_message, dict):
                 raise RecordValidationError(
                     f"message[{record_index}] must be an object in {parsed.source.file_name}"
                 )
 
-            # 提取并验证所有下游需要的时间/顺序字段；timestamp 是 canonical 时间事实。
             timestamp = self._required_integer(raw_message, "timestamp", record_index, parsed)
             seq = self._optional_integer(raw_message.get("seq"), "seq", record_index, parsed)
 
-            # content 必须保留完整 JSON，不能只抽取一段文本后丢失 image/file/reply 结构。
             content = raw_message.get("content")
             if not isinstance(content, dict):
                 raise RecordValidationError(
@@ -128,7 +103,6 @@ class QQExportParser:
                     f"message[{record_index}].content.elements must be an array in {parsed.source.file_name}"
                 )
 
-            # sender 显示信息进入 Membership/Message snapshot；未知系统发送者不伪造用户身份。
             sender = raw_message.get("sender") or {}
             if not isinstance(sender, dict):
                 raise RecordValidationError(
@@ -141,14 +115,12 @@ class QQExportParser:
                 f"{parsed.source.platform}:{sender_identity[2]}" if sender_identity[2] else None
             )
 
-            # message type 从 system 标志和 element kind 推导，屏蔽 type_1/text 等版本差异。
             message_type = self._canonical_message_type(raw_message, elements)
             raw_content_text = self._optional_text(content.get("text")) or ""
             content_text = self._normalize_content_text(raw_content_text)
             reply_to_source_message_id = self._reply_target(elements)
             source_message_id = self._optional_text(raw_message.get("id"))
 
-            # 没有稳定 ID 时使用可解释的结构化 identity key；这里不调用 hash/hashlib。
             fallback_identity_key = None
             if source_message_id is None:
                 fallback_identity_key = self._fallback_identity_key(
@@ -161,11 +133,9 @@ class QQExportParser:
                     reply_to_source_message_id,
                 )
 
-            # 稳定 ID 优先；fallback key 只在 source message ID 缺失时承担 identity 作用。
             identity_suffix = source_message_id or f"fallback:{fallback_identity_key}"
             internal_message_id = f"{parsed.session.session_id}:{identity_suffix}"
 
-            # 完整 raw payload 与 content JSON 都用 UTF-8 保存，确保后续重新处理不依赖展示文本。
             content_json = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             raw_payload_json = json.dumps(
                 raw_message,
@@ -202,28 +172,21 @@ class QQExportParser:
 
     @staticmethod
     def _extract_external_chat_id(path: Path, chat_info: dict[str, Any]) -> str:
-        """从 authoritative peerUid 或文件显式群号取得 session identity。"""
-
-        # 新版导出直接提供 peerUid，这是最可靠的来源字段。
         peer_uid = QQExportParser._optional_text(chat_info.get("peerUid"))
         if peer_uid:
             return peer_uid
 
-        # V5 当前没有 peerUid，但真实文件名保留了括号群号或带导出时间戳的群号。
         for pattern in (_GROUP_ID_IN_PARENTHESIS, _GROUP_ID_IN_STAMPED_NAME):
             match = pattern.search(path.name)
             if match:
                 return match.group("group_id")
 
-        # 群名可变，无法替代稳定 external_chat_id；这里必须显式失败。
         raise SourceIdentityError(
             f"Cannot determine stable QQ external_chat_id from chatInfo or filename: {path.name}"
         )
 
     @staticmethod
     def _optional_text(value: Any) -> str | None:
-        """把 JSON scalar 转为非空字符串；不对内容做 trim，保留原始语义。"""
-
         if value is None:
             return None
         text = str(value)
@@ -237,8 +200,6 @@ class QQExportParser:
         record_index: int,
         parsed: ParsedExport,
     ) -> int:
-        """读取必需整数并把输入错误定位到文件和记录位置。"""
-
         value = message.get(field_name)
         parsed_value = cls._optional_integer(value, field_name, record_index, parsed)
         if parsed_value is None:
@@ -254,8 +215,6 @@ class QQExportParser:
         record_index: int,
         parsed: ParsedExport,
     ) -> int | None:
-        """只接受整数或整数文本，避免把浮点/布尔值静默转成时间。"""
-
         if value is None or value == "":
             return None
         if isinstance(value, bool):
@@ -272,8 +231,6 @@ class QQExportParser:
 
     @staticmethod
     def _sender_identity(sender: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
-        """返回 uid、uin 和用于跨群身份的稳定 key。"""
-
         uid = QQExportParser._optional_text(sender.get("uid"))
         if uid in _UNKNOWN_ID_VALUES:
             uid = None
@@ -282,14 +239,11 @@ class QQExportParser:
         if uin in _UNKNOWN_ID_VALUES:
             uin = None
 
-        # uid 优先于 uin；只有两者都没有时才返回 None，避免伪造系统用户。
         identity_key = f"uid:{uid}" if uid else (f"uin:{uin}" if uin else None)
         return uid, uin, identity_key
 
     @staticmethod
     def _canonical_message_type(raw_message: dict[str, Any], elements: list[Any]) -> str:
-        """从 element kinds 推导跨 QQ 导出版本一致的 message type。"""
-
         if bool(raw_message.get("system", False)):
             return "system"
 
@@ -316,14 +270,10 @@ class QQExportParser:
 
     @staticmethod
     def _normalize_content_text(text: str) -> str:
-        """只统一导出器对资源占位符的空格差异，其他文本保持原样。"""
-
         return _CONTENT_MARKER.sub(lambda match: f"[{match.group(1)}:{match.group(2)}]", text)
 
     @staticmethod
     def _reply_target(elements: list[Any]) -> str | None:
-        """读取 reply element 的稳定目标消息 ID，忽略 exporter 的预览字段。"""
-
         for element in elements:
             if not isinstance(element, dict) or element.get("type") != "reply":
                 continue
@@ -346,8 +296,6 @@ class QQExportParser:
         content_text: str,
         reply_to_source_message_id: str | None,
     ) -> str:
-        """用 JSON 数组表达 fallback identity，避免 content-only 去重和哈希算法。"""
-
         return json.dumps(
             [
                 session_id,

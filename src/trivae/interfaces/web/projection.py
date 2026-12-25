@@ -1,8 +1,3 @@
-"""Application facade 结果到 Web JSON 的 bounded projection。
-
-只输出普通值；不把 canonical 大 payload、secret 或 raw SDK object 带进浏览器。
-"""
-
 from __future__ import annotations
 
 from typing import Any, Mapping
@@ -26,14 +21,10 @@ MAX_SOURCE_CONTEXT_MESSAGES = 12
 
 
 def project_readiness(readiness: ApplicationReadiness) -> dict[str, object]:
-    """readiness 已是 secret-safe projection；直接复用其 to_dict。"""
-
     return readiness.to_dict()
 
 
 def project_sessions(sessions: tuple[ChatSession, ...]) -> list[dict[str, object]]:
-    """Source Session 列表（scope picker 数据源）；与 AI Conversation 是不同概念。"""
-
     return [
         {
             "session_id": session.session_id,
@@ -46,8 +37,6 @@ def project_sessions(sessions: tuple[ChatSession, ...]) -> list[dict[str, object
 
 
 def project_scope(scope: ExecutionScope | None) -> dict[str, object] | None:
-    """把 trusted scope 快照回给前端，保证 follow-up 能原样回传。"""
-
     if scope is None:
         return None
     return {
@@ -60,8 +49,6 @@ def project_scope(scope: ExecutionScope | None) -> dict[str, object] | None:
 
 
 def project_conversation_summary(summary: ConversationSummary) -> dict[str, object]:
-    """Conversation 侧栏条目；preview/title 由 Conversation Store 提供。"""
-
     return {
         "conversation_id": summary.conversation_id,
         "created_at": summary.created_at,
@@ -75,8 +62,6 @@ def project_conversation_summary(summary: ConversationSummary) -> dict[str, obje
 
 
 def project_source_snapshot(snapshot: MessageDisplaySnapshot) -> dict[str, object]:
-    """message citation 的可信展示快照。"""
-
     payload: dict[str, object] = {
         "session_display": snapshot.session_display,
         "author_display": snapshot.author_display,
@@ -90,7 +75,6 @@ def project_source_snapshot(snapshot: MessageDisplaySnapshot) -> dict[str, objec
         "urls": list(snapshot.urls),
     }
     if snapshot.forward is not None:
-        # 来源面板只显示 Finalizer 固定下来的 occurrence，不从回答正文推断转发位置。
         payload["forward"] = snapshot.forward.to_dict()
     if snapshot.sender_platform_id is not None or snapshot.sender_uin is not None:
         payload["sender_platform_id"] = snapshot.sender_platform_id
@@ -101,8 +85,6 @@ def project_source_snapshot(snapshot: MessageDisplaySnapshot) -> dict[str, objec
 
 
 def project_source_summary(summary: AnswerSourceSummary) -> dict[str, object]:
-    """一个去重后的 answer source；locator 细节按 source 类型投影。"""
-
     reference = summary.reference
     base: dict[str, object] = {
         "index": summary.index,
@@ -146,7 +128,6 @@ def project_source_summary(summary: AnswerSourceSummary) -> dict[str, object]:
         if reference.execution_limitations:
             base["limitations"] = list(reference.execution_limitations)
         return base
-    # SourceHandleReference 是未完成 finalization 的残余引用；显式表达 unavailable。
     base["kind"] = "unavailable"
     base["source_id"] = reference.source_id
     return base
@@ -157,11 +138,7 @@ def project_answer_blocks(
     *,
     summaries: tuple[AnswerSourceSummary, ...] | None = None,
 ) -> list[dict[str, object]]:
-    """按正式证据绑定投影段落引用，绝不从正文或列表顺序猜测。"""
-
-    # 去重来源编号与 Sources 面板使用同一个公共函数，避免重复计算。
     resolved_summaries = answer_source_summaries(artifact) if summaries is None else summaries
-    # 每段只关联其显式绑定的 Evidence。
     bindings = {binding.content_block_id: set(binding.evidence_ids) for binding in artifact.citation_bindings}
     return [
         {
@@ -178,8 +155,6 @@ def project_answer_blocks(
 
 
 def project_message(message: ConversationMessage) -> dict[str, object]:
-    """一条 conversation message 的完整 UI projection（含 sources/trace/过程摘要）。"""
-
     payload: dict[str, object] = {
         "message_id": message.message_id,
         "ordinal": message.ordinal,
@@ -204,8 +179,6 @@ def project_message(message: ConversationMessage) -> dict[str, object]:
 
 
 def project_conversation(conversation: Conversation) -> dict[str, object]:
-    """Open/Resume conversation 的完整响应。"""
-
     return {
         "conversation_id": conversation.conversation_id,
         "created_at": conversation.created_at,
@@ -231,7 +204,6 @@ def _project_context_entry(
         "is_target": is_target,
     }
     if message.forward is not None:
-        # drill-down 与回答来源保留相同的父子链；timestamp 仍按外层转发时间解释。
         entry["forward"] = message.forward.to_dict()
         entry["timestamp_semantics"] = "forwarded_at"
         entry["original_timestamp_utc"] = (
@@ -254,8 +226,6 @@ def project_context_messages(
     outer_before: tuple[MessageProjection, ...] = (),
     outer_after: tuple[MessageProjection, ...] = (),
 ) -> dict[str, object]:
-    """来源上下文 drill-down；目标消息与邻居都来自 canonical read。"""
-
     projected = [
         _project_context_entry(message, is_target=message.internal_message_id == target_internal_message_id)
         for message in messages[:MAX_SOURCE_CONTEXT_MESSAGES]
@@ -275,8 +245,6 @@ def project_context_messages(
 
 
 def _json_safe(value: Any) -> Any:
-    """递归把普通值转成 JSON-safe 值；tuple → list。"""
-
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, Mapping):

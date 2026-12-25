@@ -5,22 +5,12 @@ export interface ScopeDisplay {
   title: string
 }
 
-/**
- * Source Scope 一级导航的选中状态。
- * null 表示未选择：不请求列表、不创建 draft、Composer 禁用。
- * 它只是 Web navigation state，不进入后端 ExecutionScope contract。
- */
 export type SelectedSourceScope = null | { kind: 'all' } | { kind: 'session'; sessionId: string }
 
-/**
- * 把 Session ID 规范化为稳定集合。
- * 去重保证重复选择不会制造新范围，排序保证选择顺序不影响 identity。
- */
 export function normalizeSessionIds(sessionIds: readonly string[] | null | undefined): string[] {
   return [...new Set(sessionIds ?? [])].sort()
 }
 
-/** 为 Sidebar 生成不会把 legacy null 误报为 all 的稳定范围 key。 */
 export function scopeKey(scope: ScopeRequest | null): string {
   if (scope === null) return 'unmarked'
   if (scope.mode === 'all') return 'all'

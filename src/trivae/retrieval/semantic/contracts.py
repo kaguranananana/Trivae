@@ -1,10 +1,3 @@
-"""Semantic Retrieval 的跨层契约。
-
-本模块只保存普通 Python 值和明确的错误类型，不加载模型、不打开数据库。
-这样 Chunker、Embedding Provider、Vector Index、Capability 和 Evaluation 可以
-使用同一份可追踪身份，而不会互相依赖具体基础设施。
-"""
-
 from __future__ import annotations
 
 import json
@@ -23,44 +16,30 @@ from trivae.retrieval.structured import (
 
 
 class SemanticError(Exception):
-    """Semantic Retrieval 能够向上层明确投影的错误基类。"""
-
     error_code = "SEMANTIC_ERROR"
 
 
 class SemanticQueryError(SemanticError, ValueError):
-    """Semantic query 或 index identity 字段不合法。"""
-
     error_code = "SEMANTIC_INVALID_QUERY"
 
 
 class SemanticEmbeddingError(SemanticError):
-    """Embedding provider 加载、调用或输出 shape 不满足 contract。"""
-
     error_code = "SEMANTIC_EMBEDDING_FAILED"
 
 
 class SemanticIndexStorageError(SemanticError):
-    """Semantic derived vector store 不可读写。"""
-
     error_code = "SEMANTIC_INDEX_STORAGE"
 
 
 class SemanticIndexUnavailable(SemanticError):
-    """Semantic index 尚未建立、没有可用向量或正在建立。"""
-
     error_code = "SEMANTIC_INDEX_NOT_READY"
 
 
 class SemanticIndexStale(SemanticError):
-    """Semantic index identity 与当前 provider/chunker/canonical facts 不一致。"""
-
     error_code = "SEMANTIC_INDEX_STALE"
 
 
 class SemanticContextRecoveryError(SemanticError):
-    """Semantic hit 无法从 canonical range 恢复成消息 projection。"""
-
     error_code = "SEMANTIC_CONTEXT_RECOVERY"
 
 
@@ -70,16 +49,12 @@ SemanticIndexAvailability = Literal["missing", "building", "completed", "partial
 
 
 def _non_empty_text(value: object, name: str) -> str:
-    """统一拒绝空 identity 字段，避免 identity 发生隐式漂移。"""
-
     if not isinstance(value, str) or not value.strip():
         raise SemanticQueryError(f"{name} must be a non-empty string")
     return value.strip()
 
 
 def _json_safe(value: object, name: str, depth: int = 0) -> None:
-    """只允许 identity 进入可持久化的 bounded JSON 普通值。"""
-
     if depth > 8:
         raise SemanticQueryError(f"{name} exceeds identity nesting bound")
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -106,8 +81,6 @@ def _to_dict(obj: Any) -> dict[str, object]:
 
 
 def _reject_secret_key(key: str, path: str) -> None:
-    """身份禁止出现凭据字段；这是 contract 要求，不是通用输入清洗。"""
-
     normalized = key.lower().replace("-", "_")
     secret_fragments = (
         "api_key",
@@ -125,8 +98,6 @@ def _reject_secret_key(key: str, path: str) -> None:
 
 @dataclass(frozen=True)
 class EmbeddingModelIdentity:
-    """Embedding model 的可追踪、无密钥身份。"""
-
     provider: str
     model: str
     dimension: int
@@ -151,8 +122,6 @@ class EmbeddingModelIdentity:
 
 @dataclass(frozen=True)
 class SemanticIndexIdentity:
-    """决定一个 derived semantic index 是否可复用的完整身份。"""
-
     database_identity: str
     embedding: EmbeddingModelIdentity
     chunker_version: str
@@ -172,8 +141,6 @@ class SemanticIndexIdentity:
             _json_safe(value, f"chunker config.{key}")
 
     def to_dict(self) -> dict[str, object]:
-        """固定字段顺序生成可存储、可比较的 identity。"""
-
         return {
             "database_identity": self.database_identity,
             "embedding": self.embedding.to_dict(),
@@ -183,14 +150,10 @@ class SemanticIndexIdentity:
 
     @property
     def serialized(self) -> str:
-        """使用 canonical JSON 作为 identity；不使用 hash，符合仓库工程约束。"""
-
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     @classmethod
     def from_dict(cls, value: object) -> SemanticIndexIdentity:
-        """从 derived metadata 恢复 identity，并复用同一领域校验。"""
-
         if not isinstance(value, Mapping):
             raise SemanticQueryError("stored semantic identity must be an object")
         embedding = value.get("embedding")
@@ -216,8 +179,6 @@ class SemanticIndexIdentity:
 
 @dataclass(frozen=True)
 class SemanticMessage:
-    """Chunker 使用的最小 canonical projection，不携带 SQLite row。"""
-
     internal_message_id: str
     session_id: str
     session_display: str
@@ -228,13 +189,10 @@ class SemanticMessage:
     normalized_content: str
     system: bool
     recalled: bool
-    # 转发 occurrence 沿用同一个 chunker，但不能与当前群原生消息拼成对话。
     forward: ForwardProvenance | None = None
 
     @classmethod
     def from_projection(cls, message: MessageProjection) -> SemanticMessage:
-        """从既有 Retrieval projection 转换，确保 Chunker 不接触 raw payload。"""
-
         return cls(
             internal_message_id=message.internal_message_id,
             session_id=message.session_id,
@@ -252,8 +210,6 @@ class SemanticMessage:
 
 @dataclass(frozen=True)
 class SemanticChunk:
-    """一个 Small Child 的范围与 embedding input；正文仍只作为 build-time 派生值。"""
-
     chunk_id: str
     parent_id: str
     session_id: str
@@ -270,8 +226,6 @@ class SemanticChunk:
 
 @dataclass(frozen=True)
 class SemanticChunkResult:
-    """一次 parent/child 切分的确定性摘要。"""
-
     chunker_version: str
     chunker_config: Mapping[str, object]
     chunks: tuple[SemanticChunk, ...]
@@ -281,8 +235,6 @@ class SemanticChunkResult:
 
 @dataclass(frozen=True)
 class SemanticIndexState:
-    """Derived index 的持久化状态，不把 queue 状态当作事实来源。"""
-
     identity: SemanticIndexIdentity
     status: SemanticIndexStatus
     canonical_message_count: int
@@ -290,7 +242,6 @@ class SemanticIndexState:
     chunk_count: int
     last_error: str | None
     updated_at: int
-    # revision 检测消息数不变的正文修改；子消息进度独立于 canonical 消息数。
     canonical_revision: int = 0
     forwarded_message_count: int = 0
     indexed_forwarded_message_count: int = 0
@@ -301,8 +252,6 @@ class SemanticIndexState:
 
 @dataclass(frozen=True)
 class SemanticIndexStatusReport:
-    """把 missing/stale 与底层 build 状态统一投影为可运维结果。"""
-
     status: SemanticIndexAvailability
     configured_identity: SemanticIndexIdentity
     persisted_identity: SemanticIndexIdentity | None
@@ -324,8 +273,6 @@ class SemanticIndexStatusReport:
         canonical_message_count: int,
         canonical_revision: int = 0,
     ) -> SemanticIndexStatusReport:
-        """由 Application 同时比较 provider identity 与 canonical watermark。"""
-
         if state is None:
             return cls(
                 status="missing",
@@ -366,8 +313,6 @@ class SemanticIndexStatusReport:
 
 @dataclass(frozen=True)
 class SemanticBuildStats:
-    """一次 build/rebuild 的可验证结果。"""
-
     status: SemanticIndexStatus
     canonical_message_count: int
     indexed_message_count: int
@@ -385,14 +330,11 @@ class SemanticBuildStats:
     elapsed_ms: float
     index_size_bytes: int
     identity: SemanticIndexIdentity
-    # 内部消息只进入派生索引；这些计数不会改变 canonical coverage 的含义。
     forwarded_message_count: int = 0
     indexed_forwarded_message_count: int = 0
     eligible_forwarded_message_count: int = 0
     semantic_void_forwarded_message_count: int = 0
-    # 续建时只复用同一 identity/revision 中逐字段匹配的已持久块。
     reused_chunk_count: int = 0
-    # 增量计数只描述实际重切范围；总 chunk_count 仍表示最终有效索引。
     build_mode: Literal["full", "resume", "incremental", "unchanged"] = "full"
     affected_message_count: int = 0
     affected_chunk_count: int = 0
@@ -410,8 +352,6 @@ class SemanticBuildStats:
 
 @dataclass(frozen=True)
 class SemanticIndexIntegrityReport:
-    """Derived index 内部一致性和 bounded canonical recovery 检查结果。"""
-
     status: Literal["valid", "invalid"]
     identity: SemanticIndexIdentity
     dimension: int
@@ -432,8 +372,6 @@ class SemanticIndexIntegrityReport:
 
 @dataclass(frozen=True)
 class SemanticChunkRange:
-    """完整性检查使用的无正文 canonical range locator。"""
-
     chunk_id: str
     session_id: str
     start_message_id: str
@@ -443,8 +381,6 @@ class SemanticChunkRange:
 
 @dataclass(frozen=True)
 class SemanticQuery(SearchScope):
-    """有界语义查询；scope 字段沿用 Lexical/Structured 的 canonical 语义。"""
-
     query: str = ""
     limit: int | None = 10
     context_before: int = 2
@@ -475,8 +411,6 @@ class SemanticQuery(SearchScope):
             raise SemanticQueryError("resolved_time_range must be a mapping or None")
 
     def to_dict(self) -> dict[str, object]:
-        """返回 query/filter identity，供 Tool Result、Trace 和 Evaluation 使用。"""
-
         result = {
             **self.scope_dict(),
             "query": self.query,
@@ -492,8 +426,6 @@ class SemanticQuery(SearchScope):
 
 @dataclass(frozen=True)
 class SemanticHit:
-    """Dense candidate 与 canonical message range 分离表达。"""
-
     chunk_id: str
     parent_id: str
     session_id: str
@@ -509,8 +441,6 @@ class SemanticHit:
 
 @dataclass(frozen=True)
 class SemanticRetrievalResult:
-    """Semantic candidate、canonical recovery 与 completeness 分开表达。"""
-
     query: SemanticQuery
     filters: Mapping[str, object]
     strategy: Literal["semantic"]
@@ -522,14 +452,11 @@ class SemanticRetrievalResult:
     partial: bool
     truncated: bool
     metadata: RetrievalMetadata
-    # Host 用于区分 semantic range 核心命中与其邻近 context，不作为模型字段发送。
     primary_message_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class SemanticIndexCandidate:
-    """Vector store 返回的原始候选；canonical message 仍由 Retrieval 负责恢复。"""
-
     chunk_id: str
     parent_id: str
     session_id: str
@@ -546,34 +473,30 @@ class SemanticIndexCandidate:
 
 
 class EmbeddingProvider(Protocol):
-    """Embedding provider 的最小独立边界。"""
-
     @property
     def identity(self) -> EmbeddingModelIdentity:
-        """返回不含 secret 的模型身份。"""
+        ...
 
     @property
     def document_batch_size(self) -> int:
-        """返回 build 时单批 document 数量上限。"""
+        ...
 
     def preload(self) -> None:
-        """显式完成模型加载，便于把加载耗时和 embedding 耗时分开记录。"""
+        ...
 
     def embed_documents(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
-        """按 document 语义生成向量，不添加 query instruction。"""
+        ...
 
     def embed_query(self, text: str) -> tuple[float, ...]:
-        """按 query 语义生成向量，并应用 provider 自己的 instruction。"""
+        ...
 
 
 class SemanticIndexStore(Protocol):
-    """Builder/Retrieval 依赖的 derived store 端口。"""
-
     def has_replay_inputs(self) -> bool:
-        """确认持久块具备同快照续建所需的精确输入凭据。"""
+        ...
 
     def supports_incremental(self) -> bool:
-        """确认索引保存了精确输入凭据，旧格式须先完整迁移。"""
+        ...
 
     def incremental_transaction(
         self,
@@ -584,15 +507,15 @@ class SemanticIndexStore(Protocol):
         canonical_revision: int,
         forwarded_message_count: int,
     ) -> AbstractContextManager[None]:
-        """以单事务发布受影响范围；失败保留旧版 rows 与 revision。"""
+        ...
 
     def prepare_incremental_ranges(
         self, ranges: Sequence[tuple[str, int | None, int | None]],
     ) -> int:
-        """暂存安全范围内的旧输入及向量，返回去重后的旧块数。"""
+        ...
 
     def reusable_vectors(self, chunks: Sequence[SemanticChunk]) -> dict[str, tuple[float, ...]]:
-        """精确比较相同 identity 的输入全文，返回受影响范围内可复用向量。"""
+        ...
 
     def start_rebuild(
         self,
@@ -602,10 +525,10 @@ class SemanticIndexStore(Protocol):
         canonical_revision: int = 0,
         forwarded_message_count: int = 0,
     ) -> None:
-        """清理旧 derived rows 并进入 building 状态。"""
+        ...
 
     def insert_chunks(self, chunks: Sequence[tuple[SemanticChunk, Sequence[float]]]) -> None:
-        """原子写入 chunk metadata 与向量。"""
+        ...
 
     def begin_resume(
         self,
@@ -615,22 +538,22 @@ class SemanticIndexStore(Protocol):
         canonical_revision: int = 0,
         forwarded_message_count: int = 0,
     ) -> int:
-        """严格验证未完成索引并进入 building，返回保留的实际 chunk 数。"""
+        ...
 
     def reusable_chunk_ids(self, chunks: Sequence[SemanticChunk]) -> frozenset[str]:
-        """仅返回 metadata 与重放结果完全一致、且存在对应向量的已存 chunk ID。"""
+        ...
 
     def update_progress(self, indexed_message_count: int, *, indexed_forwarded_message_count: int = 0) -> None:
-        """保存已完成 canonical message 范围。"""
+        ...
 
     def finish(self, status: SemanticIndexStatus, error: str | None = None) -> None:
-        """保存 build 终态。"""
+        ...
 
     def state(self) -> SemanticIndexState | None:
-        """读取当前 derived index 状态；缺失状态必须保持可区分。"""
+        ...
 
     def size_bytes(self) -> int:
-        """返回当前 derived database 主文件大小。"""
+        ...
 
     def dense_search(
         self,
@@ -642,7 +565,7 @@ class SemanticIndexStore(Protocol):
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
     ) -> tuple[SemanticIndexCandidate, ...]:
-        """只返回向量候选与范围元数据，不把它们伪装成 canonical message。"""
+        ...
 
     def session_max_end_timestamps(self, session_ids: Sequence[str]) -> dict[str, int]:
-        """返回给定 session 已索引 chunk 的最大 end_timestamp，供热尾追加边界校验。"""
+        ...

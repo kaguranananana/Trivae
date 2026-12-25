@@ -1,5 +1,3 @@
-"""M6 Trace / Observability public boundary。"""
-
 from trivae.observability.collector import (
     CapturePolicy,
     TraceableAgentRuntime,

@@ -1,5 +1,3 @@
-"""Query Orchestrator：将 QueryRequest 编译为一次统一 Runtime 执行、校验与可选校准。"""
-
 from __future__ import annotations
 
 import json
@@ -8,7 +6,6 @@ from typing import TYPE_CHECKING, Iterable, Literal
 
 from trivae.observability.contracts import FailureInfo
 from trivae.query import json_repair
-from trivae.query.calibration import AnswerCalibrator, execute_orchestrator_calibration
 from trivae.query.contracts import QueryDiagnostic, QueryRequest, QueryResult
 from trivae.query.evidence import MAX_CONTENT_BLOCKS, FinalizationErrorInfo, finalize_answer_gracefully
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntime, RuntimeEvent, RuntimeResult
@@ -18,23 +15,17 @@ if TYPE_CHECKING:
 
 
 class QueryOrchestrator:
-    """拥有 application-level query flow，但不实现 SDK/tool loop。"""
-
     def __init__(
         self,
         runtime: AgentRuntime,
         *,
         capability_names: Iterable[str] | None = None,
-        calibrator: AnswerCalibrator | None = None,
     ) -> None:
         self.runtime = runtime
         self._capability_names = None if capability_names is None else tuple(capability_names)
-        self._calibrator = calibrator
 
     @staticmethod
     def _answer_candidate_observation(output: str | None) -> dict[str, object]:
-        """提取不含正文的 candidate 形状指标，供 Trace 定位答案深度层级。"""
-
         if not isinstance(output, str) or not output.lstrip().startswith("{"):
             return {}
         try:
@@ -60,8 +51,6 @@ class QueryOrchestrator:
         runtime_request: AgentRunRequest,
         abort_event: object,
     ) -> RuntimeResult:
-        """无 Trace 时仍以 stream + abort_event 消费 Runtime，保持取消语义一致。"""
-
         stream = getattr(runtime, "stream", None)
         if not callable(stream):
             raise ValueError("graceful abort requires a streaming runtime")
@@ -89,8 +78,6 @@ class QueryOrchestrator:
         runtime_event_observer: Callable[[RuntimeEvent], None] | None = None,
         abort_event: object | None = None,
     ) -> QueryResult:
-        """校验能力白名单后直接调用统一 Runtime，再执行确定性 Finalization 与可选校准。"""
-
         if runtime_event_observer is not None and trace is None:
             raise ValueError("runtime_event_observer requires the query TraceCollector")
         if self._capability_names is not None:
@@ -101,7 +88,7 @@ class QueryOrchestrator:
         diagnostics: list[QueryDiagnostic] = []
         runtime_result = await self._run_runtime(request, trace, runtime_event_observer, abort_event)
         return await self._finalize_result(
-            request, diagnostics, runtime_result, trace, abort_event=abort_event
+            request, diagnostics, runtime_result, trace
         )
 
     async def _run_runtime(
@@ -134,8 +121,6 @@ class QueryOrchestrator:
         diagnostics: list[QueryDiagnostic],
         runtime_result: RuntimeResult,
         trace: TraceCollector | None,
-        *,
-        abort_event: object | None = None,
     ) -> QueryResult:
         if runtime_result.termination != "completed":
             if trace is not None:
@@ -235,21 +220,6 @@ class QueryOrchestrator:
                 finalization_status="failed",
                 finalization_diagnostics=finalization.diagnostics,
             )
-
-        if self._calibrator is not None and finalization.artifact is not None:
-            finalization, runtime_result, aborted = await execute_orchestrator_calibration(
-                self._calibrator,
-                request=request,
-                draft_finalization=finalization,
-                runtime_result=runtime_result,
-                trace=trace,
-                abort_event=abort_event,
-            )
-            if aborted:
-                return QueryResult(
-                    runtime_result=runtime_result,
-                    diagnostics=tuple(diagnostics),
-                )
 
         answer_artifact = finalization.artifact
         if answer_artifact is None:

@@ -1,5 +1,3 @@
-"""运行时模型热切换管理器：按控制面配置按需构造并复用 AgentRuntime 与 QueryOrchestrator。"""
-
 from __future__ import annotations
 
 import hashlib
@@ -16,7 +14,6 @@ from trivae.capabilities.registry import CapabilityRegistry
 from trivae.config.runtime_control import RuntimeControlConfig, resolve_effective_model_settings
 from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.config.settings import ModelSettings, SettingsError
-from trivae.query.calibration import EvidenceAnswerCalibrator
 from trivae.query.orchestrator import QueryOrchestrator
 from trivae.query.runtime.contracts import AgentRuntime
 
@@ -34,7 +31,6 @@ def _settings_signature(settings: ModelSettings, *, chatgpt_epoch: object = None
         settings.completion_max_tokens,
         settings.chatgpt_reasoning_effort,
         settings.reasoning_effort,
-        settings.answer_calibration_enabled,
         settings.tool_result_budget_mode,
         settings.model_context_window_tokens,
         settings.discovered_context_window_tokens,
@@ -52,8 +48,6 @@ async def _close_runtime(runtime: AgentRuntime) -> None:
 
 
 class DynamicRuntimeManager:
-    """按最新 RuntimeControlConfig 热切换主模型，固定注入 runtime 时完全透传。"""
-
     def __init__(
         self,
         *,
@@ -87,8 +81,6 @@ class DynamicRuntimeManager:
             self._pinned_orchestrator = None
 
     def resolve_provider_readiness(self, *, group_id: str | None = None) -> ProviderReadiness:
-        """基于当前生效配置计算 Provider 就绪态（不发起网络请求）。"""
-
         try:
             settings = self._resolve_settings(group_id=group_id)
             return ProviderReadiness.from_settings(settings)
@@ -133,7 +125,6 @@ class DynamicRuntimeManager:
                 settings=settings,
             )
             orchestrator = self._build_orchestrator(runtime)
-            # 最多保留 8 个近期热切组合，覆盖多模型 × 推理档位切换且限制 HTTP client 数量。
             if len(self._cache) >= 8:
                 oldest_key = next(iter(self._cache))
                 oldest_entry = self._cache.pop(oldest_key, None)
@@ -150,8 +141,6 @@ class DynamicRuntimeManager:
         model_profile_id: str | None = None,
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[tuple[AgentRuntime, QueryOrchestrator]]:
-        """在查询期间租借 Runtime；切号淘汰只移出缓存，待最后一个在途使用者释放后再关闭。"""
-
         with self._lock:
             runtime, orchestrator = self.get_runtime_and_orchestrator(
                 group_id=group_id,
@@ -222,21 +211,12 @@ class DynamicRuntimeManager:
         )
 
     def _build_orchestrator(self, runtime: AgentRuntime) -> QueryOrchestrator:
-        calibration_completion = (
-            getattr(runtime, "complete_calibration_text_with_observation", None)
-            if getattr(runtime, "supports_answer_calibration", False)
-            else None
-        )
-        calibrator = EvidenceAnswerCalibrator(calibration_completion) if callable(calibration_completion) else None
         return QueryOrchestrator(
             runtime,
             capability_names=self._capability_registry.names(),
-            calibrator=calibrator,
         )
 
     async def invalidate_chatgpt(self) -> None:
-        """切号或重新授权后将已缓存的 ChatGPT Runtime 移出缓存；无在途查询时立即关闭，否则延迟到最后一个查询结束后关闭。"""
-
         with self._lock:
             keys = [key for key in self._cache if key and key[0] == "chatgpt-plan"]
             to_close: list[AgentRuntime] = []

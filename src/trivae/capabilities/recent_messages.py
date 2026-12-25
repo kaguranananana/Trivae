@@ -1,5 +1,3 @@
-"""get_recent_messages Capability：temporal selection，scope 校验后委托 Structured Retrieval。"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -36,14 +34,10 @@ def _canonical_cursor_time_range(
     start_timestamp: int | None,
     end_timestamp: int | None,
 ) -> dict[str, object]:
-    """校验并重建 cursor 的 Host 时间事实，拒绝模型篡改 UTC 文本。"""
-
     if value is None:
-        # 没有旧版时间描述时仍以 cursor 的绝对边界生成可审计的 Host 事实。
         return absolute_time_range(start_timestamp, end_timestamp)
     raw = dict(value)
     if raw.get("kind") == "absolute":
-        # absolute cursor 的所有字段都能由受信边界确定，逐字段比较可显式暴露篡改。
         expected = absolute_time_range(start_timestamp, end_timestamp)
     elif raw.get("kind") == "relative":
         try:
@@ -55,7 +49,6 @@ def _canonical_cursor_time_range(
         anchor_timestamp = raw.get("anchor_timestamp")
         if isinstance(anchor_timestamp, bool) or not isinstance(anchor_timestamp, int):
             raise CapabilityContractError("cursor relative time range anchor is invalid")
-        # 相对意图来自第一批 Host resolution；边界和三份 UTC 文本必须由本批 cursor 重建。
         expected = {
             **requested.to_dict(),
             "anchor_timestamp": anchor_timestamp,
@@ -80,8 +73,6 @@ def _canonical_cursor_time_range(
 
 
 class RecentMessagesCapability:
-    """只做时间窗内的 latest-N canonical candidate 读取；价值判断属于 Agent synthesis。"""
-
     metadata = CapabilityMetadata(
         name="get_recent_messages",
         description=(
@@ -105,22 +96,17 @@ class RecentMessagesCapability:
         self.retrieval = retrieval
 
     def execute(self, request: GetRecentMessagesInput, scope: ExecutionScope) -> StructuredMessageResult:
-        """继承 trusted scope；显式拒绝越权 filter，并把相对时间锚定 archive_latest。"""
-
         effective_maximum = min(scope.max_results, MAX_RECENT_MESSAGES_LIMIT)
         if request.limit > effective_maximum:
-            # 与 lexical/semantic Capability 一致：trusted max 是硬边界，不能静默把请求裁剪后继续执行。
             raise CapabilityContractError(
                 f"recent message limit must not exceed trusted maximum {effective_maximum}"
             )
         scoped_sessions = effective_sessions(request, scope)
         cursor = request.cursor
         if cursor is not None and not isinstance(cursor, RecentMessagesCursor):
-            # Input contract 已完成归一化；这里是跨层 invariant，失败时不能继续读第一页。
             raise RuntimeError("GetRecentMessagesInput cursor was not normalized")
         resolved_time_range_details: dict[str, object] | None = None
         if cursor is not None:
-            # continuation 的 absolute window 已由 input contract 锁定，不能再次读取 archive_latest。
             scoped_start = effective_start(request, scope)
             scoped_end = effective_end(request, scope)
             resolved_time_range_details = _canonical_cursor_time_range(
@@ -129,13 +115,11 @@ class RecentMessagesCapability:
                 end_timestamp=scoped_end,
             )
         elif request.time_range is None:
-            # 只有显式 absolute 输入会落入这里；无参数输入已在 Input contract 中归一化为 relative。
             scoped_start = effective_start(request, scope)
             scoped_end = effective_end(request, scope)
             if request.start_timestamp is not None or request.end_timestamp is not None:
                 resolved_time_range_details = absolute_time_range(scoped_start, scoped_end)
         else:
-            # anchor 只看当前 session/trusted scope 的 archive，不受机器当前时间影响。
             anchor_scope = ScopeFilters(
                 session_ids=scoped_sessions,
                 start_timestamp=scope.start_timestamp,
@@ -144,9 +128,6 @@ class RecentMessagesCapability:
             )
             latest_timestamp = self.retrieval.repository.latest_message_timestamp(anchor_scope)
             if latest_timestamp is None:
-                # trusted scope（session+time 界定）内没有任何消息：recent 查询的合法空结果，
-                # 而不是参数错误；模型将以 no-result contract 收尾。必须继承 trusted 边界，
-                # 不能退化为全 session 浏览，否则会把范围外消息当作空窗答案的依据。
                 empty_window_result = self.retrieval.retrieve_recent_messages(
                     RecentMessagesQuery(
                         session_ids=scoped_sessions,
@@ -189,14 +170,12 @@ class RecentMessagesCapability:
         )
         result = self.retrieval.retrieve_recent_messages(query)
         if resolved_time_range_details is not None:
-            # Host-resolved 绝对边界进入 Trace/retrieval diagnostics，供 Failure Attribution 复核。
             details = {
                 **result.metadata.details,
                 "resolved_time_range": resolved_time_range_details,
             }
             next_cursor_value = details.get("next_cursor")
             if next_cursor_value is not None:
-                # 下一页必须携带同一时间事实，避免模型手工复制时改变窗口。
                 next_cursor = RecentMessagesCursor.from_value(next_cursor_value).with_resolved_time_range(
                     resolved_time_range_details
                 )

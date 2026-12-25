@@ -33,8 +33,6 @@ from trivae.retrieval.semantic.embedding_api import (
 
 
 class _DeterministicProvider:
-    """用固定三维向量验证索引链路，不把 fixture 误称为模型质量评测。"""
-
     identity = EmbeddingModelIdentity(
         provider="test-provider",
         model="semantic-fixture",
@@ -50,24 +48,18 @@ class _DeterministicProvider:
         self.query_texts: list[str] = []
 
     def preload(self) -> None:
-        """确定性 fixture 没有模型资源，但遵守显式加载计时 contract。"""
+        pass
 
     def embed_documents(self, texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
-        """让包含 budget 的 child 与 query 对齐，其余 child 使用正交向量。"""
-
         self.document_batches.append(tuple(texts))
         return tuple((1.0, 0.0, 0.0) if "budget" in text else (0.0, 1.0, 0.0) for text in texts)
 
     def embed_query(self, text: str) -> tuple[float, ...]:
-        """固定 query 向量，只用于验证 score/range/citation 主链路。"""
-
         self.query_texts.append(text)
         return (1.0, 0.0, 0.0)
 
 
 def _semantic_message(message_id: str, timestamp: int, content: str, *, sender: str = "Alice") -> SemanticMessage:
-    """构造不依赖 SQLite 的 chunker projection。"""
-
     return SemanticMessage(
         internal_message_id=message_id,
         session_id="session-1",
@@ -83,8 +75,6 @@ def _semantic_message(message_id: str, timestamp: int, content: str, *, sender: 
 
 
 def _write_semantic_fixture(root: Path) -> Path:
-    """写入两个有时间间隔的 parent，确保测试覆盖 range metadata。"""
-
     raw = root / "raw"
     raw.mkdir()
     base = 1_768_435_200_000
@@ -109,11 +99,7 @@ def _write_semantic_fixture(root: Path) -> Path:
 
 
 class SemanticRetrievalTests(unittest.TestCase):
-    """验证 semantic vertical slice 的 deterministic contract 和失败边界。"""
-
     def test_chunker_preserves_void_range_but_excludes_void_text(self) -> None:
-        """semantic void 仍参与 canonical range，embedding input 只保留有效正文。"""
-
         chunker = SemanticChunker()
         result = chunker.chunk(
             (
@@ -133,14 +119,11 @@ class SemanticRetrievalTests(unittest.TestCase):
         self.assertIn("[参与者]", chunk.embedding_input)
 
     def test_sentence_transformer_provider_applies_query_instruction_and_validates_shape(self) -> None:
-        """provider 只给 query 加 instruction，并对 dimension/normalization 做显式校验。"""
-
         calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
 
         class Model:
             def encode(self, texts: list[str], **kwargs: object) -> list[list[float]]:
                 calls.append((tuple(texts), kwargs))
-                # 模拟 Qwen bfloat16 Normalize 的微小范数误差，provider 应修正而不是放宽校验。
                 return [[1.0024, 0.0, 0.0] for _ in texts]
 
         provider = SentenceTransformerEmbeddingProvider(
@@ -158,8 +141,6 @@ class SemanticRetrievalTests(unittest.TestCase):
         self.assertAlmostEqual(sum(value * value for value in normalized) ** 0.5, 1.0, places=6)
 
     def test_sentence_transformer_provider_bounds_real_mps_cache_growth(self) -> None:
-        """连续 document batches 按固定间隔释放空闲 MPS cache，CPU provider 不走该路径。"""
-
         releases: list[str] = []
 
         class Model:
@@ -189,8 +170,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             self.assertEqual(releases, ["released", "released"])
 
     def test_sentence_transformer_provider_load_failure_preserves_original_exception_text(self) -> None:
-        """model loader 抛出的底层异常文本必须完整进入 SemanticEmbeddingError message。"""
-
         def failing_loader(_: str) -> object:
             raise ValueError("hub download failed: connection reset by peer")
 
@@ -205,8 +184,6 @@ class SemanticRetrievalTests(unittest.TestCase):
         self.assertIn("hub download failed: connection reset by peer", str(caught.exception))
 
     def test_sentence_transformer_provider_encode_failure_preserves_original_exception_text(self) -> None:
-        """encode 阶段抛出的底层异常文本必须完整进入 SemanticEmbeddingError message。"""
-
         class Model:
             def encode(self, texts: list[str], **kwargs: object) -> list[list[float]]:
                 raise RuntimeError("CUDA error: device-side assert triggered")
@@ -222,8 +199,6 @@ class SemanticRetrievalTests(unittest.TestCase):
         self.assertIn("CUDA error: device-side assert triggered", str(caught.exception))
 
     def test_index_identity_rejects_secret_fields_without_hashing(self) -> None:
-        """identity 使用可读 JSON，secret 字段在构造时直接失败。"""
-
         with self.assertRaises(SemanticQueryError):
             SemanticIndexIdentity(
                 database_identity="fixture.sqlite3",
@@ -240,8 +215,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             )
 
     def test_application_builds_independent_semantic_index_and_recovers_canonical_messages(self) -> None:
-        """builder、vec0、semantic tool 和 current-run evidence 共享同一 canonical range。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = _write_semantic_fixture(root)
@@ -272,7 +245,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(stats.chunk_count, 2)
                 self.assertEqual(stats.embedding_count, 2)
                 self.assertEqual(stats.embedding_batch_size, 8)
-                # 两个时间分隔的 Parent 共享一个 batch，避免真实模型逐 Parent 低利用率调用。
                 self.assertEqual(stats.embedding_batch_count, 1)
                 self.assertEqual([len(batch) for batch in provider.document_batches[:1]], [2])
                 self.assertGreater(stats.index_size_bytes, 0)
@@ -301,20 +273,16 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual([item.message.internal_message_id for item in record.message_items], ["qq:100:m1"])
                 self.assertNotIn("chunk_id", record.to_model_provenance())
 
-            # 重开进程边界后继续验证同一 derived index，而不是依赖内存状态。
             with create_application(database_path, semantic_provider=_DeterministicProvider()) as reopened:
                 self.assertEqual(reopened.semantic_index_status().status, "completed")
                 self.assertEqual(reopened.validate_semantic_index().status, "valid")
 
     def test_builder_coalesces_chunks_across_parent_boundaries(self) -> None:
-        """大量小 Parent 必须填满 provider batch，同时保持最终 canonical watermark。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = root / "raw"
             raw.mkdir()
             base = 1_768_435_200_000
-            # 两小时 gap 强制形成十个 Parent；每个 Parent 只产生一个 child。
             write_export(
                 raw,
                 "semantic-batches(100).json",
@@ -344,8 +312,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             self.assertEqual([len(batch) for batch in provider.document_batches], [8, 2])
 
     def test_builder_isolates_long_embedding_input_from_short_batch(self) -> None:
-        """真实长文本不得把七个短文本一起 padding 到 MPS 高峰。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = root / "raw"
@@ -384,8 +350,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             self.assertLess(max(map(len, provider.document_batches[1])), 2048)
 
     def test_interrupted_rebuild_records_failed_terminal_state(self) -> None:
-        """可捕获的 Ctrl+C 不能让已退出进程永久遗留 building 状态。"""
-
         class InterruptedProvider(_DeterministicProvider):
             def embed_documents(self, texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
                 raise KeyboardInterrupt
@@ -403,8 +367,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             self.assertEqual(status.last_error, "KeyboardInterrupt")
 
     def test_void_only_parents_advance_progress_without_embedding(self) -> None:
-        """零 child Parent 不调用模型，但仍计入完整 canonical watermark。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = root / "raw"
@@ -440,8 +402,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             self.assertEqual([len(batch) for batch in provider.document_batches], [8])
 
     def test_application_status_distinguishes_missing_completed_and_stale_index(self) -> None:
-        """运维 facade 必须把未建、可用和 canonical 漂移分别投影出来。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = _write_semantic_fixture(root)
@@ -473,8 +433,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(stale.to_dict()["persisted_identity"], completed.to_dict()["persisted_identity"])
 
     def test_semantic_index_not_ready_and_stale_are_explicit_tool_errors(self) -> None:
-        """未构建和 canonical 漂移都不能静默回到 lexical。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = _write_semantic_fixture(root)
@@ -486,7 +444,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 not_ready = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(not_ready.error.code, "SEMANTIC_INDEX_NOT_READY")
 
-                # hybrid_search 在向量索引尚未建立时保留 FTS5 词法命中，并显式标为 partial + unavailable。
                 from trivae.capabilities.contracts import HybridSearchInput
                 from trivae.retrieval.hybrid import HybridRetrievalResult
 
@@ -514,7 +471,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 building = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(building.error.code, "SEMANTIC_INDEX_NOT_READY")
                 self.assertEqual(provider.query_texts, [])
-                # 构建进行中即使主库已有新消息写入，状态报告仍须保持 building 而非被覆盖成 stale。
                 building_status = SemanticIndexStatusReport.from_state(
                     application._semantic_builder.identity,
                     application._semantic_index.state(),
@@ -536,7 +492,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 application.import_directory(raw)
                 application.rebuild_lexical_index()
 
-                # 追加新消息形成的热尾滞后允许继续召回历史向量，但必须显式标为 partial + lagging_tail。
                 lagging = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(lagging.status, "partial")
                 self.assertIsNone(lagging.error)
@@ -546,7 +501,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertTrue(lagging.data.metadata.details["semantic_index_lagging"])
                 self.assertEqual(lagging.data.metadata.details["semantic_lag_message_count"], 1)
 
-                # hybrid_search 同时融合历史向量与实时 FTS5，新消息 m3 也能立即命中。
                 from trivae.capabilities.contracts import HybridSearchInput
                 from trivae.retrieval.hybrid import HybridRetrievalResult
 
@@ -578,7 +532,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                     assert all(ms >= 0 for ms in durations.values())
                     assert durations["total"] <= timings["parallel"] <= hybrid.data.metadata.latency_ms
 
-                # 增量更新后恢复完全同步；但原地篡改或删行回退依然必须显式报 SEMANTIC_INDEX_STALE。
                 application.update_semantic_index()
                 synced = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(synced.status, "ok")
@@ -592,7 +545,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 mutated = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(mutated.error.code, "SEMANTIC_INDEX_STALE")
 
-                # 修改旧消息后再追加新消息（净增 1 条），也不能掩盖旧消息变更。
                 pre_mutate_rev = application.semantic_index_status().indexed_canonical_revision
                 assert pre_mutate_rev is not None
                 write_export(
@@ -613,7 +565,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 mutated_then_append = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(mutated_then_append.error.code, "SEMANTIC_INDEX_STALE")
 
-                # 重新同步后，向已索引区间 [m1, m4] 中间补录迟到消息必须判 stale，避免范围恢复报错。
                 application.rebuild_semantic_index()
                 write_export(
                     raw,
@@ -636,7 +587,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 shrank = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(shrank.error.code, "SEMANTIC_INDEX_STALE")
 
-                # 回归：已索引区间之后到达的热尾消息被撤回/更新时，不污染已索引 chunk，仍允许 lagging_tail。
                 application.rebuild_semantic_index()
                 application.rebuild_lexical_index()
                 write_export(
@@ -659,8 +609,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 assert isinstance(recalled_tail.data, SemanticRetrievalResult)
                 self.assertIn("semantic_index_lagging_tail", recalled_tail.data.coverage.known_gaps)
 
-                # 回归：当已索引区间被修改导致 SEMANTIC_INDEX_STALE 时，semantic_search 保持显式报错，
-                # 但 hybrid_search 必须保留 FTS5 词法结果并显式标记 partial + semantic_degraded。
                 application.store.connection.execute(
                     "UPDATE messages SET content_text = 'mutated indexed budget note' WHERE internal_message_id = 'qq:100:m1'"
                 )
@@ -690,8 +638,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(degraded_hybrid.data.metadata.details["semantic_error_code"], "SEMANTIC_INDEX_STALE")
 
     def test_semantic_filters_top_k_and_partial_coverage_are_explicit(self) -> None:
-        """验证 session/time/sender/type filter、bounded pool 和 partial 状态都可观察。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = _write_semantic_fixture(root)
@@ -728,8 +674,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertEqual(partial.data.coverage.status, "partial")
 
     def test_semantic_trace_exposes_strategy_and_retrieval_operation(self) -> None:
-        """Trace 保留 semantic strategy/index details，错误 owner 仍在 retrieval stage。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw = _write_semantic_fixture(root)
@@ -750,7 +694,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertIn("index_identity", retrieval[1].payload["context_expansion"]["details"])
 
     def test_semantic_search_recovers_distant_direct_reply_without_changing_hit(self) -> None:
-        """语义命中原分享后，明确的远距离回复也应在原上下文容量内送达且不改变 ANN 命中顺序。"""
         from trivae.capabilities import GetMessageContextInput
         from trivae.query.evidence import build_tool_result_record, project_tool_result_for_model
 
@@ -826,8 +769,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 self.assertIn("->m1-1", transcript)
 
     def test_openai_compatible_provider_batches_orders_normalizes_and_instructs_query(self) -> None:
-        """OpenAI 兼容 HTTP provider 应按 batch 请求、按 index 还原顺序并仅给 query 加 instruction。"""
-
         seen_requests: list[tuple[str, str | None, dict[str, object]]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -835,7 +776,6 @@ class SemanticRetrievalTests(unittest.TestCase):
             seen_requests.append((str(request.url), request.headers.get("authorization"), body))
             inputs = body["input"]
             if len(inputs) == 2:
-                # 故意逆序返回 index，验证按 index 稳定重排与 float64 归一化。
                 return httpx.Response(
                     200,
                     json={
@@ -874,8 +814,6 @@ class SemanticRetrievalTests(unittest.TestCase):
         self.assertNotIn("sk-secret-test-token", json.dumps(provider.identity.to_dict()))
 
     def test_openai_compatible_provider_redacts_http_error_body_and_rejects_bad_indices(self) -> None:
-        """HTTP 报错只保留状态码与白名单错误码，不得泄露 api_key 或回显群聊文本，且拒绝非法 index。"""
-
         def error_handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 422,
@@ -926,8 +864,6 @@ class SemanticRetrievalTests(unittest.TestCase):
                 provider.embed_documents(("a", "b"))
 
     def test_import_index_updater_loads_dotenv_for_remote_embedding_provider(self) -> None:
-        """LocalImportIndexUpdater 在有语义待办时应读取 .env，与 CLI/Web 选出一致的 Embedding provider。"""
-
         import os
 
         from trivae.bootstrap.import_indexes import create_import_index_updater
@@ -987,8 +923,6 @@ class SemanticRetrievalTests(unittest.TestCase):
         self.assertIsInstance(captured_providers[0], OpenAICompatibleEmbeddingProvider)
 
     def test_create_embedding_provider_selects_and_validates_env_config(self) -> None:
-        """环境变量工厂默认返回本地 provider，显式开启 API 时强制校验必填项。"""
-
         default_provider = create_embedding_provider({})
         self.assertIsInstance(default_provider, SentenceTransformerEmbeddingProvider)
 

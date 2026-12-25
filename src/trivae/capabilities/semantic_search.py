@@ -1,5 +1,3 @@
-"""semantic_search Capability：trusted scope 校验后委托 Semantic Retrieval。"""
-
 from __future__ import annotations
 
 from trivae.capabilities.contracts import (
@@ -15,8 +13,6 @@ from trivae.retrieval.semantic.retrieval import SemanticRetrieval
 
 
 class SemanticSearchCapability:
-    """让 Agent 明确选择 conceptual semantic retrieval，不把策略塞进旧工具参数。"""
-
     metadata = CapabilityMetadata(
         name="semantic_search",
         description=(
@@ -45,8 +41,6 @@ class SemanticSearchCapability:
         self.retrieval = retrieval
 
     def execute(self, request: SemanticSearchInput, scope: ExecutionScope) -> SemanticRetrievalResult:
-        """继承 trusted scope，并让 SemanticQuery 保留完整可追踪字段。"""
-
         effective_maximum = min(scope.max_results, MAX_SEMANTIC_RESULT_LIMIT)
         if request.limit > effective_maximum:
             raise CapabilityContractError(

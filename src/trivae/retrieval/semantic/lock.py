@@ -1,5 +1,3 @@
-"""跨进程/跨线程向量索引写互斥锁（CLI、systemd 定时任务与 Web 后台共用）。"""
-
 from __future__ import annotations
 
 import fcntl
@@ -18,8 +16,6 @@ def _lock_path(database_path: Path) -> Path:
 
 
 def probe_semantic_lock_busy(database_path: Path) -> bool:
-    """只读探测向量索引写锁是否被其他线程或进程持有，不新建锁文件。"""
-
     lock_path = _lock_path(database_path)
     if not lock_path.is_file():
         return False
@@ -37,8 +33,6 @@ def probe_semantic_lock_busy(database_path: Path) -> bool:
 
 @contextmanager
 def semantic_write_lock(database_path: Path | None) -> Iterator[None]:
-    """跨进程/跨线程向量索引写互斥锁；同线程 update->rebuild 重入安全。"""
-
     if database_path is None:
         yield
         return

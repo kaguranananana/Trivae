@@ -1,5 +1,3 @@
-"""Evidence 与 Answer Finalization 的基础常量、异常与通用校验工具。"""
-
 from __future__ import annotations
 
 import math
@@ -18,7 +16,6 @@ StructuredLocatorKind = Literal["scalar", "row", "field", "aggregate"]
 ToolResultStatus = Literal["ok", "partial", "error"]
 
 MAX_CONTENT_BLOCKS = 40
-# 每条 claim 编译为 1 个 EvidenceItem，上限与 MAX_CONTENT_BLOCKS / MAX_CITATION_BINDINGS 对齐。
 MAX_EVIDENCE_ITEMS = MAX_CONTENT_BLOCKS
 MAX_SOURCES_PER_EVIDENCE = 20
 MAX_CITATION_BINDINGS = 40
@@ -45,12 +42,10 @@ _T = TypeVar("_T")
 
 
 class AnswerContractError(ValueError):
-    """Answer/Evidence 领域 contract 无效。"""
+    pass
 
 
 class AnswerFinalizationError(AnswerContractError):
-    """模型输出无法通过确定性 finalization。"""
-
     def __init__(self, code: str, message: str, path: str | None = None) -> None:
         self.code = code
         self.message = message
@@ -59,11 +54,11 @@ class AnswerFinalizationError(AnswerContractError):
 
 
 class SourceInspectionError(AnswerContractError):
-    """来源查看无法在当前可信 scope 内完成时的显式错误。"""
+    pass
 
 
 class ToolResultProjectionError(AnswerContractError):
-    """Canonical Tool Result 无法在独立模型预算内形成合法 projection。"""
+    pass
 
 
 def _require(condition: bool, message: str) -> None:
@@ -135,8 +130,6 @@ def _check_tuple_of(
 
 
 def _check_bounded_value(name: str, value: object, *, depth: int = 0) -> None:
-    """校验 structured value 只能由 bounded JSON-like 值组成。"""
-
     _require(depth <= MAX_VALUE_NESTING, f"{name} exceeds {MAX_VALUE_NESTING} nesting levels")
     if value is None or isinstance(value, (bool, int)):
         return
@@ -161,8 +154,6 @@ def _check_bounded_value(name: str, value: object, *, depth: int = 0) -> None:
 
 
 def _normalize_time_range_snapshot(name: str, value: Mapping[str, object] | None) -> dict[str, object] | None:
-    """校验 Host 写入的时间事实，并保留可供 renderer/replay 使用的字段。"""
-
     if value is None:
         return None
     _require(isinstance(value, Mapping), f"{name} must be a mapping or None")
@@ -184,8 +175,6 @@ def _normalize_time_range_snapshot(name: str, value: Mapping[str, object] | None
 
 
 def _normalize_retrieval_coverage(name: str, value: Mapping[str, object] | None) -> dict[str, object] | None:
-    """校验最终 Artifact 中的 recent coverage，保证 partial 事实可直接回放。"""
-
     if value is None:
         return None
     _require(isinstance(value, Mapping), f"{name} must be a mapping or None")
@@ -237,8 +226,6 @@ def _is_valid_http_url(url: str) -> bool:
 
 
 def extract_urls(value: object) -> tuple[str, ...]:
-    """从可信 bounded projection 提取去重 URL，不把模型重新抄写的链接当作来源。"""
-
     urls: list[str] = []
     seen: set[str] = set()
 
@@ -270,8 +257,6 @@ def extract_urls(value: object) -> tuple[str, ...]:
 
 
 def scope_snapshot(scope: ExecutionScope) -> dict[str, object]:
-    """将 trusted scope 转成可比较的普通快照，不把 scope 对象泄漏到 Answer Artifact。"""
-
     return {
         "allowed_session_ids": scope.allowed_session_ids,
         "start_timestamp": scope.start_timestamp,

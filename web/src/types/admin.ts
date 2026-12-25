@@ -1,8 +1,7 @@
-/** 管理后台（/api/admin/*）TypeScript 契约定义。 */
 
 import type { SystemStatusDTO } from '@/types/contracts'
 
-export type AdminTabId = 'overview' | 'setup' | 'models' | 'groups' | 'memory' | 'traces' | 'logs'
+export type AdminTabId = 'overview' | 'setup' | 'models' | 'groups' | 'traces' | 'logs'
 export type GroupReplyMode = 'off' | 'admins_only' | 'allowlist' | 'everyone'
 export type DigestPriority = 'priority' | 'normal'
 
@@ -32,7 +31,6 @@ export interface ModelControlConfigDTO {
   max_tool_rounds: number | null
   reasoning_effort: string | null
   api_reasoning_effort?: string | null
-  answer_calibration_enabled: boolean | null
 }
 
 export interface GroupControlRuleDTO {
@@ -78,7 +76,6 @@ export interface EffectiveModelDTO {
   model?: string
   max_tool_rounds?: number
   reasoning_effort?: string | null
-  answer_calibration_enabled?: boolean
   error_code?: string | null
   error?: string
 }
@@ -168,7 +165,6 @@ export interface AdminConfigResponseDTO {
   saved_profile_id?: string | null
   config: RuntimeControlConfigDTO
   service_defaults?: {
-    answer_calibration_enabled: boolean
     max_tool_rounds: number
   }
   model_profiles: ModelProfileStatusDTO[]
@@ -387,7 +383,7 @@ export interface AdminTraceSummaryDTO {
 
 export interface AdminTraceStepDTO {
   sequence: number
-  kind: 'route' | 'plan' | 'thinking' | 'tool' | 'retrieval' | 'calibration' | 'error'
+  kind: 'thinking' | 'tool' | 'retrieval' | 'error'
   title: string
   text?: string
   tool_name?: string
@@ -454,76 +450,4 @@ export interface AdminUsageResponseDTO {
   by_model: Array<AdminUsageBucketDTO & { model: string }>
   by_group: Array<AdminUsageBucketDTO & { group_id: string }>
   qq_reply_history: Array<{ date: string; scope_type: string; scope_id: string; count: number }>
-}
-
-export type MemoryKind = 'dynamic' | 'practice' | 'discussion' | 'glossary' | 'rule'
-export type MemoryStatus = 'draft' | 'active' | 'superseded' | 'expired' | 'archived'
-
-export interface MemoryDiscussionSideDTO {
-  label: string
-  reasons: string[]
-}
-
-export interface MemoryDiscussionDTO {
-  sides: MemoryDiscussionSideDTO[]
-  consensus: string
-}
-
-export interface MemoryEntryDTO {
-  entry_id: string
-  session_id: string
-  session_name?: string
-  kind: MemoryKind
-  title: string
-  conclusion: string
-  points: string[]
-  discussion: MemoryDiscussionDTO | null
-  as_of: string
-  may_expire: boolean
-  ttl_days: number | null
-  stale: boolean
-  status: MemoryStatus
-  superseded_by: string | null
-  source_message_ids: string[]
-  created_at: string
-  updated_at: string
-}
-
-export interface MemoryRevisionDTO {
-  revision_id: number
-  entry_id: string
-  session_id: string
-  action: string
-  summary: string
-  created_at: string
-}
-
-export interface MemoryDistillRunDTO {
-  run_id: string
-  session_id: string
-  session_name?: string
-  scanned_messages: number
-  candidate_episodes: number
-  processed_episodes: number
-  created_count: number
-  updated_count: number
-  superseded_count: number
-  skipped_count: number
-  rejected_count: number
-  input_tokens: number
-  output_tokens: number
-  created_at: string
-}
-
-export interface AdminMemoryListResponseDTO {
-  initialized: boolean
-  total: number
-  sessions: Array<{ session_id: string; name: string }>
-  items: MemoryEntryDTO[]
-  recent_runs: MemoryDistillRunDTO[]
-}
-
-export interface AdminMemoryDetailResponseDTO {
-  entry: MemoryEntryDTO
-  revisions: MemoryRevisionDTO[]
 }

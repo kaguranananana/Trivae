@@ -1,14 +1,8 @@
 import type { SelectedSourceScope } from '@/utils/scope'
 import type { AdminTabId } from '@/types/admin'
 
-/**
- * 轻量导航URL：管理正式会话、范围草稿与 /admin 管理后台，不引入额外路由框架。
- *
- * 主动导航使用pushState支持前进后退；首次发送将同一个草稿条目replace为正式会话。
- */
-
 const CONVERSATION_QUERY_PARAM = 'conversation_id'
-const VALID_ADMIN_TABS = new Set<AdminTabId>(['overview', 'setup', 'models', 'groups', 'memory', 'traces', 'logs'])
+const VALID_ADMIN_TABS = new Set<AdminTabId>(['overview', 'setup', 'models', 'groups', 'traces', 'logs'])
 
 export function isAdminUrl(): boolean {
   const pathname = window.location.pathname

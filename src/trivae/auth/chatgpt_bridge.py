@@ -1,5 +1,3 @@
-"""本机 ChatGPT OAuth 回环桥接：云端仅经受限回环通道转发，不持有任何 OAuth 凭证。"""
-
 from __future__ import annotations
 
 import os
@@ -15,8 +13,6 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def chatgpt_bridge_url(environ: Mapping[str, str] | None = None) -> str | None:
-    """读取并校验受限回环桥接地址；未配置返回 None，非法或非回环地址显式拒绝。"""
-
     values = os.environ if environ is None else environ
     raw = values.get(ENV_CHATGPT_BRIDGE_URL, "").strip()
     if not raw:
@@ -52,8 +48,6 @@ def chatgpt_bridge_url(environ: Mapping[str, str] | None = None) -> str | None:
 
 
 def probe_bridge_status(bridge_url: str, *, timeout: float = 1.5) -> dict[str, object]:
-    """同步探测本机桥接与授权就绪态；不走系统代理，不返回任何凭证。"""
-
     try:
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             response = client.get(f"{bridge_url}/health")
@@ -100,8 +94,6 @@ def probe_bridge_status(bridge_url: str, *, timeout: float = 1.5) -> dict[str, o
 
 
 class BridgedChatGPTAuth:
-    """无凭证的云端代理认证适配：仅通过回环桥接拉取模型目录，真实 OAuth 留在 Mac 侧。"""
-
     def __init__(self, bridge_url: str, *, client: httpx.AsyncClient | None = None) -> None:
         self._bridge_url = bridge_url.rstrip("/")
         self._client = client or httpx.AsyncClient(timeout=15.0, trust_env=False)
@@ -200,14 +192,10 @@ async def _bridge_json_request(
 
 
 async def bridge_auth_status(bridge_url: str, *, timeout: float = 3.0) -> dict[str, object]:
-    """查询 Mac 侧 ChatGPT 账号列表与当前绑定状态（不含任何令牌）。"""
-
     return await _bridge_json_request("GET", bridge_url, "/auth/status", timeout=timeout)
 
 
 async def bridge_select_account(bridge_url: str, account_id: str, *, timeout: float = 5.0) -> dict[str, object]:
-    """在 Mac 侧切换当前 ChatGPT 账号并立即热更新桥接绑定。"""
-
     return await _bridge_json_request(
         "POST", bridge_url, "/auth/select", payload={"account_id": account_id}, timeout=timeout
     )
@@ -220,8 +208,6 @@ async def bridge_start_login(
     account_id: str | None = None,
     timeout: float = 5.0,
 ) -> dict[str, object]:
-    """通知 Mac 侧唤起系统浏览器启动 ChatGPT OAuth 授权。"""
-
     payload: dict[str, object] = {"new_account": new_account}
     if account_id is not None:
         payload["account_id"] = account_id
@@ -234,15 +220,11 @@ async def bridge_logout_account(
     account_id: str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, object]:
-    """在 Mac 侧撤销并清除指定或当前 ChatGPT 账号的本地令牌。"""
-
     payload: dict[str, object] = {"account_id": account_id} if account_id is not None else {}
     return await _bridge_json_request("POST", bridge_url, "/auth/logout", payload=payload, timeout=timeout)
 
 
 def chatgpt_auth_epoch(environ: Mapping[str, str] | None = None) -> tuple[object, ...]:
-    """返回当前 ChatGPT 授权代际，供缓存键在无页面轮询或同号重登时自动感知变化。"""
-
     try:
         bridge = chatgpt_bridge_url(environ)
     except ChatGPTAuthError:
@@ -262,8 +244,6 @@ def resolve_chatgpt_runtime_auth(
     *,
     manager_factory: Callable[[], ChatGPTAuthManager] = ChatGPTAuthManager,
 ) -> tuple[ChatGPTAuthManager | BridgedChatGPTAuth, str | None]:
-    """配置回环桥接时严格使用无凭证桥接，不触碰云端本地 OAuth 凭证库。"""
-
     bridge = chatgpt_bridge_url(environ)
     if bridge is not None:
         return BridgedChatGPTAuth(bridge), bridge

@@ -1,5 +1,3 @@
-"""通过真实 SDK 参数、临时 FTS 库与投影检查讨论上下文。"""
-
 import asyncio
 import json
 from datetime import datetime
@@ -203,7 +201,6 @@ def test_scoped_neighbor_hydration_does_not_walk_group_history(indexed_chat, tmp
         repo._connection.set_progress_handler(count_steps, 100)
         neighbors = repo.read_search_neighbors(anchors, ScopeFilters(session_ids=("qq:100",)), 2, 2, 4)
         assert [m.source_message_id for m in neighbors] == ["1499", "1501", "1498", "1502"]
-        # 给点查和两次短范围查留出余量，一次整群扫描就会超过预算。
         assert steps < 10000
     finally:
         repo.close()
@@ -249,7 +246,6 @@ def test_calendar_pagination_reuses_the_original_window(discussion):
 
 
 def test_name_and_version_reach_model_together(indexed_chat):
-    """常见产品名占满一轮预算时，版本号独有的观点和补充仍应可见。"""
     items = [
         make_message(str(i), i, 1000 + i, "Beta " + "关于批量导出和更新的讨论" * 6, sender_uid=f"u{i}")
         for i in range(1000)
@@ -393,7 +389,6 @@ def test_discussion_reads_parent_without_needing_a_keyword_in_parent(indexed_cha
 
 @pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
 def test_visible_window_preserves_nearest_turns_across_all_hits(indexed_chat, name):
-    """预算容不下完整窗口时，晚出现的命中也应保留紧邻的问答。"""
     items = []
     for i in range(2000):
         group, offset = divmod(i, 20)

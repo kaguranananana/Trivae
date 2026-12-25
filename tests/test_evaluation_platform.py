@@ -1,4 +1,3 @@
-"""Local evaluation export, snapshot and experiment contract tests."""
 from __future__ import annotations
 
 import asyncio
@@ -152,7 +151,6 @@ def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monke
     assert manifest["suite"]["suite_id"] == "eval"
     assert manifest["effective_model_treatment"]["tool_transport"] == "direct"
     assert manifest["effective_model_treatment"]["agent_reasoning_effort"] is None
-    assert manifest["effective_model_treatment"]["calibration_reasoning_effort"] == "none"
     explicit_treatment = effective_model_treatment(replace(settings, reasoning_effort="low"))
     assert explicit_treatment["agent_reasoning_effort"] == "low"
 
@@ -377,7 +375,6 @@ def test_formal_selected_run_records_selection_and_compares_same_subset(tmp_path
 
 
 def test_git_commit_rejects_dirty_worktree_and_returns_clean_head(monkeypatch):
-    """Formal experiment identity must reject dirty worktrees and return HEAD only when clean."""
     from types import SimpleNamespace
 
     from trivae.evaluation import experiment_manifest as module

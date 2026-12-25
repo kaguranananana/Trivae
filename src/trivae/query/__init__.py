@@ -1,5 +1,3 @@
-"""Query application contracts and orchestration entrypoints."""
-
 from trivae.query.contracts import QueryContext, QueryDiagnostic, QueryRequest, QueryResult
 from trivae.query.evidence import (
     AnswerArtifact,

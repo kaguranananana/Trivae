@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/**
- * 右侧分栏消息来源检视器（单来源聚焦视图）：
- * 上方提供紧凑的来源切换条，下方直接展示当前选中来源的完整上下文聊天流，
- * 命中原消息深色高亮、前后上下文浅色弱化，不再重复渲染摘录与原文。
- */
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { ContextMessageDTO, SourceContextResponseDTO, SourceInspectionTarget, SourceItem } from '@/types/contracts'
 import { api } from '@/api/client'
@@ -28,7 +23,6 @@ const search = ref('')
 const detailScroll = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 
-// 按 turnId:sourceIndex 缓存已成功加载的完整上下文；失败状态不永久缓存。
 const contextCache = reactive<Record<string, SourceContextState>>({})
 const resolvedOrdinals = new Map<string, number>()
 const ordinalRequests = new Map<string, Promise<number>>()

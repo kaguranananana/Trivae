@@ -1,5 +1,3 @@
-"""自动导入到正式索引构建器、Agent 工具与失败续建的隔离回归。"""
-
 from __future__ import annotations
 
 import json
@@ -25,8 +23,6 @@ from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 
 
 def write_fixture(raw: Path, name: str, *, forwarded: bool = False, count: int = 1) -> Path:
-    """每条长正文相隔一小时，使默认 chunker 生成独立且真实可续建的块。"""
-
     raw.mkdir(exist_ok=True)
     messages = [
         make_message(f"m{index}", index + 1, 1_790_000_000_000 + index * 3_600_000, "budget " + "detail " * 30)
@@ -48,8 +44,6 @@ def run(database: Path, raw: Path, updater: LocalImportIndexUpdater):
 
 
 def test_real_updater_makes_new_native_and_forwarded_messages_available_to_agent(tmp_path: Path) -> None:
-    """既有转发投影及工具生产入口必须随自动导入一起更新。"""
-
     database, raw = tmp_path / "store.sqlite3", tmp_path / "raw"
     write_fixture(raw, "chat.json", forwarded=True)
     provider = _DeterministicProvider()
@@ -57,7 +51,6 @@ def test_real_updater_makes_new_native_and_forwarded_messages_available_to_agent
     assert report.exit_code == 0
     assert report.pending_indexes == ()
     assert provider.document_batches
-    # 自动入口没有创建 Application 的 Evaluation / Conversation 资源。
     assert {path.name for path in tmp_path.glob("*.sqlite3")} == {"store.sqlite3", "store.semantic.sqlite3"}
     with create_application(database, semantic_provider=provider) as application:
         scope = ExecutionScope(allowed_session_ids=("qq:12345",), max_results=10)
@@ -74,8 +67,6 @@ def test_real_updater_makes_new_native_and_forwarded_messages_available_to_agent
 def test_embedding_failure_is_persisted_and_recovered_using_snapshot_contract(
     tmp_path: Path, source_changes: bool
 ) -> None:
-    """同快照续建复用已存向量；新快照重新构建，不能误确认旧索引。"""
-
     database, raw = tmp_path / "store.sqlite3", tmp_path / "raw"
     write_fixture(raw, "chat.json", count=4)
     failed_provider = _ResumeProvider(fail_batch=2)
@@ -93,12 +84,10 @@ def test_embedding_failure_is_persisted_and_recovered_using_snapshot_contract(
     updater = LocalImportIndexUpdater(database, semantic_provider=provider)
     original_rebuild = SemanticIndexBuilder.rebuild
     with patch.object(SemanticIndexBuilder, "rebuild", autospec=True, side_effect=original_rebuild) as rebuild:
-        # 保留真实构建，记录它是否选择了既有的显式续建参数。
         recovered = run(database, raw, updater)
     assert recovered.exit_code == 0
     assert rebuild.call_args.kwargs["resume"] is (not source_changes)
     assert len(provider.documents) == (5 if source_changes else 2)
-    # 模拟语义提交成功而队列确认前进程中断；恢复只确认已有同快照成果。
     with sqlite3.connect(database) as connection:
         connection.execute("UPDATE auto_import_index_work SET status = 'running' WHERE index_kind = 'semantic'")
     with patch.object(SemanticIndexBuilder, "rebuild", side_effect=AssertionError("already committed")):
@@ -125,8 +114,6 @@ def test_cli_update_indexes_is_explicit_and_status_does_not_construct_updater(tm
 
 
 def test_daily_append_and_late_import_use_incremental_builder_and_ack_once(tmp_path: Path) -> None:
-    """持久队列合并多个文件，通过正式装配器局部更新并保留绝大多数历史向量。"""
-
     database, raw = tmp_path / "store.sqlite3", tmp_path / "raw"
     write_fixture(raw, "chat.json", count=30)
     provider = _ResumeProvider()
@@ -164,7 +151,6 @@ def test_daily_append_and_late_import_use_incremental_builder_and_ack_once(tmp_p
         lexical = application.invoke_tool("lexical_search", SearchMessagesInput(keyword="远程连接", limit=1), scope)
         assert lexical.status == "ok"
         assert lexical.data.hits[0].message.source_message_id == "late"
-    # 发布后 ack 前中断的重放不再调用 preload 或 embed。
     with sqlite3.connect(database) as connection:
         connection.execute("UPDATE auto_import_index_work SET status='running' WHERE index_kind='semantic'")
     with (
@@ -175,7 +161,6 @@ def test_daily_append_and_late_import_use_incremental_builder_and_ack_once(tmp_p
 
 
 def test_fts_rebuild_does_not_lock_canonical_web_reader(tmp_path: Path, monkeypatch) -> None:
-    """正式 FTS 重建发生页缓存写出时，Web 的 Canonical 读取仍应成功。"""
     import trivae.data.storage.sqlite_lexical as lexical_module
 
     database, raw = tmp_path / 'store.sqlite3', tmp_path / 'raw'
@@ -188,7 +173,6 @@ def test_fts_rebuild_does_not_lock_canonical_web_reader(tmp_path: Path, monkeypa
     normalize = lexical_module.normalize_lexical_index_text
 
     def inspect_reader(text):
-        # 第一次正式 SQL UDF 调用时，DROP/CREATE 已执行，正处于未提交的全量重建。
         if not observed_counts and not observed_errors:
             try:
                 observed_counts.append(reader.execute('SELECT count(*) FROM messages').fetchone()[0])

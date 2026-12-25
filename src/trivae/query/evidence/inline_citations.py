@@ -1,5 +1,3 @@
-"""确定性行内引用提取与编译：统一从正文提取 `[mN-K]`/`[sN-K]`，编译为 `[[cite:N]]` 并清除未绑定内部编号。"""
-
 from __future__ import annotations
 
 import re
@@ -26,7 +24,6 @@ from trivae.query.evidence.types import (
 from trivae.query.evidence.web_evidence import structured_handle_prefix
 
 _HANDLE_ATOM = r"[msw]\d+-\d+"
-# 省略号只分隔模型明确写出的端点，不补造任何中间编号。
 _HANDLE_LIST = rf"{_HANDLE_ATOM}(?:\s*[,，、;；…]\s*{_HANDLE_ATOM})*"
 _BRACKETED_HANDLES_RE = re.compile(
     rf"[ \t]*(?:"
@@ -37,7 +34,6 @@ _BRACKETED_HANDLES_RE = re.compile(
 )
 _BARE_HANDLE_RE = re.compile(rf"([ \t]*)(?<![A-Za-z0-9_/:.\-])({_HANDLE_ATOM})(?![A-Za-z0-9_\-])")
 _HANDLE_EXTRACT_RE = re.compile(_HANDLE_ATOM)
-_INLINE_CITE_GROUP_RE = re.compile(r"(?:\[\[cite:(\d+)\]\])+")
 _SINGLE_INLINE_CITE_RE = re.compile(r"\[\[cite:(\d+)\]\]")
 _INJECTED_INLINE_CITE_RE = re.compile(r"[ \t]*\[\[cite:\d+\]\]")
 _URL_EMBEDDED_CITATION_RE = re.compile(
@@ -50,8 +46,6 @@ _URL_EMBEDDED_CITATION_RE = re.compile(
 
 
 def _iter_url_split_segments(text: str) -> Iterator[tuple[str, bool]]:
-    """按 URL 边界切分文本，返回 `(segment, is_url)`，不让紧贴 URL 尾部（含标点前）的引用标记被吞进 URL。"""
-
     cursor = 0
     for url_match in _URL_PATTERN.finditer(text):
         start, end = url_match.span()
@@ -69,8 +63,6 @@ def _iter_url_split_segments(text: str) -> Iterator[tuple[str, bool]]:
 
 
 def extract_inline_citation_handles(text: str) -> tuple[str, ...]:
-    """在保护 URL 原文的前提下，确定性提取正文括号内的 run-local handle（保序去重）。"""
-
     if not text or not _HANDLE_EXTRACT_RE.search(text):
         return ()
     handles: list[str] = []
@@ -90,8 +82,6 @@ def merge_inline_claim_sources(
     explicit_sources: tuple[tuple[str, SourceRelation], ...],
     text: str,
 ) -> tuple[tuple[str, SourceRelation], ...]:
-    """合并显式 sources 与正文括号内 handle（保序去重，显式 relation 优先保留）。"""
-
     inline_handles = extract_inline_citation_handles(text)
     if not inline_handles:
         return explicit_sources
@@ -105,8 +95,6 @@ def merge_inline_claim_sources(
 
 
 def strip_injected_inline_citations(text: str) -> str:
-    """剥离模型预写的 `[[cite:N]]`（跳过 URL 原文，不触碰其余空白与代码内容）。"""
-
     if not text or "[[cite:" not in text:
         return text
     parts = [
@@ -117,8 +105,6 @@ def strip_injected_inline_citations(text: str) -> str:
 
 
 def _compile_segment(text: str, handle_to_index: Mapping[str, int]) -> str:
-    """对非 URL 文本片段先剥离模型预写 `[[cite:N]]`，再精确替换/清理 handle，不修改无关空白或代码内容。"""
-
     def _replace_bracketed(match: re.Match[str]) -> str:
         handles = _HANDLE_EXTRACT_RE.findall(match.group(0))
         seen: list[int] = []
@@ -133,7 +119,6 @@ def _compile_segment(text: str, handle_to_index: Mapping[str, int]) -> str:
         idx = handle_to_index.get(handle)
         if idx is not None:
             return f"{leading_ws}[[cite:{idx}]]"
-        # 仅在删除裸 handle 会造成双空格（前后均有水平空白）时折叠一侧空格，其余空白原样保留。
         after = match.string[match.end() : match.end() + 1]
         if leading_ws and after in (" ", "\t"):
             return ""
@@ -148,8 +133,6 @@ def _compile_segment(text: str, handle_to_index: Mapping[str, int]) -> str:
 
 
 def compile_inline_citations_text(text: str, handle_to_index: Mapping[str, int]) -> str:
-    """在保护 URL 原文与 Markdown 缩进/代码/换行的前提下，将已验证 handle 编译为 `[[cite:N]]`。"""
-
     if not text or (not _HANDLE_EXTRACT_RE.search(text) and "[[cite:" not in text):
         return text
     parts = [
@@ -160,8 +143,6 @@ def compile_inline_citations_text(text: str, handle_to_index: Mapping[str, int])
 
 
 def _attach_discussion_links(artifact: AnswerArtifact, records: tuple[ToolResultRecord, ...]) -> AnswerArtifact:
-    """仅为正文已选中的讨论来源补上原网址，保留原绑定，不从附近的未引用消息摘链。"""
-
     discussion_ids = {
         item.message.internal_message_id
         for record in records if record.query_scope_snapshot.get("discussion")
@@ -174,7 +155,6 @@ def _attach_discussion_links(artifact: AnswerArtifact, records: tuple[ToolResult
         for summary in answer_source_summaries(artifact)
         if isinstance(ref := summary.reference, MessageSource) and ref.snapshot and ref.internal_message_id in discussion_ids
     }
-    # 每次按一个 URL 提取，避免整篇回答受到单条消息的 URL 数量上限影响。
     seen = {url for part, is_url in _iter_url_split_segments(artifact.answer_text) if is_url for url in extract_urls(part)}
     remaining = MAX_ANSWER_CHARS - len(artifact.answer_text)
     blocks = []
@@ -182,7 +162,6 @@ def _attach_discussion_links(artifact: AnswerArtifact, records: tuple[ToolResult
         text = block.text
         for citation in _SINGLE_INLINE_CITE_RE.finditer(block.text):
             for url in links.get(int(citation[1]), ()):
-                # 原文不能注入 Markdown 结构、引用标记或带凭据的链接。
                 if url in seen or any(c in url for c in "[]`\\") or urlsplit(url).username is not None:
                     continue
                 line = f"\n\n{citation[0]} <{url}>"
@@ -199,14 +178,11 @@ def compile_artifact_inline_citations(
     *,
     tool_results: tuple[ToolResultRecord, ...] = (),
 ) -> AnswerArtifact:
-    """基于已验证 AnswerArtifact 的权威全局来源序号，按 block 绑定范围确定性编译行内引用。"""
-
     if not artifact.content_blocks:
         return artifact
     summaries = answer_source_summaries(artifact)
     key_to_index = {source_reference_key(summary.reference): summary.index for summary in summaries}
 
-    # 按 canonical 消息与结构化 locator 建立同 run 全部 handle 别名反查表。
     handles_by_msg_id: dict[str, list[str]] = {
         ref.internal_message_id: [] for summary in summaries if isinstance(ref := summary.reference, MessageSource)
     }
@@ -254,59 +230,3 @@ def compile_artifact_inline_citations(
             new_blocks.append(block)
     compiled = replace(artifact, content_blocks=tuple(new_blocks)) if changed else artifact
     return _attach_discussion_links(compiled, tool_results)
-
-
-def restore_inline_citation_handles(
-    text: str,
-    index_to_handle: Mapping[int, str | tuple[str, ...]],
-) -> str:
-    """将 `[[cite:N]]` 确定性还原为 `[mN-K]`，支持同序号多分页 handle，并在紧贴 ASCII/URL 尾部时补回空格。"""
-
-    if "[[cite:" not in text:
-        return text
-
-    def _replace_group(match: re.Match[str]) -> str:
-        handles: list[str] = []
-        for idx_str in _SINGLE_INLINE_CITE_RE.findall(match.group(0)):
-            mapped = index_to_handle.get(int(idx_str))
-            items = (mapped,) if isinstance(mapped, str) else (mapped or ())
-            for handle in items:
-                if handle not in handles:
-                    handles.append(handle)
-        if not handles:
-            return ""
-        restored = f"[{', '.join(handles)}]"
-        start = match.start()
-        if start > 0 and text[start - 1].isascii() and not text[start - 1].isspace():
-            return f" {restored}"
-        return restored
-
-    return _INLINE_CITE_GROUP_RE.sub(_replace_group, text)
-
-
-def artifact_index_to_handle_map(
-    artifact: AnswerArtifact,
-    *,
-    resolve_message_handle: Mapping[tuple[str, str], str],
-    fallback_message_handle: Mapping[str, str],
-    resolve_structured_handle: Mapping[tuple[str, str, str], str],
-) -> dict[int, str]:
-    """根据已验证 AnswerArtifact 的全局来源顺序建立 `index -> run-local handle` 映射。"""
-
-    mapping: dict[int, str] = {}
-    for summary in answer_source_summaries(artifact):
-        ref = summary.reference
-        handle: str | None = None
-        if isinstance(ref, MessageSource):
-            handle = resolve_message_handle.get((ref.tool_result_id, ref.result_item_id)) or fallback_message_handle.get(
-                ref.internal_message_id
-            )
-        elif isinstance(ref, StructuredSource):
-            handle = resolve_structured_handle.get((ref.tool_result_id, ref.locator_kind, ref.locator))
-        if handle is None:
-            raw_source_id = getattr(ref, "source_id", None)
-            if isinstance(raw_source_id, str) and raw_source_id:
-                handle = raw_source_id
-        if handle is not None:
-            mapping[summary.index] = handle
-    return mapping

@@ -125,7 +125,6 @@ describe('DigestView', () => {
     expect(bodyMentions).toHaveLength(1)
     expect(bodyMentions[0]!.text()).toBe('@张三')
 
-    // 单群卡片追问锁定单群；跨群汇总速递卡追问放开全群范围并点明来源群
     await wrapper.find('[data-testid="digest-ask-0"]').trigger('click')
     await wrapper.find('[data-testid="digest-ask-1"]').trigger('click')
     const emitted = wrapper.emitted('ask')
@@ -327,7 +326,6 @@ describe('DigestView', () => {
       const wrapper = mount(DigestView)
       await flushPromises()
       expect(wrapper.find('[data-testid="digest-ops-bar"]').exists()).toBe(true)
-      // 默认不自动展开冗长任务报错面板，改为顶部一行轻量待处理提示条
       expect(wrapper.find('[data-testid="digest-runs-panel"]').exists()).toBe(false)
       const strip = wrapper.find('[data-testid="digest-actionable-strip"]')
       expect(strip.exists()).toBe(true)
@@ -335,14 +333,12 @@ describe('DigestView', () => {
       expect(wrapper.find('[data-testid="digest-strip-resume-20261222-fail"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="digest-strip-dismiss-20261222-fail"]').exists()).toBe(true)
 
-      // 手动展开任务记录面板后可见完整操作按钮
       await wrapper.find('[data-testid="digest-toggle-runs"]').trigger('click')
       expect(wrapper.find('[data-testid="digest-runs-panel"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="digest-resume-20261222-fail"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="digest-send-20261221-ready"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="digest-dismiss-20261222-fail"]').exists()).toBe(true)
 
-      // 编辑并保存自定义阅读偏好
       await wrapper.find('[data-testid="digest-toggle-prefs"]').trigger('click')
       expect(wrapper.find('[data-testid="digest-prefs-panel"]').exists()).toBe(true)
       await wrapper.find('[data-testid="digest-prefs-input"]').setValue('关注开源工具链接，跳过游戏排障')
@@ -352,12 +348,10 @@ describe('DigestView', () => {
         digest: { preferences: '关注开源工具链接，跳过游戏排障' },
       })
 
-      // 切换定时日报开关
       await wrapper.find('[data-testid="digest-toggle-schedule"]').trigger('click')
       await flushPromises()
       expect(mockedAdminApi.patchConfig).toHaveBeenCalledWith({ digest: { schedule_paused: true } })
 
-      // 触发指定日期预览并轮询到完成，自动刷新往期日报列表
       await wrapper.find('[data-testid="digest-date-input"]').setValue('2026-12-22')
       mockedAdminApi.digestStatus.mockResolvedValueOnce({
         job: {
@@ -571,7 +565,6 @@ describe('DigestView', () => {
       })
       await vi.advanceTimersByTimeAsync(3000)
       await flushPromises()
-      // 即使今天 12-23 已成功且排在列表第一条，外部续跑昨天 12-22 失败时必须精准报出 12-22 的真实失败
       expect(wrapper.text()).toContain('2026-12-22')
       expect(wrapper.text()).toContain('HTTP 402 Insufficient Balance')
       expect(wrapper.text()).not.toContain('日报预览已生成')

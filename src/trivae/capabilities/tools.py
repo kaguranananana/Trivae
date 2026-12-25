@@ -1,5 +1,3 @@
-"""Retrieval-facing Tool wrapper。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -64,15 +62,11 @@ def _error_envelope(code: str, message: str, **extra_meta: object) -> ToolEnvelo
 
 @dataclass
 class _ToolInvocation:
-    """把同步或异步计算结果交回同一调用线程上的 Trace 生命周期。"""
-
     envelope: ToolEnvelope = field(init=False)
     origin: Literal["tool", "capability", "retrieval"] | None = None
 
 
 class _CapabilityTool:
-    """所有 Retrieval/Context/Identity/SQL Tool 共用的 envelope/trace 边界。"""
-
     name: str
     trace_stage: Literal["context", "retrieval", "tool"]
     internal_operation_prefix: str
@@ -89,8 +83,6 @@ class _CapabilityTool:
         self.request_type = request_type
 
     def invoke(self, request: ToolInput, scope: ExecutionScope) -> ToolEnvelope:
-        """把已分类的 contract/retrieval 错误投影为统一状态，未知异常继续暴露。"""
-
         envelope, _ = self._invoke_with_origin(request, scope)
         return envelope
 
@@ -127,8 +119,6 @@ class _CapabilityTool:
         scope: ExecutionScope,
         trace_context: object,
     ) -> ToolEnvelope:
-        """记录 Tool 与下层 capability/retrieval 的公开因果链。"""
-
         with self._trace_invocation(request, trace_context) as invocation:
             invocation.envelope, invocation.origin = self._invoke_with_origin(request, scope)
         return invocation.envelope
@@ -141,8 +131,6 @@ class _CapabilityTool:
 
     @contextmanager
     def _trace_invocation(self, request: Any, trace_context: object) -> Iterator[_ToolInvocation]:
-        """仅在调用线程写 Trace；计算可以让出事件循环，事件身份与错误归属保持一致。"""
-
         from trivae.observability.collector import TraceOperationContext
 
         if not isinstance(trace_context, TraceOperationContext):
@@ -500,8 +488,6 @@ class _CapabilityTool:
 
 
 class SearchMessagesTool(_CapabilityTool):
-    """只负责 Tool envelope；SQL/FTS/context/order 全部留在 Retrieval Core。"""
-
     name = "search_messages"
     strategy = "lexical"
     trace_stage = "retrieval"
@@ -555,14 +541,10 @@ class SearchMessagesTool(_CapabilityTool):
 
 
 class LexicalSearchTool(SearchMessagesTool):
-    """canonical lexical_search 名称，共用既有 lexical Retrieval 链路。"""
-
     name = "lexical_search"
 
 
 class SemanticSearchTool(SearchMessagesTool):
-    """semantic_search 的 Tool envelope/Trace wrapper，不复制 Retrieval 逻辑。"""
-
     name = "semantic_search"
     strategy = "semantic"
 
@@ -571,8 +553,6 @@ class SemanticSearchTool(SearchMessagesTool):
 
 
 class HybridSearchTool(SearchMessagesTool):
-    """hybrid_search 的 Tool envelope/Trace wrapper。"""
-
     name = "hybrid_search"
     strategy = "hybrid"
 
@@ -636,8 +616,6 @@ class ExecuteSQLTool(_CapabilityTool):
         *,
         trace_context: object | None = None,
     ) -> ToolEnvelope:
-        """SQL 在独立工作线程计算；其连接由现有 SQL adapter 在该线程创建并关闭。"""
-
         if trace_context is None:
             envelope, _ = await asyncio.to_thread(self._invoke_with_origin, request, scope)
             return envelope
