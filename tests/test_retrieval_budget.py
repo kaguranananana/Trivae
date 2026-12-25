@@ -40,8 +40,6 @@ from trivae.retrieval.structured import (
 
 
 def _message(index: int, content: str | None = None) -> MessageProjection:
-    """构造可复用的 canonical message projection，避免测试直接依赖 SQLite row。"""
-
     return MessageProjection(
         internal_message_id=f"qq:budget:m{index}",
         session_id="qq:budget",
@@ -62,29 +60,21 @@ def _message(index: int, content: str | None = None) -> MessageProjection:
 
 
 class _LexicalStub:
-    """只用于验证 Capability 在检索调用前拒绝越界 limit。"""
-
     def search(self, query):
         raise AssertionError("越界 lexical request must be rejected before retrieval")
 
 
 class _SemanticStub:
-    """只用于验证 semantic hard cap，不触碰 embedding 或 index。"""
-
     def search(self, query):
         raise AssertionError("越界 semantic request must be rejected before retrieval")
 
 
 class _MemberStub:
-    """只用于验证 member hard cap，不触碰身份存储。"""
-
     def read_member_candidates(self, query):
         raise AssertionError("越界 member request must be rejected before retrieval")
 
 
 class _ContextRepository:
-    """记录自动 context 读取次数，验证 direct-hit 与 source-hit budget。"""
-
     def __init__(self) -> None:
         self.calls: list[str] = []
 
@@ -94,8 +84,6 @@ class _ContextRepository:
 
 
 class RetrievalBudgetTests(unittest.TestCase):
-    """覆盖候选、扩展、transport 和模型投影之间的独立预算 contract。"""
-
     def test_budget_defaults_are_independent(self) -> None:
         self.assertEqual(DEFAULT_LEXICAL_RESULT_LIMIT, 1000)
         self.assertEqual(MAX_LEXICAL_RESULT_LIMIT, 5000)
@@ -152,7 +140,6 @@ class RetrievalBudgetTests(unittest.TestCase):
 
     def test_direct_hits_fill_capacity_without_neighbor_reads(self) -> None:
         repository = _ContextRepository()
-        # 100 条 direct hit 是真实 inventory 边界；邻居不能把任何一条挤出最终容量。
         hits = tuple(MessageHit(_message(index), ("inventory",), 1.0, "test") for index in range(100))
 
         result = ContextExpander(repository).expand(hits, before=2, after=2, limit=100)

@@ -1,9 +1,3 @@
-"""Evaluation 的稳定事实契约。
-
-本模块只定义 Case、Snapshot、Variant 关联的可序列化事实，不执行 Query。
-运行逻辑由 ``runner.py`` 调用生产 Application，避免 Evaluation 形成第二套 Agent。
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,11 +14,11 @@ from .quality import QUALITY_AXES
 
 
 class EvaluationContractError(ValueError):
-    """Evaluation 输入或持久化对象违反公开契约。"""
+    pass
 
 
 class EvaluationSnapshotError(EvaluationContractError):
-    """Canonical Dataset Snapshot 无法被可靠解析。"""
+    pass
 
 
 AnnotationCompleteness = Literal["exhaustive", "partial", "unknown"]
@@ -43,15 +37,11 @@ ADJUDICATION_PRIORITIES = ("high", "medium", "low", "none")
 
 
 class _JSONMapping(dict[str, Any]):
-    """JSON 解析边界的有界映射；具体字段仍由每个 contract 做运行时校验。"""
-
     def get(self, key: str, default: Any = None) -> Any:
         return super().get(key, default)
 
 
 def utc_now() -> str:
-    """生成带时区的稳定文本时间；Evaluation 不依赖本地时区。"""
-
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
@@ -75,8 +65,6 @@ def _texts(values: Sequence[str], field_name: str) -> tuple[str, ...]:
 
 
 def _json_safe(value: object, field_name: str = "value", depth: int = 0) -> None:
-    """验证 Evaluation metadata 是 bounded JSON 值，不存 SDK/DB 对象。"""
-
     if depth > 8:
         raise EvaluationContractError(f"{field_name} exceeds JSON nesting bound")
     if value is None or isinstance(value, (str, bool, int, float)):
@@ -200,15 +188,11 @@ class _ContractBase:
 
 
 def scope_identity(scope: ExecutionScope) -> str:
-    """为可信 Scope 生成稳定、可比较但不依赖对象地址的 identity。"""
-
     _require(isinstance(scope, ExecutionScope), "scope must be an ExecutionScope")
     return json.dumps(scope_snapshot(scope), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def scope_from_dict(value: object) -> ExecutionScope:
-    """从 Case JSON 恢复生产使用的 ExecutionScope。"""
-
     payload = _mapping(value, "data_access_scope")
     sessions = payload.get("allowed_session_ids")
     _require(sessions is None or isinstance(sessions, (list, tuple)), "data_access_scope.allowed_session_ids must be an array or null")
@@ -222,8 +206,6 @@ def scope_from_dict(value: object) -> ExecutionScope:
 
 @dataclass(frozen=True)
 class ReferenceProvenance(_ContractBase):
-    """说明 Reference 如何在指定 Snapshot/Scope 内建立。"""
-
     source: str
     created_at: str
     method: str
@@ -252,8 +234,6 @@ class ReferenceProvenance(_ContractBase):
 
 @dataclass(frozen=True)
 class ReferenceEvidence(_ContractBase):
-    """Finding 的一条语义化参考 Evidence，不只保存裸 message ID。"""
-
     evidence_id: str
     relation: ReferenceRelation
     source_type: ReferenceSourceType
@@ -281,8 +261,6 @@ class ReferenceEvidence(_ContractBase):
 
 @dataclass(frozen=True)
 class ReferenceFinding(_ContractBase):
-    """一个 Case 内可独立评审的 finding 及其完整度边界。"""
-
     finding_id: str
     criterion: str
     expected_semantics: str
@@ -325,8 +303,6 @@ class ReferenceFinding(_ContractBase):
 
 @dataclass(frozen=True)
 class DatasetSnapshot(_ContractBase):
-    """描述一次 Evaluation 所依据的数据条件，不复制 Canonical 正文。"""
-
     snapshot_id: str
     canonical_database_identity: str
     schema_version: str
@@ -365,8 +341,6 @@ class DatasetSnapshot(_ContractBase):
     def from_database(
         cls, database_path: Path, *, status: SnapshotStatus = "available", created_at: str | None = None
     ) -> DatasetSnapshot:
-        """从 Canonical SQLite 建立不含正文的 deterministic manifest。"""
-
         if status != "available":
             raise EvaluationSnapshotError("database snapshot inspection requires status=available")
         resolved = database_path.resolve()
@@ -450,8 +424,6 @@ class DatasetSnapshot(_ContractBase):
 
 @dataclass(frozen=True)
 class ReviewPolicy(_ContractBase):
-    """规定质量轴和人工复核边界，不给出总分。"""
-
     rubric_version: str = "m7-v1"
     reviewer_types: tuple[ReviewType, ...] = ("human",)
     quality_axes: tuple[str, ...] = QUALITY_AXES
@@ -492,8 +464,6 @@ class ReviewPolicy(_ContractBase):
 
 @dataclass(frozen=True)
 class CaseProvenance(_ContractBase):
-    """记录 Case 由何种可靠流程建立。"""
-
     source: str
     method: str
     created_at: str
@@ -511,8 +481,6 @@ class CaseProvenance(_ContractBase):
 
 @dataclass(frozen=True)
 class EvaluationCaseBundle(_ContractBase):
-    """Evaluation 的 canonical truth；不以唯一 expected answer 作为 Ground Truth。"""
-
     case_id: str
     version: int
     suite_tags: tuple[str, ...]
@@ -597,8 +565,6 @@ class EvaluationCaseBundle(_ContractBase):
 
 @dataclass(frozen=True)
 class CaseReference:
-    """Suite 对 Case 的 versioned reference，不复制 Case truth。"""
-
     case_id: str
     case_version: int
 
@@ -621,8 +587,6 @@ class CaseReference:
 
 @dataclass(frozen=True)
 class EvaluationSuite:
-    """版本化 Case 清单；Suite 不承载独立的 Truth。"""
-
     suite_id: str
     version: int
     kind: SuiteKind
@@ -661,8 +625,6 @@ class EvaluationSuite:
 
 
 def select_suite_references(suite: EvaluationSuite, identities: Sequence[str] | None) -> tuple[CaseReference, ...]:
-    """Select exact Case versions without changing the versioned Suite identity."""
-
     if identities is None:
         return suite.case_references
     _require(not isinstance(identities, str) and isinstance(identities, (list, tuple)) and bool(identities), "selected cases must be a non-empty array of Case identities")
@@ -675,8 +637,6 @@ def select_suite_references(suite: EvaluationSuite, identities: Sequence[str] | 
 
 @dataclass(frozen=True)
 class DeterministicCheck(_ContractBase):
-    """一条自动检查事实；质量判断不混入这里。"""
-
     name: str
     status: CheckStatus
     severity: CheckSeverity
@@ -704,8 +664,6 @@ class DeterministicCheck(_ContractBase):
 
 @dataclass(frozen=True)
 class EvaluationRun(_ContractBase):
-    """一次不可合并的真实执行记录；Trace 只保存 reference。"""
-
     run_id: str
     case_id: str
     case_version: int
@@ -769,8 +727,6 @@ class EvaluationRun(_ContractBase):
 
 @dataclass(frozen=True)
 class EvaluationResult(_ContractBase):
-    """Run 的结果投影；质量轴和 diagnosability 分开保存。"""
-
     result_id: str
     run_id: str
     status: Literal["passed", "failed", "blocked", "not_reviewed"]
@@ -804,8 +760,6 @@ class EvaluationResult(_ContractBase):
 
 @dataclass(frozen=True)
 class EvaluationReview:
-    """人工或辅助 Judge 的结构化质量轴评审。"""
-
     review_id: str
     run_id: str
     reviewer_type: ReviewType
@@ -858,8 +812,6 @@ class EvaluationReview:
 
 @dataclass(frozen=True)
 class PairedComparison(_ContractBase):
-    """同 Case/Snapshot/Scope 下 Baseline 与 Candidate 的配对事实。"""
-
     comparison_id: str
     case_id: str
     case_version: int

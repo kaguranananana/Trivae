@@ -1,5 +1,3 @@
-"""QQ 合并转发纯文本排版与分段切分工具（保护 URL 与代码内容，去除 Markdown 与直角引号）。"""
-
 from __future__ import annotations
 
 import re
@@ -29,8 +27,6 @@ _ADJACENT_DOUBLE_CORNER_QUOTE_RE = re.compile(r"』\s*『")
 
 
 def _replace_markdown_links(line: str) -> str:
-    """支持 URL 内含成对括号的 Markdown 链接替换：`[label](url)` → `label（url）`。"""
-
     if "](" not in line:
         return line
     out: list[str] = []
@@ -81,8 +77,6 @@ def _replace_markdown_links(line: str) -> str:
 
 
 def _trim_url_trailing_delimiters(raw: str) -> tuple[str, str]:
-    """剥离紧贴在 URL 尾部的非 URL 闭合符号（如 `**`、反引号、`」` 或多余 `)`）。"""
-
     url = raw.rstrip("*`」』")
     while url.endswith(")") and url.count(")") > url.count("("):
         url = url[:-1]
@@ -90,8 +84,6 @@ def _trim_url_trailing_delimiters(raw: str) -> tuple[str, str]:
 
 
 def _clean_qq_inline_text(line: str) -> str:
-    """在保护行内代码与原始 URL 的前提下，剥离行内 Markdown 语法并柔化直角引号。"""
-
     stashed: list[str] = []
 
     def _stash_code(match: re.Match[str]) -> str:
@@ -105,7 +97,6 @@ def _clean_qq_inline_text(line: str) -> str:
         stashed.append(url)
         return token + trailing
 
-    # 先保护行内代码（保留通配符/符号原样并去掉外层反引号），再处理 Markdown 链接与裸 URL。
     text = _MD_INLINE_CODE_RE.sub(_stash_code, line)
     text = _replace_markdown_links(text)
     text = _URL_PATTERN.sub(_stash_url, text)
@@ -121,8 +112,6 @@ def _clean_qq_inline_text(line: str) -> str:
 
 
 def _update_fence_state(raw_line: str, active_fence: tuple[str, int] | None) -> tuple[bool, tuple[str, int] | None]:
-    """按开启围栏的字符（` 或 ~）与长度判断代码围栏开关，返回 `(is_fence_line, next_fence)`。"""
-
     stripped = raw_line.strip()
     if active_fence is not None:
         fence_char, fence_len = active_fence
@@ -139,8 +128,6 @@ def _update_fence_state(raw_line: str, active_fence: tuple[str, int] | None) -> 
 
 
 def format_qq_plain_text(text: str) -> str:
-    """将 Markdown 回答转换为适合 QQ 纯文本阅读的清爽排版（保留 URL、代码与原意）。"""
-
     cleaned = strip_injected_inline_citations(text).replace("\r\n", "\n")
     out_lines: list[str] = []
     active_fence: tuple[str, int] | None = None
@@ -166,8 +153,6 @@ def format_qq_plain_text(text: str) -> str:
 
 
 def _split_markdown_sections(text: str) -> list[str]:
-    """按非代码围栏内的 Markdown 标题行切分逻辑章节，避免误切代码块内的 `#` 注释。"""
-
     sections: list[str] = []
     current: list[str] = []
     active_fence: tuple[str, int] | None = None
@@ -218,8 +203,6 @@ def split_forward_answer_chunks(
     max_node_chars: int = MAX_FORWARD_NODE_CHARS,
     max_nodes: int = MAX_FORWARD_ANSWER_NODES,
 ) -> list[str]:
-    """将最终回答按章节与段落切分为适合 QQ 合并转发阅读的纯文本气泡（无 Markdown 与引用角标）。"""
-
     cleaned = strip_injected_inline_citations(answer).replace("\r\n", "\n").strip()
     if not cleaned:
         return ["这次没有查到足够信息，可以补充一下关键词或时间范围再问我。"]
@@ -251,8 +234,6 @@ def split_forward_answer_chunks(
 
 
 def is_short_plain_reply(formatted_text: str) -> bool:
-    """判断纯文本回复是否适合作为群聊普通短消息直接发送（避免单句拒答或短提示包成转发卡片）。"""
-
     return bool(formatted_text) and "\n" not in formatted_text and len(formatted_text) <= MAX_SHORT_GROUP_TEXT_CHARS
 
 
@@ -262,8 +243,6 @@ def build_forward_nodes(
     bot_user_id: str,
     bot_nickname: str = DEFAULT_BOT_NICKNAME,
 ) -> list[dict[str, Any]]:
-    """构造 OneBot 11 / NapCat 合并转发 `node` 列表（仅展示最终回答气泡，不包含用户提问）。"""
-
     return [
         {
             "type": "node",

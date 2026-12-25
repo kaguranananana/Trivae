@@ -1,5 +1,3 @@
-"""真实 sqlite-vec 上的局部重切、输入复用与原子发布回归。"""
-
 from __future__ import annotations
 
 import json
@@ -28,8 +26,6 @@ CONFIG = SemanticChunkConfig(
 
 
 def import_messages(application, root: Path, messages: list[dict], name: str = 'part.json') -> None:
-    """复用正式 QQ importer，在独立临时 Canonical 库累计导入。"""
-
     raw = root / 'raw'
     raw.mkdir(exist_ok=True)
     write_export(raw, name, messages, chat_name='增量群', peer_uid='100', version='5')
@@ -37,14 +33,10 @@ def import_messages(application, root: Path, messages: list[dict], name: str = '
 
 
 def messages(start: int, count: int, *, base: int = 1_790_000_000_000, step: int = 1000) -> list[dict]:
-    """构造带稳定来源 ID 的连续消息，远隔时间段用来验证安全边界。"""
-
     return [make_message(f'm{i}', i, base + i * step, f'数据库索引设计第{i}条完整说明') for i in range(start, start + count)]
 
 
 def builder(application, provider=None, config=CONFIG):
-    """Builder 与检索共享同一个 chunker identity。"""
-
     result = application._semantic_builder
     assert result is not None
     result.chunker = SemanticChunker(config)
@@ -54,8 +46,6 @@ def builder(application, provider=None, config=CONFIG):
 
 
 def rows(index: SQLiteSemanticIndex) -> tuple:
-    """内部 rowid 不是 Chunk 身份；按 Chunk ID 比较有效元数据与 float32 字节。"""
-
     dimension = index.state().identity.embedding.dimension
     return tuple(tuple(row) for row in index._connection.execute(
         f'''SELECT c.chunk_id, c.parent_id, c.session_id, c.parent_start_message_id,
@@ -66,8 +56,6 @@ def rows(index: SQLiteSemanticIndex) -> tuple:
 
 
 def assert_full_equivalent(application, tmp_path: Path, incremental: SemanticIndexBuilder) -> None:
-    """全量重建 oracle 独立落库，同时比较候选分数与 canonical 来源恢复。"""
-
     clean = SQLiteSemanticIndex(tmp_path / 'oracle.sqlite3')
     try:
         full = SemanticIndexBuilder(
@@ -77,7 +65,6 @@ def assert_full_equivalent(application, tmp_path: Path, incremental: SemanticInd
         full.rebuild()
         assert rows(incremental.store) == rows(clean)
         assert incremental.store.integrity_report(incremental.identity).status == 'valid'
-        # 同时覆盖全部候选及截断同分组的 Top-K，内部 rowid 不得影响业务排序。
         limit = clean.state().chunk_count
         if limit:
             actual = incremental.store.dense_search(incremental.identity, (0., 0., 1.), limit)
@@ -142,7 +129,6 @@ def test_local_changes_match_full_and_keep_remote_segment(tmp_path: Path, operat
                 if operation == 'content':
                     connection.execute("UPDATE messages SET content_text='情感锚点正文已修改' WHERE source_message_id='m3'")
                 elif operation == 'delete':
-                    # 独立 fixture 不启用外键；复现真实 Canonical mutation 后的索引维护。
                     connection.execute("DELETE FROM messages WHERE source_message_id='m3'")
                 elif operation == 'move':
                     connection.execute("UPDATE messages SET timestamp=1790000003500 WHERE source_message_id='m0'")
@@ -181,7 +167,6 @@ def test_failed_update_rolls_back_and_restarts_without_full_recompute(tmp_path: 
                 with pytest.raises(KeyboardInterrupt):
                     current.update()
         else:
-            # 模拟未提供快照隔离的 repository：在嵌入完成后提交前发生 revision 漂移时仍必须回滚保护。
             orig_revision = current.repository.canonical_revision
             drifted = {"active": False}
 
@@ -201,7 +186,6 @@ def test_failed_update_rolls_back_and_restarts_without_full_recompute(tmp_path: 
         assert rows(current.store) == previous
         assert current.store.state().canonical_revision == revision
         assert current.store.state().last_error
-    # 真正关闭并重开两个库，再从旧发布水位重算受影响段。
     with create_application(database, semantic_provider=_ResumeProvider()) as application:
         current = builder(application)
         stats = current.update()
@@ -211,8 +195,6 @@ def test_failed_update_rolls_back_and_restarts_without_full_recompute(tmp_path: 
 
 
 def test_incremental_update_commits_pinned_snapshot_under_concurrent_writes(tmp_path: Path) -> None:
-    """OneBot 等并发写入推进主库时，增量更新应在 WAL 固定快照上原子推进而不被反复打断。"""
-
     database = tmp_path / 'app.sqlite3'
     with create_application(database, semantic_provider=_ResumeProvider()) as application:
         import_messages(application, tmp_path, messages(0, 12) + messages(100, 12))
@@ -227,7 +209,6 @@ def test_incremental_update_commits_pinned_snapshot_under_concurrent_writes(tmp_
             def embed_documents(self, texts):
                 if not concurrent_done["done"]:
                     concurrent_done["done"] = True
-                    # 模拟嵌入计算期间另一个进程（如 OneBot）同时写入新消息和撤回旧消息。
                     import_messages(application, tmp_path, messages(16, 2), 'live.json')
                     with sqlite3.connect(database) as connection:
                         connection.execute("UPDATE messages SET content_text='并发修改正文' WHERE source_message_id='m3'")
@@ -243,10 +224,8 @@ def test_incremental_update_commits_pinned_snapshot_under_concurrent_writes(tmp_
         assert state_after_first.status == 'completed'
         assert state_after_first.last_error is None
         assert state_after_first.canonical_revision == pinned_revision
-        # 并发修改的正文绝不能混入 pinned_revision 这一版快照。
         assert all('并发修改正文' not in text for text in current.provider.documents)
 
-        # 下一轮增量自然消费并发期间新增与修改的消息，最终与全量重建完全等价。
         current.provider = _ResumeProvider()
         follow = current.update()
         assert follow.build_mode == 'incremental'
@@ -258,8 +237,6 @@ def test_incremental_update_commits_pinned_snapshot_under_concurrent_writes(tmp_
 def test_cli_semantic_update_validates_pinned_snapshot_under_concurrent_writes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], extra_args: list[str]
 ) -> None:
-    """CLI `trivae semantic update` 在并发写入下应以 0 退出并如实分离本轮校验与实时滞后。"""
-
     from trivae.interfaces.cli import main as cli_main
 
     database = tmp_path / 'app.sqlite3'
@@ -332,8 +309,6 @@ def test_forward_inner_mutation_same_outer_count_updates_exact_inputs(tmp_path: 
 
 
 def test_changed_snapshot_after_failed_full_build_cannot_publish_incomplete_base(tmp_path: Path) -> None:
-    """失败全量的未覆盖历史不能被一次局部变更误标 completed。"""
-
     with create_application(tmp_path / 'app.sqlite3', semantic_provider=_ResumeProvider(fail_batch=2)) as application:
         import_messages(application, tmp_path, messages(0, 12) + messages(100, 12))
         current = builder(application)
@@ -348,8 +323,6 @@ def test_changed_snapshot_after_failed_full_build_cannot_publish_incomplete_base
 
 
 def test_effectively_unchanged_inputs_and_void_segment_do_not_load_model(tmp_path: Path) -> None:
-    """无关 raw 变化仍推进 revision，但完整比较后复用全部向量；纯 void 段无模型工作。"""
-
     database = tmp_path / 'app.sqlite3'
     with create_application(database, semantic_provider=_ResumeProvider()) as application:
         import_messages(application, tmp_path, messages(0, 12))
@@ -370,8 +343,6 @@ def test_effectively_unchanged_inputs_and_void_segment_do_not_load_model(tmp_pat
 
 @pytest.mark.parametrize('change', ['delete_bridge', 'delete_many', 'insert_bridge', 'move_session'])
 def test_gap_boundaries_include_old_and_new_components(tmp_path: Path, change: str) -> None:
-    """旧时间位置与新连通段共同决定范围，删除桥接消息不能漏掉任一侧。"""
-
     database = tmp_path / 'app.sqlite3'
     with create_application(database, semantic_provider=_ResumeProvider()) as application:
         import_messages(application, tmp_path, messages(0, 15, step=15000) + messages(16, 8, step=15000))
@@ -386,7 +357,6 @@ def test_gap_boundaries_include_old_and_new_components(tmp_path: Path, change: s
                 connection.execute("INSERT INTO chat_sessions(session_id, platform, external_chat_id, name, chat_type) VALUES('qq:200','qq','200','另一群','group')")
                 connection.execute("UPDATE messages SET session_id='qq:200' WHERE source_message_id='m7'")
         if change == 'insert_bridge':
-            # 两个旧段通过新消息相连，需要重新计算两侧 Parent，而不能尾追加。
             import_messages(application, tmp_path, [make_message('bridge', 99, 1_790_000_225_000, '远程连接桥接消息')], 'bridge.json')
         current.provider = _ResumeProvider()
         assert current.update().build_mode == 'incremental'
@@ -395,8 +365,6 @@ def test_gap_boundaries_include_old_and_new_components(tmp_path: Path, change: s
 
 @pytest.mark.parametrize("scheduled", [False, True])
 def test_abrupt_process_exit_rolls_back_vec_and_metadata(tmp_path: Path, scheduled: bool) -> None:
-    """子进程写入 vec0 后直接退出，重开必须只看到旧发布版本，再完成局部重放。"""
-
     import subprocess
     import sys
 
@@ -411,7 +379,6 @@ def test_abrupt_process_exit_rolls_back_vec_and_metadata(tmp_path: Path, schedul
         previous = rows(current.store)
         revision = current.store.state().canonical_revision
         import_messages(application, tmp_path, messages(12, 4), 'new.json')
-    # os._exit 不运行异常处理/finally，覆盖真实进程终止而非可捕获异常。
     process = subprocess.run([sys.executable, '-c', '''
 import os
 import sys
@@ -447,8 +414,6 @@ with create_application(Path(sys.argv[1]), semantic_provider=_ResumeProvider()) 
 
 
 def test_legacy_interrupted_build_migrates_instead_of_comparing_missing_inputs(tmp_path: Path) -> None:
-    """升级时遇到旧失败全量构建，自动入口明确重建输入凭据，不能卡在续建比较。"""
-
     with create_application(tmp_path / 'app.sqlite3', semantic_provider=_ResumeProvider(fail_batch=2)) as application:
         import_messages(application, tmp_path, messages(0, 12))
         current = builder(application)
@@ -466,8 +431,6 @@ def test_legacy_interrupted_build_migrates_instead_of_comparing_missing_inputs(t
 
 @pytest.mark.parametrize('ordering', ['characters', 'same_timestamp', 'missing_seq'])
 def test_character_limits_and_tied_ordering_preserve_full_semantics(tmp_path: Path, ordering: str) -> None:
-    """字符上限传播、相同时间与缺失 seq 都沿用原有确定性排序及切分。"""
-
     config = replace(CONFIG, parent_max_messages=100, parent_max_chars=100) if ordering == 'characters' else CONFIG
     with create_application(tmp_path / 'app.sqlite3', semantic_provider=_ResumeProvider()) as application:
         original = messages(0, 14) + messages(100, 8)

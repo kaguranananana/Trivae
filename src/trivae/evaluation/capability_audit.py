@@ -1,4 +1,3 @@
-"""Audit private reference packets and summarize reviews without promoting provisional truth."""
 from __future__ import annotations
 
 import json
@@ -17,7 +16,6 @@ from .frozen_data import _metadata
 
 
 def reference_confirmed(case: EvaluationCaseBundle) -> bool:
-    """Only confirmed critical findings and their sources are needed for formal review."""
     required = [finding for finding in case.reference_findings if finding.critical]
     return bool(
         "review:confirmed" in case.suite_tags
@@ -34,7 +32,6 @@ def audit_evidence(
     *, suite: EvaluationSuite, cases: Mapping[str, EvaluationCaseBundle], packet: Mapping[str, Any],
     freeze: Mapping[str, Any], database: Path,
 ) -> dict[str, Any]:
-    """Check source identity, time, scope and exact text; do not judge semantic entailment."""
     snapshot = DatasetSnapshot.from_database(database)
     if (not isinstance(freeze.get("freeze_id"), str) or packet.get("snapshot_id") != snapshot.snapshot_id
             or packet.get("freeze_id") != freeze.get("freeze_id")
@@ -127,8 +124,6 @@ def audit_evidence(
 
 
 def verify_capability_bundle(bundle: Path, suite_path: Path, freeze_path: Path, database: Path) -> dict[str, Any]:
-    """Recheck private capability references, search records, and saved message context."""
-
     def _read(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
 

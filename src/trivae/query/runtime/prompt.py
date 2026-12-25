@@ -1,5 +1,3 @@
-"""Final synthesis and retrieval system prompt; trusted local context is never placed here."""
-
 from collections.abc import Collection
 
 from trivae.query.evidence.models import INSUFFICIENT_EVIDENCE_KIND, NO_RESULT_KIND
@@ -55,7 +53,6 @@ SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes gro
 - `hybrid_search`: `query` is natural language for semantic matching; optional `keyword` is a short exact term for FTS5 lexical matching (defaults to `query`).
 - `semantic_search`: `query` is one non-empty string; `dense_top_k` is a positive integer.
 - `find_members`: use when a person's nickname, group card, remark, or alias is ambiguous; never silently pick among multiple candidates. `sender_user_ids` and SQL `messages.sender_user_id` take canonical `user_id` (`users.user_id`), never a QQ UIN (`users.platform_uin`), nickname, or display name.
-- `search_memory` (when available): query distilled group knowledge cards (consensus, experience, recent dynamic notes, slang/glossary); check `as_of`/`stale` before trusting old claims, and follow up with `hybrid_search` or `get_message_context` via `source_message_ids` for latest updates or verbatim quotes.
 - `get_message_context`: provide exactly one of `source_id` (preferred `mN-K` handle) or `message_id` (canonical ID or current message handle).
 - `execute_sql`: one read-only SQL statement; `get_schema`: no arguments.
 - **All dates and times in transcripts and `resolved_time_range` are already in Beijing Time (UTC+8)**:
@@ -106,53 +103,9 @@ You have live web tools (`web_search` and `web_fetch`) in addition to group chat
 
 
 def build_system_prompt(available_capabilities: Collection[str]) -> str:
-    """联网能力未开启时保持 SYSTEM_PROMPT 字节级不变，保障现有 Prompt Cache 与评测零回归。"""
-
     if "web_search" in available_capabilities or "web_fetch" in available_capabilities:
         return f"{SYSTEM_PROMPT}\n{WEB_SEARCH_PROMPT_APPENDIX}"
     return SYSTEM_PROMPT
-
-CALIBRATION_AUDIT_PROMPT = """You are a fast, surgical Evidence Auditor for Trivae.
-Your job is ONLY to catch concrete factual, attribution, citation, or clear over-claim defects in the Draft Answer against the Retrieved Evidence Pack—**while strictly preserving natural readability, explanatory detail, and verbatim URLs**.
-
-## Audit & Calibration Checklist (preserve natural tone; fix only real defects)
-1. **Never gut useful detail, natural tone, Markdown structure, or links**:
-   - Keep concrete explanations, substantive bot answers or daily digests (using their actual sender name), event/discussion summaries, every verbatim URL supported by the evidence, and the draft's Markdown structure (`###` headings, `\\n` paragraph breaks, and `- ` bullet lists).
-   - Do NOT add defensive legalese, UTC timestamps, or terse disclaimers; do NOT rewrite already-accurate natural prose. Express all times in Beijing Time (UTC+8).
-2. **Fix hard factual & attribution errors (`factual_error`, `attribution_error`, `citation_mismatch`)**:
-   - Remove a cited handle only if it clearly replies to an unrelated topic (`reply_to=...` mismatch) or contradicts the claim; otherwise leave valid `sources` untouched.
-   - Fix wrong speaker attribution, misspelled product/model/repo names, broken/altered URLs, or wrong numeric/date facts against the evidence. Never treat a URL inside an `@nickname` mention as a shared link.
-3. **Fix clear over-claiming & unlabeled forwards (`epistemic_calibration`, `temporal_or_scope_error`)**:
-   - Downgrade obvious overgeneralizations ("群里共识 / 大家一致认为 / 主流做法 / 普遍") when only 1–2 speakers support them.
-   - Ensure forwarded summaries are attributed naturally without deleting their useful content or links.
-   - Keep important dates, prerequisites, and speaker caveats intact.
-4. **Include missed adjacent direct answers (`task_satisfaction`)**:
-   - If the draft falsely says "未见到回答" while an immediately adjacent `[CTX]`/`[HIT]` message directly answers the question, patch that claim to include the answer and its `source_id`.
-5. **Fast Surgical JSON Patch contract**:
-   - Focus first on items flagged in `Static Risk Pre-Check` and any clear defect above; skip accurate claims completely.
-   - Return ONLY one valid JSON object starting immediately with `{{` (no leading blank lines, no markdown fences, no commentary):
-     - If no real defects exist: `{{"ok":true}}`
-     - Otherwise emit ONLY the minimal surgical patch (omitted claim indices stay verbatim from the draft):
-       `{{"ok":false,"replace":[{{"index":0,"text":"... [m1-1]","limitations":[]}}],"drop":[],"add":[],"limitations":null}}`
-       (`limitations`: `null` keeps draft top-level limitations; a string list replaces them.)
-   - Every cited handle (`[mN-K]`, `[sN-K]`, or `[wN-K]`) MUST appear verbatim in the Retrieved Evidence Pack, at most 20 handles total per claim (at least 1 valid handle per factual claim; when web search evidence is present, pure synthesis/advice claims may omit handles).
-   - Keep valid inline bracket citations like `[m1-1]` in `text` (Host extracts and compiles them into clickable UI citations automatically; optional `sources` is only needed for extra non-inline claim-level handles or non-`supports` relations). Escape all double quotes inside JSON strings (`\\"`).
-
-## User Question
-{query}
-
-## Reference / Prior Context
-{prior_context}
-
-## Static Risk Pre-Check
-{risk_flags}
-
-## Draft Answer (0-based claim indices to audit)
-{draft_json}
-
-## Retrieved Evidence Pack (ONLY valid source of truth)
-{evidence_pack}
-"""
 
 
 def build_runtime_dynamic_instructions(
@@ -163,8 +116,6 @@ def build_runtime_dynamic_instructions(
     finalizing: bool,
     tool_result_budget_exhausted: bool,
 ) -> str:
-    """构造每轮动态预算、终态资格与收尾约束，供尾部注入以保持前置前缀静态可缓存。"""
-
     remaining_tool_rounds = max(0, max_tool_rounds - consumed_tool_rounds)
     lines = [
         "Tool-round budget: "

@@ -1,10 +1,3 @@
-"""QueryStreamEvent → NDJSON streaming 与优雅取消生命周期。
-
-Web streaming 不建立第二套执行链：每个请求仍然只调用一次 ``application.query``。
-事件按 ``request_id`` 归属，Stop 与浏览器断连都通过 graceful abort_event 取消，
-终态保持 ``query.aborted`` 语义。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -34,8 +27,6 @@ WEB_THINKING_VISIBILITY_POLICY = frozenset({"public_summary", "provider_reasonin
 
 
 class QueryStopRegistry:
-    """request_id → abort_event 的进程内注册表；本地单进程 Web 使用。"""
-
     def __init__(self) -> None:
         self._events: dict[str, asyncio.Event] = {}
 
@@ -46,8 +37,6 @@ class QueryStopRegistry:
         self._events.pop(request_id, None)
 
     def abort(self, request_id: str) -> bool:
-        """触发优雅取消；未知 request_id 返回 False。"""
-
         event = self._events.get(request_id)
         if event is None:
             return False
@@ -56,21 +45,15 @@ class QueryStopRegistry:
 
 
 def _ndjson(payload: Mapping[str, Any]) -> bytes:
-    """一行 JSON；事件含中文正文，必须 ensure_ascii=False。"""
-
     return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def encode_stream_event(event: QueryStreamEvent) -> bytes:
-    """把 UI-neutral QueryStreamEvent 编码为 NDJSON 行。"""
-
     payload: dict[str, Any] = {"type": event.type, "sequence": event.sequence}
     for name in (
         "trace_id",
         "content",
         "thinking_visibility",
-        "route",
-        "plan",
         "tool_name",
         "tool_call_id",
         "arguments",
@@ -93,8 +76,6 @@ def encode_stream_event(event: QueryStreamEvent) -> bytes:
 
 
 def _validate_request(application: TrivaeApplication, payload: QueryStreamRequest) -> ExecutionScope:
-    """编译 scope 并预检 conversation 契约，把错误留在 streaming 开始之前。"""
-
     try:
         scope = payload.scope.to_scope()
     except WebScopeError as exc:
@@ -113,7 +94,6 @@ def _validate_request(application: TrivaeApplication, payload: QueryStreamReques
             status_code=404,
             detail={"error_code": "CONVERSATION_NOT_FOUND", "message": str(exc)},
         ) from exc
-    # follow-up 的 scope 必须与 conversation 契约一致；这是 Application 校验之外的早期反馈。
     if conversation_scope is None:
         raise HTTPException(
             status_code=409,
@@ -134,8 +114,6 @@ def _validate_request(application: TrivaeApplication, payload: QueryStreamReques
 
 
 def _validate_model_selection(application: TrivaeApplication, payload: QueryStreamRequest) -> None:
-    """单次对话覆盖模型或推理档位时，先校验目录权限与凭证就绪态。"""
-
     if payload.model_profile_id is None and payload.reasoning_effort is None:
         return
     if application._agent_runtime is not None:
@@ -175,8 +153,6 @@ async def stream_query(
     *,
     registry: QueryStopRegistry,
 ) -> StreamingResponse:
-    """校验契约后启动 NDJSON streaming 响应。"""
-
     scope = _validate_request(application, payload)
     await asyncio.to_thread(_validate_model_selection, application, payload)
     request_id = payload.request_id or f"web-request-{uuid4().hex}"
@@ -195,15 +171,12 @@ async def _event_generator(
     request_id: str,
     registry: QueryStopRegistry,
 ) -> AsyncIterator[bytes]:
-    """单一 query task + 事件队列 + 断连轮询的最小 streaming loop。"""
-
     loop = asyncio.get_running_loop()
     pending: deque[QueryStreamEvent] = deque()
     pending_lock = threading.Lock()
     wake = asyncio.Event()
 
     def on_event(event: QueryStreamEvent) -> None:
-        # 无论来自事件循环还是工作线程，均同步按 Trace 顺序入队，停流时不会乱序或丢失已落盘事件。
         with pending_lock:
             pending.append(event)
         try:
@@ -271,13 +244,11 @@ async def _event_generator(
             try:
                 await asyncio.wait_for(wake.wait(), timeout=_DISCONNECT_POLL_SECONDS)
             except asyncio.TimeoutError:
-                # Browser disconnect（关闭页面 / AbortController）必须真正取消 backend query。
                 if await http_request.is_disconnected():
                     abort_event.set()
         for chunk in await _finish_stream(application, task, request_id, conversation_id):
             yield chunk
     except asyncio.CancelledError:
-        # streaming response 自身被取消（客户端断开）时仍要取消 query task。
         abort_event.set()
         task.cancel()
         raise
@@ -293,8 +264,6 @@ async def _finish_stream(
     request_id: str,
     conversation_id: str | None,
 ) -> list[bytes]:
-    """等待 query task 结束并产出确定性 stream.end 终态信封。"""
-
     result: QueryResult | None = None
     failure: BaseException | None = None
     try:
@@ -336,7 +305,6 @@ async def _finish_stream(
         if result.assistant_message_ordinal is not None:
             end["message_ordinal"] = result.assistant_message_ordinal
         if result.answer_artifact is not None:
-            # Sources 来自 validated artifact，不从模型文本猜测。
             summaries = answer_source_summaries(result.answer_artifact)
             end["sources"] = [project_source_summary(summary) for summary in summaries]
             end["limitations"] = list(result.answer_artifact.limitations)

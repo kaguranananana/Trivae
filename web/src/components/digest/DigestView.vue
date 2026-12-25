@@ -1,8 +1,4 @@
 <script setup lang="ts">
-/**
- * 每日精选日报视图：支持浏览往期日报、置顶资源链接、展开原话与一键追问，
- * 同时集成后台日报控制栏（立即生成预览、正式生成并发送、每晚自动开关、运行进度与断点续跑/补发邮件）。
- */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import { adminApi } from '@/api/admin'
@@ -29,7 +25,6 @@ const detailError = ref('')
 const activeCategory = ref<string>('all')
 const searchQuery = ref('')
 
-// 日报任务控制面状态（仅管理员已鉴权时启用）
 const opsAllowed = ref(false)
 const opsNeedsLogin = ref(false)
 const opsStatus = ref<AdminDigestStatusDTO | null>(null)
@@ -549,7 +544,6 @@ onBeforeUnmount(stopPolling)
       </div>
     </header>
 
-    <!-- 日报操作与任务控制栏（已通过后台鉴权时展示） -->
     <section v-if="opsAllowed && opsStatus" class="digest-ops-bar" data-testid="digest-ops-bar">
       <div class="digest-ops-row">
         <div class="digest-ops-controls">
@@ -670,7 +664,6 @@ onBeforeUnmount(stopPolling)
       <div v-if="opsNotice" class="digest-banner success" role="status">{{ opsNotice }}</div>
       <div v-if="opsError" class="digest-banner error" role="alert">{{ opsError }}</div>
 
-      <!-- 轻量待恢复提示条：默认不展开历史报错列表，只安静提示最新 1 条可续跑/待补发任务 -->
       <div
         v-if="latestActionableRun && !showRunsPanel && !isJobBusy"
         class="digest-actionable-strip"
@@ -719,7 +712,6 @@ onBeforeUnmount(stopPolling)
         </div>
       </div>
 
-      <!-- 可编辑阅读偏好面板 -->
       <div v-if="showPrefsPanel" class="digest-prefs-panel" data-testid="digest-prefs-panel">
         <div class="digest-prefs-head">
           <div>

@@ -1,8 +1,3 @@
-"""Local Web API 测试：NDJSON streaming、取消、scope 契约、conversation 管理与 trace reveal 安全边界。
-
-使用 httpx ASGITransport 在同一事件循环内驱动 app，与 SQLite 同线程约束一致。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -38,8 +33,6 @@ def _completed_result() -> RuntimeResult:
 
 
 class _ScriptedRuntime:
-    """流式 fake runtime：持续发 token delta，abort 置位后返回 aborted 终态。"""
-
     def stream(self, request: AgentRunRequest, abort_event: object | None = None) -> Any:
         async def _iterator() -> AsyncIterator[RuntimeEvent]:
             yield _runtime_event("run_started")
@@ -67,8 +60,6 @@ class _ScriptedRuntime:
 
 
 class _CompletedRuntime:
-    """流式 completed runtime：plain-text 答案走真实 Finalizer。"""
-
     def stream(self, request: AgentRunRequest, abort_event: object | None = None) -> Any:
         async def _iterator() -> AsyncIterator[RuntimeEvent]:
             yield _runtime_event("run_started")
@@ -82,8 +73,6 @@ class _CompletedRuntime:
 
 
 class _FailingRuntime:
-    """在 stream 中途抛出真实异常，验证 error 终态信封。"""
-
     def stream(self, request: AgentRunRequest, abort_event: object | None = None) -> Any:
         async def _iterator() -> AsyncIterator[RuntimeEvent]:
             yield _runtime_event("run_started")
@@ -108,15 +97,12 @@ def _scope_session(session_id: str) -> Any:
 
 
 class WebApiTests(unittest.TestCase):
-    """覆盖 API contract 的核心行为。"""
-
     def _run(self, coroutine: Any) -> Any:
         return asyncio.run(coroutine)
 
     def _app(self, database: Path, runtime: object) -> TrivaeApplication:
         return create_application(database, agent_runtime=runtime)
 
-    # ---------- static endpoints ----------
 
     def test_readiness_and_source_sessions(self) -> None:
         async def scenario() -> None:
@@ -193,7 +179,6 @@ class WebApiTests(unittest.TestCase):
 
         self._run(scenario())
 
-    # ---------- streaming ----------
 
     async def _stream(self, client: httpx.AsyncClient, payload: dict[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -225,9 +210,7 @@ class WebApiTests(unittest.TestCase):
                         self.assertEqual(end["status"], "completed")
                         self.assertTrue(str(end["conversation_id"]))
                         self.assertTrue(str(end["trace_id"]).startswith("trace-"))
-                        # 测试 runtime 不产生 tool/evidence，sources 为空列表而不是伪造。
                         self.assertEqual(end.get("sources"), [])
-                        # conversation 已在 backend 持久化一问一答。
                         listing = (await client.get("/api/conversations?scope_mode=all")).json()
                         self.assertEqual(listing[0]["message_count"], 2)
                 finally:
@@ -282,7 +265,6 @@ class WebApiTests(unittest.TestCase):
                                 {"query": "长问题", "scope": {"mode": "all"}, "request_id": request_id},
                             )
                         )
-                        # 等待 stream.started 出现后再 Stop。
                         await asyncio.sleep(0.05)
                         stop = await client.post("/api/query/stop", json={"request_id": request_id})
                         self.assertEqual(stop.status_code, 200)
@@ -291,7 +273,6 @@ class WebApiTests(unittest.TestCase):
                     self.assertEqual(end["type"], "stream.end")
                     self.assertEqual(end["status"], "aborted")
                     self.assertTrue(all(summary.message_count == 0 for summary in application.list_conversations()))
-                    # Stop 之后 backend registry 释放，重复 stop 404。
                     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                         again = await client.post("/api/query/stop", json={"request_id": request_id})
                         self.assertEqual(again.status_code, 404)
@@ -317,7 +298,6 @@ class WebApiTests(unittest.TestCase):
 
         self._run(scenario())
 
-    # ---------- trace reveal ----------
 
     def test_reveal_rejects_unknown_trace(self) -> None:
         async def scenario() -> None:
@@ -386,7 +366,6 @@ class WebApiTests(unittest.TestCase):
                             self.assertEqual(result.json()["status"], "revealed")
                         finally:
                             trace_actions.subprocess.run = original_run
-                        # 参数数组调用 open -R，不是 shell string；trace_id 无法注入路径。
                         self.assertEqual(calls[0][0], "open")
                         self.assertEqual(calls[0][1], "-R")
                         self.assertTrue(calls[0][2].endswith(f"{trace_id}.log"))
@@ -397,14 +376,10 @@ class WebApiTests(unittest.TestCase):
 
 
 class ConversationListSelectorApiTests(unittest.TestCase):
-    """GET /api/conversations 的 bounded selector contract：filter-before-limit + 稳定错误信封。"""
-
     def _run(self, coroutine: Any) -> Any:
         return asyncio.run(coroutine)
 
     def _app_with_sessions_and_conversations(self, database: Path) -> TrivaeApplication:
-        """canonical catalog 提供真实 session qq:100；conversation 混合三种 scope。"""
-
         application = create_application(database)
         raw_directory = database.parent / "raw"
         raw_directory.mkdir(parents=True, exist_ok=True)
@@ -506,7 +481,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
         self._run(scenario())
 
     def test_answer_blocks_use_evidence_bindings_not_source_order(self) -> None:
-        """两段各绑定不同证据，不能把全体来源塞给每一段。"""
         from tests.test_conversation import _artifact
         from trivae.interfaces.web.projection import project_answer_blocks
 
@@ -521,7 +495,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
         )
 
     def test_history_api_searches_old_full_text_before_scope_and_page_limit(self) -> None:
-        """目标在最近100条以外、标题与摘要之外，仍应被全文检索命中。"""
         from tests.test_conversation import _artifact
         from trivae.capabilities.contracts import ExecutionScope
 
@@ -571,11 +544,9 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                     c2 = application.create_conversation(ExecutionScope())
                     app = create_web_app(application, host="127.0.0.1")
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                        # 空 PATCH 显式 422
                         bad = await client.patch(f"/api/conversations/{c1.conversation_id}", json={})
                         self.assertEqual(bad.status_code, 422)
 
-                        # 归档 c1：默认列表隐藏，archived=true 可查
                         arch = await client.patch(f"/api/conversations/{c1.conversation_id}", json={"archived": True})
                         self.assertEqual(arch.status_code, 200)
                         self.assertIsNotNone(arch.json()["archived_at"])
@@ -588,7 +559,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                         ).json()
                         self.assertEqual([item["conversation_id"] for item in archived], [c1.conversation_id])
 
-                        # 取消归档 c1：回到默认列表
                         unarch = await client.patch(f"/api/conversations/{c1.conversation_id}", json={"archived": False})
                         self.assertEqual(unarch.status_code, 200)
                         self.assertIsNone(unarch.json()["archived_at"])
@@ -603,7 +573,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
         self._run(scenario())
 
     def test_forwarded_source_context_includes_outer_group_neighbors_and_quote_followup_hint(self) -> None:
-        """转发子消息上下文应带出外层触发群聊邻居；引用追问应将锚点注入 runtime 且不污染落库正文。"""
         from trivae.capabilities.contracts import ExecutionScope
         from trivae.query.evidence import (
             AnswerArtifact,
@@ -730,7 +699,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
 
                     app = create_web_app(application, host="127.0.0.1")
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                        # 1. 转发子消息上下文带出外层前后群聊邻居（且不含外层壳子自身）。
                         ctx_resp = await client.get(
                             f"/api/conversations/{conv.conversation_id}/messages/1/sources/1/context?before=2&after=2"
                         )
@@ -741,7 +709,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                         self.assertTrue(any(m["is_target"] and "四条线正文" in m["content"] for m in ctx_json["messages"]))
                         self.assertFalse(any(m["internal_message_id"] == root_id for m in ctx_json["outer_before"] + ctx_json["outer_after"]))
 
-                        # 2. 携带 quote 追问时，后端注入可信锚点（含外层 root_message_id）到 runtime，且落库消息保持干净。
                         stream_resp = await client.post(
                             "/api/query/stream",
                             json={
@@ -885,7 +852,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
         from trivae.digest.contracts import TIMEZONE
         from trivae.interfaces.web.system_status import SystemStatusConfig
 
-        # 拒绝非回环 health URL 与非法容器名。
         with self.assertRaises(ValueError):
             SystemStatusConfig(onebot_health_url="http://example.com:8711/healthz")
         with self.assertRaises(ValueError):
@@ -923,7 +889,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                     )
                     app = create_web_app(application, host="127.0.0.1", system_status_config=config)
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                        # 离线态：返回今日新增 2 条、qr_available=True，并允许读取二维码 PNG。
                         offline_payload = {"configured": True, "status": "offline", "ws_connections": 0, "inserted": 2}
                         with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=offline_payload), \
                              patch("trivae.interfaces.web.routes.probe_onebot_health", return_value=offline_payload):
@@ -948,7 +913,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                             self.assertEqual(refresh_resp.headers["content-type"], "image/png")
                             self.assertEqual(refresh_resp.content, png_bytes)
 
-                        # 在线态：qr_available=False，请求二维码与刷新均返回 409 ONEBOT_ALREADY_ONLINE。
                         online_payload = {"configured": True, "status": "online", "ws_connections": 1, "inserted": 5}
                         with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=online_payload), \
                              patch("trivae.interfaces.web.routes.probe_onebot_health", return_value=online_payload):
@@ -965,7 +929,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                             self.assertEqual(refresh_resp.status_code, 409)
                             self.assertEqual(refresh_resp.json()["detail"]["error_code"], "ONEBOT_ALREADY_ONLINE")
 
-                    # 非回环直接监听时必须禁用二维码读取与刷新入口（防止无反向代理鉴权暴露登录二维码）。
                     remote_app = create_web_app(application, host="0.0.0.0", system_status_config=config)
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=remote_app), base_url="http://test") as client:
                         with patch("trivae.interfaces.web.system_status.probe_onebot_health", return_value=offline_payload):
@@ -1043,7 +1006,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
             ],
         )
 
-        # 非回环 WebUI host 必须被拒绝。
         bad_host_proc = subprocess.CompletedProcess(
             args=["docker"],
             returncode=0,
@@ -1058,7 +1020,6 @@ class ConversationListSelectorApiTests(unittest.TestCase):
                 refresh_onebot_qrcode(config)
             self.assertEqual(ctx.exception.error_code, "QR_REFRESH_UNSAFE_HOST")
 
-        # NapCat 未写入新 PNG 时必须显式报 QR_REFRESH_STALE，不得静默返回旧码。
         with (
             patch("trivae.interfaces.web.system_status.read_onebot_qrcode", return_value=(old_png, 1_700_000_000_000)),
             patch("trivae.interfaces.web.system_status.subprocess.run", return_value=webui_proc),

@@ -1,9 +1,3 @@
-"""Local Web server：FastAPI app 工厂、静态托管与 ``trivae web`` 启动入口。
-
-第一阶段只支持 localhost 信任模式；显式绑定非回环地址时，
-Reveal in Finder 等本机 OS 能力自动禁用。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -37,8 +31,6 @@ _WEB_DIST_CANDIDATES = (
 
 @dataclass(frozen=True)
 class WebServerSettings:
-    """``trivae web`` 的启动配置。"""
-
     database_path: Path
     host: str = DEFAULT_WEB_HOST
     port: int = DEFAULT_WEB_PORT
@@ -46,8 +38,6 @@ class WebServerSettings:
 
 
 def _resolve_dist_directory() -> Path | None:
-    """定位已构建的 frontend 产物；缺失时 API 仍可独立运行。"""
-
     for candidate in _WEB_DIST_CANDIDATES:
         if (candidate / "index.html").is_file():
             return candidate.resolve()
@@ -62,8 +52,6 @@ def create_web_app(
     system_status_config: SystemStatusConfig | None = None,
     admin_password: str | None = None,
 ) -> FastAPI:
-    """构造 FastAPI app：API 路由 + 可选 SPA 静态托管与后台预热。"""
-
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if enable_warmup:
@@ -115,8 +103,6 @@ def create_web_app(
 
 
 def _open_browser(url: str) -> None:
-    """在 daemon thread 中打开浏览器，不阻塞 uvicorn 启动。"""
-
     try:
         webbrowser.open(url)
     except Exception:  # noqa: BLE001 - 打不开浏览器不改变服务可用性
@@ -124,8 +110,6 @@ def _open_browser(url: str) -> None:
 
 
 def run_web_server(settings: WebServerSettings) -> int:
-    """``trivae web`` 的正式入口：创建 Application、启动 uvicorn、自动打开浏览器。"""
-
     import uvicorn
 
     load_environment_file(None)
@@ -138,8 +122,6 @@ def run_web_server(settings: WebServerSettings) -> int:
             timer.start()
 
         async def serve() -> None:
-            """在 Uvicorn 的服务 loop 内释放 Query Provider 的 async transport。"""
-
             try:
                 server = uvicorn.Server(
                     uvicorn.Config(app, host=settings.host, port=settings.port, log_level="warning")

@@ -1,5 +1,3 @@
-"""把安全投影后的 Trace 事件保存为可直接阅读的纯文本日志。"""
-
 from __future__ import annotations
 
 import json
@@ -13,12 +11,10 @@ TraceTextView = Literal["transcript", "raw"]
 
 
 class TraceTextLogError(RuntimeError):
-    """Trace 文本日志生成或写入失败。"""
+    pass
 
 
 class TraceTextLogWriter:
-    """拥有 Trace 日志目录并负责增量写入与完整重导出。"""
-
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
@@ -82,8 +78,6 @@ def format_trace_text(
     view: TraceTextView = "transcript",
     context_mode: Literal["delta", "full"] = "delta",
 ) -> str:
-    """从同一 StoredTrace 生成 transcript 或显式 raw 文本视图。"""
-
     if view not in {"transcript", "raw"}:
         raise ValueError(f"unsupported trace text view: {view!r}")
     if context_mode not in {"delta", "full"}:

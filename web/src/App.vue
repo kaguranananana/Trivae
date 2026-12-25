@@ -45,7 +45,7 @@ function readSavedScope(): SelectedSourceScope {
       return { kind: 'session', sessionId: candidate.sessionId.trim() }
     }
   } catch {
-    // 忽略损坏的本地缓存，回退默认范围。
+    return null
   }
   return null
 }
@@ -55,7 +55,7 @@ function saveLastScope(selection: SelectedSourceScope): void {
     if (selection === null) return
     window.localStorage.setItem(LAST_SCOPE_STORAGE_KEY, JSON.stringify(selection))
   } catch {
-    // 本地存储不可用时静默忽略。
+    return
   }
 }
 
@@ -333,12 +333,6 @@ const composerEnabled = computed(() => currentBuffer.value?.scope != null)
 
 const isCenteredEmpty = computed(
   () => currentBuffer.value !== null && currentBuffer.value.items.length === 0 && currentBuffer.value.scope !== null,
-)
-
-const activeCalibrating = computed(
-  () =>
-    chat.activeStreamRequestId !== null &&
-    (currentBuffer.value?.items.some((item) => item.role === 'assistant' && item.status === 'running' && item.calibrating) ?? false),
 )
 
 /** 解析默认范围：优先上次记住的合法范围，否则落回「全部群聊」。 */
@@ -708,7 +702,6 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
         :disabled="!composerEnabled"
         :busy="chat.busy"
         :running="chat.activeStreamRequestId !== null"
-        :calibrating="activeCalibrating"
         @send="handleSend"
         @stop="chat.stopCurrent()"
       >

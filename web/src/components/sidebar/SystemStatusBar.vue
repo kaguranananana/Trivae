@@ -1,9 +1,4 @@
 <script setup lang="ts">
-/**
- * 侧栏底部极简系统状态条与弹出详情卡片：
- * 展示实时采集状态（NapCat WS 在线/断开）、今日新增消息数、最近入库时间与索引同步状态；
- * 当 NapCat 掉线且服务端配置了二维码只读源时，在弹层内直接提供扫码重连与自动恢复检测。
- */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import { api } from '@/api/client'

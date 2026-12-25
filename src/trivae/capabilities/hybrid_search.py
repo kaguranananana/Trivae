@@ -1,5 +1,3 @@
-"""hybrid_search Capability：trusted scope 校验后委托 HybridRetrieval (FTS5 + Dense RRF)。"""
-
 from __future__ import annotations
 
 from trivae.capabilities.contracts import (
@@ -14,8 +12,6 @@ from trivae.retrieval.hybrid import HybridQuery, HybridRetrieval, HybridRetrieva
 
 
 class HybridSearchCapability:
-    """结合 FTS5 精确词法与 Dense 语义向量的单步 RRF 融合检索能力。"""
-
     metadata = CapabilityMetadata(
         name="hybrid_search",
         description=(

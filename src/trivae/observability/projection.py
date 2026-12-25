@@ -1,5 +1,3 @@
-"""Trace 与 Import diagnostics 的确定性只读投影。"""
-
 from __future__ import annotations
 
 from datetime import datetime
@@ -25,8 +23,6 @@ _PROJECTION_INT_FIELDS = (
 
 
 def project_trace(stored: StoredTrace) -> TraceProjection:
-    """从 ordered event history 派生 summary，绝不依赖 terminal summary columns。"""
-
     timeline = tuple(
         TraceTimelineItem(
             e.sequence, e.stage, e.operation, e.phase, e.operation_id,
@@ -50,8 +46,6 @@ def project_trace(stored: StoredTrace) -> TraceProjection:
 
 
 def _build_metrics(stored: StoredTrace) -> TraceMetrics:
-    """从 event payload 聚合 latency/provider/usage 等 operational facts。"""
-
     stage_durations: dict[str, float] = {}
     providers: set[str] = set()
     models: set[str] = set()

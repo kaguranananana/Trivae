@@ -1,5 +1,3 @@
-"""管理员模型表单校验、远端模型列表发现与草稿连通探测。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -40,8 +38,6 @@ _DISCOVERY_TIMEOUT_SECONDS = 15.0
 
 
 def validate_api_base_url(raw: str) -> str:
-    """校验 API-key 模型的接口地址：远程须用 HTTPS，仅本机回环允许 HTTP。"""
-
     base = raw.strip()
     try:
         parsed = urlsplit(base)
@@ -68,8 +64,6 @@ def validate_api_base_url(raw: str) -> str:
 
 
 def validate_api_key(raw: str) -> str:
-    """校验 API Key 文本格式，不输出密钥内容。"""
-
     key = raw.strip()
     if not key:
         raise ModelConfigurationError("请先填写 API Key")
@@ -95,8 +89,6 @@ def _host_label(base_url: str) -> str:
 
 
 def generate_profile_id(model: str, base_url: str, existing: Mapping[str, object]) -> str:
-    """当用户留空配置名时，按模型名与接口域名生成可读且不冲突的合法 profile ID。"""
-
     tail = model.rsplit("/", 1)[-1]
     base_slug = _slugify_segment(tail, max_len=56) or _host_label(base_url) or "model"
     candidates: list[str] = [base_slug]
@@ -124,8 +116,6 @@ def resolve_draft_api_key(
     profile_id: str | None,
     database_path: Path | None,
 ) -> str:
-    """解析草稿探测/拉模型时的 API Key；复用旧密钥前严格校验 provider 与 base_url 未被篡改。"""
-
     cleaned_key = raw_api_key.strip()
     if cleaned_key:
         return validate_api_key(cleaned_key)
@@ -149,8 +139,6 @@ def build_draft_model_settings(
     *,
     database_path: Path | None = None,
 ) -> ModelSettings:
-    """将表单中尚未保存的模型草稿校验并构造成临时 ModelSettings（不落盘）。"""
-
     if not isinstance(draft, dict) or set(draft) - {
         "id", "provider", "model", "base_url", "api_key", "model_context_window_tokens",
     }:
@@ -203,8 +191,6 @@ async def discover_provider_models(
     *,
     database_path: Path | None = None,
 ) -> dict[str, object]:
-    """向指定 OpenAI 兼容接口或当前 ChatGPT 订阅拉取可用模型 ID 列表。"""
-
     if not isinstance(payload, dict) or set(payload) - {"provider", "base_url", "api_key", "profile_id"}:
         raise HTTPException(400, "拉取模型参数不正确")
     if not all(v is None or isinstance(v, str) for v in payload.values()):
@@ -302,8 +288,6 @@ async def discover_provider_models(
 
 
 def _extract_probe_http_status(exc: BaseException) -> int | None:
-    """从原始 APIStatusError 或包装后的 CompletionProviderError 中提取脱敏 HTTP 状态码。"""
-
     if isinstance(exc, APIStatusError):
         return exc.status_code
     if isinstance(exc, CompletionProviderError):
@@ -320,8 +304,6 @@ def _extract_probe_http_status(exc: BaseException) -> int | None:
 
 
 async def probe_model_connection(settings: ModelSettings, *, runtime_cls: type[Any]) -> dict[str, str]:
-    """仅发送固定短句探测连通性，严格不带工具或用户上下文，并对上游异常脱敏。"""
-
     try:
         async with aclosing(runtime_cls(settings=settings)) as runtime:
             async with asyncio.timeout(30):
@@ -340,7 +322,6 @@ async def probe_model_connection(settings: ModelSettings, *, runtime_cls: type[A
             raise HTTPException(502, "接口限流或余额不足（HTTP 429），请检查账户额度。") from exc
         if isinstance(status_code, int) and status_code >= 400:
             raise HTTPException(502, f"连接失败（HTTP {status_code}），请检查模型 ID、接口地址和账户额度。") from exc
-        # Provider errors may contain endpoint credentials or response text.
         raise HTTPException(502, "连接失败，请检查模型 ID、接口地址、凭据和账户额度。") from exc
     if not reply.content or not reply.content.strip():
         raise HTTPException(502, "模型返回了空文本，请检查模型配置。")
@@ -352,8 +333,6 @@ def mount_admin_model_routes(
     application: TrivaeApplication,
     auth: AdminAuthGate,
 ) -> None:
-    """挂载模型列表发现、连通性测试、保存与删除接口。"""
-
     from . import admin_models
     from .admin_models import check_web_model, delete_model_profile, project_config, save_models
 

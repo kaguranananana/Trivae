@@ -1,5 +1,3 @@
-"""Trace Store 与 Import diagnostics 的 SQLite 读写边界。"""
-
 from __future__ import annotations
 
 import json
@@ -31,11 +29,11 @@ from trivae.observability.text import TraceTextLogError, TraceTextLogWriter
 
 
 class TraceStoreError(RuntimeError):
-    """Trace SQLite 读写失败；Collector 会把它作为显式 TRACE diagnostic。"""
+    pass
 
 
 class ImportDiagnosticsError(RuntimeError):
-    """Import diagnostics 读取失败。"""
+    pass
 
 
 TRACE_SCHEMA_SQL = """
@@ -125,14 +123,10 @@ def _failure_from_json(value: object) -> FailureInfo | None:
 
 
 def default_trace_database_path(canonical_database_path: Path) -> Path:
-    """将运行期 Trace 独立到伴生 SQLite 文件，避免与消息写入争抢同一把 SQLite 写锁。"""
-
     return canonical_database_path.with_name(f"{canonical_database_path.name}.traces.sqlite3")
 
 
 class SQLiteTraceStore(TraceStore):
-    """拥有独立 SQLite connection 的 append-only Trace Store。"""
-
     def __init__(self, database_path: Path, *, legacy_database_path: Path | None = None) -> None:
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
@@ -148,8 +142,6 @@ class SQLiteTraceStore(TraceStore):
 
     @classmethod
     def for_canonical_database(cls, canonical_database_path: Path) -> SQLiteTraceStore:
-        """为规范化消息库构造伴生 TraceStore，并保留对历史同库 Trace 的只读兼容。"""
-
         return cls(
             default_trace_database_path(canonical_database_path),
             legacy_database_path=canonical_database_path,
@@ -318,8 +310,6 @@ class SQLiteTraceStore(TraceStore):
 
 
 class SQLiteImportDiagnosticsReader:
-    """使用独立只读连接读取已有 import_batches/import_errors 事实。"""
-
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
         self._lock = threading.RLock()

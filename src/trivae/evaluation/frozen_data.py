@@ -1,4 +1,3 @@
-"""Create local, consistent SQLite data/index copies for repeatable evaluations."""
 from __future__ import annotations
 
 import ctypes
@@ -27,8 +26,6 @@ def _backup(source: Path, destination: Path) -> None:
 
 
 def _clone_file(source: Path, destination: Path) -> None:
-    """Create a verified filesystem copy-on-write clone, without a full-copy fallback."""
-
     if sys.platform != "darwin":
         raise EvaluationContractError("evaluation data clones require macOS APFS clonefile support")
     if source.is_symlink():
@@ -63,8 +60,6 @@ def _clone_file(source: Path, destination: Path) -> None:
 
 
 def _validated_master(manifest_path: Path) -> tuple[dict[str, Any], Path, Path | None]:
-    """Validate the frozen master and return its database paths before making any copy."""
-
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         if data.get("schema_version") != 1:
@@ -134,7 +129,6 @@ def _metadata(canonical: Path, semantic: Path | None) -> dict[str, Any]:
 
 
 def freeze_data(canonical: Path, semantic: Path | None, output_dir: Path) -> dict[str, Any]:
-    """Capture consistent content, lexical tables and optional semantic vectors using SQLite backup."""
     if semantic is not None and semantic.resolve() == canonical.resolve():
         raise EvaluationContractError("semantic database must be separate")
     try:
@@ -167,8 +161,6 @@ def _cleanup_clone_dir(output_dir: Path, error_message: str) -> None:
 
 
 def clone_frozen(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
-    """Make an isolated APFS working copy of a validated frozen master."""
-
     created_output = False
     try:
         data, canonical, semantic = _validated_master(manifest_path)
@@ -186,7 +178,6 @@ def clone_frozen(manifest_path: Path, output_dir: Path) -> dict[str, Any]:
         if (cloned_snapshot.snapshot_id != data["snapshot"]["snapshot_id"]
                 or cloned_snapshot.deterministic_fingerprint != data["snapshot"]["deterministic_fingerprint"]):
             raise EvaluationContractError("working clone snapshot differs from frozen master")
-        # Revalidate the master after cloning to detect an unexpected concurrent replacement or mutation.
         master_after, _, _ = _validated_master(manifest_path)
         if (master_after["freeze_id"] != data["freeze_id"]
                 or master_after["snapshot"] != data["snapshot"]

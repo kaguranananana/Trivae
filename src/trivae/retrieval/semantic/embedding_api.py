@@ -1,5 +1,3 @@
-"""OpenAI 兼容 HTTP Embedding API provider 与环境变量装配入口。"""
-
 from __future__ import annotations
 
 import math
@@ -44,8 +42,6 @@ ENV_EMBEDDING_TIMEOUT = "TRIVAE_EMBEDDING_TIMEOUT"
 
 
 class OpenAICompatibleEmbeddingProvider:
-    """基于标准 OpenAI ``/embeddings`` HTTP API 的轻量 Embedding provider，免装本地 PyTorch。"""
-
     def __init__(
         self,
         *,
@@ -94,8 +90,6 @@ class OpenAICompatibleEmbeddingProvider:
 
     @property
     def identity(self) -> EmbeddingModelIdentity:
-        """返回不含密钥的追踪身份；不会触发网络请求。"""
-
         return self._identity
 
     @property
@@ -103,7 +97,7 @@ class OpenAICompatibleEmbeddingProvider:
         return self._batch_size
 
     def preload(self) -> None:
-        """远程 HTTP API 无本地模型权重需要预加载。"""
+        pass
 
     def warmup(self) -> None:
         self.embed_query("warmup")
@@ -192,8 +186,6 @@ class OpenAICompatibleEmbeddingProvider:
 
 
 def _extract_safe_http_error_detail(response: httpx.Response) -> str:
-    """仅提取服务端错误 JSON 中的结构化 error.type/error.code，不回显任意正文以防泄露群聊内容或密钥。"""
-
     try:
         body = response.json()
     except ValueError:
@@ -240,8 +232,6 @@ def _parse_positive_float_env(env: Mapping[str, str], name: str, default: float)
 
 
 def create_embedding_provider(environ: Mapping[str, str] | None = None) -> EmbeddingProvider:
-    """按环境变量装配 Embedding provider；未显式指定时保持默认本地 sentence-transformers。"""
-
     env = os.environ if environ is None else environ
     provider_name = env.get(ENV_EMBEDDING_PROVIDER, DEFAULT_EMBEDDING_PROVIDER).strip() or DEFAULT_EMBEDDING_PROVIDER
     if provider_name == DEFAULT_EMBEDDING_PROVIDER:

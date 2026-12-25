@@ -1,5 +1,3 @@
-"""Blind paired comparison 与 M6 failure regression 映射。"""
-
 from __future__ import annotations
 
 import random
@@ -24,8 +22,6 @@ def create_paired_comparison(
     candidate_runs: tuple[EvaluationRun, ...],
     randomization_seed: str | None = None,
 ) -> PairedComparison:
-    """验证配对条件后生成 blind A/B identity；质量判断前不暴露 Variant 标签。"""
-
     if not baseline_runs or not candidate_runs:
         raise EvaluationContractError("paired comparison requires baseline and candidate Runs")
     if len(baseline_runs) != len(candidate_runs):
@@ -69,7 +65,6 @@ def create_paired_comparison(
     )
 
 
-# 这些是 M6 已记录 Failure 的回归映射，不自动代表每一项都是昂贵 E2E Case。
 M6_FAILURE_REGRESSION_MAP: Mapping[str, Mapping[str, object]] = {
     "failure_a_deepseek_trusted_limit": {
         "layer": "contract_regression",

@@ -1,5 +1,3 @@
-"""OneBot 11 群聊 @小号 问答与合并转发卡片回复执行器。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -38,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 MAX_GROUP_FORWARD_CHARS = MAX_FORWARD_CHARS
 DEFAULT_GROUP_COOLDOWN_SECONDS = 15.0
-# 群聊公开问答仅开放严格按 session_id 隔离的消息检索能力，屏蔽可能读取跨群全局备注/活跃时间的成员与 SQL 工具。
 _GROUP_FULL_CAPABILITIES = (
     "lexical_search",
     "hybrid_search",
@@ -63,8 +60,6 @@ __all__ = [
 
 @dataclass(frozen=True)
 class GroupMentionRequest:
-    """命中白名单群内 @小号 提问事件后的标准化请求。"""
-
     group_id: str
     user_id: str
     self_id: str
@@ -72,8 +67,6 @@ class GroupMentionRequest:
 
 
 class OneBotGroupReplyHandler:
-    """响应白名单群内任意成员的 @小号 提问，限定当前群检索并以合并转发卡片回复最终回答。"""
-
     def __init__(
         self,
         *,
@@ -120,8 +113,6 @@ class OneBotGroupReplyHandler:
         return self._application
 
     def cancel_for_client(self, action_client: OneBotWsActionClient) -> int:
-        """WS 断连时取消绑定在该连接上的所有在途群聊查询并立即释放同群占用锁。"""
-
         cancelled = 0
         for task, (client, group_id, token) in list(self._tasks.items()):
             if client is not action_client:
@@ -159,8 +150,6 @@ class OneBotGroupReplyHandler:
         return True
 
     def matches_group_event(self, event: Mapping[str, Any]) -> GroupMentionRequest | None:
-        """若为已授权群内有效 @小号 提问，返回标准化请求；否则返回 None。"""
-
         if event.get("post_type") != "message" or event.get("message_type") != "group":
             return None
         group_id = coerce_positive_id(event.get("group_id"))
@@ -220,8 +209,6 @@ class OneBotGroupReplyHandler:
         on_replied: Callable[[], None] | None = None,
         on_error: Callable[[], None] | None = None,
     ) -> bool:
-        """异步派发群聊 @小号 查询与合并转发回发；同群并发或冷却期内静默跳过。"""
-
         matched = self.matches_group_event(event)
         if matched is None:
             return False

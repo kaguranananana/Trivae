@@ -1,11 +1,3 @@
-"""中文 lexical recall regression：真实 unicode61/bigram 契约的最小复现与保护网。
-
-Failure B 真实库证据：
-- canonical `真心推荐 值得看一看` 在窗口内存在，FTS(unicode61 原文) MATCH "推荐" 0 hits；
-- unicode61 把连续 Han run 存成单 token（实测 tokens: [真心推荐, 值得看一看]）。
-本文件固化 bigram derived index 下的确定性召回契约，并保护 ASCII/URL/code 行为不退化。
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -29,8 +21,6 @@ SESSION = "qq:900"
 
 
 class ChineseLexicalNormalizationTests(unittest.TestCase):
-    """归一化纯函数的确定性契约（v2：bigram + Han/ASCII 边界包裹）。"""
-
     def test_cjk_run_becomes_space_wrapped_bigrams(self) -> None:
         cases = (
             ("真心推荐", "真心 心推 推荐"),
@@ -60,8 +50,6 @@ class ChineseLexicalNormalizationTests(unittest.TestCase):
 
 
 class ChineseLexicalRetrievalTests(unittest.TestCase):
-    """§7.1 最小复现：窗口内确定存在 -> 必须命中；ASCII 契约不退化。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         directory = Path(self.temporary.name)
@@ -71,12 +59,10 @@ class ChineseLexicalRetrievalTests(unittest.TestCase):
             make_message("c2", 2, 1_786_700_100_000, "我推荐这个项目", sender_uid="u_b"),
             make_message("c3", 3, 1_786_700_200_000, "推荐", sender_uid="u_a"),
             make_message("c4", 4, 1_786_700_300_000, "不相关消息", sender_uid="u_b"),
-            # mixed-script boundary 矩阵（FC-A：v1 曾 miss）。
             make_message("mx1", 5, 1_786_700_350_000, "abc推荐", sender_uid="u_b"),
             make_message("mx2", 6, 1_786_700_360_000, "推荐abc 这个部分", sender_uid="u_a"),
             make_message("a5", 7, 1_786_700_800_000, "直接说 DeepSeek 就行 推荐这个repo 给你", sender_uid="u_a"),
             make_message("mx3", 8, 1_786_700_810_000, "repo推荐这个 可以吗", sender_uid="u_b"),
-            # ASCII / exact-lexical protection matrix（§十一）。
             make_message("a1", 5, 1_786_700_400_000, "https://github.com/owner/repo 可以看一下", sender_uid="u_a"),
             make_message("a2", 6, 1_786_700_500_000, "遇到 ImportError 该怎么处理", sender_uid="u_b"),
             make_message("a3", 7, 1_786_700_600_000, "配置里写 foo_bar 是对的", sender_uid="u_a"),
@@ -129,21 +115,18 @@ class ChineseLexicalRetrievalTests(unittest.TestCase):
         )
 
     def test_single_han_inside_long_run_is_searchable(self) -> None:
-        # 真实失败类别：“荐”存在于“推荐”内部，不能因为bigram没有单字token返回零条。
         total, ids = self._search("荐")
         self.assertEqual(total, 7)
         self.assertEqual(set(ids), {"qq:900:c1", "qq:900:c2", "qq:900:c3", "qq:900:a5",
                                     "qq:900:mx1", "qq:900:mx2", "qq:900:mx3"})
 
     def test_single_han_terms_can_filter_other_lexical_terms(self) -> None:
-        """多词 AND 的单字也须在 Han 索引中匹配，常规词排序仍由原 bigram 索引决定。"""
         total, ids = self._search("abc 荐")
         self.assertEqual(total, 2)
         self.assertEqual(ids, self._search("abc")[1])
         self.assertEqual(set(self._search("荐 这")[1]), {"qq:900:c2", "qq:900:a5", "qq:900:mx2", "qq:900:mx3"})
 
     def test_single_han_preserves_session_and_time_scope(self) -> None:
-        # 单字主索引必须复用既有Scope SQL，不能用无范围的全文扫库替代。
         result = self.lexical.search(LexicalQuery(keyword="荐", session_ids=(SESSION,),
                                                 end_timestamp=1_786_700_355_000, limit=50))
         self.assertEqual({hit.message.internal_message_id for hit in result.hits},

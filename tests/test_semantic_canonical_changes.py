@@ -1,5 +1,3 @@
-"""Canonical mutation 位置、范围读取与导入义务的回归验证。"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -25,8 +23,6 @@ BASE = 1_790_000_000_000
 
 @pytest.fixture
 def canonical(tmp_path: Path) -> Iterator[tuple[SQLiteCanonicalStore, SQLiteCanonicalReadRepository]]:
-    """使用真实导入器建立可修改的临时 canonical，不改生产库。"""
-
     raw = tmp_path / "raw"
     raw.mkdir()
     source = write_export(
@@ -123,7 +119,6 @@ def test_missing_history_and_pre_migration_revision_are_explicit(canonical) -> N
         store.connection.execute("DELETE FROM canonical_message_changes WHERE revision > ?", (before,))
     with pytest.raises(RetrievalError, match="does not cover"):
         reader.semantic_change_ranges(before, 5)
-    # 模拟首次迁移旧库：当前水位以前没有位置历史，不能增量猜测。
     with store.connection:
         store.connection.execute("DELETE FROM trivae_derived_meta WHERE key = 'semantic_changes_baseline_revision'")
         ensure_canonical_revision(store.connection)
@@ -175,7 +170,6 @@ def test_zero_insert_name_change_enqueues_both_indexes(tmp_path: Path) -> None:
     assert report.batches[0].inserted_count == 0
     assert [kind for kind, _ in updater.calls] == ["lexical", "semantic"]
     updater.calls.clear()
-    # 相同群名的幂等重放不再推进 revision，也不制造索引义务。
     export(raw, "duplicate.json").write_text(source.read_text())
     assert run(database, raw, updater).exit_code == 0
     assert updater.calls == []
@@ -194,7 +188,6 @@ def test_zero_insert_name_change_recovers_after_canonical_commit(tmp_path: Path)
         state.prepare(source, version)
         batch = SharedImporter(store).import_paths((source,)).batches[0]
         assert batch.inserted_count == 0
-        # 模拟 finish_file 前退出；重开连接后依靠 prepare 水位与 durable batch 恢复。
     with SQLiteCanonicalStore(database) as store:
         state = SQLiteAutoImportState(store.connection)
         with patch.object(SharedImporter, "import_paths", side_effect=AssertionError("不得重新解析")):

@@ -1,5 +1,3 @@
-"""管理后台 HTTP API 路由（/api/admin/*）。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -30,7 +28,6 @@ from .admin_auth import AdminAuthGate
 from .admin_chatgpt import mount_admin_chatgpt_routes
 from .admin_digest import digest_overview_summary, mount_admin_digest_routes
 from .admin_import import rebuild_lexical, upload_qce
-from .admin_memory import mount_admin_memory_routes
 from .admin_model_probe import mount_admin_model_routes
 from .admin_models import (
     models_catalog_lock,
@@ -71,8 +68,6 @@ def create_admin_router(
     system_status_config: SystemStatusConfig,
     admin_password: str | None = None,
 ) -> APIRouter:
-    """构造 /admin 子路由（挂载在 /api 下成为 /api/admin/*）并绑定门禁、运行时控制面与 Trace/运维视图。"""
-
     router = APIRouter(prefix="/admin")
     auth = AdminAuthGate(allow_local=allow_local, password=admin_password)
     semantic_runner = SemanticUpdateRunner(application.store.database_path, application.control_store)
@@ -250,7 +245,6 @@ def create_admin_router(
             if payload.get("model_id") is not None:
                 if not isinstance(payload["model_id"], str):
                     raise RuntimeControlError("模型 ID 无效")
-                # 与模型删除共享目录锁，防止并发删除与分群绑定交叉产生悬空引用。
                 with models_catalog_lock(database_path=application.store.database_path) as catalog_path:
                     require_selectable(load_model_catalog(catalog_path), payload["model_id"])
                     saved = application.control_store.update_config({"onebot": {"groups": {gid: payload}}}, validate_models=False)
@@ -460,7 +454,6 @@ def create_admin_router(
             ) from exc
 
     mount_admin_chatgpt_routes(router, application, auth)
-    mount_admin_memory_routes(router, application, auth)
     return router
 
 

@@ -1,5 +1,3 @@
-"""Capability / Tool 的最小业务 contract。"""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -18,7 +16,6 @@ from trivae.config.limits import (
     MAX_TRUSTED_RESULT_LIMIT,
     RECENT_MESSAGES_DEFAULT_AMOUNT,
 )
-from trivae.memory.contracts import SearchMemoryResult
 from trivae.retrieval.context import MAX_CONTEXT_EXPANSION_MESSAGES, MessageContextResult
 from trivae.retrieval.discussion import DiscussionSearch
 from trivae.retrieval.hybrid import HybridRetrievalResult
@@ -45,21 +42,16 @@ ToolData = (
     | FindMembersResult
     | SchemaResult
     | SQLQueryResult
-    | SearchMemoryResult
     | WebSearchResult
     | WebFetchResult
 )
 
 
 class CapabilityContractError(Exception):
-    """调用输入或 trusted execution scope 违反 Capability contract。"""
-
     error_code = "INVALID_ARGUMENT"
 
 
 class CapabilityScopeError(CapabilityContractError):
-    """调用方试图读取 trusted data access scope 之外的数据。"""
-
     error_code = "SCOPE_VIOLATION"
 
 
@@ -143,8 +135,6 @@ BEIJING_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def format_timestamp_utc(timestamp: int) -> str:
-    """把 canonical 整数毫秒格式化为唯一的 UTC ISO-8601 文本。"""
-
     if not _is_strict_int(timestamp):
         raise CapabilityContractError("canonical timestamp must be an integer")
     return datetime.fromtimestamp(timestamp / 1_000, tz=timezone.utc).isoformat(
@@ -153,7 +143,6 @@ def format_timestamp_utc(timestamp: int) -> str:
 
 
 def format_timestamp_beijing(timestamp: int, *, include_ms: bool = False) -> str:
-    """把 canonical 整数毫秒格式化为北京时间（UTC+8）可读文本。"""
     if not _is_strict_int(timestamp):
         raise CapabilityContractError("canonical timestamp must be an integer")
     dt = datetime.fromtimestamp(timestamp / 1_000, tz=BEIJING_TIMEZONE)
@@ -163,8 +152,6 @@ def format_timestamp_beijing(timestamp: int, *, include_ms: bool = False) -> str
 
 @dataclass(frozen=True)
 class RelativeTimeRange:
-    """模型只表达相对时间意图，绝对时间由 Host 根据 archive latest 计算。"""
-
     kind: Literal["relative"]
     amount: int
     unit: RelativeTimeUnit
@@ -227,8 +214,6 @@ class RelativeTimeRange:
 
 @dataclass(frozen=True)
 class ResolvedTimeRange:
-    """可写入 Trace/query snapshot 的 Host-owned 相对时间解析结果。"""
-
     requested: RelativeTimeRange
     anchor_timestamp: int
     start_timestamp: int
@@ -251,8 +236,6 @@ class ResolvedTimeRange:
 
 @dataclass(frozen=True)
 class ExecutionScope:
-    """由 Application/Runtime 派生的 trusted data access scope。"""
-
     allowed_session_ids: tuple[str, ...] | None = None
     start_timestamp: int | None = None
     end_timestamp: int | None = None
@@ -274,8 +257,6 @@ class ExecutionScope:
 
 @dataclass(frozen=True)
 class SearchMessagesInput:
-    """search_messages 的输入字段；sender_user_ids 必须是 canonical users.user_id。"""
-
     keyword: str
     session_ids: tuple[str, ...] | None = None
     start_timestamp: int | None = None
@@ -305,8 +286,6 @@ class SearchMessagesInput:
 
 @dataclass(frozen=True)
 class GetRecentMessagesInput:
-    """get_recent_messages 的 temporal browsing 输入；时间窗决定候选集合。"""
-
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
     start_timestamp: int | None = None
     end_timestamp: int | None = None
@@ -364,8 +343,6 @@ class GetRecentMessagesInput:
 
 @dataclass(frozen=True)
 class SemanticSearchInput:
-    """semantic_search 的独立输入；sender_user_ids 必须是 canonical users.user_id。"""
-
     query: str
     session_ids: tuple[str, ...] | None = None
     start_timestamp: int | None = None
@@ -408,8 +385,6 @@ class SemanticSearchInput:
 
 @dataclass(frozen=True)
 class HybridSearchInput:
-    """hybrid_search 的输入：自然语言 query（语义）+ 可选精确 keyword（词法）。"""
-
     query: str
     keyword: str | None = None
     session_ids: tuple[str, ...] | None = None
@@ -446,8 +421,6 @@ class HybridSearchInput:
 
 @dataclass(frozen=True)
 class GetMessageContextInput:
-    """get_message_context 的稳定 message locator 与 bounded 窗口字段。"""
-
     message_id: str
     context_before: int = DEFAULT_CONTEXT_WINDOW
     context_after: int = DEFAULT_CONTEXT_WINDOW
@@ -476,8 +449,6 @@ class GetMessageContextInput:
 
 @dataclass(frozen=True)
 class FindMembersInput:
-    """find_members 的名称/身份查询与可选 session filter。"""
-
     query: str
     session_ids: tuple[str, ...] | None = None
     limit: int = DEFAULT_MEMBER_RESULT_LIMIT
@@ -490,13 +461,11 @@ class FindMembersInput:
 
 @dataclass(frozen=True)
 class GetSchemaInput:
-    """get_schema 的无参数 typed request，保持 Tool Registry 统一入口。"""
+    pass
 
 
 @dataclass(frozen=True)
 class ExecuteSQLInput:
-    """execute_sql 的原始 read-only SQL 与可选返回行上限。"""
-
     sql: str
     max_rows: int | None = None
 
@@ -508,8 +477,6 @@ class ExecuteSQLInput:
 
 @dataclass(frozen=True)
 class CapabilityMetadata:
-    """Agent-facing capability metadata，不绑定 SDK 类型。"""
-
     name: str
     description: str
     bounded: bool
@@ -518,16 +485,12 @@ class CapabilityMetadata:
 
 @dataclass(frozen=True)
 class ToolError:
-    """统一 Tool envelope 的可见错误。"""
-
     code: str
     message: str
 
 
 @dataclass(frozen=True)
 class ToolEnvelope:
-    """统一表达 ok/partial/error 与 truncation 的薄 envelope。"""
-
     status: Literal["ok", "partial", "error"]
     data: ToolData | None
     meta: Mapping[str, object]
@@ -578,7 +541,7 @@ class ToolEnvelope:
             }
         elif isinstance(
             self.data,
-            (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult, SearchMemoryResult, WebSearchResult, WebFetchResult),
+            (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult, WebSearchResult, WebFetchResult),
         ):
             data = self.data.to_dict()
         else:

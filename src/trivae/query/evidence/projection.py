@@ -1,5 +1,3 @@
-"""面向模型的预算受限 Tool Result 投影与压缩。"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -44,7 +42,6 @@ _STRUCTURED_LIST_FIELDS = (
     ("candidates", "candidate"),
     ("tables", "table"),
     ("rows", "SQL row"),
-    ("memories", "memory"),
     ("web_results", "web search hit"),
     ("web_page", "web page"),
 )
@@ -106,8 +103,6 @@ def _structured_projection(envelope: ToolEnvelope, record: ToolResultRecord, bud
 
 
 def _message_header(data: _MessageResult, detail: DetailLevel) -> dict[str, object]:
-    """只取时间线需要的外层事实。消息身份和有界正文已经由 ToolResultRecord 持有。"""
-
     facts: dict[str, object] = {
         "strategy": data.strategy, "coverage": data.coverage.to_dict(),
         "partial": data.partial, "truncated": data.truncated,
@@ -203,8 +198,6 @@ def project_tool_result_for_model(
     projected_message_handles: set[str] | None = None,
     full_message_handles: set[str] | None = None,
 ) -> dict[str, object]:
-    """保留 canonical host record，同时向模型返回独立、有界且可审计的 slim projection。"""
-
     if not _is_int(token_budget) or token_budget <= 0:
         raise ToolResultProjectionError("tool result token budget must be positive")
     data = envelope.data
@@ -221,7 +214,6 @@ def project_tool_result_for_model(
     header = _message_header(data, detail)
     if hidden:
         header["filtered_neighbors"] = len(hidden)
-    # 分页游标、计数等只发一次。保留未在 data 中呈现的元数据和显式错误。
     meta = {k: v for k, v in envelope.meta.items() if k not in header or header[k] != v}
     if meta.get("resolved_time_range") is not None and meta["resolved_time_range"] == data.metadata.details.get("resolved_time_range"):
         meta.pop("resolved_time_range")
@@ -307,13 +299,11 @@ def project_tool_result_for_model(
             omitted_context, truncated = already_omitted + count, True
             return fits()
 
-        # 普通邻居先让出空间。只有命中和明确回复本身也装不下，才缩短它们的预览。
         if not linked and detail == "index" and not try_context(len(candidates)):
             fit_previews()
         return try_context(_binary_search_min(len(candidates), try_context))
 
     if not (fits() or trim_context(linked=False) or fit_previews() or trim_context(linked=True)):
-        # 所有非命中已裁掉，余下的顺序就是命中优先级。
         original = lines.copy()
 
         def try_hits(count: int) -> bool:
@@ -331,7 +321,6 @@ def project_tool_result_for_model(
             resource_bytes = None
             fits()
 
-    # 先保证命中、回复与附近转折，再用余量扩读长文。
     if discussion and not omitted_hits:
         expandable = [
             (line, line.shown + 1) for line in lines

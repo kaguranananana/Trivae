@@ -11,7 +11,6 @@ async function copy(text: string, label: string): Promise<void> {
   revealError.value = null
   copied.value = null
   try {
-    // 复制结果必须以浏览器实际成功为准，失败保留具体原因。
     await navigator.clipboard.writeText(text)
     copied.value = label
   } catch (error) {
@@ -39,7 +38,6 @@ async function copyPath(): Promise<void> {
 </script>
 
 <template>
-  <!-- 调试信息收进详情，日常阅读保持简洁，原有 Trace 操作仍可访问。 -->
   <details class="trace-details">
     <summary>运行详情<span v-if="durationMs != null"> · {{ (durationMs / 1000).toFixed(1) }} 秒</span></summary>
     <div class="trace-content">

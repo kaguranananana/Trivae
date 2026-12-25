@@ -1,10 +1,7 @@
-"""ChatGPT Responses → SDK Tools → SQLite → Finalizer/Trace/Session 的生产主链。"""
-
 from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -32,8 +29,6 @@ from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
 
 def application_with_message(root: Path):
-    """真实导入 canonical 数据；不通过 fake 工具绕过检索与证据归属。"""
-
     raw = root / "raw"
     raw.mkdir()
     write_export(
@@ -50,12 +45,10 @@ def application_with_message(root: Path):
     return application
 
 
-async def install_runtime(application, handler, *, answer_calibration_enabled: bool = False):
-    """走生产 Provider 构造路径，只把 HTTP 连接替换成 MockTransport。"""
-
+async def install_runtime(application, handler):
     runtime = OpenAIAgentsRuntimeAdapter(
         application.capability_registry,
-        settings=replace(settings(), answer_calibration_enabled=answer_calibration_enabled),
+        settings=settings(),
         chatgpt_auth=FakeAuth(),
     )
     await runtime._model._client.aclose()
@@ -92,16 +85,13 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
         payload = json.loads(request.content)
         requests.append(payload)
         if payload["instructions"] == "Return only the requested JSON.":
-            # 校准等显式 JSON completion 仍满足公开 API 的 JSON mode 契约。
             assert payload["text"] == {"format": {"type": "json_object"}}
             assert any("json" in str(item.get("content", "")).lower() for item in payload["input"])
             assert payload["input"][0] == {"role": "developer", "content": JSON_MODE_DEVELOPER_INSTRUCTION}
             user_prompt = str(payload["input"][-1].get("content", ""))
             if "Evidence Auditor" in user_prompt:
-                # 答案核验校准复用同一个 OAuth Responses SSE 边界，返回校准后的 claims JSON。
                 event = completed([message(claim_payload())])
             else:
-                # Planner 使用同一个 OAuth 模型与同一个 Responses SSE 边界。
                 output = json.dumps(
                     {
                         "version": 1,
@@ -152,7 +142,6 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
                 }
             )
         if payload.get("tools"):
-            # 真实服务先发送 added，再发送不含 name 的 arguments.done，最后进入 completed。
             call = event["response"]["output"][0]
             summaries.extend(
                 [
@@ -174,7 +163,7 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
 
     async def run():
         application = application_with_message(tmp_path)
-        runtime = await install_runtime(application, handler, answer_calibration_enabled=True)
+        runtime = await install_runtime(application, handler)
         events = []
         try:
             scope = ExecutionScope(allowed_session_ids=("qq:100",), max_results=5)
@@ -234,22 +223,17 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
             assert stored.messages[-1].answer_artifact == second.answer_artifact
             assert second.runtime_result.tool_calls[0].name == "get_recent_messages"
             assert len(second.runtime_result.tool_results) == 1
-            # 2 个 Agent 回合 + 1 次证据核验校准各 12 input_tokens，总计 36。
-            assert second.runtime_result.usage["input_tokens"] == 36
+            assert second.runtime_result.usage["input_tokens"] == 24
         finally:
             await runtime.aclose()
             await application.aclose()
 
     asyncio.run(run())
-    # 两次查询各经历 tool turn -> synthesis turn -> calibration pass（共 6 次请求）。
-    assert len(requests) == 6
+    assert len(requests) == 4
     assert "Alpha was deployed" in str(requests[1]["input"])
-    # 第一次合成耗尽产品工具轮预算；随后执行无工具校准，下一轮仍使用真实历史而不是服务器 conversation ID。
     assert not requests[1].get("tools")
-    assert "Evidence Auditor" in str(requests[2]["input"])
-    assert "Evidence Auditor" in str(requests[5]["input"])
-    history = requests[3]["input"]
-    assert requests[0]["instructions"] == requests[1]["instructions"] == requests[3]["instructions"]
+    history = requests[2]["input"]
+    assert requests[0]["instructions"] == requests[1]["instructions"] == requests[2]["instructions"]
     assert [item["role"] for item in history] == ["user", "assistant", "user", "developer"]
     assert "0 consumed" in history[-1]["content"]
     assert "1 consumed" in requests[1]["input"][-1]["content"]
@@ -259,8 +243,6 @@ def test_production_query_planner_tools_finalizer_trace_and_conversation_replay(
 
 
 def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp_path):
-    """HTTP 429 额度错误经 Agent Runtime 落盘到 Application 终态 Trace，保留状态码/请求 ID 并脱敏凭据。"""
-
     def handler(_):
         return httpx.Response(
             429,
@@ -270,7 +252,7 @@ def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp
 
     async def run():
         application = application_with_message(tmp_path)
-        runtime = await install_runtime(application, handler, answer_calibration_enabled=True)
+        runtime = await install_runtime(application, handler)
         try:
             result = await application.query(
                 QueryRequest(
@@ -297,7 +279,6 @@ def test_runtime_http_429_quota_keeps_provider_diagnostics_in_terminal_trace(tmp
 
 
 def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path):
-    """真实 Application 路径回放 SSE 额度错误，只能发送最初的一次 HTTP，且绝不泄露凭据。"""
     from tests.test_chatgpt_responses import ProviderCallBudget, read_artifact
 
     sent = []
@@ -311,7 +292,7 @@ def test_nested_sse_quota_stops_query_before_any_followup_inference(tmp_path):
 
     async def run():
         application = application_with_message(tmp_path)
-        runtime = await install_runtime(application, handler, answer_calibration_enabled=True)
+        runtime = await install_runtime(application, handler)
         budget = ProviderCallBudget(8, total_ledger=tmp_path / "total.json", total_maximum=8)
         runtime._model._client.event_hooks["request"].append(budget.before_request)
         try:

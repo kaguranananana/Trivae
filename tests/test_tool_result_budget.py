@@ -40,8 +40,6 @@ from trivae.retrieval.structured import (
 
 
 def _message(index: int, content: str) -> MessageProjection:
-    """构造带稳定 identity 的 canonical message，专门用于 projection 预算测试。"""
-
     return MessageProjection(
         internal_message_id=f"budget-session:m{index}",
         session_id="budget-session",
@@ -62,19 +60,13 @@ def _message(index: int, content: str) -> MessageProjection:
 
 
 class _TinySearchTool:
-    """返回很小的成功 envelope，便于隔离 Runtime 预算记账而不引入检索变量。"""
-
     name = "search_messages"
 
     def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
-        """保留 typed tool 入口，但不让 fixture 正文影响预算断言。"""
-
         return ToolEnvelope("ok", None, {"truncated": False}, None)
 
 
 def _dynamic_settings(context_window_tokens: int = 64_000) -> ModelSettings:
-    """构造不需要 provider key 的 injected-runtime dynamic settings。"""
-
     return ModelSettings(
         api_key="",
         base_url="https://example.test/v1",
@@ -87,10 +79,7 @@ def _dynamic_settings(context_window_tokens: int = 64_000) -> ModelSettings:
 
 
 class ToolResultBudgetPolicyTests(unittest.TestCase):
-    """覆盖公式、来源、累计扣减和 fixed compatibility。"""
-
     def test_verified_plan_capacity_reaches_runtime_evidence_budget(self) -> None:
-        """官方已知容量必须进入真实Runtime，不能仍按未知容量压到16k。"""
         runtime = OpenAIAgentsRuntimeAdapter(
             CapabilityRegistry(), model=ScriptedModel([]),
             provider_name="chatgpt-plan", model_name="gpt-6.1-sol",
@@ -231,7 +220,6 @@ class ToolResultBudgetPolicyTests(unittest.TestCase):
                 omitted_context_messages=0,
                 omitted_hit_messages=0,
             )
-        # 非法结算不能吞掉 reservation；修正输入后同一调用仍可原子完成。
         snapshot = policy.complete_call(
             reservation,
             projected_tool_result_tokens=8_000,
@@ -243,8 +231,6 @@ class ToolResultBudgetPolicyTests(unittest.TestCase):
 
 
 class ToolResultBudgetSettingsTests(unittest.TestCase):
-    """验证实验开关从 settings/env 进入 typed 配置，非法值显式失败。"""
-
     def _environ(self) -> dict[str, str]:
         return {
             "TRIVAE_MODEL_PROVIDER": "deepseek",
@@ -298,8 +284,6 @@ class ToolResultBudgetSettingsTests(unittest.TestCase):
 
 
 class ToolResultBudgetProjectionTests(unittest.TestCase):
-    """验证 dynamic budget 只影响 model projection，不破坏 canonical record 和 handles。"""
-
     def test_dynamic_projection_truncates_with_visible_handles_and_complete_canonical_record(self) -> None:
         messages = tuple(
             _message(index, f"resource {index} " + ("long evidence " * 80))
@@ -475,8 +459,6 @@ class ToolResultBudgetProjectionTests(unittest.TestCase):
 
 
 class ToolResultBudgetRuntimeTests(unittest.TestCase):
-    """覆盖 Runtime adapter 的实际 reserve → project → complete 主链路。"""
-
     def setUp(self) -> None:
         self.registry = CapabilityRegistry()
         self.registry.register(_TinySearchTool())
@@ -629,7 +611,6 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         self.assertLess(first.effective_per_call_tool_result_budget, 16_000)
         self.assertGreater(first.effective_per_call_tool_result_budget, 0)
         self.assertEqual(first.run_tool_evidence_budget, second.run_tool_evidence_budget)
-        # 下一调用已预留控制结果，所以可分配余额小于上一调用结算余额。
         self.assertLess(second.remaining_run_tool_evidence_budget_before_call, first.remaining_run_tool_evidence_budget_after_call)
         self.assertEqual(
             second.remaining_run_tool_evidence_budget_after_call,
@@ -638,8 +619,6 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(second.remaining_run_tool_evidence_budget_after_call, 0)
 
     def test_evaluation_exposes_budget_facts_without_quality_label(self) -> None:
-        """Evaluation 只读取 Runtime budget snapshot，不把 truncation 改写成质量结论。"""
-
         model = ScriptedModel(
             [
                 ModelStep(
@@ -732,8 +711,6 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
 
 
     def test_non_final_round_search_reserves_budget_for_followup_context_read(self) -> None:
-        """首轮并发宽检索必须为后续轮次预留共享池，避免第 1 轮吃空预算导致无法展开截断消息。"""
-
         from trivae.query.runtime.budget import compute_round_search_budget
 
         self.assertEqual(
@@ -804,8 +781,6 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         self.assertLessEqual(r1_used, 20_000)
 
     def test_final_round_mixed_batch_preserves_original_unthrottled_budget(self) -> None:
-        """终轮混合批次（2 检索 + 1 上下文）沿用原不均分语义，不因非终轮预留策略提前截断。"""
-
         large_messages = tuple(
             _message(index, f"item {index} " + ("关键详情 " * 30))
             for index in range(60)

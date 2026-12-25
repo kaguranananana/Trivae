@@ -1,5 +1,3 @@
-"""日报结构校验、原文摘录绑定与已完成批次进度统计（单一真源）。"""
-
 from __future__ import annotations
 
 import json
@@ -14,8 +12,6 @@ _BATCH_HANDLE_LINE_RE = re.compile(r"^(m\d+)(?=[ :])", re.MULTILINE)
 
 
 def _load_json_object(content: str | None) -> Any:
-    """优先标准解析；仅当对字符串内未转义引号补反斜杠后可严格解码为对象时复用修复器。"""
-
     text = content if content is not None else ""
     try:
         return json.loads(text)
@@ -32,8 +28,6 @@ def _validate_items_against_lookup(
     *,
     allow_cross_group_merged: bool = False,
 ) -> list[dict[str, Any]]:
-    """统一校验条目结构与连续原文摘录；lookup 映射 handle -> (text, session_id, context_only)。"""
-
     if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
         raise ValueError("日报模型必须返回含 items 数组的 JSON 对象")
     items: list[dict[str, Any]] = []
@@ -78,8 +72,6 @@ def _validate_items(
     *,
     allow_cross_group_merged: bool = False,
 ) -> list[dict[str, Any]]:
-    """批次与综合共用内容验证，综合先由主程序绑定已有摘录。"""
-
     lookup = {
         handle: (excerpt.text, excerpt.message.session_id, excerpt.context_only)
         for handle, excerpt in sources.items()
@@ -88,8 +80,6 @@ def _validate_items(
 
 
 def parse_items(content: str | None, sources: dict[str, DigestExcerpt]) -> list[dict[str, Any]]:
-    """校验输出形状与原文引用；坏JSON、未知来源及编造摘录均明确失败。"""
-
     return _validate_items(_load_json_object(content), sources)
 
 
@@ -98,8 +88,6 @@ def parse_synthesis(
     sources: dict[str, DigestExcerpt],
     references: dict[str, dict[str, str]],
 ) -> list[dict[str, Any]]:
-    """最终模型只选择引用编号；真实摘录由主程序绑定，不要求模型再抄一遍。"""
-
     raw = _load_json_object(content)
     if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
         raise ValueError("日报综合必须返回含items数组的JSON对象")
@@ -109,14 +97,11 @@ def parse_synthesis(
         chosen = item["sources"]
         if any(not isinstance(reference, str) or reference not in references for reference in chosen):
             raise ValueError("日报综合引用了候选之外的编号")
-        # 所选引用整体沿用通过验证的id与quote，模型不能改字、补字或替换标点。
         item["sources"] = [dict(references[reference]) for reference in chosen]
     return _validate_items(raw, sources, allow_cross_group_merged=True)
 
 
 def count_completed_batches(directory: Path) -> int:
-    """与断点续跑共用校验真源：仅统计已通过内容与批内来源校验的 batch-* 批次数。"""
-
     trace_path = directory / "trace.jsonl"
     if not trace_path.is_file():
         return 0
@@ -152,7 +137,6 @@ def count_completed_batches(directory: Path) -> int:
             latest_responses[stage] = (entry.get("content") if isinstance(entry.get("content"), str) else None, truncated)
     if has_stage_verified:
         return len(verified)
-    # 兼容不含 stage_verified 标记的旧版 Trace（含旧版续跑及首批即失败的场景）：按各批自身来源范围逐批复验。
     inv_path = directory / "inventory.json"
     if not inv_path.is_file():
         return len(verified)

@@ -1,11 +1,6 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
 
-/**
- * 浏览器真实 scroll state 的 follow-tail：
- * 底部自动跟随；用户上滚立即暂停；点击"回到最新"恢复。
- */
 export function useFollowTail(container: Ref<HTMLElement | null>, view?: Ref<object | null>) {
-  // 用稳定buffer对象保存位置，草稿转正式会话改名不会丢失阅读状态。
   const positions = new WeakMap<object, { top: number; following: boolean }>()
   let switching = false
   const following = ref(true)
@@ -28,14 +23,12 @@ export function useFollowTail(container: Ref<HTMLElement | null>, view?: Ref<obj
     if (!following.value || switching) return
     const element = container.value
     if (!element) return
-    // 已由 flush: 'post' 保证 DOM 更新完成，直接单次写入避免多余 nextTick 与重复回流。
     element.scrollTop = element.scrollHeight
   }
 
   if (view) watch(view, async (current, previous) => {
     const element = container.value
     if (!element) return
-    // DOM更新前读取离开页面的位置，再等待新页面实际渲染。
     if (previous) positions.set(previous, { top: element.scrollTop, following: following.value })
     switching = true
     await nextTick()

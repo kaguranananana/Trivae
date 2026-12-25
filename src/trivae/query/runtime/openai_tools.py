@@ -1,5 +1,3 @@
-"""把 lexical/semantic retrieval 映射为独立的 OpenAI Agents SDK Function Tool。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -54,8 +52,6 @@ if TYPE_CHECKING:
 
 
 def _budget_stop_envelope(reason: str = "ToolResultBudgetExhausted") -> ToolEnvelope:
-    """预算限制是显式工具错误，绝不能伪装成检索零结果。"""
-
     return ToolEnvelope(
         status="error",
         data=None,
@@ -68,8 +64,6 @@ def _budget_stop_envelope(reason: str = "ToolResultBudgetExhausted") -> ToolEnve
 
 
 def minimum_budget_stop_tokens(context: RuntimeContext, name: str, call_id: str) -> int:
-    """用真实投影器计算控制结果开销，避免手写一个与协议漂移的 Token 常数。"""
-
     envelope = _budget_stop_envelope()
     record = build_tool_result_record(
         run_id=context.run_id,
@@ -89,8 +83,6 @@ def minimum_budget_stop_tokens(context: RuntimeContext, name: str, call_id: str)
 
 
 def reserve_budget_stop_results(context: RuntimeContext, calls: list[tuple[str, str]]) -> None:
-    """执行同轮任何调用前，为全部调用保留可返回的控制结果。"""
-
     if context.tool_result_budget_policy.config.mode == "fixed":
         return
     required: list[tuple[str, int]] = []
@@ -113,8 +105,6 @@ def reserve_budget_stop_results(context: RuntimeContext, calls: list[tuple[str, 
 
 
 def protect_tool_result_budget(tool: Any) -> None:
-    """在 SDK 调用边界闭合预算失败；不改变 Capability 的业务职责。"""
-
     invoke = tool.on_invoke_tool
 
     async def invoke_with_budget(context: Any, arguments: str) -> object:
@@ -164,7 +154,6 @@ def protect_tool_result_budget(tool: Any) -> None:
             return _append_runtime_tool_result(runtime, tool.name, call_id, _budget_stop_envelope(reason), control)
 
     async def send_projection(context: Any, arguments: str) -> str:
-        # SDK 默认用 str(dict)，其空格、转义和布尔值都与预算使用的 JSON 不一致。
         payload = await invoke_with_budget(context, arguments)
         if not isinstance(payload, dict):
             raise TypeError("expected a tool result projection")
@@ -265,8 +254,6 @@ def _tool_runtime_context(
     context: RunContextWrapper[RuntimeContext],
     tool_name: str,
 ) -> tuple[RuntimeContext, str, TraceOperationContext | None, ToolResultBudgetCall]:
-    """统一解析 Runtime local context、Trivae Tool ID 和 Trace child。"""
-
     runtime_context = context.context
     provider_tool_call_id = getattr(context, "tool_call_id", None)
     if not isinstance(provider_tool_call_id, str):
@@ -281,7 +268,6 @@ def _tool_runtime_context(
     if tool_name not in runtime_context.available_capabilities:
         raise RuntimeError(f"{tool_name} was invoked outside the allowed capability set")
     minimum = minimum_budget_stop_tokens(runtime_context, tool_name, tool_call_id)
-    # 工具按锁顺序结算，较小的结果节省出的份额继续供本轮其余搜索使用，非终轮为后续补读留出预算。
     maximum = runtime_context.search_call_budget_limit(tool_call_id, minimum)
     budget_call = runtime_context.tool_result_budget_policy.begin_call(minimum_budget=minimum, maximum_budget=maximum)
     return runtime_context, tool_call_id, trace_context, budget_call
@@ -318,8 +304,6 @@ def _append_runtime_tool_result(
     *,
     detail: DetailLevel = "full",
 ) -> dict[str, object]:
-    """把同一 Tool Result 同时写入 Evidence provenance 和 Runtime action projection。"""
-
     error_code = envelope.error.code if envelope.error is not None else None
     tool_result_id = f"{tool_call_id}/result"
     record = build_tool_result_record(
@@ -405,8 +389,6 @@ async def _execute_sdk_tool(
     invoke_async: bool = False,
     detail: DetailLevel = "full",
 ) -> dict[str, object]:
-    """统一执行参数构造、contract 错误投影、Capability 调用、异常记录与结果投影。"""
-
     runtime_context, tool_call_id, trace_context, budget_call = _tool_runtime_context(context, tool_name)
     try:
         request = build_request(runtime_context)
@@ -454,7 +436,6 @@ async def _execute_sdk_tool(
                         trace_context=trace_context,
                     )
 
-                # 同步本地检索/embedding 工具一律放进工作线程，避免冻结 FastAPI 事件循环与 Stop 响应。
                 envelope = await asyncio.to_thread(_invoke_sync)
         except Exception:
             runtime_context.tool_calls.append(
@@ -472,15 +453,11 @@ async def _execute_sdk_tool(
 
 
 class SearchMessagesSDKToolAdapter:
-    """只做 typed input 转换与安全 envelope 投影，不实现检索逻辑。"""
-
     def __init__(self, registry: CapabilityRegistry, *, tool_name: str = "search_messages") -> None:
         self.registry = registry
         self.tool_name = tool_name
 
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
-        """创建 SDK Function Tool；scope 和 registry 只通过 local context 注入。"""
-
         effective_maximum, default_limit = _bounded_limit(
             trusted_max_results,
             default_limit=DEFAULT_LEXICAL_RESULT_LIMIT,
@@ -552,21 +529,15 @@ class SearchMessagesSDKToolAdapter:
 
 
 class LexicalSearchSDKToolAdapter(SearchMessagesSDKToolAdapter):
-    """canonical lexical_search SDK 名称，共用既有 keyword 输入与 evidence 主链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         super().__init__(registry, tool_name="lexical_search")
 
 
 class SemanticSearchSDKToolAdapter:
-    """把 semantic_search 的 typed input 接到同一 RuntimeContext/Trace/Evidence 主链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
-        """创建独立 semantic tool；模型不能通过参数切换为 lexical。"""
-
         effective_maximum, default_limit = _bounded_limit(
             trusted_max_results,
             default_limit=DEFAULT_SEMANTIC_RESULT_LIMIT,
@@ -640,8 +611,6 @@ class SemanticSearchSDKToolAdapter:
 
 
 class HybridSearchSDKToolAdapter:
-    """将 hybrid_search (FTS5 + Dense RRF) 接入统一 RuntimeContext/Trace/Evidence 主链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
@@ -715,14 +684,10 @@ class HybridSearchSDKToolAdapter:
 
 
 class GetMessageContextSDKToolAdapter:
-    """把 get_message_context 接入现有 Runtime/Trace/Evidence 主链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
     def as_sdk_tool(self) -> Any:
-        """创建接受 legacy message_id 或当前 Tool Result source_id 的 bounded context tool。"""
-
         description = (
             "Read bounded same-conversation neighbors, direct replies (include_replies=true), "
             "or next text page (content_offset, context_before=0, context_after=0) around one message. "
@@ -787,14 +752,10 @@ class GetMessageContextSDKToolAdapter:
 
 
 class FindMembersSDKToolAdapter:
-    """把 find_members 的候选/歧义结果接入同一 ToolResultRecord。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
-        """创建 scope-bounded member lookup Function Tool。"""
-
         effective_maximum, default_limit = _bounded_limit(
             trusted_max_results,
             default_limit=DEFAULT_MEMBER_RESULT_LIMIT,
@@ -844,14 +805,10 @@ class FindMembersSDKToolAdapter:
 
 
 class GetSchemaSDKToolAdapter:
-    """把 public Physical SQLite schema inspection 接入同一 Runtime/Evidence 链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
     def as_sdk_tool(self) -> Any:
-        """创建无模型参数的 schema inspection Function Tool。"""
-
         description = "Inspect exposed read-only canonical SQLite tables and columns before writing SQL. Accepts no arguments."
 
         @function_tool(
@@ -883,14 +840,10 @@ class GetSchemaSDKToolAdapter:
 
 
 class ExecuteSQLSDKToolAdapter:
-    """把原始 read-only SQL 接入 trusted scope、bounded result 和现有 evidence。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
-        """创建 provider-facing SQL tool；最终权限仍由 Capability/SQLite adapter enforcement。"""
-
         validated = _validate_trusted_max_results(trusted_max_results)
         description = (
             "Execute one read-only, scope-enforced SQL statement for exact counts, rankings, GROUP BY, "
@@ -929,14 +882,10 @@ class ExecuteSQLSDKToolAdapter:
 
 
 class GetRecentMessagesSDKToolAdapter:
-    """把 get_recent_messages 的 typed temporal browsing 输入接入同一主链路。"""
-
     def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
 
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
-        """创建 temporal browsing Function Tool；scope 仍由 RuntimeContext 注入。"""
-
         effective_maximum, default_limit = _bounded_limit(
             trusted_max_results,
             default_limit=DEFAULT_RECENT_MESSAGES_LIMIT,

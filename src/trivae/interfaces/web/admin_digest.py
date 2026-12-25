@@ -1,5 +1,3 @@
-"""管理后台每日日报运维接口（/api/admin/digests/*）：异步触发预览/正式晚报、断点续跑、补发邮件与运行态追踪。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -81,8 +79,6 @@ def _validate_run_id(run_id: str) -> str:
 
 
 class DigestJobRunner:
-    """单实例后台日报任务执行器（预览、正式生成发信、断点续跑、补发邮件）。"""
-
     def __init__(self, database_path: Path, control_store: RuntimeControlStore) -> None:
         self._database_path = database_path
         self._state_path = digest_state_path(database_path)
@@ -191,7 +187,6 @@ class DigestJobRunner:
         }
 
         def _exec() -> dict[str, object]:
-            # 预览使用独立目录且不碰正式交付状态表，不占用正式日报锁，避免阻塞 22:00 定时晚报。
             write_preview_meta(directory, meta)
             try:
                 report = asyncio.run(
@@ -341,15 +336,12 @@ class DigestJobRunner:
 
 def _require_digest_mail_settings() -> MailSettings:
     try:
-        # 日报发件严格隔离，仅读取 .env.digest 或进程环境变量，绝不回落到 .env.alert 告警收件人。
         return resolve_mail_settings(env_files=(".env.digest",))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, detail={"error_code": "MAIL_NOT_CONFIGURED", "message": f"日报邮件发件配置不可用：{exc}"}) from exc
 
 
 def digest_overview_summary(application: TrivaeApplication, runner: DigestJobRunner) -> dict[str, object]:
-    """供总览页与日报管理页共用的轻量状态快照。"""
-
     job = runner.status()
     busy = bool(job["running"] or job["external_running"])
     config = application.control_store.read_config()
@@ -364,8 +356,6 @@ def digest_overview_summary(application: TrivaeApplication, runner: DigestJobRun
 
 
 def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication, auth: AdminAuthGate) -> DigestJobRunner:
-    """挂载 /api/admin/digests/* 路由并返回单实例 runner 供总览页复用。"""
-
     runner = DigestJobRunner(application.store.database_path, application.control_store)
 
     @router.get("/digests/status")

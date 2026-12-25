@@ -1,5 +1,3 @@
-"""M5b Conversation Store、Artifact replay 和 atomic boundary 测试。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -41,8 +39,6 @@ from trivae.retrieval.structured import MessageProjection
 
 
 def _artifact() -> AnswerArtifact:
-    """构造同时包含 MessageSource 和 StructuredSource 的完整 round-trip fixture。"""
-
     message_source = MessageSource(
         run_id="run-1",
         tool_call_id="run-1/tool-call/1",
@@ -104,8 +100,6 @@ def _artifact() -> AnswerArtifact:
 
 
 def _member_artifact() -> AnswerArtifact:
-    """构造上一轮 find_members 已确认单一成员的持久化 Artifact。"""
-
     member_source = StructuredSource(
         run_id="run-member",
         tool_call_id="run-member/tool-call/1",
@@ -140,8 +134,6 @@ def _member_artifact() -> AnswerArtifact:
 
 
 def _tool_record(scope: ExecutionScope, run_id: str, message_id: str) -> ToolResultRecord:
-    """构造本轮可被 Finalizer 信任的 message Tool Result projection。"""
-
     projection = MessageProjection(
         internal_message_id=message_id,
         session_id="qq:100",
@@ -172,8 +164,6 @@ def _tool_record(scope: ExecutionScope, run_id: str, message_id: str) -> ToolRes
 
 
 def _candidate_json(run_id: str, message_id: str) -> str:
-    """生成只包含当前 Tool locator 的模型候选；trusted snapshot 由 Finalizer 补齐。"""
-
     return json.dumps(
         {
             "content_blocks": [{"block_id": "claim-1", "text": "发现了向量检索讨论。"}],
@@ -208,11 +198,7 @@ def _candidate_json(run_id: str, message_id: str) -> str:
 
 
 class SQLiteConversationStoreTests(unittest.TestCase):
-    """验证真实 SQLite 连接、codec round-trip、scope 与 message 顺序。"""
-
     def test_old_artifact_without_urls_remains_readable(self) -> None:
-        """URL 字段是 additive；旧的已提交 Artifact 缺少它时按空列表恢复。"""
-
         payload = json.loads(serialize_answer_artifact(_artifact()))
         del payload["evidence_items"][0]["sources"][0]["reference"]["snapshot"]["urls"]
 
@@ -255,8 +241,6 @@ class SQLiteConversationStoreTests(unittest.TestCase):
         self.assertEqual(summaries[conversation.conversation_id].scope, scoped)
 
     def test_replayed_member_identity_uses_canonical_id_without_old_locator(self) -> None:
-        """跨轮次回放 find_members 结果时保留 user_id，避免下一轮把 UIN 当主键。"""
-
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "conversation.sqlite3"
             store = SQLiteConversationStore(database_path)
@@ -274,8 +258,6 @@ class SQLiteConversationStoreTests(unittest.TestCase):
 
     def test_transaction_failure_rolls_back_user_and_assistant_together(self) -> None:
         class FailingAssistantStore(SQLiteConversationStore):
-            """在 assistant insert 边界注入确定性失败，验证生产 transaction 的回滚。"""
-
             def _insert_message(
                 self,
                 message: ConversationMessage,
@@ -309,8 +291,6 @@ class SQLiteConversationStoreTests(unittest.TestCase):
 
 
 class ConversationScopeSelectorTests(unittest.TestCase):
-    """selector 是最小不可变 scope identity，规范化集合并拒绝空 identity。"""
-
     def test_rejects_empty_or_blank_session_identity(self) -> None:
         self.assertEqual(ConversationScopeSelector(allowed_session_ids=("b", "a", "b")).allowed_session_ids, ("a", "b"))
         with self.assertRaises(ConversationError):
@@ -322,15 +302,7 @@ class ConversationScopeSelectorTests(unittest.TestCase):
 
 
 class SQLiteConversationStoreScopeListTests(unittest.TestCase):
-    """filter-before-limit regression：scope identity predicate 必须先于 ORDER BY/LIMIT。
-
-    历史数据分布（updated_at 新 → 旧）：
-        a-new(A) → b-new(B) → all-new(all) → multi([A,B]) → a-mid(A) → legacy(NULL) → a-old(A)
-    """
-
     def _prepare_store(self, store: SQLiteConversationStore) -> dict[str, str]:
-        """创建混合 scope 数据；返回 label → conversation_id 映射供断言使用。"""
-
         scope_a = ExecutionScope(allowed_session_ids=("qq:a",), max_results=5)
         scope_b = ExecutionScope(allowed_session_ids=("qq:b",), max_results=5)
         scope_multi = ExecutionScope(allowed_session_ids=("qq:a", "qq:b"), max_results=5)
@@ -358,8 +330,6 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
         return identity
 
     def test_session_selector_applies_scope_predicate_before_limit(self) -> None:
-        """scope predicate 先于 limit，且仅精确匹配 identity（不混淆 multi/all/legacy/global）。"""
-
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteConversationStore(Path(directory) / "conversation.sqlite3")
             identity = self._prepare_store(store)
@@ -404,7 +374,6 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
             self.assertEqual(active_ids, [second.conversation_id])
             self.assertEqual(archived_ids, [first.conversation_id])
 
-            # 恢复归档后回到活跃列表且不篡改 updated_at
             restored = store.set_archived(first.conversation_id, False)
             self.assertIsNone(restored.archived_at)
             self.assertEqual(restored.updated_at, original_updated)
@@ -413,7 +382,6 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
                 {first.conversation_id, second.conversation_id},
             )
 
-            # 在已归档会话上落库新轮次（如生成期间被用户归档）不得静默覆盖用户的归档状态
             store.set_archived(first.conversation_id, True)
             committed = store.commit_turn(first.conversation_id, "继续追问", _artifact())
             self.assertIsNotNone(committed.archived_at)
@@ -426,8 +394,6 @@ class SQLiteConversationStoreScopeListTests(unittest.TestCase):
 
 
 class _SequenceRuntime:
-    """按顺序返回预先构造的 RuntimeResult，测试 Application boundary 而不调用 provider。"""
-
     def __init__(self, results: list[RuntimeResult]) -> None:
         self.results = iter(results)
         self.requests: list[AgentRunRequest] = []
@@ -438,8 +404,6 @@ class _SequenceRuntime:
 
 
 def _successful_runtime_result(scope: ExecutionScope, run_id: str, message_id: str) -> RuntimeResult:
-    """构造会通过既有 Finalizer 的 completed RuntimeResult。"""
-
     record = _tool_record(scope, run_id, message_id)
     return RuntimeResult(
         final_answer=_candidate_json(run_id, message_id),
@@ -453,8 +417,6 @@ def _successful_runtime_result(scope: ExecutionScope, run_id: str, message_id: s
 
 
 class ApplicationConversationBoundaryTests(unittest.TestCase):
-    """验证 Application 只提交 validated success，并在 follow-up 建立新 provenance。"""
-
     def test_application_query_commits_validated_turn_and_replays_history(self) -> None:
         scope = ExecutionScope(allowed_session_ids=("qq:100",), max_results=5)
         runtime = _SequenceRuntime(
@@ -479,7 +441,6 @@ class ApplicationConversationBoundaryTests(unittest.TestCase):
             assert conversation_id is not None
             restored = application.read_conversation(conversation_id)
             application.close()
-            # 关闭原 Application 后重新打开 composition root，验证不是内存对象回放。
             reopened_application = create_application(database_path)
             restored_after_restart = reopened_application.read_conversation(conversation_id)
             reopened_application.close()
@@ -521,7 +482,6 @@ class ApplicationConversationBoundaryTests(unittest.TestCase):
             second_conversation = application.read_conversation(second.conversation_id or "")
             application.close()
 
-        # 可读正文的局部 finalization failure 会保留答案并以 degraded artifact 提交。
         self.assertTrue(first.is_successful)
         self.assertTrue(first.is_degraded)
         self.assertEqual(first.finalization_status, "degraded")
@@ -563,7 +523,6 @@ class ApplicationConversationBoundaryTests(unittest.TestCase):
             max_turns_conversation = application.read_conversation(max_turns.conversation_id or "")
             application.close()
 
-        # Runtime terminal 不是 completed，Application 不应把 partial text 伪装成 Assistant Artifact。
         self.assertEqual(aborted.termination, "aborted")
         self.assertEqual(aborted_conversation.messages, ())
         self.assertEqual(max_turns.termination, "max_turns_exceeded")
@@ -571,11 +530,7 @@ class ApplicationConversationBoundaryTests(unittest.TestCase):
 
 
 class ConversationTimestampOrderTests(unittest.TestCase):
-    """相同毫秒内创建的会话仍须按真实创建顺序显示最新记录。"""
-
     def test_equal_timestamps_preserve_creation_order_before_pagination(self) -> None:
-        """固定时钟和UUID，复现旧会话随机进入最近100条的问题。"""
-
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteConversationStore(Path(directory) / "history.sqlite3")
             try:

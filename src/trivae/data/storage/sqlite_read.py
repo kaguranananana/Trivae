@@ -1,5 +1,3 @@
-"""SQLite Canonical Store 的 Retrieval read adapter。"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -76,10 +74,7 @@ _InventoryKey = tuple[int, ScopeFilters]
 
 
 class SQLiteCanonicalReadRepository(CanonicalReadRepository):
-    """只读读取 adapter，集中承载 Structured、Lexical 和 Context SQL。"""
-
     def __init__(self, database_path: Path) -> None:
-        # 保存 resolved path，execute_sql 为每次 scope 建立隔离 read connection。
         self._database_path = database_path.resolve()
         self._pool = ThreadLocalReadConnectionPool(self._open_readonly_connection)
         self._pool.get()
@@ -117,14 +112,9 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         self._pool.state()["unfiltered_count_cache"] = value
 
     def close(self) -> None:
-        """释放独立 read connection；Application 负责调用此生命周期方法。"""
-
         self._pool.close()
 
     def list_sessions(self) -> tuple[ChatSession, ...]:
-        """读取 Canonical Store 中实际存在的 session metadata。"""
-
-        # 只读取群聊选择所需的 canonical 字段，不把 sqlite row 暴露给上层。
         rows = self._connection.execute(
             """
             SELECT session_id, platform, external_chat_id, name, chat_type, self_uid, self_uin
@@ -132,7 +122,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             ORDER BY name COLLATE NOCASE ASC, session_id ASC
             """
         ).fetchall()
-        # 复用 Canonical ChatSession 模型，保证展示用名称和 Query scope 使用同一 session identity。
         return tuple(
             ChatSession(
                 platform=str(row["platform"]),
@@ -147,13 +136,9 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
 
     def read_schema(self) -> SchemaResult:
-        """读取 public Physical SQLite schema，不把内部 ingestion/derived 表交给 Agent。"""
-
         return _read_public_schema(self._connection, clock=perf_counter)
 
     def execute_readonly_sql(self, query: SQLQuery, scope: ScopeFilters) -> SQLQueryResult:
-        """在隔离 SQLite connection 上执行原始 SQL，并用 driver authorizer enforcement scope。"""
-
         return _execute_readonly_sql(
             self._database_path,
             query,
@@ -169,7 +154,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             return None
 
     def count_messages(self, query: MessageQuery) -> int:
-        """统计同一 scope 的所有 canonical message。"""
         where_sql, parameters = _where_clause(query)
         unfiltered = where_sql == "1 = 1" and not parameters
         if not unfiltered:
@@ -211,8 +195,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             return total
 
     def latest_message_timestamp(self, scope: ScopeFilters) -> int | None:
-        """只在 trusted scope 内求 archive latest，不使用 machine current time。"""
-
         where_sql, parameters = _where_clause(scope)
         row = self._connection.execute(
             f"SELECT MAX(m.timestamp) AS latest_timestamp FROM messages AS m WHERE {where_sql}",
@@ -224,8 +206,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         return None if value is None else int(value)
 
     def read_messages(self, query: MessageQuery) -> tuple[MessageProjection, ...]:
-        """读取限定列，并使用显式 NULL seq ordering 和 bounded LIMIT。"""
-
         where_sql, parameters = _where_clause(query)
         rows = self._connection.execute(
             f"""
@@ -241,12 +221,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         return tuple(_row_to_projection(row) for row in rows)
 
     def read_recent_messages(self, query: MessageQuery) -> tuple[MessageProjection, ...]:
-        """先从时间范围选取最新 limit 条，再按自然聊天阅读顺序返回。
-
-        selection 使用与 canonical ordering 完全镜像的 DESC 语义取窗口尾部，
-        随后在 Python 端反转；模型看到的仍是 chronological ASC 阅读顺序。
-        """
-
         where_sql, parameters = _where_clause(query)
         rows = self._connection.execute(
             f"""
@@ -262,8 +236,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         return tuple(_row_to_projection(row) for row in reversed(rows))
 
     def read_message_by_id(self, internal_message_id: str) -> MessageProjection | None:
-        """按全局稳定 internal message ID 读取限定 canonical projection。"""
-
         if not isinstance(internal_message_id, str) or not internal_message_id:
             raise ValueError("internal_message_id must be a non-empty string")
         locator = split_forward_message_id(internal_message_id)
@@ -282,17 +254,12 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         tree = _row_to_forward_tree(row)
         if locator is None:
             return tree.root
-        # 不查询 forwarded_messages 正文；由 root 的原始 JSON 逐条恢复并核对 occurrence。
         return next((message for message in tree.messages if message.internal_message_id == internal_message_id), None)
 
     def read_snapshot(self) -> AbstractContextManager[None]:
-        """在当前线程只读连接上开启可重入 WAL 快照事务，隔离并发写入。"""
-
         return _read_snapshot(self._connection)
 
     def canonical_revision(self) -> int:
-        """动态读取单调版本，索引不能接受缺少变更追踪的数据库。"""
-
         try:
             row = self._connection.execute(
                 "SELECT value FROM trivae_derived_meta WHERE key = 'canonical_revision'"
@@ -306,18 +273,12 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def semantic_change_ranges(
         self, since_revision: int, gap_seconds: int
     ) -> tuple[tuple[str, int | None, int | None], ...]:
-        """用持久旧、新位置与当前消息合并连通段，只扫描受影响时间邻域。"""
-
         return read_semantic_change_ranges(self._connection, self.canonical_revision, since_revision, gap_seconds)
 
     def append_only_session_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
-        """若 (since_revision, current_revision] 全为纯 INSERT，返回各群最小新增时间戳。"""
-
         return read_append_only_session_min_timestamps(self._connection, since_revision, current_revision)
 
     def session_change_min_timestamps(self, since_revision: int, current_revision: int) -> dict[str, int] | None:
-        """若 (since_revision, current_revision] 无缺口且无整群改名，返回各群受影响的最小时间戳。"""
-
         return read_session_change_min_timestamps(self._connection, since_revision, current_revision)
 
     def _iter_forward_trees(
@@ -325,8 +286,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         batch_size: int,
         scope: ScopeFilters | None = None,
     ) -> Iterator[ForwardMessageTree]:
-        """只读取包含 forward element 的 canonical roots，并保留 first-wins 来源。"""
-
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("forward batch_size must be positive")
         where_sql, parameters = _where_clause(scope or ScopeFilters())
@@ -347,19 +306,13 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def iter_forwarded_messages(
         self, batch_size: int, *, scope: ScopeFilters | None = None
     ) -> Iterator[MessageProjection]:
-        """semantic 使用独立 DFS 流；无需先建立 FTS 或信任派生正文。"""
-
         for tree in self._iter_forward_trees(batch_size, scope):
             yield from tree.messages
 
     def count_forwarded_messages(self) -> int:
-        """统计转发 occurrence；不把它混入普通消息数量与成员事实。"""
-
         return self._read_forward_inventory(ScopeFilters())[0]
 
     def _read_forward_inventory(self, scope: ScopeFilters) -> tuple[int, tuple[str, ...]]:
-        """全库和最近一个受限范围各留一份。只有同版本、同范围的读者才等待同一次解析。"""
-
         with _read_snapshot(self._connection):
             revision = self.canonical_revision()
             scoped = scope != ScopeFilters()
@@ -395,8 +348,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
                     del self._forward_scans[key]
 
     def forward_content_gaps(self, scope: ScopeFilters) -> tuple[str, ...]:
-        """缺失正文无法证明发送者或类型，覆盖事实只受外层群聊和时间约束。"""
-
         gap_scope = ScopeFilters(
             session_ids=scope.session_ids,
             start_timestamp=scope.start_timestamp,
@@ -407,8 +358,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
     def iter_semantic_messages(
         self, batch_size: int, *, scope: ScopeFilters | None = None
     ) -> Iterator[MessageProjection]:
-        """以 cursor/fetchmany 流式读取全量 canonical projection，避免 build 一次性载入消息。"""
-
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("semantic batch_size must be positive")
         where_sql, parameters = _where_clause(scope or ScopeFilters())
@@ -430,8 +379,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
                 yield _row_to_projection(row)
 
     def aggregate_messages(self, query: AggregateQuery) -> AggregateData:
-        """执行固定 group mapping；group 名不会作为 SQL 片段拼接。"""
-
         where_sql, parameters = _where_clause(query)
         total_row = self._connection.execute(
             f"SELECT COUNT(*) AS total FROM messages AS m WHERE {where_sql}",
@@ -469,8 +416,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         return AggregateData(total_count=total_count, buckets=buckets)
 
     def count_lexical_hits(self, query: LexicalQuery) -> int:
-        """统计普通消息与各转发位置的命中，重复转发不会被正文或 source ID 合并。"""
-
         return _count_lexical_hits(
             self._connection,
             query,
@@ -481,8 +426,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         )
 
     def read_lexical_hits(self, query: LexicalQuery) -> tuple[MessageHit, ...]:
-        """FTS 只提供候选 ID/score，所有证据正文重新从 canonical root JSON 恢复。"""
-
         return _read_lexical_hits(
             self._connection,
             query,
@@ -498,8 +441,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         messages: Sequence[MessageProjection],
         scope: ScopeFilters,
     ) -> dict[str, int]:
-        """用覆盖索引批量统计消息的直接回复数，供索引视图提示展开价值。"""
-
         return _count_direct_replies_for_messages(self._connection, messages, scope)
 
     def read_search_neighbors(
@@ -530,8 +471,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         after: int,
         scope: ScopeFilters | None,
     ) -> tuple[MessageProjection, ...]:
-        """复用同一排序边界实现普通 context 与 scope-bound context。"""
-
         if isinstance(before, bool) or not isinstance(before, int) or before < 0:
             raise ValueError("context before must be non-negative")
         if isinstance(after, bool) or not isinstance(after, int) or after < 0:
@@ -551,7 +490,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             if anchor not in peers:
                 raise RetrievalError(f"Context anchor is outside scope: {session_id}/{internal_message_id}")
             position = peers.index(anchor)
-            # 窗口只在同一个直接转发容器内移动，不把原始群普通邻居混成内部讨论。
             return peers[max(0, position - before):position + after + 1]
 
         scope_sql = "1 = 1"
@@ -610,21 +548,16 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         scope: ScopeFilters,
         limit: int,
     ) -> tuple[MessageProjection, ...]:
-        """直接查回复边，不让中间消息数量限制回复恢复距离。"""
-
         return self.read_message_replies_for_anchors((anchor,), scope, limit)
 
     def read_message_replies_for_anchors(
         self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
     ) -> tuple[MessageProjection, ...]:
-        """批量按真实回复边查找，只返回当前原消息集合之外的新增回复。"""
-
         anchor_ids = {anchor.internal_message_id for anchor in anchors}
         ordinary = sorted({(anchor.session_id, anchor.source_message_id) for anchor in anchors
             if anchor.forward is None and anchor.source_message_id is not None})
         replies: list[MessageProjection] = []
         if ordinary:
-            # 一次索引连接完成全部普通消息的关系查询，避免 N 个原消息产生 N 次群聊扫描。
             values = ", ".join("(?, ?)" for _ in ordinary)
             parameters = [value for pair in ordinary for value in pair]
             excluded = ", ".join("?" for _ in anchor_ids)
@@ -650,7 +583,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
             if anchor.forward is not None and anchor.source_message_id is not None:
                 forward_roots.setdefault((anchor.session_id, anchor.forward.root_message_id), []).append(anchor)
         for (session_id, _root), root_anchors in forward_roots.items():
-            # 同一个 root 只解析一次；原始平台 ID 仍严格在直接 parent/container 内解释。
             tree, _ = self._read_forward_anchor(session_id, root_anchors[0].internal_message_id)
             targets = {(anchor.forward.parent_message_id, anchor.forward.container_path, anchor.source_message_id)
                 for anchor in root_anchors if anchor.forward is not None}
@@ -659,14 +591,11 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
                 and (message.forward.parent_message_id, message.forward.container_path,
                     message.reply_to_source_message_id) in targets
                 and self._projection_in_scope(message, scope))
-        # 普通消息与转发 occurrence 使用统一稳定排序和同一返回容量。
         return tuple(sorted(replies, key=message_sort_key))[:limit]
 
     def read_message_reply_targets_for_anchors(
         self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
     ) -> tuple[MessageProjection, ...]:
-        """批量按上游 reply_to_source_message_id 查找原消息，防止短回复脱离原话题被误读。"""
-
         return read_reply_targets_for_anchors(
             self._connection,
             anchors,
@@ -677,8 +606,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         )
 
     def read_member_candidates(self, query: MemberQuery) -> FindMembersResult:
-        """读取 UserIdentity 与 scope 内 Membership，并保留每个候选的匹配依据。"""
-
         started = perf_counter()
         where_sql, parameters = _member_where_clause(query.scope)
         match_sql, match_parameters = _member_match_clause(query.query)
@@ -762,8 +689,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         end_message_id: str,
         limit: int,
     ) -> tuple[MessageProjection, ...]:
-        """按 canonical ordering 恢复 child/parent range，并严格限制返回数量。"""
-
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("message range limit must be positive")
         if split_forward_message_id(start_message_id) is not None or split_forward_message_id(end_message_id) is not None:
@@ -781,7 +706,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
                 raise RetrievalError("Forward range must stay within one root, direct parent, and forward container")
             if start_message.seq is None or end_message.seq is None or start_message.seq > end_message.seq:
                 raise RetrievalError(f"Forward range is reversed: {start_message_id}:{end_message_id}")
-            # 子消息的 ordinal 属于转发树；不能用相同 timestamp 混入外层 canonical 消息。
             return tuple(
                 message
                 for message in tree.messages
@@ -830,8 +754,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         session_id: str,
         internal_message_id: str,
     ) -> tuple[ForwardMessageTree, MessageProjection]:
-        """根据 occurrence locator 恢复同群 canonical root，派生表不能提供证据正文。"""
-
         locator = split_forward_message_id(internal_message_id)
         if locator is None:
             raise RetrievalError(f"Not a forward occurrence: {internal_message_id}")
@@ -856,8 +778,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
     @staticmethod
     def _projection_in_scope(message: MessageProjection, scope: ScopeFilters | None) -> bool:
-        """forward scope 只比较恢复后的可信字段，时间明确使用外层转发时间。"""
-
         if scope is None:
             return True
         return (
@@ -874,8 +794,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         )
 
     def _read_message_by_id(self, session_id: str, internal_message_id: str) -> MessageProjection:
-        """读取 context anchor 的限定 projection。"""
-
         row = self._connection.execute(
             f"""
             SELECT {PROJECTION_COLUMNS}
@@ -895,8 +813,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         internal_message_id: str,
         label: str,
     ) -> tuple[int, int, int, str]:
-        """读取 range 边界所需的排序 tuple，不把 raw row 继续向上泄漏。"""
-
         row = self._connection.execute(
             """
             SELECT timestamp, seq
@@ -914,8 +830,6 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
 
     @staticmethod
     def _order_key(value: tuple[int, int, int, str]) -> tuple[int, int, int, str]:
-        """为 start/end 比较提供与 SQL ORDER BY 完全一致的 Python key。"""
-
         return value
 
     @staticmethod
@@ -927,11 +841,8 @@ class SQLiteCanonicalReadRepository(CanonicalReadRepository):
         seq: int,
         internal_message_id: str,
     ) -> tuple[str, list[object]]:
-        """生成同一排序 tuple 的严格前后边界，避免 Python 全表扫描。"""
-
         if operator not in ("<", ">", "<=", ">="):
             raise ValueError(f"Unsupported order boundary operator: {operator}")
-        # 附加等价的闭区间 timestamp 边界让 SQLite 下推至 idx_messages_session_time，避免顶层 OR 触发整群全扫。
         inclusive_operator = ">=" if operator in (">", ">=") else "<="
         prefix_operator = ">" if operator in (">", ">=") else "<"
         missing_expression = f"CASE WHEN {alias}.seq IS NULL THEN 1 ELSE 0 END"

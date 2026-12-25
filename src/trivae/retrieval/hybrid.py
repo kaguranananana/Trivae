@@ -1,5 +1,3 @@
-"""FTS5 词法检索 + Dense 语义检索的 Reciprocal Rank Fusion (RRF) 混合检索。"""
-
 from __future__ import annotations
 
 import math
@@ -38,8 +36,6 @@ _MS_PER_DAY = 86_400_000.0
 
 
 def recency_multiplier(age_days: float, *, half_life_days: float) -> float:
-    """按天指数衰减并保留高底线权重，同等相关性时新讨论优先且不淹没强相关旧答案。"""
-
     if age_days <= 0.0:
         return 1.0
     return RECENCY_DECAY_FLOOR + (1.0 - RECENCY_DECAY_FLOOR) * (0.5 ** (age_days / half_life_days))
@@ -47,8 +43,6 @@ def recency_multiplier(age_days: float, *, half_life_days: float) -> float:
 
 @dataclass(frozen=True)
 class HybridQuery(SearchScope):
-    """混合检索输入：同时接收自然语言 query（语义）与可选精确 keyword（词法）。"""
-
     query: str = ""
     keyword: str | None = None
     discussion: DiscussionSearch | None = field(default=None, kw_only=True)
@@ -106,8 +100,6 @@ class HybridQuery(SearchScope):
 
 @dataclass(frozen=True)
 class HybridRetrievalResult:
-    """FTS5 + Dense RRF 融合结果，保留两路独立覆盖事实与可追踪元数据。"""
-
     query: HybridQuery
     filters: Mapping[str, object]
     strategy: Literal["hybrid"]
@@ -125,8 +117,6 @@ class HybridRetrievalResult:
 
 
 class HybridRetrieval:
-    """在单次工具调用内并行聚合 FTS5 词法命中与 Dense 语义命中，并用 RRF 融合排序。"""
-
     def __init__(
         self,
         lexical_retrieval: LexicalRetrieval,
@@ -169,12 +159,10 @@ class HybridRetrieval:
             dense_top_k=query.dense_top_k,
             **scope_kwargs,  # type: ignore[arg-type]
         )
-        # 利用线程隔离只读连接池，真正并行执行 FTS5 词法与 Dense 语义召回。
         semantic_error: SemanticIndexStale | SemanticIndexUnavailable | None = None
         semantic_timing: dict[str, object] = {}
 
         def search_semantic() -> SemanticRetrievalResult:
-            # 即使降级，也记录工作线程实际耗时，不把等待词法分支的时间算进来。
             branch = RetrievalTimer()
             try:
                 result = self.semantic_retrieval.search(sem_query)
@@ -212,7 +200,6 @@ class HybridRetrieval:
                     messages_by_id.setdefault(mid, sem_by_id[mid])
                     sem_ranks.setdefault(mid, rank)
 
-        # 仅在未指定历史时间范围时启用按天衰减；显式查历史时间窗时保持原始相关性排序。
         apply_recency = (
             query.recency_half_life_days is not None
             and query.start_timestamp is None

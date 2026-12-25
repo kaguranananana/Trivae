@@ -94,7 +94,7 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     wrapper.unmount()
   })
 
-  it('visibly renders error blocks, retry action, and calibration badge', async () => {
+  it('visibly renders error blocks and retry action', async () => {
     const failed = assistantItem([])
     failed.answer = ''
     failed.status = 'failed'
@@ -107,14 +107,6 @@ describe('AssistantTurn rendering, unified citations, and follow-up quotes', () 
     await retryBtn!.trigger('click')
     expect(wrapper.emitted('retry')).toHaveLength(1)
     wrapper.unmount()
-
-    const calibrating = assistantItem([])
-    calibrating.status = 'running'
-    calibrating.calibrating = true
-    const calWrapper = mount(AssistantTurn, { props: { item: calibrating, conversationId: null } })
-    expect(calWrapper.get('[role="status"]').text()).toContain('正在核验来源与表述')
-    expect(calWrapper.get('.answer-calibrating').text()).toContain('正在核验来源与链接')
-    calWrapper.unmount()
   })
 
   it('renders unified inline badges (no dashed quote underlines), hides redundant trailing sources, and strips markers on copy', async () => {

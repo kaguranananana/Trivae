@@ -1,4 +1,3 @@
-"""Web 管理端与接收端共用的 QQ 群目录协议。"""
 from __future__ import annotations
 
 import asyncio
@@ -14,12 +13,10 @@ DEFAULT_ONEBOT_HEALTH_URL = f"http://{DEFAULT_ONEBOT_HOST}:{DEFAULT_ONEBOT_PORT}
 
 
 def directory_signature(token: str, timestamp: str) -> str:
-    """群目录专用短时签名，自动发现本机接收端时不发送原始令牌。"""
     return hmac.new(token.encode(), f"groups:{timestamp}".encode(), hashlib.sha256).hexdigest()
 
 
 async def fetch_group_list(client: OneBotWsActionClient) -> list[dict[str, str]]:
-    """只公开群号与群名，格式错误或断开连接不能解释为退群。"""
     try:
         response = await client.call_action("get_group_list", {"no_cache": True}, timeout=3.0)
     except asyncio.CancelledError:

@@ -1,5 +1,3 @@
-"""get_recent_messages capability/contract/ordering regression（Failure A）。"""
-
 from __future__ import annotations
 
 import tempfile
@@ -19,8 +17,6 @@ from trivae.retrieval.structured import MessageQuery, StructuredRetrieval
 
 
 class RecentMessagesOrderingTests(unittest.TestCase):
-    """§4.4 ordering contract：先选窗口内最新 limit 条，再按阅读顺序返回。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         directory = Path(self.temporary.name)
@@ -62,8 +58,6 @@ class RecentMessagesOrderingTests(unittest.TestCase):
 
 
 class RecentMessagesCapabilityTests(unittest.TestCase):
-    """输入契约、trusted scope、archive_latest resolve 与 zero-result ok。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         directory = Path(self.temporary.name)
@@ -95,7 +89,6 @@ class RecentMessagesCapabilityTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_no_args_defaults_to_recent_two_days_archive_latest(self) -> None:
-        # B1 contract：SDK `{}` 合法调用 ≡ relative 2 days；不再出现 SDK 合法/Capability 拒绝。
         scope = ExecutionScope(allowed_session_ids=("qq:920",))
         request = GetRecentMessagesInput()
         result = self.capability.execute(request, scope)
@@ -104,8 +97,6 @@ class RecentMessagesCapabilityTests(unittest.TestCase):
         self.assertEqual(query_end, self.latest + 1)
 
     def test_relative_anchor_uses_sender_filtered_archive_latest(self) -> None:
-        """成员 recent 的 archive_latest 必须来自该成员，而不是全体成员。"""
-
         scope = ExecutionScope(allowed_session_ids=("qq:920",))
         request = GetRecentMessagesInput(
             time_range={"kind": "relative", "amount": 1, "unit": "hour", "anchor": "archive_latest"},
@@ -114,7 +105,6 @@ class RecentMessagesCapabilityTests(unittest.TestCase):
         )
         result = self.capability.execute(request, scope)
 
-        # u_b 的更晚消息不能把 u_a 的一小时窗口向后拖移。
         sender_latest = self.latest - 86_400_000
         self.assertEqual(result.query.sender_user_ids, ("qq:uid:u_a",))
         self.assertEqual(result.total_hits, 1)
@@ -133,8 +123,6 @@ class RecentMessagesCapabilityTests(unittest.TestCase):
             GetRecentMessagesInput(limit=-1)
 
     def test_relative_anchor_missing_in_empty_scope_is_legal_zero_result(self) -> None:
-        # trusted session 无消息时 archive_latest 不存在；zero-result 契约下这是合法空结果
-        # 而不是参数错误（旧实现曾抛 CapabilityContractError 导致模型进入无效重试）。
         scope = ExecutionScope(allowed_session_ids=("qq:999",))
         request = GetRecentMessagesInput(
             time_range={"kind": "relative", "amount": 1, "unit": "week", "anchor": "archive_latest"},

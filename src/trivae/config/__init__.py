@@ -1,5 +1,3 @@
-"""Trivae 运行时配置。"""
-
 from trivae.config.limits import (
     DEFAULT_LEXICAL_RESULT_LIMIT,
     DEFAULT_MEMBER_RESULT_LIMIT,

@@ -1,17 +1,10 @@
-"""Evidence、Citation 与 Answer Finalization 的 Trivae-owned contract。
-
-本包只保存 bounded 的业务投影，不保存 SDK raw item、SQLite connection 或原始数据库转储。
-"""
-
 from __future__ import annotations
 
 from trivae.query.evidence.finalization import (
     compile_model_answer_candidate,
     compile_model_no_result_answer,
     finalize_answer,
-    parse_answer_output,
     parse_model_answer_candidate,
-    parse_model_no_result_candidate,
     validate_answer_artifact,
 )
 from trivae.query.evidence.markdown_answer import (
@@ -80,7 +73,6 @@ from trivae.query.evidence.types import (
     scope_snapshot,
 )
 from trivae.query.evidence.zero_result import (
-    has_incomplete_empty_result_evidence,
     has_verified_zero_result_evidence,
     tool_results_have_result_facts,
 )
@@ -143,11 +135,8 @@ __all__ = [
     "extract_urls",
     "finalize_answer",
     "finalize_answer_gracefully",
-    "has_incomplete_empty_result_evidence",
     "has_verified_zero_result_evidence",
-    "parse_answer_output",
     "parse_model_answer_candidate",
-    "parse_model_no_result_candidate",
     "project_tool_result_for_model",
     "repair_unescaped_json_quotes",
     "scope_snapshot",

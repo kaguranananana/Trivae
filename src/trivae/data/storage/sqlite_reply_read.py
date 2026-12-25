@@ -1,5 +1,3 @@
-"""批量读取搜索命中的原消息和邻居，限制会话、时间与转发容器。"""
-
 from __future__ import annotations
 
 import json
@@ -27,8 +25,6 @@ def read_reply_targets_for_anchors(
     read_forward_anchor: Callable[[str, str], tuple[ForwardMessageTree, MessageProjection]],
     projection_in_scope: Callable[[MessageProjection, ScopeFilters], bool],
 ) -> tuple[MessageProjection, ...]:
-    """批量查找 anchors 通过 reply_to_source_message_id 指向的上游原消息（不重复返回锚点自身）。"""
-
     if not anchors or limit <= 0:
         return ()
 
@@ -97,8 +93,6 @@ def read_search_neighbors(
     after: int,
     limit: int,
 ) -> tuple[MessageProjection, ...]:
-    """按群时间索引逐锚点限量取 ID，合并重叠窗口后只加载能进入候选集的正文。"""
-
     ids = {a.internal_message_id for a in anchors}
     if not ids or limit <= 0:
         return ()
@@ -110,7 +104,6 @@ def read_search_neighbors(
         for count, operator, ordering in ((before, "<", ORDER_BY_SQL_DESC), (after, ">", ORDER_BY_SQL)):
             if not count:
                 continue
-            # 时间戳只用于定位索引区间，同行再按 canonical 顺序比较；空转发预览不占窗口。
             rows = connection.execute(
                 f"""
                 SELECT a.internal_message_id, (
@@ -132,14 +125,12 @@ def read_search_neighbors(
             for anchor_id, neighbors in rows:
                 for distance, mid in enumerate(json.loads(neighbors)):
                     if mid not in ids:
-                        # 先覆盖各命中的最近一圈，剩余空间再向外延伸。发言人不决定话题归属。
                         rank = (distance, positions[anchor_id])
                         if mid not in ranks or rank < ranks[mid]:
                             ranks[mid] = rank
     selected = sorted(ranks, key=lambda mid: (ranks[mid], mid))[:limit]
     if not selected:
         return ()
-    # 单群过滤时 SQLite 可能为 IN 选择整群扫描。以去重后的候选为外层，逐 ID 回读并复核 scope。
     rows = connection.execute(
         f"""SELECT {PROJECTION_COLUMNS}
             FROM json_each(?) AS chosen CROSS JOIN messages m ON m.internal_message_id = chosen.value

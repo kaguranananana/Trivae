@@ -1,5 +1,3 @@
-"""前台只读日报 API（/api/digests）：读取已生成的每日精选日报、置顶链接与可展开原文引用。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -274,8 +272,6 @@ def _read_digest_detail_readonly(database_path: Path, run_id: str) -> dict[str, 
 
 
 def query_digest_state(state_path: Path, sql: str, params: tuple[object, ...]) -> list[dict[str, Any]]:
-    """只读查询 digest_runs 状态表，表不存在或文件缺失时返回空列表。"""
-
     if not state_path.is_file():
         return []
     try:
@@ -289,8 +285,6 @@ def query_digest_state(state_path: Path, sql: str, params: tuple[object, ...]) -
 
 
 def report_summary(report_dir: Path) -> tuple[bool, int | None, int | None, str | None]:
-    """读取已落盘 report.json 的轻量摘要指标。"""
-
     parsed = _load_report_json(report_dir / "report.json")
     if parsed is None:
         return False, None, None, None
@@ -305,8 +299,6 @@ def list_admin_digest_runs(
     running_run_id: str | None = None,
     limit: int = 20,
 ) -> list[dict[str, object]]:
-    """合并正式运行状态表与近期预览样稿，暴露失败原因、已保留批次进度与可恢复动作。"""
-
     preview_busy = busy if local_busy is None else local_busy
     all_state_rows = query_digest_state(
         _digest_state_path(database_path),
@@ -386,8 +378,6 @@ def list_admin_digest_runs(
 
 
 def mount_digest_routes(router: APIRouter, application: TrivaeApplication) -> None:
-    """挂载前台只读日报接口，绝不初始化数据库或写入文件。"""
-
     @router.get("/digests")
     async def list_digests() -> dict[str, object]:
         items = await asyncio.to_thread(_list_digests_readonly, application.store.database_path)

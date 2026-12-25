@@ -1,5 +1,3 @@
-"""M6 Trace / Observability 契约、持久化和 Application boundary 回归。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -20,11 +18,7 @@ from trivae.query.runtime.contracts import AgentRunRequest, RuntimeEvent, Runtim
 
 
 class _CompletedRuntime:
-    """只返回普通文本的 run-only runtime，覆盖 M6 的 minimal injected runtime path。"""
-
     async def run(self, request):
-        """返回带独立 run_id 的 terminal result。"""
-
         return RuntimeResult(
             final_answer="Trace smoke answer",
             provider="test-provider",
@@ -36,11 +30,7 @@ class _CompletedRuntime:
 
 
 class _StreamingRuntime:
-    """生成包含 delta、turn、usage 和 terminal 的 SDK-independent RuntimeEvent stream。"""
-
     async def stream(self, request):
-        """提供 mapper 所需的最小真实事件顺序。"""
-
         yield RuntimeEvent("run_started", "stream-provider", "stream-model", 1, run_id="stream-run")
         yield RuntimeEvent(
             "turn_started",
@@ -104,8 +94,6 @@ class _StreamingRuntime:
 
 
 class _ModelBehaviorFailureStreamRuntime:
-    """模拟 provider 流式执行期间抛出 ModelBehaviorError，验证归类为 Runtime failure。"""
-
     async def stream(self, request):
         from trivae.query.runtime.contracts import ModelBehaviorError
 
@@ -115,51 +103,34 @@ class _ModelBehaviorFailureStreamRuntime:
 
 
 class _ClosableRuntime:
-    """用于验证 live observer 失败时 async generator 仍会显式关闭。"""
-
     def __init__(self) -> None:
         self.closed = False
 
     def stream(self, request):
-        """返回带 finally 标记的最小 runtime stream。"""
-
         async def generate():
             try:
                 yield RuntimeEvent("run_started", "test-provider", "test-model", 1)
             finally:
-                # 只有 TraceableAgentRuntime 主动调用 aclose 才能在 observer 异常路径稳定执行这里。
                 self.closed = True
 
         return generate()
 
 
 class _BrokenTraceStore:
-    """每个 Trace 写入动作都失败，验证业务链路仍显式继续并留下日志。"""
-
     def create_trace(self, trace_id, request_id, profile, started_at):
-        """模拟 Trace metadata connection failure。"""
-
         raise OSError("trace connection unavailable")
 
     def append_event(self, event):
-        """模拟 append failure。"""
-
         raise OSError("trace append unavailable")
 
     def mark_terminal(self, trace_id, terminal_outcome, terminal_at):
-        """模拟 terminal projection failure。"""
-
         raise OSError("trace terminal unavailable")
 
     def read_trace(self, trace_id):
-        """该 fake 不提供可读取 Trace。"""
-
         raise TraceStoreError("trace is unavailable")
 
 
 class _FailingConversationStore(SQLiteConversationStore):
-    """在 assistant insert 边界失败，验证 commit failure Trace 仍可读取。"""
-
     def _insert_message(
         self,
         message: ConversationMessage,
@@ -168,8 +139,6 @@ class _FailingConversationStore(SQLiteConversationStore):
         trace_id: str | None,
         projection_json: str | None,
     ) -> None:
-        """让 atomic transaction 暴露真实 persistence exception。"""
-
         if message.role == "assistant":
             raise RuntimeError("injected conversation commit failure")
         super()._insert_message(message, artifact_json, trace_id=trace_id, projection_json=projection_json)
@@ -187,8 +156,6 @@ def _event(
     outcome: str | None = None,
     payload: dict[str, object] | None = None,
 ) -> NormalizedQueryEvent:
-    """构造固定时间戳 event，避免 replay 测试依赖 wall-clock。"""
-
     return NormalizedQueryEvent(
         schema_version=1,
         event_id=f"event-{sequence}",
@@ -208,11 +175,7 @@ def _event(
 
 
 class ObservabilityTests(unittest.TestCase):
-    """覆盖 M6 最小 vertical slice。"""
-
     def test_trace_store_append_only_and_reopen_projection(self) -> None:
-        """sequence 唯一、按 sequence replay，缺 terminal 不猜测为 completed。"""
-
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace.sqlite3"
             store = SQLiteTraceStore(path)
@@ -239,8 +202,6 @@ class ObservabilityTests(unittest.TestCase):
             reopened.close()
 
     def test_trace_metrics_expose_tool_result_projection_budget(self) -> None:
-        """Trace 公开 Host projection estimate 与 truncation 事实，不冒充 provider usage。"""
-
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteTraceStore(Path(directory) / "projection.sqlite3")
             store.create_trace("trace-projection", "request-projection", "normal", "2026-08-23T00:00:00+00:00")
@@ -270,8 +231,6 @@ class ObservabilityTests(unittest.TestCase):
             store.close()
 
     def test_capture_profiles_bound_redact_and_block_hidden_reasoning(self) -> None:
-        """normal/debug 都有界，secret 和 hidden reasoning 不进入 persisted payload。"""
-
         normal = CapturePolicy.for_profile("normal", secret_values=("secret-value",))
         payload, limitations = normal.capture(
             {
@@ -295,14 +254,10 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual(debug_limitations, ())
 
     def test_normalized_event_rejects_unknown_enum_values(self) -> None:
-        """stage/phase/outcome 是显式 contract，不让未知字符串进入 Store。"""
-
         with self.assertRaises(TraceContractError):
             _event(1, "query.received", stage="unknown")
 
     def test_application_query_exposes_trace_and_replays_after_reopen(self) -> None:
-        """QueryResult trace_id、commit 顺序和 close/reopen read facade 可恢复。"""
-
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "application.sqlite3"
             application = create_application(path, agent_runtime=_CompletedRuntime())
@@ -360,8 +315,6 @@ class ObservabilityTests(unittest.TestCase):
             reopened.close()
 
     def test_runtime_event_mapper_drops_delta_and_keeps_model_context(self) -> None:
-        """RuntimeEvent mapper 不永久保存 token delta，但保留 model-visible boundary。"""
-
         with tempfile.TemporaryDirectory() as directory:
             application = create_application(
                 Path(directory) / "stream.sqlite3",
@@ -384,8 +337,6 @@ class ObservabilityTests(unittest.TestCase):
             application.close()
 
     def test_runtime_stream_closes_when_live_observer_fails(self) -> None:
-        """observer 抛错时先关闭底层 async generator，避免 event loop shutdown 二次异常。"""
-
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteTraceStore(Path(directory) / "stream-close.sqlite3")
             collector = TraceCollector(
@@ -418,8 +369,6 @@ class ObservabilityTests(unittest.TestCase):
                 store.close()
 
     def test_model_behavior_error_becomes_runtime_terminal(self) -> None:
-        """Runtime 流内抛出的 ModelBehaviorError 必须归类为 Runtime failure，而不是裸异常。"""
-
         with tempfile.TemporaryDirectory() as directory:
             application = create_application(
                 Path(directory) / "malformed-answer.sqlite3",
@@ -440,8 +389,6 @@ class ObservabilityTests(unittest.TestCase):
             application.close()
 
     def test_trace_store_failure_does_not_control_business(self) -> None:
-        """Trace Store failure 有 TRACE log，但成功 Query 仍返回业务结果。"""
-
         with tempfile.TemporaryDirectory() as directory, self.assertLogs(
             "trivae.observability.collector", level=logging.ERROR
         ) as captured:
@@ -456,8 +403,6 @@ class ObservabilityTests(unittest.TestCase):
             application.close()
 
     def test_conversation_commit_failure_has_trace_without_query_completed(self) -> None:
-        """Conversation failure 显式上抛，Trace 只有 commit.failed/query.failed。"""
-
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "commit-failure.sqlite3"
             failing_store = _FailingConversationStore(path)
@@ -478,8 +423,6 @@ class ObservabilityTests(unittest.TestCase):
             application.close()
 
     def test_tool_retrieval_parent_child_and_import_projection(self) -> None:
-        """Tool→Retrieval operation 因果和现有 Import diagnostics projection 可读。"""
-
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "facts.sqlite3"
             application = create_application(path)
@@ -542,14 +485,12 @@ class ObservabilityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             canonical_path = Path(directory) / "trivae.sqlite3"
-            # 先在旧同库结构中写入一条历史 trace。
             legacy_store = SQLiteTraceStore(canonical_path)
             legacy_collector = TraceCollector(legacy_store, trace_id="trace-legacy", request_id="req-legacy")
             legacy_collector.emit(stage="query", operation="query.received", phase="started", operation_id="query")
             legacy_collector.emit(stage="query", operation="query.completed", phase="completed", operation_id="query", outcome="ok")
             legacy_store.close()
 
-            # 伴生 TraceStore 保留完整主库文件名（避免 chat.sqlite3 与 chat.db 撞库），且不与主库写锁冲突。
             self.assertNotEqual(
                 default_trace_database_path(Path(directory) / "chat.sqlite3"),
                 default_trace_database_path(Path(directory) / "chat.db"),
@@ -567,11 +508,9 @@ class ObservabilityTests(unittest.TestCase):
                 blocker.rollback()
                 blocker.close()
 
-            # 历史同库 trace 仍可通过只读兼容路径读出。
             self.assertEqual(decoupled.read_trace("trace-legacy").trace_id, "trace-legacy")
             decoupled.close()
 
-            # 验证 SQLite 内存上限环境变量（含显式 0）生效且非法值显式报错。
             with patch.dict(os.environ, {"TRIVAE_SQLITE_CACHE_KB": "8192", "TRIVAE_SQLITE_MMAP_BYTES": "0"}):
                 probe = sqlite3.connect(":memory:")
                 try:

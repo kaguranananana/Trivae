@@ -1,9 +1,3 @@
-"""Local Web API 路由。
-
-所有 endpoint 只通过 TrivaeApplication facade 工作；
-frontend 不被允许直接访问 SQLite、Retrieval 或 provider。
-"""
-
 from __future__ import annotations
 
 import asyncio
@@ -48,8 +42,6 @@ def create_api_router(
     system_status_config: SystemStatusConfig | None = None,
     admin_password: str | None = None,
 ) -> APIRouter:
-    """构造 API 路由；reveal 类本地 OS 能力由 allow_reveal 显式开启。"""
-
     router = APIRouter(prefix="/api")
     resolved_status_config = (
         system_status_config if system_status_config is not None else SystemStatusConfig.from_environment()
@@ -84,7 +76,6 @@ def create_api_router(
 
     @router.get("/system/onebot-qrcode")
     async def onebot_qrcode() -> Response:
-        # 二维码属于敏感登录凭证入口；非回环直接监听（无反向代理鉴权）时必须禁用。
         if not allow_reveal:
             raise HTTPException(
                 status_code=403,
@@ -164,8 +155,6 @@ def create_api_router(
         offset: int = Query(default=0, ge=0),
         archived: bool = False,
     ) -> list[dict[str, object]]:
-        # 列表只接受范围、文本搜索、归档态与分页；其他 query params 不被读取，
-        # ExecutionScope 的时间/容量字段无法从列表接口穿透。
         bounded = max(1, min(limit, MAX_CONVERSATION_LIST_LIMIT))
         return conversation_routes.list_conversations(
             application,
@@ -247,7 +236,6 @@ def create_api_router(
 
     @router.post("/traces/{trace_id}/reveal")
     async def reveal_trace(trace_id: str) -> dict[str, object]:
-        # Reveal in Finder 属于本机 OS 能力；remote/hosted 绑定必须禁用。
         if not allow_reveal:
             raise HTTPException(
                 status_code=403,

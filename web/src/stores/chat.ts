@@ -1,10 +1,3 @@
-/**
- * AI Chat 运行时 store（ChatLab aiChat buffer 模式）。
- *
- * 每个 conversation 拥有独立 buffer；stream 事件按 request_id 写回 owner buffer，
- * 与"当前显示哪个 conversation"完全解耦——切换 conversation 不会串线，
- * 后台运行中的 stream 持续写回自己的 buffer。
- */
 
 import { defineStore } from 'pinia'
 import { computed, reactive, ref } from 'vue'
@@ -26,38 +19,11 @@ import type {
 
 export const DRAFT_PREFIX = '__draft__:'
 
-/** scope-keyed draft key：不同 Source Scope 的草稿互不覆写（如 __draft__:all、__draft__:session:<id>）。 */
 export function draftBufferKey(scope: ScopeRequest): string {
   return `${DRAFT_PREFIX}${scopeKey(scope)}`
 }
 
-export interface PlanStep {
-  goal?: string
-  suggested_tools?: string[]
-  evidence_needed?: string[]
-}
-
 export type ProcessBlock =
-  | {
-      kind: 'route'
-      route?: string | null
-      reason?: string | null
-      confidence?: number | null
-      source?: string | null
-      degradationCode?: string | null
-      durationMs?: number | null
-    }
-  | {
-      kind: 'plan'
-      title?: string | null
-      intent?: string | null
-      steps: PlanStep[]
-      successCriteria: string[]
-      failed?: boolean
-      errorCode?: string | null
-      errorMessage?: string | null
-      durationMs?: number | null
-    }
   | {
       kind: 'thinking'
       text: string
@@ -111,7 +77,6 @@ export interface AssistantItem {
   retrievalWindows?: RetrievalWindowDTO[]
   searchHitMessages?: number | null
   messageOrdinal?: number
-  calibrating?: boolean
 }
 
 export type ChatItem = UserItem | AssistantItem
@@ -342,39 +307,6 @@ export const useChatStore = defineStore('chat', () => {
     const blocks: ProcessBlock[] = []
     const projection = message.process_projection
     if (projection) {
-      const router = projection.router
-      if (router) {
-        blocks.push({
-          kind: 'route',
-          route: (router.route as string) ?? null,
-          reason: (router.reason as string) ?? null,
-          confidence: (router.confidence as number) ?? null,
-          source: (router.source as string) ?? null,
-          degradationCode: (router.degradation_code as string) ?? null,
-          durationMs: (router.duration_ms as number) ?? null,
-        })
-      }
-      const plan = projection.plan
-      if (plan && !plan.failed) {
-        blocks.push({
-          kind: 'plan',
-          title: (plan.title as string) ?? null,
-          intent: (plan.intent as string) ?? null,
-          steps: (plan.steps as PlanStep[]) ?? [],
-          successCriteria: (plan.success_criteria as string[]) ?? [],
-          durationMs: (plan.duration_ms as number) ?? null,
-        })
-      } else if (plan?.failed) {
-        blocks.push({
-          kind: 'plan',
-          steps: [],
-          successCriteria: [],
-          failed: true,
-          errorCode: (plan.error_code as string) ?? null,
-          errorMessage: (plan.error_message as string) ?? null,
-          durationMs: (plan.duration_ms as number) ?? null,
-        })
-      }
       for (const step of projection.steps ?? []) {
         if (step.kind === 'thinking') {
           blocks.push({
@@ -508,7 +440,6 @@ export const useChatStore = defineStore('chat', () => {
       startedAt: Date.now(),
       processProjection: null,
       interrupted: false,
-      calibrating: false,
     })
     targetBuffer.items.push(assistant)
     targetBuffer.renderTick = (targetBuffer.renderTick ?? 0) + 1
@@ -555,7 +486,6 @@ export const useChatStore = defineStore('chat', () => {
       flushPendingDeltas(requestId)
       streamOwners.delete(requestId)
       streams.delete(requestId)
-      assistant.calibrating = false
       if (assistant.status === 'running') assistant.status = 'error'
       assistant.durationMs = Date.now() - assistant.startedAt
       targetBuffer.renderTick = (targetBuffer.renderTick ?? 0) + 1
@@ -593,7 +523,6 @@ export const useChatStore = defineStore('chat', () => {
     if (event.type === 'stream.end') {
       const envelope = event as StreamEnvelope
       if (assistant) {
-        assistant.calibrating = false
         assistant.sources = envelope.sources ?? assistant.sources
         assistant.answerBlocks = envelope.answer_blocks
         assistant.limitations = envelope.limitations ?? assistant.limitations
@@ -665,43 +594,8 @@ export const useChatStore = defineStore('chat', () => {
   /** 将 UI-neutral QueryStreamEvent 应用到 running turn；只投影真实发生的过程。 */
   function applyStreamEvent(assistant: AssistantItem, event: StreamEvent): void {
     if (event.type === 'stream.started' || event.type === 'stream.end') return
-    const metadata = event.metadata ?? {}
     switch (event.type) {
       case 'query.started':
-        break
-      case 'route.completed':
-        assistant.blocks.push({
-          kind: 'route',
-          route: event.route ?? null,
-          reason: (metadata['reason'] as string) ?? null,
-          confidence: (metadata['confidence'] as number) ?? null,
-          source: (metadata['source'] as string) ?? null,
-          degradationCode: (metadata['degradation_code'] as string) ?? null,
-          durationMs: event.duration_ms ?? null,
-        })
-        break
-      case 'plan.completed': {
-        const plan = event.plan ?? {}
-        assistant.blocks.push({
-          kind: 'plan',
-          title: (plan['title'] as string) ?? null,
-          intent: (plan['intent'] as string) ?? null,
-          steps: (plan['steps'] as PlanStep[]) ?? [],
-          successCriteria: (plan['success_criteria'] as string[]) ?? [],
-          durationMs: event.duration_ms ?? null,
-        })
-        break
-      }
-      case 'plan.failed':
-        assistant.blocks.push({
-          kind: 'plan',
-          steps: [],
-          successCriteria: [],
-          failed: true,
-          errorCode: event.error_code ?? null,
-          errorMessage: event.error_message ?? null,
-          durationMs: event.duration_ms ?? null,
-        })
         break
       case 'thinking.started':
         assistant.blocks.push({
@@ -785,14 +679,7 @@ export const useChatStore = defineStore('chat', () => {
           assistant.answer = ''
         }
         break
-      case 'calibration.started':
-        assistant.calibrating = true
-        break
-      case 'calibration.completed':
-        assistant.calibrating = false
-        break
       case 'answer.completed':
-        assistant.calibrating = false
         // finalizer 权威文本覆盖流式累积（修正 parser/finalizer 差异）。
         if (event.content) assistant.answer = event.content
         break

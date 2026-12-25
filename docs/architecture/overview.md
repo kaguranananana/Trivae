@@ -21,9 +21,7 @@ flowchart TB
     Tools --> Canonical
     Tools --> Index
     Query -->|校验 Runtime 最终候选| Evidence[Evidence / Citation Finalizer]
-    Evidence -->|关闭校准或无需校准| Artifact[AnswerArtifact]
-    Evidence -->|显式开启且满足条件| Calibration[Evidence Calibration Pass]
-    Calibration -->|重走 Finalizer 严格校验，失败则保留初版| Artifact
+    Evidence --> Artifact[AnswerArtifact]
     Artifact -->|Application 原子提交| Conversation[(Conversation Store)]
     App -->|回答与过程事件| Client[客户端展示]
     App -.-> Trace[Trace：阶段、工具、来源与失败事实]
@@ -42,9 +40,8 @@ flowchart TB
 
 1. Application 读取持久化会话历史，构造本轮 QueryRequest 和 ExecutionScope。
 2. QueryOrchestrator 直接调用统一 Runtime，消费上下文并通过注册工具调查问题。
-3. Finalizer 解析最终候选，验证来源与引用，生成初版 `AnswerArtifact`。
-4. 当 `TRIVAE_ANSWER_CALIBRATION_ENABLED` 开启且命中校准条件时，独立校准阶段基于本轮真实证据时间线（含被引用消息原文、上游回复目标、±3 紧邻上下文与 SQL 结构化行）执行一次无工具审计，并严格重走 Finalizer；超时、鉴权/额度受限、超预算或校验退化均安全回退保留已验证初版。
-5. Application 将用户消息、助手 Artifact 和过程投影一并提交到 Conversation Store。
+3. Finalizer 解析最终候选，验证来源与引用，生成 `AnswerArtifact`。
+4. Application 将用户消息、助手 Artifact 和过程投影一并提交到 Conversation Store。
 
 会话历史由 Trivae 持有。事务失败会回滚用户与助手消息；Runtime 失败或取消不会提交一个“已完成”的助手答案。相关边界见 [conversation.py 测试](../../tests/test_conversation.py) 和 [查询执行测试](../../tests/test_query_execution_core.py)。
 
@@ -88,7 +85,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 ## 统一编排器与 Agent Runtime
 
-`TrivaeApplication.query` 调用 `QueryOrchestrator.run`，直接进入统一 Agent Runtime（历史上的前置 Router 与 SoftPlanner 已移除），工具循环结束后按配置执行证据核验校准（`EvidenceAnswerCalibrator`）与严格终态校验。
+`TrivaeApplication.query` 调用 `QueryOrchestrator.run`，直接进入统一 Agent Runtime（历史上的前置 Router、SoftPlanner 与二次校准均已移除），工具循环结束后执行严格终态校验。
 
 Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上下文、工具适配、结果预算、取消、事件和最终合成边界。同一模型回合的多个工具调用计一轮；达到工具轮预算或共享证据池剩余空间低于安全阈值时，已发出的调用仍完成，之后切入无工具的最终合成。两种模型协议共用静态 `SYSTEM_PROMPT`，通过 `call_model_input_filter` 将预算与收尾提示临时放在本次输入末尾。Chat Completions 使用 system 消息，收尾时保留工具定义，由运行时钩子拦截违规调用。`chatgpt-plan` 使用 developer 消息，收尾时仍清空工具列表。前缀一致有利于缓存，实际命中量以提供方返回的 usage 为准。SDK 的绝对回合上限是独立失败边界。默认值和覆盖方式见 [配置指南](../guides/configuration.md#配置加载与模型profile)。流式客户端看到的是项目事件投影。
 
@@ -98,7 +95,7 @@ Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上
 
 `same_as` 仅指向此前可见的原文编号。复用要求消息身份、作者、转发和回复信息一致，同一分页起点的已展示正文覆盖当前预览，且引用表示更短。索引不能替代完整格式，显式回读锚点始终展示正文。新编号仍可引用。预算与可见性回归见[投影测试](../../tests/test_tool_result_budget.py)和[运行时测试](../../tests/test_runtime_budget_reliability.py)。
 
-实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[calibration.py](../../src/trivae/query/calibration.py)、[sqlite_reply_read.py](../../src/trivae/data/storage/sqlite_reply_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
+实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[empty_recovery.py](../../src/trivae/query/runtime/empty_recovery.py)、[sqlite_reply_read.py](../../src/trivae/data/storage/sqlite_reply_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
 
 讨论模式的默认索引保留命中、直接回复、被回复的原消息、带网址的消息、命中前后两条及这些参与者在窗口内的其他发言。其余普通邻居仅从索引收起，计入 `filtered_neighbors` 和上下文省略数。显式指定窗口或 `detail="full"` 可跳过这一步，仍受预算限制。相邻不同人的发言不一定相关，隔开较远又没有回复关系的补充也可能漏掉。
 
@@ -110,7 +107,7 @@ AnswerArtifact 将正文块、结论对应的 Evidence、Citation Binding 和局
 
 来源必须能解析到本轮实际获取的工具结果，并满足 ExecutionScope。显示元数据由可信记录补齐，不能由模型随意声明；旧轮次证据不能直接冒充本轮新来源。语义来源还区分 `supports`、`contradicts` 和 `context`，帮助表达证据与结论的关系。
 
-SDK 记录在预算裁剪后实际交给模型的消息编号。引用、回读和校准的证据索引共用这份可见范围。未展示的消息仍由宿主保存，猜测编号不能将其用作来源。编号按原始记录位置直接解析，裁剪后不重排。方括号内的 `[m1-1 … m1-50]` 仅表示显式列出的两个编号，逐个校验，不推断中间消息。
+SDK 记录在预算裁剪后实际交给模型的消息编号。引用与回读共用这份可见范围。未展示的消息仍由宿主保存，猜测编号不能将其用作来源。编号按原始记录位置直接解析，裁剪后不重排。方括号内的 `[m1-1 … m1-50]` 仅表示显式列出的两个编号，逐个校验，不推断中间消息。
 
 行内引用编译后，系统从正文引用过的讨论消息快照中提取原网址，去重后附在对应段落内，并保留同一个来源编号。长度限制和网址过滤仍生效。未被引用的邻居不会自动变成正文链接。网址归属可查，链接是否可用、分享者是否为作者、作品是否切题仍需看原文。
 
@@ -124,7 +121,7 @@ SDK 记录在预算裁剪后实际交给模型的消息编号。引用、回读�
 
 邻居先按距离和命中次序选定去重 ID，再由候选驱动主键回读，保留原有范围复核。转发缺口按 Canonical 版本、外层群及半开时间窗共用清单。每个读仓库最多保留全库和最近完成的受限范围各一份。按版本和范围合并进行中的扫描，范围不同的扫描可以并行。
 
-Trace 使用 Trivae 自有的规范化事件，记录 Runtime、工具、检索、证据校准、Finalizer 和会话提交。事件保留顺序、操作因果关系、错误归属及可用的耗时与 Usage；读取投影从事件历史推导终态，而非只相信一个成功标志。
+Trace 使用 Trivae 自有的规范化事件，记录 Runtime、工具、检索、Finalizer 和会话提交。事件保留顺序、操作因果关系、错误归属及可用的耗时与 Usage；读取投影从事件历史推导终态，而非只相信一个成功标志。
 
 Normal 和 Debug 使用不同采集策略；Debug 可以包含模型可见输入与证据细节，导出前应按实际数据检查。SDK 自带外部 tracing 在当前 Runtime 中显式关闭，但模型调用本身仍会把必要的问题、上下文和工具结果发送给所配置的 Provider。数据本地存储不等于离线推理。
 

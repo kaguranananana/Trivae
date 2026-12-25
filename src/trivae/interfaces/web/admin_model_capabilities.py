@@ -1,5 +1,3 @@
-"""从各服务商 /models 拉取并同步模型推理强度能力，不持有任何静态硬编码档位。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -37,13 +35,6 @@ CapabilityStatus = tuple[bool, tuple[str, ...], str | None, int | None]
 
 @dataclass(frozen=True)
 class FetchedCapabilities:
-    """保存/同步拉取结果。
-
-    - ``fetched=False``：远端拉取失败或未包含该模型；编辑同模型时保留已有能力。
-    - ``declared=False``：远端返回了模型 ID，但未提供任何推理强度元数据字段；不得据此抹掉已有配置。
-    - ``declared=True``：远端明确声明了可用推理强度集合（含显式空列表）。
-    """
-
     fetched: bool
     declared: bool = False
     supported: tuple[str, ...] = ()
@@ -183,8 +174,6 @@ async def resolve_profile_capabilities_for_save(
     manager_factory: Callable[[], ChatGPTAuthManager] = ChatGPTAuthManager,
     client_cls: type[AsyncOpenAI] = AsyncOpenAI,
 ) -> FetchedCapabilities:
-    """在获取目录写锁前拉取目标模型的推理强度能力，并对订阅模型执行账号目录核验。"""
-
     from .admin_model_probe import resolve_draft_api_key, validate_api_base_url
 
     if not isinstance(spec, dict) or set(spec) - {
@@ -263,8 +252,6 @@ async def resolve_profile_capabilities_for_save(
 
 
 def parse_optional_context_window_tokens(raw: object) -> int | None:
-    """解析可选的上下文窗口 token 数；留空返回 None，非法值报错。"""
-
     if raw is None:
         return None
     if isinstance(raw, bool):
@@ -286,8 +273,6 @@ def parse_optional_context_window_tokens(raw: object) -> int | None:
 
 
 def apply_context_window_override(entry: dict[str, Any], value: int | None) -> None:
-    """将表单显式指定的上下文窗口写入或清除出 entry.parameters。"""
-
     params = dict(entry.get("parameters") or {}) if isinstance(entry.get("parameters"), dict) else {}
     if value is None:
         params.pop("model_context_window_tokens", None)
@@ -300,8 +285,6 @@ def apply_context_window_override(entry: dict[str, Any], value: int | None) -> N
 
 
 def apply_capabilities_to_entry(entry: dict[str, Any], capabilities: FetchedCapabilities) -> bool:
-    """更新服务商明确声明的推理强度与上下文窗口至 capabilities，绝不覆盖手动 parameters。"""
-
     if not capabilities.fetched:
         return False
     changed = False
@@ -338,8 +321,6 @@ async def sync_catalog_capabilities(
     manager_factory: Callable[[], ChatGPTAuthManager] = ChatGPTAuthManager,
     client_cls: type[AsyncOpenAI] = AsyncOpenAI,
 ) -> dict[str, object]:
-    """带乐观锁并发拉取所有已就绪可选模型的 /models 推理强度，并原子更新模型目录。"""
-
     from .admin_models import _resolve_writable_target, _write_catalog, models_catalog_lock
 
     if not isinstance(revision, str) or not revision.strip():

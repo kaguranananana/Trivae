@@ -1,5 +1,3 @@
-"""独立派生的本地链接摘要缓存（SQLite），避免同 URL 重复触发外部 Fetch 消耗。"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -39,14 +37,10 @@ CREATE INDEX IF NOT EXISTS idx_link_digests_expires ON link_digests(expires_at_m
 
 
 def default_web_cache_path(database_path: Path) -> Path:
-    """派生与 Canonical Store 同目录的独立链接缓存库路径。"""
-
     return database_path.with_name(f"{database_path.stem}.web_cache.sqlite3")
 
 
 def normalize_web_url(raw_url: str) -> str:
-    """规范化 URL 用于缓存键去重：去 fragment、小写域名、清理常见追踪参数。"""
-
     parsed = urlsplit(raw_url.strip())
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower().rstrip(".")
@@ -64,8 +58,6 @@ def normalize_web_url(raw_url: str) -> str:
 
 @dataclass(frozen=True)
 class CachedWebPage:
-    """缓存命中的网页全文与元信息。"""
-
     normalized_url: str
     final_url: str
     title: str
@@ -75,15 +67,11 @@ class CachedWebPage:
 
 
 class LinkDigestCache:
-    """惰性建表的轻量链接缓存；未写入前绝不创建空数据库文件。"""
-
     def __init__(self, cache_path: Path, *, default_ttl_seconds: int = DEFAULT_LINK_CACHE_TTL_SECONDS) -> None:
         self.cache_path = cache_path.resolve()
         self.default_ttl_seconds = default_ttl_seconds
 
     def get(self, url: str, *, now_ms: int | None = None) -> CachedWebPage | None:
-        """只读查缓存，未建库或已过期返回 None。"""
-
         if not self.cache_path.is_file():
             return None
         key = normalize_web_url(url)
@@ -120,8 +108,6 @@ class LinkDigestCache:
         ttl_seconds: int | None = None,
         now_ms: int | None = None,
     ) -> CachedWebPage:
-        """写入或刷新缓存条目，顺手清理已过期记录。"""
-
         key = normalize_web_url(url)
         current_ms = int(time.time() * 1000) if now_ms is None else now_ms
         ttl = self.default_ttl_seconds if ttl_seconds is None else max(60, ttl_seconds)

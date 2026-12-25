@@ -1,5 +1,3 @@
-"""OpenAI-compatible Provider 传输观测、Chat Completions 适配与流式响应检查。"""
-
 from __future__ import annotations
 
 import inspect
@@ -34,16 +32,12 @@ _PROVIDER_RESPONSE_OBSERVER: ContextVar[Callable[[Mapping[str, object]], None] |
 
 
 def _safe_provider_identifier(value: object) -> str | None:
-    """只保留短的公开 provider 标识，拒绝把未知对象或异常正文写进 Trace。"""
-
     if not isinstance(value, str) or not value or len(value) > 256:
         return None
     return value
 
 
 def _provider_headers(stream: object) -> Mapping[str, object] | None:
-    """读取底层 HTTP response headers 的普通 mapping，不访问响应正文。"""
-
     response = getattr(stream, "response", None)
     headers = getattr(response, "headers", None)
     return headers if isinstance(headers, Mapping) else None
@@ -59,8 +53,6 @@ def _provider_transport_observation(
     completed: bool,
     exception_type: str | None = None,
 ) -> dict[str, object]:
-    """生成 Chat Completions transport 的 bounded 元数据，不复制 provider body。"""
-
     headers = _provider_headers(stream)
     request_id = None if headers is None else _safe_provider_identifier(headers.get("x-request-id"))
     status_code = getattr(getattr(stream, "response", None), "status_code", None)
@@ -80,8 +72,6 @@ def _provider_transport_observation(
 
 
 def _attach_api_error_fields(observation: dict[str, object], error: object) -> None:
-    """复用 SDK 已解析的公开分类字段；异常正文和完整响应不进入 Trace。"""
-
     for name, attr in (("error_code", "code"), ("error_type", "type")):
         identifier = _safe_provider_identifier(getattr(error, attr, None))
         if identifier is not None:
@@ -89,8 +79,6 @@ def _attach_api_error_fields(observation: dict[str, object], error: object) -> N
 
 
 def _provider_http_error_observation(error: APIStatusError, *, stream: bool) -> dict[str, object]:
-    """HTTP 在建立 stream 前被拒绝时，同样保存状态、请求 ID 和公开错误分类。"""
-
     observation = _provider_transport_observation(
         error,
         response_id=None,
@@ -106,8 +94,6 @@ def _provider_http_error_observation(error: APIStatusError, *, stream: bool) -> 
 
 
 class _ObservedProviderStream:
-    """透传 SDK stream，同时在结束边界保存 finish/status/id 的形状事实。"""
-
     def __init__(self, stream: Any) -> None:
         self._stream = stream
         self._chunk_count = 0
@@ -118,8 +104,6 @@ class _ObservedProviderStream:
 
     @property
     def response(self) -> object:
-        """保留 SDK 用来读取 x-request-id 的 response 属性。"""
-
         return getattr(self._stream, "response", None)
 
     def __aiter__(self) -> "_ObservedProviderStream":
@@ -151,16 +135,12 @@ class _ObservedProviderStream:
         return chunk
 
     async def aclose(self) -> Any:
-        """只关闭原始 stream；未完成时不猜测 finish_reason。"""
-
         close = getattr(self._stream, "aclose", None)
         if callable(close):
             return await close()
         return None
 
     def _report(self, *, completed: bool, exception_type: str | None = None) -> None:
-        """每个 provider attempt 只上报一次 bounded transport observation。"""
-
         if self._reported:
             return
         self._reported = True
@@ -180,7 +160,6 @@ class _ObservedProviderStream:
 
 
 def _provider_response_shape(response: object) -> dict[str, object]:
-    """投影模型 output 的类型/数量/文本空值，不保存任何正文。"""
     output = getattr(response, "output", ())
     shape: dict[str, object] = {
         "output_is_sequence": False, "output_item_count": 0, "output_item_types": [],
@@ -258,8 +237,6 @@ def _provider_response_shape(response: object) -> dict[str, object]:
 
 
 def _provider_response_observation(response: object) -> dict[str, object]:
-    """合并 SDK response 的公开 identity、usage 和 output shape。"""
-
     observation: dict[str, object] = {
         "response_id": _safe_provider_identifier(getattr(response, "response_id", None)),
         "request_id": _safe_provider_identifier(getattr(response, "request_id", None)),
@@ -270,8 +247,6 @@ def _provider_response_observation(response: object) -> dict[str, object]:
 
 
 def _chat_completion_transport_observation(response: object) -> dict[str, object]:
-    """投影非流式 Chat Completion 的公开 finish/status/id 字段。"""
-
     choices = getattr(response, "choices", ())
     first_choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
     finish_reason = getattr(first_choice, "finish_reason", None)
@@ -292,11 +267,7 @@ def _chat_completion_transport_observation(response: object) -> dict[str, object
 
 
 class _ObservedChatCompletionsModel(OpenAIChatCompletionsModel):
-    """在不改变 Agents SDK 行为的前提下捕获 provider response 边界。"""
-
     async def _fetch_response(self, *args: Any, **kwargs: Any) -> Any:
-        """包装 SDK 的 raw response/stream，只增加 bounded 诊断回调。"""
-
         stream = kwargs.get("stream")
         if stream is None and len(args) > 8:
             stream = args[8]
@@ -304,7 +275,6 @@ class _ObservedChatCompletionsModel(OpenAIChatCompletionsModel):
         try:
             response = await super()._fetch_response(*args, **kwargs)
         except APIStatusError as exc:
-            # 此时没有 provider_stream，不能依赖 _ObservedProviderStream.__anext__ 记录错误。
             if observer is not None:
                 observer(_provider_http_error_observation(exc, stream=stream is True))
             raise
@@ -318,8 +288,6 @@ class _ObservedChatCompletionsModel(OpenAIChatCompletionsModel):
 
 @dataclass(frozen=True)
 class CollectedChatCompletion:
-    """流式聚合后的 Chat Completions 公开结果，不含 SDK 原始对象。"""
-
     content: str | None
     model: str | None
     finish_reason: str | None
@@ -330,8 +298,6 @@ class CollectedChatCompletion:
 
 
 class ChatCompletionStreamError(RuntimeError):
-    """流式 Chat Completions 建连或读取失败，携带已脱敏的 transport 观测。"""
-
     def __init__(self, cause: Exception, transport: dict[str, object]) -> None:
         super().__init__(str(cause))
         self.cause = cause
@@ -339,7 +305,7 @@ class ChatCompletionStreamError(RuntimeError):
 
 
 class ChatStreamInterruptedError(RuntimeError):
-    """SSE 流在未收到 finish_reason 终态前即结束，拒绝把残缺内容当成成功结果。"""
+    pass
 
 
 def _stream_error_observation(
@@ -357,7 +323,6 @@ def _stream_error_observation(
 async def collect_chat_completion_stream(
     client: AsyncOpenAI, create_kwargs: Mapping[str, Any],
 ) -> CollectedChatCompletion:
-    """以标准 SSE stream=True 调用 Chat Completions，避免长耗时请求撞反向代理读超时。"""
     kwargs: dict[str, Any] = dict(create_kwargs)
     kwargs["stream"] = True
     if "stream_options" not in kwargs and ChatCmplHelpers.is_openai(client):
@@ -434,7 +399,6 @@ async def collect_chat_completion_stream(
 async def complete_chat_text(
     client: AsyncOpenAI, prompt: str, request_projection: dict[str, object]
 ) -> CompletionResult:
-    """保留请求投影作观测，剔除本地元数据后以流式 Chat Completions 发送相同参数。"""
     create_kwargs: dict[str, Any] = dict(request_projection)
     provider, model, json_mode = create_kwargs.pop("provider"), create_kwargs["model"], create_kwargs.pop("json_mode")
     if create_kwargs.get("reasoning_effort") is None:
@@ -481,7 +445,6 @@ async def complete_responses_text(
     try:
         response, transport = await model.collect_response(payload)
     except ChatGPTResponsesError as exc:
-        # 错误观测使用同一安全元数据，供 Router/Planner 的原 failure contract 归因。
         exc.completion_observation = CompletionObservation(
             provider=provider, model=model.model, request=projection,
             latency_ms=(perf_counter() - started) * 1000, transport=exc.safe_observation,

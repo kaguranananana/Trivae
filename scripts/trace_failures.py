@@ -1,4 +1,3 @@
-"""Read only finished (or stalled) text traces. Never export prompts, arguments or user IDs."""
 from __future__ import annotations
 
 import json
@@ -36,7 +35,6 @@ def scan(directory: Path, since_ns: int) -> dict[str, object]:
     reports = []
     unreadable = []
     next_since = now - 900 * 10**9
-    # Overlap the stall window so a process killed before the terminal append is still observed.
     for path in directory.glob("trace-*.log"):
         if not re.fullmatch(r"trace-[a-f0-9]{32}", path.stem) or path.is_symlink():
             continue

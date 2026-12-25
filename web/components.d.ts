@@ -12,15 +12,12 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AssistantTurn: typeof import('./src/components/chat/AssistantTurn.vue')['default']
-    BlockPlan: typeof import('./src/components/chat/BlockPlan.vue')['default']
-    BlockRoute: typeof import('./src/components/chat/BlockRoute.vue')['default']
     BlockThinking: typeof import('./src/components/chat/BlockThinking.vue')['default']
     BlockTool: typeof import('./src/components/chat/BlockTool.vue')['default']
     ChatComposer: typeof import('./src/components/composer/ChatComposer.vue')['default']
     ConversationSidebar: typeof import('./src/components/sidebar/ConversationSidebar.vue')['default']
     ProcessHeader: typeof import('./src/components/chat/ProcessHeader.vue')['default']
     SourcesBlock: typeof import('./src/components/chat/SourcesBlock.vue')['default']
-    SourceScopeSidebar: typeof import('./src/components/sidebar/SourceScopeSidebar.vue')['default']
     TraceFooter: typeof import('./src/components/chat/TraceFooter.vue')['default']
   }
 }

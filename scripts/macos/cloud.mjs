@@ -1,4 +1,3 @@
-// Private Mac launcher. Only the local user's Unix socket can issue browser activation tickets.
 import { spawn } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -19,8 +18,6 @@ const maxTickets = 16
 const tokenPattern = /^[a-f0-9]{64}$/
 const random = () => randomBytes(32).toString('hex')
 
-// Exchange the server-side password for a short-lived upstream cookie over SSH.
-// It stays in the proxy. No forwarded TCP listener or password on the Mac.
 const remote = `cd /opt/trivae && .venv/bin/python -u -c '
 import json, sys, http.client
 from pathlib import Path
@@ -137,7 +134,6 @@ if (!initialKey) {
     document.open()
     document.write(html)
     document.close()
-    // document.open() 会清空已有事件监听，必须在 document.close() 后绑定跨标签登出同步。
     window.addEventListener('storage', onLogoutSync)
   }).catch(() => {
     document.body.textContent = '云端暂时不可用，请稍后刷新。'

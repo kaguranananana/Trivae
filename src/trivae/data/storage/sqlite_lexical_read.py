@@ -1,5 +1,3 @@
-"""SQLite FTS5 词法索引就绪校验与命中查询。"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -55,8 +53,6 @@ def _lexical_ready_fingerprint(
     *,
     schema_version: int,
 ) -> tuple[object, ...] | None:
-    """用 O(1) schema_version 与元数据指纹验证派生词法索引未变，避免 trace/会话写入触发全表 COUNT(*)。"""
-
     tables = {
         str(row[0])
         for row in connection.execute(
@@ -94,8 +90,6 @@ def _is_verified_incremental_advance(
     cached_fp: tuple[object, ...],
     current_fp: tuple[object, ...],
 ) -> bool:
-    """同 schema 下若词法水位与触发器计数同步单调推进，免重跑三表全量 COUNT(*)。"""
-
     if len(cached_fp) < 9 or len(current_fp) < 9:
         return False
     cached_schema, cached_rev, cached_strategy, cached_proj, _, _, cached_fwd, _, _ = cached_fp[:9]
@@ -133,8 +127,6 @@ def _is_verified_incremental_advance(
 
 
 def _count_fts_rows(connection: sqlite3.Connection) -> int:
-    """读取 FTS5 shadow docsize 表计数（避免虚拟表全量解包正文），缺失时回退虚拟表计数。"""
-
     try:
         row = connection.execute("SELECT COUNT(*) AS total FROM messages_fts_docsize").fetchone()
     except sqlite3.OperationalError:
@@ -152,8 +144,6 @@ def ensure_lexical_ready(
     shared_fingerprint: list[tuple[object, ...] | None] | None = None,
     shared_lock: threading.Lock | None = None,
 ) -> None:
-    """显式区分 index 缺失、stale 与 canonical data 问题，不做 LIKE 降级。"""
-
     data_version = _connection_data_version(connection) if ready_cache is not None else 0
     total_changes = connection.total_changes if ready_cache is not None else 0
     schema_version = _connection_schema_version(connection) if ready_cache is not None else 0
@@ -200,8 +190,6 @@ def ensure_lexical_ready(
     if table is None:
         raise LexicalIndexError("messages_fts is unavailable; rebuild the derived index first")
 
-    # rebuild 归一化 strategy 必须与 read 侧完全一致；不一致说明索引是旧策略
-    # 产物（例如未做 CJK bigram 的 unicode61 原文索引），必须显式要求 rebuild。
     meta_table = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trivae_derived_meta'"
     ).fetchone()
@@ -219,7 +207,6 @@ def ensure_lexical_ready(
             f" (expected {FTS_TOKENIZER_STRATEGY_ID}, found {observed})"
         )
 
-    # 策略版本承诺单字索引存在；缺失时显式要求重建，不能静默返回假零条。
     if connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_han_fts'"
     ).fetchone() is None:
@@ -279,7 +266,6 @@ def ensure_lexical_ready(
         metadata.get("canonical_message_count_revision"),
     )
     if ready_cache is not None:
-        # 校验期间若并发写推高了 data_version，记 -1 强制下次走 O(1) 指纹复核而不重跑全表扫描。
         cached_dv = data_version if _connection_data_version(connection) == data_version else -1
         ready_cache[0] = (cached_dv, total_changes, fingerprint)
     if shared_fingerprint is not None and shared_lock is not None:
@@ -288,9 +274,6 @@ def ensure_lexical_ready(
 
 
 def lexical_match_union(query: LexicalQuery, *, scored: bool) -> tuple[str, list[object]]:
-    """按查询形态选择主索引；普通/转发共用既有Scope SQL与事实恢复。"""
-
-    # 每个独立单字 term 都在既有 Han 索引匹配；其他词仍使用原短语及 BM25。
     han_terms = tuple(term for term in query.terms if is_single_han_term(term))
     regular_terms = tuple(term for term in query.terms if not is_single_han_term(term))
     index_table = "messages_fts" if regular_terms else "messages_han_fts"
@@ -298,7 +281,6 @@ def lexical_match_union(query: LexicalQuery, *, scored: bool) -> tuple[str, list
     han_filter = ""
     match_parameters: list[object] = [match]
     if regular_terms and han_terms:
-        # 先按常规词排序，再用同一消息身份求交；不在零命中后补查或改变其他词的排序。
         han_filter = (
             "AND f.internal_message_id IN (SELECT internal_message_id FROM messages_han_fts "
             "WHERE messages_han_fts MATCH ?)"
@@ -313,7 +295,6 @@ def lexical_match_union(query: LexicalQuery, *, scored: bool) -> tuple[str, list
         )
     branches = []
     for table in ("messages", "forwarded_messages"):
-        # 表名来自内部固定枚举；query、scope 和 ID 始终使用参数绑定。
         branches.append(
             f"""
             SELECT {columns}
@@ -341,8 +322,6 @@ def count_lexical_hits(
     shared_fingerprint: list[tuple[object, ...] | None] | None = None,
     shared_lock: threading.Lock | None = None,
 ) -> int:
-    """统计普通消息与各转发位置的命中，重复转发不会被正文或 source ID 合并。"""
-
     with _read_snapshot(connection):
         ensure_lexical_ready(
             connection,
@@ -370,8 +349,6 @@ def read_lexical_hits(
     shared_fingerprint: list[tuple[object, ...] | None] | None = None,
     shared_lock: threading.Lock | None = None,
 ) -> tuple[MessageHit, ...]:
-    """FTS 只提供候选 ID/score，所有证据正文重新从 canonical root JSON 恢复。"""
-
     with _read_snapshot(connection):
         ensure_lexical_ready(
             connection,
@@ -388,7 +365,6 @@ def read_lexical_hits(
                 sql + " ORDER BY lexical_score ASC, timestamp ASC, missing_seq ASC, order_seq ASC, internal_message_id ASC LIMIT ?",
                 [*params, search.limit],
             ).fetchall())
-        # BM25 分数不能跨查询直接比较。按各路名次轮流取，水合前去重并应用同一个 limit。
         rows: list[sqlite3.Row] = []
         matched: dict[str, tuple[str, ...]] = {}
         for group in zip_longest(*batches):
@@ -402,7 +378,6 @@ def read_lexical_hits(
             if len(rows) == query.limit:
                 break
         hits: list[MessageHit] = []
-        # 批量水合普通消息（每批 400 条），消除高达 1,000–2,000 次 N+1 单行 SELECT。
         ordinary_ids = [
             str(row["internal_message_id"])
             for row in rows
@@ -445,8 +420,6 @@ def count_direct_replies_for_messages(
     messages: Sequence[MessageProjection],
     scope: ScopeFilters,
 ) -> dict[str, int]:
-    """用已有覆盖索引 idx_messages_session_reply 批量统计原生消息的直接回复数。"""
-
     by_session: dict[str, dict[str, list[str]]] = {}
     for message in messages:
         if message.forward is not None or not message.source_message_id:

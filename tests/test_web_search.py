@@ -1,5 +1,3 @@
-"""联网搜索/抓取、链接缓存、双源引用校验与前台日报 API 行为测试。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -168,11 +166,9 @@ class WebSearchClientAndCacheTests(unittest.TestCase):
             search_env = asyncio.run(search_tool.invoke_async(WebSearchInput(query="antigravity tun", limit=5), scope))
             self.assertEqual(search_env.status, "ok")
             assert isinstance(search_env.data, WebSearchResult)
-            # 127.0.0.1 result must be filtered out
             self.assertEqual(len(search_env.data.hits), 1)
             self.assertEqual(search_env.data.hits[0].site_name, "docs.example.com")
 
-            # X status URL uses fxtwitter fast path
             x_env = asyncio.run(fetch_tool.invoke_async(WebFetchInput(url="https://x.com/dev/status/123456?s=20"), scope))
             self.assertEqual(x_env.status, "ok")
             assert isinstance(x_env.data, WebFetchResult)
@@ -180,14 +176,12 @@ class WebSearchClientAndCacheTests(unittest.TestCase):
             self.assertIn("引用 @tester", x_env.data.text)
             self.assertFalse(x_env.data.from_cache)
 
-            # Second fetch of same X URL (different tracking params) hits local cache without HTTP
             call_count_before = len(calls)
             x_env2 = asyncio.run(fetch_tool.invoke_async(WebFetchInput(url="https://x.com/dev/status/123456?t=999"), scope))
             self.assertEqual(len(calls), call_count_before)
             assert isinstance(x_env2.data, WebFetchResult)
             self.assertTrue(x_env2.data.from_cache)
 
-            # Fallback from fxtwitter 404 to TinyFish Fetch
             fb_env = asyncio.run(fetch_tool.invoke_async(WebFetchInput(url="https://x.com/404tweet/status/999"), scope))
             self.assertEqual(fb_env.status, "ok")
             assert isinstance(fb_env.data, WebFetchResult)
@@ -226,7 +220,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         scope = ExecutionScope()
         record = self._web_search_record(scope)
 
-        # Grounded fact section with [w1-1] + uncited recommendation section passes strict finalization!
         good_answer = (
             "### 原因说明\n"
             "官方文档指出旧版需要通过 TUN 路由系统流量，详情见 https://docs.example.com/proxy [w1-1]。\n\n"
@@ -242,7 +235,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         self.assertEqual(projected_src["kind"], "web")
         self.assertEqual(projected_src["url"], "https://docs.example.com/proxy")
 
-        # Hallucinated URL is rejected in strict mode and stripped in graceful recovery!
         hallucinated_url_answer = (
             "### 原因说明\n"
             "官方说明见 https://docs.example.com/proxy [w1-1]，另见 https://fake.example.org/nonexistent 。"
@@ -257,27 +249,21 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         self.assertNotIn("fake.example.org", recovered.artifact.answer_text)
         self.assertIn("https://docs.example.com/proxy[[cite:1]]", recovered.artifact.answer_text)
 
-        # Tightly adjacent URL + [w1-1] without whitespace also validates cleanly
         tight_answer = "### 原因说明\n详情见 https://docs.example.com/proxy[w1-1]。"
         tight_artifact = finalize_answer(tight_answer, run_id="run-1", tool_results=(record,), scope=scope)
         self.assertIn("https://docs.example.com/proxy[[cite:1]]", tight_artifact.answer_text)
 
-        # Fabricated handle still fails strict finalization
         fake_handle_answer = "### 结论\n瞎编来源 [w1-99]。"
         with self.assertRaises(AnswerFinalizationError) as ctx2:
             finalize_answer(fake_handle_answer, run_id="run-1", tool_results=(record,), scope=scope)
         self.assertEqual(ctx2.exception.code, "UNRESOLVED_SOURCE_HANDLE")
 
-    def test_review_regressions_calibration_utf8_budget_url_validation_and_empty_web(self) -> None:
-        from trivae.query.calibration_evidence import _index_tool_results
+    def test_review_regressions_utf8_budget_url_validation_and_empty_web(self) -> None:
         from trivae.web_search.client import _format_fxtwitter_tweet
 
         scope = ExecutionScope()
         record = self._web_search_record(scope)
 
-        # 1. Calibration evidence index preserves [wN-K] prefix and claims candidate allows uncited advice in web mode
-        evidence_idx = _index_tool_results((record,))
-        self.assertEqual(evidence_idx.structured_entries[0][0], "w1-1")
         claims_json = json.dumps(
             {
                 "claims": [
@@ -287,30 +273,27 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
             },
             ensure_ascii=False,
         )
-        calibrated = finalize_answer(claims_json, run_id="run-1", tool_results=(record,), scope=scope)
-        self.assertIn("https://docs.example.com/proxy[[cite:1]]", calibrated.answer_text)
-        self.assertIn("个人使用先按月试用", calibrated.answer_text)
+        finalized = finalize_answer(claims_json, run_id="run-1", tool_results=(record,), scope=scope)
+        self.assertIn("https://docs.example.com/proxy[[cite:1]]", finalized.answer_text)
+        self.assertIn("个人使用先按月试用", finalized.answer_text)
 
-        # 2. Malformed IPv6 / invalid port raises WebSearchError (never raw ValueError)
         for bad_url in ("http://[::1/", "http://example.com:PORT/api", "http://example.com:99999/"):
             with self.assertRaises(WebSearchError) as err_ctx:
                 validate_public_http_url(bad_url)
             self.assertEqual(err_ctx.exception.error_code, "INVALID_WEB_URL")
 
-        # 3. FxTwitter malicious tweet.url falls back to validated original_url
         _, safe_final, _ = _format_fxtwitter_tweet(
             {"tweet": {"text": "hello", "url": "javascript:alert(1)", "author": {"screen_name": "demo"}}},
             "https://x.com/demo/status/123",
         )
         self.assertEqual(safe_final, "https://x.com/demo/status/123")
 
-        # 4. UTF-8 byte-accurate web_page budget truncation retains thousands of Chinese chars (not 200)
         chinese_fetch = WebFetchResult(
             url="https://docs.example.com/cn",
             final_url="https://docs.example.com/cn",
             title="中文技术文档",
             site_name="docs.example.com",
-            text="这是一段中文技术文档正文。" * 800,  # ~9600 chars (~28.8KB UTF-8)
+            text="这是一段中文技术文档正文。" * 800,
             fetched_at="2026-12-21T12:00:00+00:00",
         )
         fetch_env = ToolEnvelope(status="ok", data=chinese_fetch, meta={"truncated": False}, error=None)
@@ -323,7 +306,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         self.assertGreater(len(projected_text), 4000)
         self.assertLessEqual(len(json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 18000)
 
-        # 5. Pure empty web_search returns valid no_result AND still rejects fabricated URLs
         empty_env = ToolEnvelope(
             status="ok",
             data=WebSearchResult(query="nonexistent", hits=()),
@@ -348,7 +330,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         from trivae.digest.mail import MailSettings
         from trivae.interfaces.digest_cli import resolve_scheduled_delivery_day
 
-        # 1. Cache keeps resource-selecting ?ref= distinct while still dropping utm_source
         self.assertNotEqual(
             normalize_web_url("https://github.com/org/repo?ref=v1"),
             normalize_web_url("https://github.com/org/repo?ref=v2"),
@@ -358,8 +339,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
             normalize_web_url("https://docs.example.com/proxy"),
         )
 
-        # 2. Evidence URL verification does NOT allow extra ?ref=other or #frag, accepts canonical host case/default port,
-        #    and exposes snippet URLs to frontend projection.
         scope = ExecutionScope()
         snippet_hit = WebSearchHit(
             position=1,
@@ -388,7 +367,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         projected_src = project_source_summary(answer_source_summaries(canon_ok)[0])
         self.assertIn("https://mirror.example.com/guide", projected_src["urls"])
 
-        # 3. Overlong (>2000 char) hallucinated URL fails strict validation AND is stripped in recovery
         long_fake = "https://fake.example.org/" + ("a" * 2010)
         long_answer = f"官方见 https://docs.example.com/proxy [w1-1]，伪造 {long_fake} 。"
         with self.assertRaises(AnswerFinalizationError) as long_err:
@@ -400,7 +378,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         self.assertNotIn("fake.example.org", recovered_long.artifact.answer_text)
         self.assertIn("https://docs.example.com/proxy[[cite:1]]", recovered_long.artifact.answer_text)
 
-        # 4. TinyFish HTTP 200 error / missing-results payloads raise WebSearchError (never verified empty no_result)
         for body, expected_code in (
             ({"error": "upstream failed"}, "WEB_SEARCH_UPSTREAM_ERROR"),
             ({"results": [], "error": ""}, "WEB_SEARCH_UPSTREAM_ERROR"),
@@ -423,7 +400,6 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
         )
         self.assertEqual(asyncio.run(empty_client.search("x")).hits, ())
 
-        # 5. Cross-day persistent catch-up (morning < 22:00) targets yesterday, leaving tonight's 22:00 slot intact
         morning = datetime(2026, 12, 21, 9, 0, tzinfo=TIMEZONE)
         evening = datetime(2026, 12, 21, 22, 0, tzinfo=TIMEZONE)
         self.assertEqual(str(resolve_scheduled_delivery_day(morning, scheduled_hour=22)), "2026-12-20")
@@ -516,7 +492,6 @@ class WebDigestApiTests(unittest.TestCase):
                     self.assertEqual(empty.json(), {"items": []})
                     self.assertFalse((Path(tmp) / "trivae.digest.sqlite3").exists())
 
-                    # Seed one real digest run + report.json
                     run_id = "20261221-220000-abc12345"
                     run_dir = Path(tmp) / "digests" / run_id
                     run_dir.mkdir(parents=True)
@@ -566,7 +541,6 @@ class WebDigestApiTests(unittest.TestCase):
                     self.assertEqual(detail["items"][0]["sources"][0]["speaker"], "alice")
                     self.assertEqual(detail["items"][0]["session_ids"], ["qq:10001"])
 
-                    # Traversal rejected
                     self.assertEqual(client.get("/api/digests/..%2Fsecret").status_code, 404)
 
 

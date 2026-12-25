@@ -1,5 +1,3 @@
-"""OneBot 11 私聊合并转发问答执行器与共享转发/问答辅助函数。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -66,8 +64,6 @@ __all__ = [
 
 @dataclass(frozen=True)
 class PrivateQuestionRequest:
-    """命中白名单私聊提问事件后的标准化请求。"""
-
     user_id: str
     self_id: str
     question: str
@@ -81,8 +77,6 @@ def parse_id_allowlist(
     env_name: str,
     label: str,
 ) -> frozenset[str] | None:
-    """解析 CLI 或环境变量中的逗号分隔正整数 QQ/群号白名单。"""
-
     if cli_values is None and env_value is None:
         return None
     raw_items: list[str] = []
@@ -128,8 +122,6 @@ def _extract_private_question(event: Mapping[str, Any]) -> str:
 
 
 def format_query_result(result: QueryResult, *, max_chars: int = MAX_QQ_REPLY_CHARS) -> str:
-    """提取纯最终回答并去除行内 `[[cite:N]]` 标记，按上限安全截断。"""
-
     answer = strip_injected_inline_citations(result.final_answer or "").strip()
     if not answer:
         if result.finalization_error is not None:
@@ -175,8 +167,6 @@ async def run_trivae_query(
 
 
 class OneBotPrivateReplyHandler:
-    """只响应显式白名单 QQ 号的私聊提问，复用 TrivaeApplication.query 经同一 WS 发回合并转发卡片。"""
-
     def __init__(
         self,
         *,
@@ -216,8 +206,6 @@ class OneBotPrivateReplyHandler:
         return self._application
 
     def cancel_for_client(self, action_client: OneBotWsActionClient) -> int:
-        """WS 断连时取消绑定在该连接上的在途私聊查询并立即释放同用户锁。"""
-
         cancelled = 0
         for task, (client, user_id, token) in list(self._tasks.items()):
             if client is not action_client:
@@ -249,8 +237,6 @@ class OneBotPrivateReplyHandler:
         return self.allowed_user_ids
 
     def matches_private_event(self, event: Mapping[str, Any]) -> PrivateQuestionRequest | None:
-        """若为白名单用户的有效私聊提问，返回标准化请求；否则返回 None。"""
-
         if event.get("post_type") != "message" or event.get("message_type") != "private":
             return None
         allowed_users = self._effective_allowed_users()
@@ -280,8 +266,6 @@ class OneBotPrivateReplyHandler:
         on_replied: Callable[[], None] | None = None,
         on_error: Callable[[], None] | None = None,
     ) -> bool:
-        """异步派发私聊查询与合并转发回发，不阻塞同连接上的群消息实时入库。"""
-
         matched = self.matches_private_event(event)
         if matched is None:
             return False

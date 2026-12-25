@@ -1,5 +1,3 @@
-"""运行时控制面 SQLite 持久化（伴生库 ``<db_name>.control.sqlite3``）。"""
-
 from __future__ import annotations
 
 import json
@@ -100,8 +98,6 @@ def _merge_config(current: RuntimeControlConfig, patch: Mapping[str, Any]) -> Ru
 
 
 class RuntimeControlStore:
-    """伴生控制面 SQLite 存储：动态配置、每日回复配额与系统运行事件。"""
-
     def __init__(self, database_path: Path) -> None:
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
@@ -120,8 +116,6 @@ class RuntimeControlStore:
         return cls(default_control_database_path(canonical_database_path))
 
     def read_config(self) -> RuntimeControlConfig:
-        """基于 SQLite data_version 缓存读取最新配置，跨进程写入后自动刷新。"""
-
         with self._lock:
             self._ensure_open()
             data_version = int(self._connection.execute("PRAGMA data_version").fetchone()[0])
@@ -139,8 +133,6 @@ class RuntimeControlStore:
         validate_models: bool = True,
         environ: Mapping[str, str] | None = None,
     ) -> RuntimeControlConfig:
-        """原子保存控制面配置并递增版本号。"""
-
         return self._write_config(config, validate_models=validate_models, environ=environ)
 
     def update_config(
@@ -150,8 +142,6 @@ class RuntimeControlStore:
         validate_models: bool = True,
         environ: Mapping[str, str] | None = None,
     ) -> RuntimeControlConfig:
-        """在同一 BEGIN IMMEDIATE 写事务内读取、合并、校验并提交控制面配置，防止并发更新丢失。"""
-
         if not isinstance(patch, Mapping):
             raise RuntimeControlError("config patch must be an object")
         return self._write_config(patch, validate_models=validate_models, environ=environ)
@@ -198,7 +188,6 @@ class RuntimeControlStore:
                     """,
                     (version, payload, now),
                 )
-            # 其他连接可能已再次提交，下一次读取时再采样 data_version。
             self._cached_data_version = None
             self._cached_config = None
             return replace(config, version=version, updated_at=now)
@@ -212,8 +201,6 @@ class RuntimeControlStore:
         user_limit: int | None,
         date_key: str | None = None,
     ) -> tuple[bool, str | None]:
-        """原子校验并累加单日群/用户回复次数，超限时返回拒绝原因。"""
-
         day = date_key or today_date_key()
         now = _now_iso()
         with self._lock:
@@ -303,8 +290,6 @@ class RuntimeControlStore:
         message: str,
         detail: Mapping[str, Any] | None = None,
     ) -> None:
-        """记录精简系统运行事件，自动裁剪超出上限的历史条目。"""
-
         safe_level = level if level in _VALID_EVENT_LEVELS else "info"
         now_ms = int(time.time() * 1000)
         detail_json = None if detail is None else json.dumps(detail, ensure_ascii=False, sort_keys=True)
@@ -393,8 +378,6 @@ class RuntimeControlStore:
 
 
 def read_control_config_readonly(control_db: Path) -> RuntimeControlConfig | None:
-    """以只读 URI 读取伴生控制库配置，绝不创建空库或触发 WAL/DDL 写入。"""
-
     if not control_db.is_file():
         return None
     with closing(sqlite3.connect(control_db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:

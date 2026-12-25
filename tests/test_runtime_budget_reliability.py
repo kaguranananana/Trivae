@@ -1,5 +1,3 @@
-"""预算失败、SDK 协议闭合及 Collector 中断的确定性回归；不发送真实请求。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -45,8 +43,6 @@ from trivae.retrieval.structured import Coverage, LexicalQuery, MessageHit, Retr
 
 
 class SearchFixture:
-    """第二次返回无法裁剪的元数据，隔离真实失败形态中的结构性开销。"""
-
     name = "search_messages"
 
     def __init__(self):
@@ -68,12 +64,10 @@ class SearchFixture:
 
 
 def _request():
-    """工具与可信 scope 固定，不调用 Router/Planner。"""
     return AgentRunRequest("读取证据", ExecutionScope(max_results=5), available_capabilities=("search_messages",))
 
 
 def test_projection_accounting_includes_its_own_metrics():
-    """公开估算必须等于完整 UTF-8 payload 的 byte/ratio，而不是少计 metrics。"""
     envelope = ToolEnvelope("ok", None, {}, None)
     record = build_tool_result_record(run_id="run", tool_call_id="run/tool-call/1",
                                      tool_result_id="run/tool-call/1/result", tool_name="search_messages",
@@ -84,7 +78,6 @@ def test_projection_accounting_includes_its_own_metrics():
 
 
 def test_134_tokens_rejected_before_capability_executes():
-    """严格对应旧故障余额：预留虽非零，但不足以返回合法结构。"""
     tool = SearchFixture()
     registry = CapabilityRegistry()
     registry.register(tool)
@@ -104,7 +97,6 @@ def test_134_tokens_rejected_before_capability_executes():
 
 
 def test_exact_reservation_limit_and_parallel_release():
-    """准入边界允许刚好放下，多个在途预留不会超卖或漏退。"""
     policy = ToolResultBudgetConfig(fallback_run_tool_evidence_budget=600).new_policy()
     first = policy.begin_call(minimum_budget=200, maximum_budget=200)
     second = policy.begin_call(minimum_budget=400)
@@ -122,7 +114,6 @@ def test_exact_reservation_limit_and_parallel_release():
 
 @pytest.mark.parametrize("traced", [False, True])
 def test_same_round_budget_stop_closes_all_calls_and_preserves_citations(tmp_path, traced):
-    """本轮发生真实投影失败后，后续能力不执行，但每个 Tool Call 都有 SDK 响应。"""
     tool = SearchFixture()
     registry = CapabilityRegistry()
     registry.register(tool)
@@ -162,7 +153,6 @@ def test_same_round_budget_stop_closes_all_calls_and_preserves_citations(tmp_pat
                                                              "TOOL_RESULT_BUDGET_EXHAUSTED"]
     assert [event.type for event in events].count("finalizing") == 1
     assert next(event for event in events if event.type == "finalizing").budget_kind == "tool_result_tokens"
-    # SDK 下一轮真实输入必须包含全部三个调用结果，并保持 tools/tool_choice 不变以维持前缀缓存。
     assert len(model.calls) == 2
     assert len(model.calls[-1].tools) == len(model.calls[0].tools)
     assert model.calls[-1].model_settings.tool_choice is None
@@ -190,7 +180,6 @@ def test_same_round_budget_stop_closes_all_calls_and_preserves_citations(tmp_pat
 
 
 def test_insufficient_whole_batch_fails_before_any_capability():
-    """控制结果也装不下时拒绝整轮，禁止发送缺少结果的下一轮模型请求。"""
     tool = SearchFixture()
     registry = CapabilityRegistry()
     registry.register(tool)
@@ -208,15 +197,12 @@ def test_insufficient_whole_batch_fails_before_any_capability():
 
 
 def test_low_residual_budget_after_evidence_triggers_early_finalizing_within_pool():
-    """已有有效证据且余额不足以支撑安全下一轮时提前切入 finalizing，既避免后续多并发崩溃又严格守住共享池上限。"""
     tool = SearchFixture()
     registry = CapabilityRegistry()
     registry.register(tool)
     final = json.dumps({"claims": [{"text": "已核实的证据正文", "finding": "证据存在",
                                    "criterion": "原消息", "sufficiency": "sufficient",
                                    "sources": ["m1-1"], "limitations": []}], "limitations": []})
-    # 第 1 轮返回有效证据（约消耗 ~430 tokens），在 1_400 总预算下余额 ~970 < 1_200 提前切入 finalizing；
-    # 不会再给模型开放工具去发起下一轮并发调用，且所有工具结果严格入账并 <= 1_400。
     model = ScriptedModel([
         ModelStep(output=[function_call("search_messages", {"keyword": "evidence"}, call_id="r1-0")]),
         ModelStep(output=[assistant_message(final)]),
@@ -241,7 +227,6 @@ def test_low_residual_budget_after_evidence_triggers_early_finalizing_within_poo
 @pytest.mark.parametrize("cause,code", [(ToolResultProjectionError("minimum cannot fit"), "TOOL_RESULT_PROJECTION_ERROR"),
                                       (ToolResultBudgetExhausted("pool empty"), "TOOL_RESULT_BUDGET_EXHAUSTED")])
 def test_sdk_user_error_retains_budget_cause(monkeypatch, cause, code):
-    """真实 SDK 的 UserError 包装形态仍归入 budget，保留包装类型与根因类型。"""
     wrapped = UserError("SDK tool failed")
     wrapped.__cause__ = cause
 
@@ -260,7 +245,6 @@ def test_sdk_user_error_retains_budget_cause(monkeypatch, cause, code):
 
 
 def test_usage_aggregate_preserves_unknown_fields():
-    """某响应/字段未知时保留已知下界，不把 unknown 当零加入总量。"""
     assert aggregate_usage([{"input_tokens": 10}, {"input_tokens": 20}]) == {"input_tokens": 30}
     assert aggregate_usage([{"input_tokens": 10}, None]) == {
         "known_input_tokens": 10, "responses_without_usage": 1}
@@ -274,7 +258,6 @@ def test_usage_aggregate_preserves_unknown_fields():
 @pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("missing", [False, True])
 def test_collector_counts_completed_tools_and_aggregates_usage(tmp_path, interrupted, missing):
-    """真实两工具轮、同轮两调用、最终综合第三模型轮；同时覆盖中断与缺失 Usage。"""
     calls = tuple(RuntimeToolCall("search_messages", "ok", tool_call_id=f"tool-{i}", round=round_number)
                   for i, round_number in enumerate((1, 1, 2)))
     usage = aggregate_usage([{"input_tokens": 10}, None if missing else {"input_tokens": 20},
@@ -324,7 +307,6 @@ def test_collector_counts_completed_tools_and_aggregates_usage(tmp_path, interru
 
 
 def test_control_only_batch_skips_all_capabilities_and_cannot_claim_zero_results():
-    """预算只能返回控制结构时完全不检索，缺少证据的 no_result 不能通过 Finalizer。"""
     tool = SearchFixture()
     registry = CapabilityRegistry()
     registry.register(tool)
@@ -345,7 +327,6 @@ def test_control_only_batch_skips_all_capabilities_and_cannot_claim_zero_results
 
 
 def test_observer_failure_at_terminal_uses_authoritative_usage_once(tmp_path):
-    """observer 在终态出错也保留底层累计用量，不再把 per-response usage 加第二遍。"""
     class Runtime:
         async def stream(self, request):
             yield RuntimeEvent("turn_started", "test", "fixture", 1, tool_round=3, run_id="run")
@@ -368,7 +349,6 @@ def test_observer_failure_at_terminal_uses_authoritative_usage_once(tmp_path):
 
 
 def test_sdk_incomplete_response_preserves_known_usage_lower_bound():
-    """SDK 第二响应未完成时，第一响应的用量仍保留，但不冒充整个 Run 总量。"""
     registry = CapabilityRegistry()
     registry.register(SearchFixture())
     model = ScriptedModel([
@@ -387,7 +367,6 @@ def test_sdk_incomplete_response_preserves_known_usage_lower_bound():
 
 
 def test_parallel_temporal_windows_each_receive_evidence_within_original_pool(tmp_path):
-    """同轮多个时间窗在共享 16k 预算中均分得到正文，不被先执行者独占。"""
     from tests.test_ingestion import make_message, write_export
     from trivae.capabilities.recent_messages import RecentMessagesCapability
     from trivae.capabilities.tools import RecentMessagesTool
@@ -479,7 +458,6 @@ def test_parallel_temporal_windows_each_receive_evidence_within_original_pool(tm
     ],
 )
 def test_runtime_tool_completion_preserves_canonical_limitations(tmp_path, status, limitations):
-    """Runtime 的 canonical ToolResult 限制必须进入同一 Trace 事件。"""
     from trivae.query.evidence import ToolResultRecord
     from trivae.query.runtime.contracts import RuntimeEvent, RuntimeResult, RuntimeToolCall
 

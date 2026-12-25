@@ -1,5 +1,3 @@
-"""管理后台访问保护：回环免密或显式口令鉴权（HMAC 签名 HttpOnly Cookie / Bearer）。"""
-
 from __future__ import annotations
 
 import hashlib
@@ -42,8 +40,6 @@ def _is_proxied_or_non_loopback_request(request: Request) -> bool:
 
 
 class AdminAuthGate:
-    """后台访问门禁：无口令时仅允许本机回环访问，配置口令后强制验证。"""
-
     def __init__(self, *, allow_local: bool, password: str | None = None) -> None:
         raw_password = os.environ.get(ENV_ADMIN_PASSWORD, "") if password is None else password
         self._password = raw_password.strip()

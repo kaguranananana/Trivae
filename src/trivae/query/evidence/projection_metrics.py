@@ -1,5 +1,3 @@
-"""按完整序列化结果结算模型投影的消息数和预算。"""
-
 import json
 from collections.abc import Mapping
 
@@ -8,8 +6,6 @@ from trivae.query.evidence.types import MODEL_TOKEN_CHAR_RATIO
 
 
 def serialize_projection(payload: Mapping[str, object]) -> str:
-    """预算和 SDK 发送共用同一份紧凑 JSON 表示。"""
-
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -55,7 +51,6 @@ def _set_projection_metrics(
     payload["model_projection"] = metrics
     if not record.message_items and isinstance(meta := payload.get("meta"), dict):
         meta.update({"projected_messages": projected_messages, "projected_count": projected_messages, "omitted_messages": omitted_messages})
-    # 其余字段已经固定。估算值本身只改变十进制数字的位数，不再重复编码整段正文。
     base = _projection_size(payload) - 1
     size = base + 1
     while True:

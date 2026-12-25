@@ -1,4 +1,3 @@
-"""Offline quality review can evaluate evidence outside the reference packet."""
 import json
 import sqlite3
 from dataclasses import replace
@@ -93,7 +92,6 @@ def test_v3_three_axis_parsing_and_tiered_adjudication_priority():
     assert "诚实保护" in JUDGE_PROMPT_V3
     assert "防割裂封顶" in JUDGE_PROMPT_V3
 
-    # Passing scores with an isolated moderate diagnostic => priority='low', needs_adjudication=False
     low_payload = {
         "axes": {
             "task_satisfaction": {"score": 4, "reason": "完整回答核心问题。"},
@@ -123,13 +121,11 @@ def test_v3_three_axis_parsing_and_tiered_adjudication_priority():
     assert restored.adjudication_priority == "low"
     assert restored.quality_axes == low_review.quality_axes
 
-    # Medium priority: a 2 score without severe/unknown/cross-axis conflict
     assert compute_adjudication_priority(
         scores={"task_satisfaction": 3, "evidence_grounding": 4, "epistemic_calibration": 2},
         diagnostics=[],
     ) == "medium"
 
-    # High priority: cross-axis conflict (task_satisfaction=4 while calibration<=2)
     conflict_payload = json.loads(json.dumps(low_payload))
     conflict_payload["axes"]["epistemic_calibration"]["score"] = 2
     conflict_review = parse_review(
@@ -141,7 +137,6 @@ def test_v3_three_axis_parsing_and_tiered_adjudication_priority():
     assert conflict_review.adjudication_priority == "high"
     assert conflict_review.needs_adjudication
 
-    # High priority: unknown or severe or score <= 1
     assert compute_adjudication_priority(
         scores={"task_satisfaction": 3, "evidence_grounding": "unknown", "epistemic_calibration": 3},
         diagnostics=[],
@@ -155,7 +150,6 @@ def test_v3_three_axis_parsing_and_tiered_adjudication_priority():
         diagnostics=[],
     ) == "none"
 
-    # Rejects v2 primary_dimension under v3
     bad_dim = json.loads(json.dumps(low_payload))
     bad_dim["diagnostics"][0]["primary_dimension"] = "answer_reliability"
     with pytest.raises(EvaluationContractError, match="primary_dimension"):
@@ -189,7 +183,7 @@ def test_v3_input_enriches_time_sender_far_reply_same_ms_and_deduplicates_thread
     artifact_dict = json.loads(serialize_answer_artifact(artifact))
 
     database = tmp_path / "canonical.sqlite3"
-    ts_base = 1793000000000  # 2026-10-26T15:33:20+08:00
+    ts_base = 1793000000000
     with sqlite3.connect(database) as con:
         con.executescript(
             "CREATE TABLE chat_sessions(session_id TEXT PRIMARY KEY, session_name TEXT);"
@@ -201,7 +195,6 @@ def test_v3_input_enriches_time_sender_far_reply_same_ms_and_deduplicates_thread
         )
         con.execute("INSERT INTO chat_sessions VALUES ('session:test', '测试技术群')")
         con.execute("INSERT INTO users VALUES ('u-bot', 'JoyeBot')")
-        # Far reply target sitting 5 messages earlier (outside ±3 window)
         con.execute(
             "INSERT INTO messages VALUES ('m-target','session:test','src-target',?,'u-alice','Alice',NULL,'群友Alice','原问题：模型A好用吗',NULL)",
             (ts_base - 60000,),
@@ -211,7 +204,6 @@ def test_v3_input_enriches_time_sender_far_reply_same_ms_and_deduplicates_thread
                 "INSERT INTO messages VALUES (?, 'session:test', ?, ?, 'u-noise', 'Noise', NULL, NULL, ?, NULL)",
                 (f"m-noise-{i}", f"src-noise-{i}", ts_base - 50000 + i * 1000, f"中间噪声 {i}"),
             )
-        # Same-millisecond concurrent peer + cited reply
         con.execute(
             "INSERT INTO messages VALUES ('m-peer','session:test','src-peer',?,'u-bot',NULL,NULL,NULL,'机器人同步消息',NULL)",
             (ts_base,),
@@ -232,17 +224,15 @@ def test_v3_input_enriches_time_sender_far_reply_same_ms_and_deduplicates_thread
     finally:
         con.close()
 
-    # Compact answer keeps lossless content_blocks and strips heavy snapshot blobs
     assert v3_payload["answer"]["content_blocks"] == artifact_dict["content_blocks"]
     assert "evidence_items" not in v3_payload["answer"]
     assert v3_payload["answer"]["evidence_links"][0]["source_message_ids"] == ["m-reply", "m-peer"]
 
-    # Deduplicated thread resolves readable time, sender_display, same-ms peer, and far-reply target
     assert len(v3_payload["evidence_threads"]) == 1
     thread = v3_payload["evidence_threads"][0]
     assert thread["session_name"] == "测试技术群"
     by_id = {m["internal_message_id"]: m for m in thread["messages"]}
-    assert len(by_id) == len(thread["messages"])  # strictly deduplicated
+    assert len(by_id) == len(thread["messages"])
     assert "m-target" in by_id
     assert by_id["m-target"]["is_reply_target"] is True
     assert by_id["m-target"]["sender_display"] == "群友Alice"

@@ -1,5 +1,3 @@
-"""日报主链路回归：真实导入、增量覆盖、原文引用和邮件交付水位。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -24,8 +22,6 @@ from trivae.query.completion import CompletionObservation, CompletionProviderErr
 
 
 def _import(database: Path, directory: Path, messages: list[dict], *, group: str = "12345", name: str = "技术群") -> None:
-    """始终走真实 QQ Parser 和 SharedImporter，使修订及回复身份与产品一致。"""
-
     path = write_export(directory, f"群聊({group}).json", messages, chat_name=name, peer_uid=group, version="0.1.0")
     with SQLiteCanonicalStore(database) as store:
         summary = SharedImporter(store).import_paths((path,))
@@ -33,16 +29,12 @@ def _import(database: Path, directory: Path, messages: list[dict], *, group: str
 
 
 def _item(handle: str, quote: str) -> dict:
-    """表达编辑层必要字段，不预设分数或每种方向的固定条数。"""
-
     return {"category": "practice", "title": "具体的实战经验", "summary": "部署方式有适用条件。",
             "why_it_matters": "可以结合实际项目判断。", "action": "阅读原始讨论。",
             "sources": [{"id": handle, "quote": quote}]}
 
 
 def test_incremental_snapshot_keeps_late_messages_and_old_reply_parent(tmp_path: Path) -> None:
-    """发言时间早于昨日截止的迟到消息也进入新一期，旧父消息只标作上下文。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("old", 1, 1000, "原来的部署方案")])
     previous = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
@@ -58,8 +50,6 @@ def test_incremental_snapshot_keeps_late_messages_and_old_reply_parent(tmp_path:
 
 
 def test_forward_enrichment_enters_next_digest_without_new_canonical_root(tmp_path: Path) -> None:
-    """原来未展开的转发补齐时，沿现有修订日志重新读到完整内部正文。"""
-
     database = tmp_path / "chat.sqlite3"
     root = make_message("forward", 1, 1000, "预览不能当正文", message_type="forward")
     root["content"]["elements"] = [{"type": "forward", "data": {"messages": []}}]
@@ -75,8 +65,6 @@ def test_forward_enrichment_enters_next_digest_without_new_canonical_root(tmp_pa
 
 
 def test_long_text_is_fully_partitioned_and_batches_preserve_all_excerpts(tmp_path: Path) -> None:
-    """长消息尾部及高消息量必须实际进入输入，不能只统计为已读取。"""
-
     database = tmp_path / "chat.sqlite3"
     text = "技术细节" * 8000 + "最后才提到关键限制"
     _import(database, tmp_path, [make_message("long", 1, 1000, text)])
@@ -91,8 +79,6 @@ def test_long_text_is_fully_partitioned_and_batches_preserve_all_excerpts(tmp_pa
 
 @pytest.mark.parametrize("kind", ["unknown_source", "invented_quote", "bad_json"])
 def test_generator_exposes_invalid_model_output_and_keeps_raw_trace(tmp_path: Path, kind: str) -> None:
-    """错误先落真实响应，再显式失败，不修JSON、不编来源、不生成假空日报。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "真实原文")])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
@@ -107,13 +93,9 @@ def test_generator_exposes_invalid_model_output_and_keeps_raw_trace(tmp_path: Pa
 
 
 def test_grouped_digest_preserves_discussion_and_prioritizes_related_links(tmp_path: Path) -> None:
-    """分群阅读和综合保留具体原文；群名和相关链接靠前，引用默认收起且不夹带无关网址。"""
-
     from html.parser import HTMLParser
 
     class DigestMarkup(HTMLParser):
-        """检查原始发言确实位于默认关闭的展开区域，而非仅换了一个标题。"""
-
         def __init__(self) -> None:
             super().__init__()
             self.details_count = 0
@@ -152,11 +134,8 @@ def test_grouped_digest_preserves_discussion_and_prioritizes_related_links(tmp_p
     calls: list[str] = []
 
     def complete(prompt: str) -> str:
-        """只替代模型边界，其余读取、引用校验及渲染均使用产品实现。"""
-
         calls.append(prompt)
         if len(calls) == 3:
-            # 关键参数不在候选摘要或摘录里，最终综合必须真的收到对应原文及群身份。
             material = json.loads(prompt.rsplit("\n", 1)[-1])
             assert material["source_excerpts"][0]["text"] == original
             assert material["items"][0]["group"] == "技术群"
@@ -186,8 +165,6 @@ def test_grouped_digest_preserves_discussion_and_prioritizes_related_links(tmp_p
 
 
 def test_synthesis_rejects_mixing_sources_from_different_groups(tmp_path: Path) -> None:
-    """一个群的标题不能笼罩另一群的观点；同题跨群材料也必须分别整理。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "支持这个方案")])
     _import(database, tmp_path, [make_message("two", 2, 1500, "反对这个方案")], group="67890", name="另一个群")
@@ -200,8 +177,6 @@ def test_synthesis_rejects_mixing_sources_from_different_groups(tmp_path: Path) 
 
 
 def test_resource_url_stops_before_chinese_text_following_domain(tmp_path: Path) -> None:
-    """真实样稿里‘网址这是我的’被识别成中文域名；资源链接应保留网址本身。"""
-
     database = tmp_path / "chat.sqlite3"
     original = "https://vreport.tri4t.xyz这是我的"
     _import(database, tmp_path, [make_message("one", 1, 1000, original)])
@@ -216,8 +191,6 @@ def test_resource_url_stops_before_chinese_text_following_domain(tmp_path: Path)
 
 
 def test_empty_digest_makes_no_model_request(tmp_path: Path) -> None:
-    """空的真实时间窗有明确结果，不消耗模型也不声称全群没有有用内容。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
@@ -228,8 +201,6 @@ def test_empty_digest_makes_no_model_request(tmp_path: Path) -> None:
 
 
 def test_old_context_cannot_be_the_only_source_for_a_new_item(tmp_path: Path) -> None:
-    """前情用于理解回复，不能单独把旧内容重新包装为今日发现。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("old", 1, 1000, "旧方案"),
                                  make_message("new", 2, 3000, "有新进展", reply_to="old")])
@@ -243,8 +214,6 @@ def test_old_context_cannot_be_the_only_source_for_a_new_item(tmp_path: Path) ->
 def test_failed_mail_keeps_checkpoint_and_explicit_resend_reuses_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """真实生成产物经历拒收、显式再发、重复调用，水位只随成功邮件推进。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "真实原文")])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
@@ -272,8 +241,6 @@ def test_failed_mail_keeps_checkpoint_and_explicit_resend_reuses_artifact(
 
 
 def test_smtp_sends_alternative_bodies_and_does_not_expose_password(monkeypatch: pytest.MonkeyPatch) -> None:
-    """校验 MIME 与 SMTP 实际调用，发送必须使用明确的收发件人和 TLS。"""
-
     import trivae.digest.mail as mail
 
     settings = MailSettings("smtp.example.com", 465, "user", "private", "from@example.com", "to@example.com")
@@ -297,8 +264,6 @@ def test_smtp_sends_alternative_bodies_and_does_not_expose_password(monkeypatch:
 def test_daily_run_recovers_dns_failure_without_regenerating_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
 ) -> None:
-    """复现10月25日SMTP连接前DNS失败：下一次触发应复用产物投递，不永久阻塞。"""
-
     import socket
 
     import trivae.digest.mail as mail
@@ -310,8 +275,6 @@ def test_daily_run_recovers_dns_failure_without_regenerating_report(
 
     async def generate(database: Path, directory: Path, *, run_id: str, start: int, end: int,
                        after_revision: int | None = None) -> dict:
-        """实际生成和落盘，只替代模型响应。"""
-
         generated.append(run_id)
         snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
         return await DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1", "真实经验")]})).generate(
@@ -336,7 +299,6 @@ def test_daily_run_recovers_dns_failure_without_regenerating_report(
     finally:
         state.close()
     if stage == "data":
-        # DATA期间中断无法判断服务端是否已接受；后续触发必须停在待确认状态。
         with pytest.raises(RuntimeError, match="待确认"):
             asyncio.run(bootstrap.run_daily_digest(database, state_path, tmp_path / "reports", settings, now=now))
         assert len(generated) == 1 and connection.send_message.call_count == 1
@@ -352,8 +314,6 @@ def test_daily_run_recovers_dns_failure_without_regenerating_report(
 
 
 def test_model_and_render_preserve_real_speakers_with_mention_pills(tmp_path: Path) -> None:
-    """编辑输入与展示保留真实发言人昵称并高亮已核验 `@昵称`，同时不误伤普通邮箱。"""
-
     database = tmp_path / "chat.sqlite3"
     first = make_message("one", 1, 1000, "教程入口 https://example.com/guide")
     second = make_message("two", 2, 1500, "用教程完成了部署", sender_uid="another")
@@ -382,8 +342,6 @@ def test_model_and_render_preserve_real_speakers_with_mention_pills(tmp_path: Pa
 
 
 def test_digest_speaker_boundaries_code_exclusion_rename_and_missing_name(tmp_path: Path) -> None:
-    """右边界拦截前缀撞名、跳过代码片段，且同用户改名与缺昵称在输入与渲染间保持一致。"""
-
     from trivae.digest.render import _format_text_with_speakers, _paragraphs
 
     formatted = _format_text_with_speakers(
@@ -391,11 +349,10 @@ def test_digest_speaker_boundaries_code_exclusion_rename_and_missing_name(tmp_pa
         ["Alice", "张三"],
     )
     assert formatted.count("<span ") == 2
-    assert "@Alice</span>、@张三" not in formatted  # both are wrapped separately
+    assert "@Alice</span>、@张三" not in formatted
     assert "@Alice</span>" in formatted and "@张三</span>" in formatted
     assert "@Alice_dev" in formatted and "@张三丰" in formatted and "`@Alice`" in formatted
 
-    # Fenced code block containing blank lines (\n\n) must NOT highlight @Alice inside code
     fenced_summary = "```python\nimport functools\n\n@Alice\ndef example(): pass\n```\n\n@Alice 分享"
     rendered_paragraphs = _paragraphs(fenced_summary, ["Alice"])
     assert rendered_paragraphs.count("<span ") == 1
@@ -424,7 +381,6 @@ def test_digest_speaker_boundaries_code_exclusion_rename_and_missing_name(tmp_pa
         }]}, ensure_ascii=False)
 
     report = asyncio.run(DigestGenerator(complete).generate(snapshot, tmp_path / "out", run_id="rename"))
-    # m2 uses renamed name "明哥" (not stale "小明"), and m3 never leaks internal sender_user_id
     assert "明哥" in prompts[0]
     assert "u-noname" not in prompts[0]
     assert "未知发言人" in prompts[0]
@@ -436,8 +392,6 @@ def test_digest_speaker_boundaries_code_exclusion_rename_and_missing_name(tmp_pa
 
 
 def test_catch_up_preserves_real_cutoff_and_leaves_today_available(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """补发昨天的日报按真实当前数据生成，不占今天晚间的发送名额。"""
-
     database = tmp_path / "chat.sqlite3"
     now = datetime(2026, 10, 27, 12, tzinfo=TIMEZONE)
     _import(database, tmp_path, [make_message("one", 1, int(now.timestamp()*1000)-1000, "可复用经验")])
@@ -473,8 +427,6 @@ def test_catch_up_preserves_real_cutoff_and_leaves_today_available(tmp_path: Pat
 def test_cli_resume_preserves_failed_catch_up_delivery_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_failure: bool,
 ) -> None:
-    """真实补发被模型中断后，显式续跑仍按原日报日期寄送。"""
-
     import trivae.interfaces.digest_cli as command
 
     database = tmp_path / "chat.sqlite3"
@@ -535,8 +487,6 @@ def test_cli_resume_preserves_failed_catch_up_delivery_day(
 
 
 def test_daily_run_sends_once_and_next_day_picks_up_late_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """串起正式生成与交付，每日重复触发不发第二封，下一天读取未交付变更。"""
-
     database = tmp_path / "chat.sqlite3"
     now = datetime(2026, 10, 24, 22, 33, tzinfo=TIMEZONE)
     stamp = int((now - timedelta(hours=2)).timestamp() * 1000)
@@ -545,8 +495,6 @@ def test_daily_run_sends_once_and_next_day_picks_up_late_data(tmp_path: Path, mo
 
     async def generate(database: Path, directory: Path, *, run_id: str, start: int, end: int,
                        after_revision: int | None = None) -> dict:
-        """只把模型换成可重复返回值，增量读取与落盘均走正式实现。"""
-
         snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
         snapshots.append(snapshot)
         return await DigestGenerator(lambda prompt: '{"items":[]}').generate(snapshot, directory, run_id=run_id)
@@ -566,8 +514,6 @@ def test_daily_run_sends_once_and_next_day_picks_up_late_data(tmp_path: Path, mo
 
 
 def test_cli_status_is_readonly_before_first_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """状态检查不能创建数据库、生成报告或调用模型。"""
-
     database = tmp_path / "missing.sqlite3"
     assert main(["digest", "status", "--database", str(database)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "not_initialized"
@@ -578,13 +524,9 @@ def test_cli_status_is_readonly_before_first_run(tmp_path: Path, capsys: pytest.
 def test_only_successful_evening_import_dispatches_independent_digest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hour: int, exit_code: int, expected: int,
 ) -> None:
-    """上午、失败或尚在写入时不发日报，晚间成功才启动独立服务。"""
-
     import trivae.interfaces.import_once_cli as command
 
     class Clock(datetime):
-        """固定北京时间，不依赖测试机器的当前时刻。"""
-
         @classmethod
         def now(cls, tz: object = None) -> datetime:
             return datetime(2026, 10, 24, hour, 33, tzinfo=TIMEZONE)
@@ -603,8 +545,6 @@ def test_only_successful_evening_import_dispatches_independent_digest(
 
 
 def test_missing_mail_configuration_fails_before_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """缺授权码时可先看样稿；正式运行不能先花费模型调用再发现无法发件。"""
-
     for key in ("TRIVAE_SMTP_HOST", "TRIVAE_SMTP_USERNAME", "TRIVAE_SMTP_PASSWORD", "TRIVAE_MAIL_FROM", "TRIVAE_MAIL_TO"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
@@ -616,8 +556,6 @@ def test_missing_mail_configuration_fails_before_generation(tmp_path: Path, monk
 def test_initial_generation_failure_does_not_lose_previous_window_on_next_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """首期尚未发送时跨日运行，仍须覆盖失败当天的输入，不能重新缩成最近24小时。"""
-
     database = tmp_path / "chat.sqlite3"
     now = datetime(2026, 10, 24, 22, 33, tzinfo=TIMEZONE)
     stamp = int((now - timedelta(hours=12)).timestamp() * 1000)
@@ -626,8 +564,6 @@ def test_initial_generation_failure_does_not_lose_previous_window_on_next_day(
 
     async def generate(database: Path, directory: Path, *, run_id: str, start: int, end: int,
                        after_revision: int | None = None) -> dict:
-        """第一次模拟已观察到的模型服务失败，第二天按真实选择器读取。"""
-
         snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
         snapshots.append(snapshot)
         if len(snapshots) == 1:
@@ -645,8 +581,6 @@ def test_initial_generation_failure_does_not_lose_previous_window_on_next_day(
 
 
 def test_explicit_resume_reuses_successful_batches_and_only_calls_failed_synthesis(tmp_path: Path) -> None:
-    """复现已观察到的综合HTTP520，续跑只发一次请求，旧成功批次和失败记录均保留。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "实际使用体验")])
     _import(database, tmp_path, [make_message("two", 2, 1500, "另一种体验")], group="67890")
@@ -654,8 +588,6 @@ def test_explicit_resume_reuses_successful_batches_and_only_calls_failed_synthes
     responses = iter([{"items": [_item("m1", "实际使用体验")]}, {"items": [_item("m2", "另一种体验")]}])
 
     def complete(prompt: str) -> str:
-        """前两批成功，最后综合返回与实际运行同类的Provider错误。"""
-
         if "以下是完整分批阅读" in prompt:
             raise CompletionProviderError("HTTP_520", CompletionObservation(transport={"status_code": 520}))
         return json.dumps(next(responses), ensure_ascii=False)
@@ -674,8 +606,6 @@ def test_explicit_resume_reuses_successful_batches_and_only_calls_failed_synthes
 
 
 def test_resume_does_not_mix_saved_batches_with_a_changed_snapshot(tmp_path: Path) -> None:
-    """数据库正常增量更新后，不允许把上一快照的正文与当前输入拼成一份日报。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "实际原文")])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
@@ -690,8 +620,6 @@ def test_resume_does_not_mix_saved_batches_with_a_changed_snapshot(tmp_path: Pat
 
 
 def test_synthesis_binds_original_quote_and_rejects_model_rewritten_excerpt(tmp_path: Path) -> None:
-    """实际失败是综合丢了原文中的‘里’字；新契约只选编号，摘录由程序原样绑定。"""
-
     database = tmp_path / "chat.sqlite3"
     text = "默认不应该是存浏览器缓存里吗。"
     _import(database, tmp_path, [make_message("one", 1, 1000, text)])
@@ -710,8 +638,6 @@ def test_synthesis_binds_original_quote_and_rejects_model_rewritten_excerpt(tmp_
 def test_explicit_mail_proxy_avoids_failed_local_dns_and_preserves_tls(
     monkeypatch: pytest.MonkeyPatch, proxy_status: int,
 ) -> None:
-    """使用真实本机隧道和SMTP对话，只替换TLS握手，失败不切回直连。"""
-
     import socket
     import socketserver
     import ssl
@@ -798,8 +724,6 @@ def test_explicit_mail_proxy_avoids_failed_local_dns_and_preserves_tls(
 
 
 def test_generate_report_omits_max_tokens_for_provider_native_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """日报调用模型时省略人为 max_tokens 上限，避免思考模型在 2k/16k 被吃光截断。"""
-
     database = tmp_path / "canonical.sqlite3"
     stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
     _import(database, tmp_path, [make_message("m1", 1, stamp, "实操经验：升级后需重建索引")])
@@ -851,8 +775,6 @@ def test_generate_report_omits_max_tokens_for_provider_native_limit(tmp_path: Pa
 
 
 def test_parse_items_and_synthesis_repair_unescaped_quotes_but_reject_truncated_json(tmp_path: Path) -> None:
-    """复现真实 batch-9 字符串值内未转义引号，复用到期修复器；截断坏 JSON 仍明确报错。"""
-
     database = tmp_path / "canonical.sqlite3"
     stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
     _import(database, tmp_path, [make_message("m1", 1, stamp, "实测报告：算力对比数据参考")])
@@ -882,8 +804,6 @@ def test_parse_items_and_synthesis_repair_unescaped_quotes_but_reject_truncated_
 
 
 def test_generator_retries_once_on_validation_error_and_preserves_resume(tmp_path: Path) -> None:
-    """单批引用编号错位时带错误原因重试一次即可恢复，且续跑仍按首轮输入复用该批。"""
-
     database = tmp_path / "canonical.sqlite3"
     _import(database, tmp_path, [make_message("a", 1, 1000, "实际经验一")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("b", 2, 2000, "实际经验二")], group="222", name="乙群")
@@ -916,8 +836,6 @@ def test_generator_retries_once_on_validation_error_and_preserves_resume(tmp_pat
 def test_resume_re_requests_batch_whose_retry_also_failed_while_reusing_earlier_batches(
     tmp_path: Path, second_failure: str
 ) -> None:
-    """重试仍校验失败或遇 Provider 异常时，该批不记为可复用，续跑仅重跑该批与综合、仍复用先前成功批。"""
-
     database = tmp_path / "canonical.sqlite3"
     _import(database, tmp_path, [make_message("a", 1, 1000, "实际经验一")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("b", 2, 2000, "实际经验二")], group="222", name="乙群")
@@ -957,8 +875,6 @@ def test_resume_re_requests_batch_whose_retry_also_failed_while_reusing_earlier_
 
 
 def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> None:
-    """不含新增标记的旧版 Trace 续跑时仍可直接复用已通过校验的批次。"""
-
     database = tmp_path / "canonical.sqlite3"
     _import(database, tmp_path, [make_message("a", 1, 1000, "旧版记录经验")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("b", 2, 2000, "第二群经验")], group="222", name="乙群")
@@ -975,7 +891,6 @@ def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> 
 
     with pytest.raises(CompletionProviderError):
         asyncio.run(DigestGenerator(first_run).generate(snapshot, directory, run_id="legacy"))
-    # 模拟旧版 Trace：只保留 request/response/provider_error 事件。
     legacy_lines = [
         line for line in (directory / "trace.jsonl").read_text().splitlines()
         if json.loads(line)["event"] in ("request", "response", "provider_error")
@@ -996,8 +911,6 @@ def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> 
 
 
 def test_make_excerpts_skips_unreplied_media_placeholders_but_keeps_replied_and_text(tmp_path: Path) -> None:
-    """无人回复的纯媒体占位不送模型；被有效文字回复的占位父消息及含文字/文件名消息完整保留。"""
-
     database = tmp_path / "placeholders.sqlite3"
     _import(database, tmp_path, [
         make_message("img_only", 1, 1000, "[图片]"),
@@ -1019,7 +932,6 @@ def test_make_excerpts_skips_unreplied_media_placeholders_but_keeps_replied_and_
     ]
     assert [item.handle for item in excerpts] == ["m1", "m2", "m3", "m4"]
 
-    # 纯媒体占位窗口不发起模型调用。
     only_media_db = tmp_path / "only_media.sqlite3"
     _import(only_media_db, tmp_path, [make_message("p1", 1, 1000, "[图片]"), make_message("p2", 2, 2000, "[语音]")])
     only_media_snapshot = read_digest_snapshot(only_media_db, start_timestamp=0, end_timestamp=3000)
@@ -1029,8 +941,6 @@ def test_make_excerpts_skips_unreplied_media_placeholders_but_keeps_replied_and_
 
 
 def test_compact_batch_format_elides_redundant_metadata_and_links_in_batch_replies(tmp_path: Path) -> None:
-    """紧凑格式按日分组、同分钟省略时间、去掉冗余 msg=/offset=0，并仅对同批父消息标注 ->mN。"""
-
     from trivae.digest.generator import _render_batch_text
 
     database = tmp_path / "compact.sqlite3"
@@ -1051,13 +961,10 @@ def test_compact_batch_format_elides_redundant_metadata_and_links_in_batch_repli
     assert "=== 2026-12-22 ===" in rendered
     assert "msg=" not in rendered and "offset=0" not in rendered
     assert "m1 15:23 " in rendered
-    # 同分钟第二条省略时间并直连回复句柄 m1。
     assert "m2 15:23" not in rendered
     assert "->m1: 同分钟回复实测可用" in rendered
-    # 多行消息正文换行输出。
     assert ":\n第一行说明\n第二行细节\n" in rendered
 
-    # 强制跨批时，后一批不得泄露前批句柄 ->m1，避免模型误引用批外来源。
     small_batches = make_batches(excerpts, batch_chars=120)
     assert len(small_batches) >= 2
     for batch in small_batches:
@@ -1071,8 +978,6 @@ def test_compact_batch_format_elides_redundant_metadata_and_links_in_batch_repli
 def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_for_synthesis_and_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """多批首轮阅读关闭长链思考省 Token，校验重试与最终综合保留默认思考档位保质量。"""
-
     database = tmp_path / "staged.sqlite3"
     stamp = int(datetime(2026, 12, 21, 10, 0, tzinfo=TIMEZONE).timestamp() * 1000)
     _import(database, tmp_path, [make_message("g1", 1, stamp, "实操经验甲")], group="111", name="甲群")
@@ -1101,7 +1006,6 @@ def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_fo
                 "is_synthesis": "以下是完整分批阅读" in prompt,
             })
             if call_idx == 0:
-                # batch-1 首轮故意返回错位摘录，验证第 2 次纠错重试恢复默认思考。
                 return CompletionResult(content=json.dumps({"items": [_item("m1", "不存在的摘录")]}, ensure_ascii=False))
             if call_idx == 1:
                 return CompletionResult(content=json.dumps({"items": [_item("m1", "实操经验甲")]}, ensure_ascii=False))
@@ -1133,8 +1037,6 @@ def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_fo
 
 
 def test_forward_container_reply_keys_do_not_collide_across_forwards(tmp_path: Path) -> None:
-    """两份合并转发各自包含相同来源 ID 时，第二份转发内的回复必须绑定到自身容器的父消息。"""
-
     from trivae.digest.generator import _render_batch_text
 
     database = tmp_path / "fwd_reply.sqlite3"
@@ -1160,9 +1062,6 @@ def test_forward_container_reply_keys_do_not_collide_across_forwards(tmp_path: P
 def test_cross_window_placeholder_reply_drops_orphaned_context_and_keeps_substantive_reply_context(
     tmp_path: Path,
 ) -> None:
-    """跨期仅含纯媒体回复时不残留孤立旧前情（0 模型调用）；有效文字回复仍保留旧父消息及转发树。"""
-
-    # 1. 跨期纯表情回复旧教程 -> 0 有效片段、0 模型调用。
     db_only_ph = tmp_path / "cross_ph.sqlite3"
     _import(db_only_ph, tmp_path, [
         make_message("old_guide", 1, 1000, "昨日详细部署教程"),
@@ -1174,7 +1073,6 @@ def test_cross_window_placeholder_reply_drops_orphaned_context_and_keeps_substan
     report = asyncio.run(DigestGenerator(complete).generate(snap_only_ph, tmp_path / "ph_out", run_id="ctx-ph"))
     assert report["items"] == [] and report["batch_count"] == 0
 
-    # 2. 跨期有效文字回复旧转发树，同时另一条纯表情回复另一条旧教程 -> 仅保留有效回复关联的前情树。
     db_mixed = tmp_path / "cross_mixed.sqlite3"
     old_fwd = make_message("old_fwd", 1, 1000, "", message_type="forward")
     old_fwd["content"]["elements"] = [{"type": "forward", "data": {"messages": [
@@ -1193,12 +1091,9 @@ def test_cross_window_placeholder_reply_drops_orphaned_context_and_keeps_substan
 
 
 def test_in_batch_reply_to_later_sorted_parent_preserves_link_and_exact_batch_budget(tmp_path: Path) -> None:
-    """同时间戳、缺失序号下父消息排在回复之后时，仍保留 ->m2 指向且分页预算与实际渲染逐字节一致。"""
-
     from trivae.digest.generator import _render_batch_text
 
     database = tmp_path / "reverse_order.sqlite3"
-    # 故意让回复的 source_message_id 字典序小于父消息、同时间戳且无 seq，使回复排在父消息之前。
     reply_msg = make_message("a_reply", 0, 5000, "这个问题已修复", reply_to="z_parent")
     parent_msg = make_message("z_parent", 0, 5000, "[图片]")
     reply_msg["seq"] = None
@@ -1210,7 +1105,6 @@ def test_in_batch_reply_to_later_sorted_parent_preserves_link_and_exact_batch_bu
     rendered = _render_batch_text(list(excerpts))
     assert "m1 " in rendered and "->m2: 这个问题已修复" in rendered
 
-    # 验证刚好卡在回填长度边界时，make_batches 会准确切批，确保每批渲染严格 <= batch_chars。
     exact_len = len(rendered)
     assert len(make_batches(excerpts, batch_chars=exact_len)) == 1
     split_batches = make_batches(excerpts, batch_chars=exact_len - 1)
@@ -1222,8 +1116,6 @@ def test_in_batch_reply_to_later_sorted_parent_preserves_link_and_exact_batch_bu
 def test_digest_group_exclusion_from_control_store_and_incremental_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """控制面关闭某群日报后，首期与增量快照均排除该群（含其回复父消息），且无控制库时不建空库。"""
-
     from trivae.config.runtime_control import default_control_database_path
     from trivae.config.runtime_control_store import RuntimeControlStore
 
@@ -1238,7 +1130,6 @@ def test_digest_group_exclusion_from_control_store_and_incremental_window(
         make_message("m2", 2, 3000, "水群的新消息", reply_to="m1"),
     ], group="20002", name="水群")
 
-    # 1. 无控制库时默认读取全部群，且不得创建空控制库。
     seen_prompts: list[str] = []
 
     class StubRuntime:
@@ -1264,7 +1155,6 @@ def test_digest_group_exclusion_from_control_store_and_incremental_window(
     assert not control_db.exists()
     assert len(seen_prompts) == 2
 
-    # 2. 在控制库中关闭 20002 的日报：只读保留群，不读水群及其回复父消息。
     store = RuntimeControlStore(control_db)
     try:
         store.update_config({"onebot": {"groups": {"20002": {"digest_enabled": False}}}}, validate_models=False)
@@ -1277,7 +1167,6 @@ def test_digest_group_exclusion_from_control_store_and_incremental_window(
     assert "保留群的新实操经验" in seen_prompts[0]
     assert "水群的新消息" not in seen_prompts[0] and "水群的旧消息" not in seen_prompts[0]
 
-    # 3. 增量路径（after_revision）下水群有新消息但保留群无新消息 -> 0 消息、0 模型调用。
     baseline_rev = report["revision"]
     _import(database, tmp_path, [make_message("m3", 3, 5000, "水群后续刷屏")], group="20002", name="水群")
     seen_prompts.clear()
@@ -1291,11 +1180,8 @@ def test_digest_group_exclusion_from_control_store_and_incremental_window(
 
 
 def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path: Path) -> None:
-    """多批模式首轮返回精炼召回候选，最终报告采用综合阶段结合原文生成的详细正文并保留原来源绑定。"""
-
     from trivae.digest.prompts import _BATCH_RECALL_INSTRUCTIONS, _SINGLE_BATCH_INSTRUCTIONS
 
-    # 多批（两群）
     multi_db = tmp_path / "multi.sqlite3"
     _import(multi_db, tmp_path, [make_message("a", 1, 1000, "甲群项目经验：参数 timeout=30s 实测稳定")], group="111", name="甲群")
     _import(multi_db, tmp_path, [make_message("b", 2, 2000, "乙群实操经验")], group="222", name="乙群")
@@ -1321,7 +1207,6 @@ def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path:
     assert multi_report["items"][0]["summary"].startswith("最终综合精修正文")
     assert multi_report["items"][0]["sources"] == [{"id": "m1", "quote": "甲群项目经验：参数 timeout=30s 实测稳定"}]
 
-    # 单批直出直接走成稿指令，无需综合阶段。
     single_db = tmp_path / "single.sqlite3"
     _import(single_db, tmp_path, [make_message("a", 1, 1000, "单批实操经验")], group="111", name="甲群")
     single_snap = read_digest_snapshot(single_db, start_timestamp=0, end_timestamp=2000)
@@ -1339,8 +1224,6 @@ def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path:
 def test_resume_succeeds_after_live_messages_outside_window_and_preserves_watermark(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """实时采集推高全局 revision 但原窗口消息未变时，断点续跑必须成功并保留原修订水位。"""
-
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("m1", 1, 1000, "甲群有效实操经验")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("m2", 2, 1500, "乙群有效工具推荐")], group="222", name="乙群")
@@ -1377,20 +1260,16 @@ def test_resume_succeeds_after_live_messages_outside_window_and_preserves_waterm
     initial_rev = json.loads((directory / "inventory.json").read_text(encoding="utf-8"))["revision"]
     assert len(calls) == 2
 
-    # 模拟 OneBot 实时采集窗口之后的新消息，全局 canonical_revision 递增
     _import(database, tmp_path, [make_message("after", 3, 3000, "窗口后的新消息")], group="111", name="甲群")
     fail_second = False
     report = asyncio.run(
         bootstrap.generate_report(database, directory, run_id="run-live", start=0, end=2000, resume=True)
     )
-    # 复用 batch-1，只补跑 batch-2 和 synthesis
     assert len(calls) == 4
-    # 水位锁定在原快照 revision，保证后续增量日报不会跳过窗口后的新消息
     assert report["revision"] == initial_rev
     next_snap = read_digest_snapshot(database, start_timestamp=2000, end_timestamp=5000, after_revision=report["revision"])
     assert [msg.source_message_id for msg in next_snap.messages] == ["after"]
 
-    # 若窗口内被补录了迟到消息，续跑仍必须显式拒绝混入旧批次
     _import(database, tmp_path, [make_message("late-inside", 4, 1800, "窗口内迟到补录")], group="111", name="甲群")
     with pytest.raises(ValueError, match="日报数据快照已经变化"):
         asyncio.run(
@@ -1401,8 +1280,6 @@ def test_resume_succeeds_after_live_messages_outside_window_and_preserves_waterm
 def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """增量模式断点续跑按原 inventory.revision 锁定上界，新入库消息留给下一期增量。"""
-
     database = tmp_path / "chat.sqlite3"
     state_path = tmp_path / "digest.sqlite3"
     settings = MailSettings("smtp.example.com", 465, "user", "private", "from@example.com", "to@example.com")
@@ -1436,11 +1313,9 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
     monkeypatch.setattr("trivae.digest.generator.TRANSIENT_RETRY_DELAYS", ())
     monkeypatch.setattr(bootstrap, "send_digest_mail", Mock(return_value="<msg@example.com>"))
 
-    # Day 1 正常发送建立初始水位
     res1 = asyncio.run(bootstrap.run_daily_digest(database, state_path, tmp_path / "out", settings, now=now))
     assert res1["status"] == "sent"
 
-    # Day 2 新增两群消息并在第 2 批失败
     t2 = int((now + timedelta(hours=2)).timestamp() * 1000)
     _import(database, tmp_path, [make_message("d2-a", 2, t2, "次日甲群消息")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("d2-b", 3, t2 + 1000, "次日乙群消息")], group="222", name="乙群")
@@ -1454,7 +1329,6 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
     assert failed_run is not None and failed_run["status"] == "generation_failed"
     saved_rev = json.loads((Path(failed_run["report_directory"]) / "inventory.json").read_text(encoding="utf-8"))["revision"]
 
-    # 续跑前有新消息入库推高全局 revision
     _import(database, tmp_path, [make_message("day3-early", 4, t2 + 60_000, "续跑前实时入库消息")], group="111", name="甲群")
     fail_day2 = False
     calls_before_resume = calls
@@ -1462,7 +1336,6 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
         bootstrap.resume_and_deliver_report(database, state_path, failed_run["run_id"], settings)
     )
     assert res2["status"] == "sent"
-    # 只补跑失败的第 2 批（batch-1 复用且候选为空无需综合）
     assert calls - calls_before_resume == 1
 
     state = SQLiteDigestState(state_path)
@@ -1470,7 +1343,6 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
     state.close()
     assert sent_day2["through_revision"] == saved_rev
 
-    # 下一期增量读取仍能完整拿到续跑前实时入库的 day3-early
     day3_snap = read_digest_snapshot(
         database, start_timestamp=0, end_timestamp=t2 + 120_000, after_revision=sent_day2["through_revision"]
     )
@@ -1478,8 +1350,6 @@ def test_incremental_resume_pins_saved_revision_and_keeps_newer_changes_for_next
 
 
 def test_priority_group_orders_batches_injects_preferences_and_sorts_output(tmp_path: Path) -> None:
-    """重点关注群优先分批并走精读提示，普通群走严审；输出与邮件按重点群 -> 跨群汇总速递 -> 普通群排序。"""
-
     database = tmp_path / "priority.sqlite3"
     _import(database, tmp_path, [make_message("n1", 1, 1000, "普通群干货工具 https://example.com/normal")], group="111", name="普通群")
     _import(database, tmp_path, [make_message("n2", 2, 1100, "A公司秋招内推 https://example.com/a 内推码 AAA")], group="111", name="普通群")
@@ -1492,7 +1362,6 @@ def test_priority_group_orders_batches_injects_preferences_and_sorts_output(tmp_
     def complete(prompt: str) -> str:
         prompts.append(prompt)
         if len(prompts) == 1:
-            # 尽管 qq:999 字典序在 qq:111 之后，重点群必须排第一批
             assert "当前群：奶龙群" in prompt
             assert "重点关注群（精读模式）" in prompt
             assert "关注资源链接，跳过游戏排障" in prompt
@@ -1511,7 +1380,6 @@ def test_priority_group_orders_batches_injects_preferences_and_sorts_output(tmp_
         material = json.loads(prompt.rsplit("\n", 1)[-1])
         tiers = {cand["title"]: cand["group_tier"] for cand in material["items"]}
         assert tiers == {"路由检测工具": "priority", "B公司内推": "priority", "普通群工具": "normal", "A公司内推": "normal"}
-        # 故意把普通群条目放最前、重点群放最后，验证程序确定性重排
         return json.dumps({"items": [
             {**_item("m1", "https://example.com/normal"), "category": "tools", "title": "普通群工具", "sources": ["r3"]},
             {
@@ -1541,8 +1409,6 @@ def test_priority_group_orders_batches_injects_preferences_and_sorts_output(tmp_
 
 
 def test_synthesis_allows_cross_group_only_for_merged_and_keeps_grounding(tmp_path: Path) -> None:
-    """跨群汇总速递仅在显式 merged=True 时放行，且仍强制原文连续摘录与类型校验。"""
-
     database = tmp_path / "merged.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "A公司内推码 111")], group="111", name="群A")
     _import(database, tmp_path, [make_message("two", 2, 1500, "B公司内推码 222")], group="222", name="群B")
@@ -1574,8 +1440,6 @@ def test_synthesis_allows_cross_group_only_for_merged_and_keeps_grounding(tmp_pa
 
 
 def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_trace(tmp_path: Path) -> None:
-    """进度统计必须与续跑共用成功判定：校验失败批次不得计入已完成（含新版与旧版 Trace）。"""
-
     from trivae.digest.generator import count_completed_batches
 
     database = tmp_path / "progress.sqlite3"
@@ -1583,7 +1447,6 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
     _import(database, tmp_path, [make_message("b", 2, 2000, "有效经验二")], group="222", name="乙群")
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
 
-    # 1. 第 1 批通过，第 2 批连续两次摘录校验失败 -> 仅计 1 批
     calls = 0
 
     def fail_second_validation(prompt: str) -> str:
@@ -1598,7 +1461,6 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
         asyncio.run(DigestGenerator(fail_second_validation).generate(snapshot, dir_two, run_id="r-two"))
     assert count_completed_batches(dir_two) == 1
 
-    # 模拟不含 stage_verified 的旧版 Trace，仍应精准剔除校验失败的 batch-2
     legacy_lines = [
         line for line in (dir_two / "trace.jsonl").read_text(encoding="utf-8").splitlines()
         if json.loads(line).get("event") != "stage_verified"
@@ -1606,7 +1468,6 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
     (dir_two / "trace.jsonl").write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
     assert count_completed_batches(dir_two) == 1
 
-    # 2. 第 1 批引用其他批次中真实存在的原文（连续两次被拒）-> 批内作用域校验必须拦截，计 0 批
     dir_first_fail = tmp_path / "first-fail"
     with pytest.raises(ValueError, match="本批输入之外的来源"):
         asyncio.run(
@@ -1616,7 +1477,6 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
         )
     assert count_completed_batches(dir_first_fail) == 0
 
-    # 3. 旧版续跑（batch-1 复用、batch-2 成功且无 stage_verified、batch-3 中断）-> 必须准确计 2 批
     _import(database, tmp_path, [make_message("c", 3, 2500, "有效经验三")], group="333", name="丙群")
     snap3 = read_digest_snapshot(database, start_timestamp=0, end_timestamp=3000)
     dir_legacy_resume = tmp_path / "legacy-resume"
@@ -1642,7 +1502,6 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
 
     with pytest.raises(CompletionProviderError):
         asyncio.run(DigestGenerator(legacy_run2).generate(snap3, dir_legacy_resume, run_id="r-leg", resume=True))
-    # 剥离全部 stage_verified 模拟旧版生成器续跑产出的 Trace（仅保留 reused_completed_stage + response）
     stripped = [
         line for line in (dir_legacy_resume / "trace.jsonl").read_text(encoding="utf-8").splitlines()
         if json.loads(line).get("event") != "stage_verified"
@@ -1650,14 +1509,11 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
     (dir_legacy_resume / "trace.jsonl").write_text("\n".join(stripped) + "\n", encoding="utf-8")
     assert count_completed_batches(dir_legacy_resume) == 2
 
-    # 4. 禁止 resume=False 覆盖已存在生成产物的目录
     with pytest.raises(FileExistsError):
         asyncio.run(DigestGenerator(lambda _p: '{"items":[]}').generate(snapshot, dir_two, run_id="r-overwrite"))
 
 
 def test_normal_group_keeps_strict_tier_without_priority_groups_and_hides_unreferenced_priority(tmp_path: Path) -> None:
-    """无重点群时普通群仍保持严审模式；未出现在报告引用中的重点群 ID 不写入报告。"""
-
     database = tmp_path / "normal-only.sqlite3"
     _import(database, tmp_path, [make_message("a", 1, 1000, "普通群经验")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("b", 2, 2000, "乙群经验")], group="222", name="乙群")
@@ -1686,8 +1542,6 @@ def test_normal_group_keeps_strict_tier_without_priority_groups_and_hides_unrefe
 
 
 def test_generator_emits_structured_progress_including_synthesis_and_reused_batches(tmp_path: Path) -> None:
-    """分批与综合阶段持续上报进度，续跑准确统计复用批次数。"""
-
     database = tmp_path / "progress-cb.sqlite3"
     _import(database, tmp_path, [make_message("a", 1, 1000, "甲群项目经验")], group="111", name="甲群")
     _import(database, tmp_path, [make_message("b", 2, 2000, "乙群实操经验")], group="222", name="乙群")
@@ -1731,7 +1585,6 @@ def test_generator_emits_structured_progress_including_synthesis_and_reused_batc
 def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """429 限流、5xx 与中途断流自动退避重试并上报进度；402/401/quota/stops_inference 立即失败。"""
     import httpx
     from openai import APIStatusError
 
@@ -1746,7 +1599,6 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
 
     monkeypatch.setattr("trivae.digest.generator.asyncio.sleep", fake_sleep)
 
-    # 1) 第 1 次 429（带 Retry-After: 7）、第 2 次中途断流（status=200, stream_completed=False）、第 3 次成功
     attempts = 0
     progress: list[dict[str, object]] = []
 
@@ -1789,7 +1641,6 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
     retry_errors = [e for e in trace_events if e["event"] == "provider_error"]
     assert len(retry_errors) == 2 and [e["retry"] for e in retry_errors] == [1, 2]
 
-    # 2) 不可重试错误（HTTP 402 余额不足、429 insufficient_quota/usage_limit_reached、stops_inference=True）零等待直接抛出
     terminal_cases = [
         CompletionProviderError("HTTP 402", CompletionObservation(transport={"status_code": 402, "error_code": "insufficient_balance_error"})),
         CompletionProviderError("HTTP 429 quota", CompletionObservation(transport={"status_code": 429, "error_code": "insufficient_quota"})),
@@ -1811,7 +1662,6 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
             ))
         assert calls == 1 and slept == []
 
-    # 3) 多批综合阶段连续 503 耗尽重试预算：共调用 4 次、退避 [5, 15, 30]、上报综合重试进度，且已完成批次可续跑复用
     db2 = tmp_path / "multi.sqlite3"
     _import(db2, tmp_path, [make_message("g1", 1, 1000, "甲群有效实践")], group="111", name="甲群")
     _import(db2, tmp_path, [make_message("g2", 2, 1500, "乙群有效实践")], group="222", name="乙群")
@@ -1841,7 +1691,6 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
     assert synth_calls == 4
     assert slept == [5.0, 15.0, 30.0]
     assert any(e.get("phase") == "synthesis" and "重试（3/3）" in str(e.get("message", "")) for e in synth_progress)
-    # 续跑只执行综合阶段，复用前两批
     resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "甲群有效实践"), "sources": ["r1"]}]}, ensure_ascii=False))
     final_report = asyncio.run(DigestGenerator(resumed).generate(snap2, out_synth, run_id="synth-exhaust", resume=True))
     assert resumed.call_count == 1 and len(final_report["items"]) == 1

@@ -1,5 +1,3 @@
-"""Answer、Evidence、Source 与 Finalization 领域数据结构。"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -39,8 +37,6 @@ from trivae.retrieval.structured import ForwardProvenance
 
 @dataclass(frozen=True)
 class FinalizationErrorInfo:
-    """Query 对外暴露的 secret-safe finalization failure。"""
-
     code: str
     message: str
     path: str | None = None
@@ -51,8 +47,6 @@ FinalizationStatus = Literal["valid", "degraded", "failed"]
 
 @dataclass(frozen=True)
 class FinalizationDiagnostics:
-    """最终化结果的 bounded、secret-safe 诊断，不复制模型原始输出。"""
-
     status: FinalizationStatus
     user_answer_preserved: bool
     error_code: str | None = None
@@ -92,8 +86,6 @@ class FinalizationDiagnostics:
 
 @dataclass(frozen=True)
 class FinalizationResult:
-    """最终化的 typed outcome：可提交 Artifact 或 secret-safe fatal error。"""
-
     artifact: AnswerArtifact | None
     diagnostics: FinalizationDiagnostics
     error: FinalizationErrorInfo | None = None
@@ -108,8 +100,6 @@ class FinalizationResult:
 
 @dataclass(frozen=True)
 class MessageDisplaySnapshot:
-    """由可信 Canonical projection hydrate 的人工复核信息。"""
-
     session_display: str
     author_display: str | None
     timestamp_ms: int
@@ -147,8 +137,6 @@ class MessageDisplaySnapshot:
 
 @dataclass(frozen=True)
 class MessageSource:
-    """Message citation 的模型 locator 与 finalizer 生成的 trusted snapshot。"""
-
     run_id: str
     tool_call_id: str
     tool_result_id: str
@@ -164,8 +152,6 @@ class MessageSource:
 
 @dataclass(frozen=True)
 class StructuredSource:
-    """Structured Result citation；不允许把统计值伪装成 Message Source。"""
-
     run_id: str
     tool_call_id: str
     tool_result_id: str
@@ -192,8 +178,6 @@ class StructuredSource:
 
 @dataclass(frozen=True)
 class SourceHandleReference:
-    """finalization 临时使用的短 source handle，不允许直接持久化。"""
-
     source_id: str
 
     def __post_init__(self) -> None:
@@ -205,8 +189,6 @@ SourceReference: TypeAlias = MessageSource | StructuredSource | SourceHandleRefe
 
 @dataclass(frozen=True)
 class AnswerSourceSummary:
-    """AnswerArtifact 中一条去重后的来源摘要。"""
-
     index: int
     reference: SourceReference
     evidence_ids: tuple[str, ...]
@@ -214,8 +196,6 @@ class AnswerSourceSummary:
 
 
 def source_reference_key(reference: SourceReference) -> tuple[str, ...]:
-    """使用 canonical locator 去重，不把正文或一次执行 provenance 当作 identity。"""
-
     if isinstance(reference, MessageSource):
         return ("message", reference.session_id, reference.internal_message_id)
     if isinstance(reference, SourceHandleReference):
@@ -224,8 +204,6 @@ def source_reference_key(reference: SourceReference) -> tuple[str, ...]:
 
 
 def answer_source_summaries(artifact: AnswerArtifact) -> tuple[AnswerSourceSummary, ...]:
-    """按 Evidence/source 原始顺序生成 bounded、去重且可复用的来源列表。"""
-
     if not isinstance(artifact, AnswerArtifact):
         raise SourceInspectionError("source list requires a finalized AnswerArtifact")
     grouped: dict[tuple[str, ...], tuple[SourceReference, list[str], list[SourceRelation]]] = {}
@@ -248,8 +226,6 @@ def answer_source_summaries(artifact: AnswerArtifact) -> tuple[AnswerSourceSumma
 
 @dataclass(frozen=True)
 class EvidenceSource:
-    """一个 source 相对当前 finding 的关系。"""
-
     relation: SourceRelation
     reference: SourceReference
 
@@ -263,8 +239,6 @@ class EvidenceSource:
 
 @dataclass(frozen=True)
 class EvidenceItem:
-    """按 finding/criterion 组织的 Evidence，而不是一条消息一个 Evidence。"""
-
     evidence_id: str
     finding: str
     criterion: str
@@ -282,8 +256,6 @@ class EvidenceItem:
 
 @dataclass(frozen=True)
 class AnswerContentBlock:
-    """可被 renderer 独立标记的回答内容块。"""
-
     block_id: str
     text: str
 
@@ -294,8 +266,6 @@ class AnswerContentBlock:
 
 @dataclass(frozen=True)
 class CitationBinding:
-    """Answer content block 到一个或多个 Evidence Item 的结构化绑定。"""
-
     content_block_id: str
     evidence_ids: tuple[str, ...]
 
@@ -310,8 +280,6 @@ class CitationBinding:
 
 @dataclass(frozen=True)
 class RecentRetrievalWindow:
-    """Host 派生的一个独立 recent 窗口及其覆盖事实。"""
-
     resolved_time_range: Mapping[str, object]
     retrieval_coverage: Mapping[str, object] | None
 
@@ -330,8 +298,6 @@ class RecentRetrievalWindow:
 
 @dataclass(frozen=True)
 class AnswerArtifact:
-    """最终对外暴露的结构化回答事实载体。"""
-
     content_blocks: tuple[AnswerContentBlock, ...]
     citation_bindings: tuple[CitationBinding, ...] = ()
     evidence_items: tuple[EvidenceItem, ...] = ()
@@ -377,8 +343,6 @@ class AnswerArtifact:
 
 @dataclass(frozen=True)
 class ModelAnswerClaim:
-    """模型只提交一条语义 claim 及其 source handle，不生成 Artifact bookkeeping。"""
-
     text: str
     finding: str | None = None
     criterion: str | None = None
@@ -412,8 +376,6 @@ class ModelAnswerClaim:
 
 @dataclass(frozen=True)
 class ModelAnswerCandidate:
-    """final synthesis 的 semantic candidate；validated AnswerArtifact 由 Host 编译。"""
-
     claims: tuple[ModelAnswerClaim, ...]
     limitations: tuple[str, ...] = ()
 
@@ -431,8 +393,6 @@ EMPTY_ANSWER_KINDS: Final = (NO_RESULT_KIND, INSUFFICIENT_EVIDENCE_KIND)
 
 @dataclass(frozen=True)
 class ModelAnswerNoResult:
-    """zero-result final candidate：成功查询得到空集合时的合法 final 形态。"""
-
     summary: str
     limitations: tuple[str, ...] = ()
 

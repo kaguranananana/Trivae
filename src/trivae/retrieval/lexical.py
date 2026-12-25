@@ -1,5 +1,3 @@
-"""Lexical Retrieval 与自动 Context Expansion 的业务编排。"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -19,15 +17,11 @@ MAX_ZERO_HIT_TERM_DIAGNOSTICS = 6
 
 
 class LexicalRetrieval:
-    """调用 derived lexical read adapter，再自动执行 bounded context expansion。"""
-
     def __init__(self, repository: CanonicalReadRepository, context_expander: ContextExpander | None = None) -> None:
         self.repository = repository
         self.context_expander = context_expander or ContextExpander(repository)
 
     def _zero_hit_term_counts(self, query: LexicalQuery) -> dict[str, int] | None:
-        """多词 AND 返回 0 命中时，统计单个分词在同一范围内的命中数以辅助拆词重搜。"""
-
         unique_terms = list(dict.fromkeys(query.terms))
         if len(unique_terms) < 2:
             return None
@@ -37,8 +31,6 @@ class LexicalRetrieval:
         }
 
     def search(self, query: LexicalQuery) -> RetrievalResult:
-        """返回 lexical hits 和合并后的 bounded messages。"""
-
         timer = RetrievalTimer()
         total_hits = self.repository.count_lexical_hits(query)
         timer.mark("count")
@@ -58,7 +50,6 @@ class LexicalRetrieval:
         timer.mark("forward_gaps")
         latency_ms = timer.elapsed_ms()
 
-        # total_hits 超过本次 bounded hit fetch 时，不能声称所有真实 hit 都已返回。
         partial = total_hits > len(hits) or expansion.partial
         truncated = total_hits > len(hits) or expansion.truncated
         details: dict[str, object] = {

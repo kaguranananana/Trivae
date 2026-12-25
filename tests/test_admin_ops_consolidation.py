@@ -1,5 +1,3 @@
-"""Web UI 运维控制台补全回归：日报触发/续跑/补发/定时暂停、向量重建/续建、单模型测试/删除、Trace 导出与导入诊断。"""
-
 from __future__ import annotations
 
 import json
@@ -140,13 +138,11 @@ def test_digest_mail_isolation_never_falls_back_to_alert_env(admin_env, tmp_path
         "TRIVAE_SMTP_PASSWORD=pw\nTRIVAE_MAIL_FROM=alert@example.com\nTRIVAE_MAIL_TO=alert-only@example.com\n",
         encoding="utf-8",
     )
-    # 仅有 .env.alert 时，日报接口不得误用告警收件人
     st = client.get("/api/admin/digests/status").json()
     assert st["mail_configured"] is False
     assert st["recipient"] is None
     assert client.post("/api/admin/digests/run", json={}).status_code == 400
 
-    # .env.digest 存在但损坏时显式报错，不回退到 .env.alert
     (tmp_path / ".env.digest").write_text("INVALID_LINE_WITHOUT_EQUALS\n", encoding="utf-8")
     st_bad = client.get("/api/admin/digests/status").json()
     assert st_bad["mail_configured"] is False
@@ -177,7 +173,6 @@ def test_digest_preview_isolated_from_formal_lock_and_uses_report_day(admin_env)
         (directory / "report.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         return payload
 
-    # 正式日报锁被占用时，预览独立执行不阻塞且不报 409；而正式 run 仍正确报 409
     with digest_lock(state_path):
         busy_status = client.get("/api/admin/digests/status").json()
         assert busy_status["job"]["external_running"] is True
@@ -198,7 +193,6 @@ def test_digest_preview_isolated_from_formal_lock_and_uses_report_day(admin_env)
 
 def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.MonkeyPatch) -> None:
     client, db_path, _, _ = admin_env
-    # 未配置 SMTP 时正式运行立即 400，不启动后台任务
     assert client.post("/api/admin/digests/run", json={}).status_code == 400
 
     monkeypatch.setenv("TRIVAE_SMTP_HOST", "smtp.example.com")
@@ -211,7 +205,6 @@ def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.Mon
     state_path = db_path.with_name("trivae.digest.sqlite3")
     report_dir = db_path.parent / "digests" / "20261222-220000-fail"
     report_dir.mkdir(parents=True, exist_ok=True)
-    # 待补发 2026-12-21 发送后水位将为 1，因此 2026-12-22 失败任务以 after_revision=1、revision=2 落盘快照。
     (report_dir / "inventory.json").write_text(
         json.dumps({"revision": 2, "after_revision": 1, "messages": []}),
         encoding="utf-8",
@@ -245,13 +238,11 @@ def test_digest_run_resume_and_send_contracts(admin_env, monkeypatch: pytest.Mon
     state.close()
 
     runs = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
-    # 存在跨日待补发任务时禁止续跑其他失败任务，防止重复投递；补发完成后才恢复可续跑。
     assert runs["20261222-220000-fail"]["can_resume"] is False
     assert runs["20261222-220000-fail"]["can_send"] is False
     assert runs["20261221-220000-ready"]["can_resume"] is False
     assert runs["20261221-220000-ready"]["can_send"] is True
 
-    # 错误状态及跨日待发期间均拒绝
     assert client.post("/api/admin/digests/20261221-220000-ready/resume", json={}).status_code == 409
     assert client.post("/api/admin/digests/20261222-220000-fail/resume", json={}).status_code == 409
     assert client.post("/api/admin/digests/20261222-220000-fail/send").status_code == 409
@@ -313,7 +304,6 @@ def test_digest_superseded_and_already_sent_runs_are_not_resumable(
     missing_inv_dir = db_path.parent / "digests" / "20261223-220000-missing"
     for folder in (base_dir, old_dir, day21_dir, day22_dir, missing_inv_dir):
         folder.mkdir(parents=True, exist_ok=True)
-    # 两个跨日失败任务基于同一已发送水位 10：(10, 15] 与 (10, 20]；missing_inv_dir 缺少 inventory.json。
     (old_dir / "inventory.json").write_text(json.dumps({"revision": 12, "after_revision": 10, "messages": []}), encoding="utf-8")
     (day21_dir / "inventory.json").write_text(json.dumps({"revision": 15, "after_revision": 10, "messages": []}), encoding="utf-8")
     (day22_dir / "inventory.json").write_text(json.dumps({"revision": 20, "after_revision": 10, "messages": []}), encoding="utf-8")
@@ -332,7 +322,6 @@ def test_digest_superseded_and_already_sent_runs_are_not_resumable(
     state.close()
 
     runs = {r["run_id"]: r for r in client.get("/api/admin/digests/status").json()["runs"]}
-    # 同日旧失败与缺少 inventory.json 的任务不可续跑；最新且起点匹配水位的任务（即使尚未生成 trace.jsonl）可续跑
     assert runs["20261221-220000-old"]["can_resume"] is False
     assert runs["20261223-220000-missing"]["can_resume"] is False
     assert runs["20261222-003000-day21"]["can_resume"] is True
@@ -342,7 +331,6 @@ def test_digest_superseded_and_already_sent_runs_are_not_resumable(
     with pytest.raises(ValueError, match="缺少有效的数据快照"):
         asyncio.run(resume_and_deliver_report(db_path, state_path, "20261223-220000-missing", mail))
 
-    # 跨日待发邮件存在时（如 day22 进入 send_failed），必须阻止续跑其他日期的旧任务，防止重复投递
     state = SQLiteDigestState(state_path)
     state.update("20261222-220000-day22", "send_failed", revision=20, error="SMTP reset")
     state.close()
@@ -352,8 +340,6 @@ def test_digest_superseded_and_already_sent_runs_are_not_resumable(
     with pytest.raises(ValueError, match="待发送或待确认"):
         asyncio.run(resume_and_deliver_report(db_path, state_path, "20261222-003000-day21", mail))
 
-    # 恢复 day22 为 generation_failed，若 day21 续跑成功并推进已发送水位至 15，
-    # 原基于水位 10 的 day22 (10, 20] 与新水位 15 起点不再一致，Web 和 CLI 必须统一拒绝
     state = SQLiteDigestState(state_path)
     state.update("20261222-220000-day22", "generation_failed", error="timeout")
     state.update("20261222-003000-day21", "sent", revision=15, sent_at="2026-12-22T01:00:00+08:00")
@@ -368,7 +354,6 @@ def test_digest_superseded_and_already_sent_runs_are_not_resumable(
 
 def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env) -> None:
     client, db_path, _, _ = admin_env
-    # 非字符串 mode 返回 400，不抛 500 TypeError
     assert client.post("/api/admin/semantic/update", json={"mode": "invalid"}).status_code == 400
     assert client.post("/api/admin/semantic/update", json={"mode": ["rebuild"]}).status_code == 400
 
@@ -391,7 +376,6 @@ def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env
         def preload(self) -> None:
             if not self.mutated:
                 self.mutated = True
-                # 模拟重建过程中 OneBot 并发向主库提交新消息
                 with sqlite3.connect(self._target_db) as conn:
                     conn.execute(
                         "UPDATE trivae_derived_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
@@ -407,7 +391,6 @@ def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env
         def close(self) -> None:
             pass
 
-    # 外部进程持有向量写锁时，Web 立即拒绝启动并暴露 external_running=True
     with semantic_write_lock(semantic_path):
         st_busy = client.get("/api/admin/semantic/update").json()
         assert st_busy["external_running"] is True
@@ -415,7 +398,6 @@ def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env
         assert r_blocked.status_code == 200
         assert r_blocked.json()["started"] is False
 
-    # 真实 SemanticIndexBuilder + read_snapshot 在并发主库 revision 增长下仍可完整重建并通过完整性校验
     provider = ConcurrentWriteProvider(db_path)
     orig_create = create_application
 
@@ -437,7 +419,6 @@ def test_semantic_rebuild_with_concurrent_write_and_cross_process_lock(admin_env
     assert final_st["last_result"]["embedded_chunks"] >= 1
     assert final_st["last_result"]["reused_chunks"] == 0
 
-    # 直接调用 builder.rebuild 时若锁已被其他线程/进程持有则抛出 SemanticIndexStorageError
     import threading
 
     lock_acquired = threading.Event()
@@ -465,7 +446,6 @@ def test_model_single_profile_check_and_safe_delete(admin_env, monkeypatch: pyte
     cfg = client.get("/api/admin/config").json()
     rev = cfg["catalog_revision"]
 
-    # 单模型连接测试：可测非网页模型，拒绝不可选模型
     with patch("trivae.interfaces.web.admin_models.OpenAIAgentsRuntimeAdapter", autospec=True) as adapter:
         adapter.return_value.complete_text_with_observation.return_value.content = "OK"
         ok = client.post("/api/admin/models/check", json={"profile_id": "custom-api"})
@@ -476,7 +456,6 @@ def test_model_single_profile_check_and_safe_delete(admin_env, monkeypatch: pyte
         bad = client.post("/api/admin/models/check", json={"profile_id": "gpt-plus"})
         assert bad.status_code == 400
 
-    # 旧部署未保存 channels 时，TRIVAE_MODEL_ID 正在使用的模型（即使凭据暂时缺失）也必须受删除保护
     monkeypatch.setenv("TRIVAE_MODEL_ID", "custom-api")
     monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
     env_blocked = client.delete(f"/api/admin/models/custom-api?revision={rev}")
@@ -485,7 +464,6 @@ def test_model_single_profile_check_and_safe_delete(admin_env, monkeypatch: pyte
     monkeypatch.setenv("CUSTOM_API_KEY", "sk-custom-test")
     monkeypatch.delenv("TRIVAE_MODEL_ID", raising=False)
 
-    # 引用保护：内置默认模型、不可选模型、被群规则占用的模型均禁止删除
     assert client.delete(f"/api/admin/models/deepseek-flash?revision={rev}").status_code == 400
     assert client.delete(f"/api/admin/models/gpt-plus?revision={rev}").status_code == 400
 
@@ -494,7 +472,6 @@ def test_model_single_profile_check_and_safe_delete(admin_env, monkeypatch: pyte
     assert blocked.status_code == 400
     assert "10001" in blocked.json()["detail"]
 
-    # 新增一个带独立密钥文件的模型，再验证版本冲突与成功删除+密钥清理
     added = client.post(
         "/api/admin/models",
         json={
@@ -515,7 +492,6 @@ def test_model_single_profile_check_and_safe_delete(admin_env, monkeypatch: pyte
     key_files = list(keys_dir.iterdir())
     assert len(key_files) == 1
 
-    # 旧 revision 报 409
     assert client.delete(f"/api/admin/models/temp-model?revision={rev}").status_code == 409
 
     deleted = client.delete(f"/api/admin/models/temp-model?revision={new_rev}")
@@ -568,7 +544,6 @@ def test_trace_export_and_import_diagnostics_and_auth_gate(admin_env, tmp_path: 
     assert payload["total"] >= 1
     assert payload["batches"][0]["inserted_count"] == 1
 
-    # 密码保护下所有新增管理接口都拒绝未登录访问
     locked_app = create_application(db_path)
     try:
         locked_client = TestClient(create_web_app(locked_app, host="0.0.0.0", admin_password="secret-pw"))
@@ -585,7 +560,6 @@ def test_trace_export_and_import_diagnostics_and_auth_gate(admin_env, tmp_path: 
 def test_digest_preferences_group_priority_preview_resume_and_dismiss(admin_env) -> None:
     client, db_path, _, _ = admin_env
 
-    # 1. 阅读偏好读写与校验
     assert client.patch("/api/admin/config", json={"digest": {"preferences": 123}}).status_code == 400
     assert client.patch("/api/admin/config", json={"digest": {"preferences": "x" * 4001}}).status_code == 400
     saved_prefs = client.patch("/api/admin/config", json={"digest": {"preferences": "  关注资源链接与工程实操  "}})
@@ -593,7 +567,6 @@ def test_digest_preferences_group_priority_preview_resume_and_dismiss(admin_env)
     assert saved_prefs.json()["config"]["digest"]["preferences"] == "关注资源链接与工程实操"
     assert client.get("/api/admin/digests/status").json()["preferences"] == "关注资源链接与工程实操"
 
-    # 2. 群聊重点关注档位读写与校验
     assert client.patch("/api/admin/groups/10001", json={"digest_priority": "high"}).status_code == 400
     prio_resp = client.patch("/api/admin/groups/10001", json={"digest_priority": "priority"})
     assert prio_resp.status_code == 200
@@ -602,7 +575,6 @@ def test_digest_preferences_group_priority_preview_resume_and_dismiss(admin_env)
     g10001 = next(g for g in groups_payload if g["group_id"] == "10001")
     assert g10001["rule"]["digest_priority"] == "priority"
 
-    # 3. 预览失败保留已跑完批次进度，无需 SMTP 配置即可断点续跑
     async def fail_preview(_db: Path, directory: Path, *, run_id: str, **_kwargs):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "inventory.json").write_text(
@@ -649,7 +621,6 @@ def test_digest_preferences_group_priority_preview_resume_and_dismiss(admin_env)
     resumed_row = next(r for r in client.get("/api/admin/digests/status").json()["runs"] if r["run_id"] == preview_id)
     assert resumed_row["status"] == "preview" and resumed_row["has_report"] is True
 
-    # 4. 忽略失败的正式任务和预览任务后不再展示在列表中；已发送任务禁止忽略
     state_path = db_path.with_name("trivae.digest.sqlite3")
     fail_dir = db_path.parent / "digests" / "20261221-fail-formal"
     fail_dir.mkdir(parents=True, exist_ok=True)
@@ -669,12 +640,9 @@ def test_digest_preferences_group_priority_preview_resume_and_dismiss(admin_env)
 
 
 def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_ids(admin_env, tmp_path: Path) -> None:
-    """走真实 generate_report + DigestGenerator：预览建目录不冲突、中断可续跑且前台详情不泄露未参与重点群 ID。"""
-
     from trivae.query.completion import CompletionObservation, CompletionProviderError, CompletionResult
 
     client, db_path, _, _ = admin_env
-    # 导入第二个群形成 2 批，并把一个未参与本期消息的群 qq:77777 设为重点关注
     now_ms = int(datetime.now(TIMEZONE).timestamp() * 1000)
     raw2 = tmp_path / "raw2"
     raw2.mkdir()
@@ -687,7 +655,6 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
         SharedImporter(store).import_paths((export2,))
     assert client.patch("/api/admin/groups/77777", json={"digest_priority": "priority"}).status_code == 200
 
-    # 1. 首次预览真实走 DigestGenerator，在第 2 批中断；验证无 FileExistsError 且精准记录 1 批进度
     call_count = 0
     fail_second = True
 
@@ -724,7 +691,6 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
         assert failed_entry["can_resume"] is True
         assert failed_entry["completed_batches"] == 1
 
-        # 2. 断点续跑预览：复用 batch-1，只补跑 batch-2 和 synthesis
         fail_second = False
         calls_before = call_count
         resume_resp = client.post(f"/api/admin/digests/{preview_id}/resume", json={})
@@ -732,7 +698,6 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
         _wait_until(lambda: not client.get("/api/admin/digests/status").json()["job"]["running"])
         assert call_count - calls_before == 2
 
-    # 3. 校验报告与前台只读详情不泄露未参与本期日报的重点群 ID（qq:77777）
     report_json = json.loads((db_path.parent / "digests" / preview_id / "report.json").read_text(encoding="utf-8"))
     assert report_json["priority_session_ids"] == []
     public_detail = client.get(f"/api/digests/{preview_id}")
@@ -743,8 +708,6 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
 
 
 def test_admin_digest_status_exposes_live_progress_and_clears_on_finish(admin_env) -> None:
-    """运行中状态接口返回实时阶段与进度百分比数据，结束后清空 progress。"""
-
     import threading
 
     client, _, _, _ = admin_env

@@ -1,5 +1,3 @@
-"""Python local Embedding provider for the semantic retrieval baseline."""
-
 from __future__ import annotations
 
 import importlib
@@ -26,8 +24,6 @@ _DEFAULT_MPS_CACHE_RELEASE_INTERVAL = 16
 
 
 def _normalize_texts(texts: Sequence[str], name: str) -> tuple[str, ...]:
-    """拒绝空文本，避免向量数量与 canonical child 数量发生隐式错位。"""
-
     normalized = tuple(text.strip() if isinstance(text, str) else "" for text in texts)
     if any(not text for text in normalized):
         raise SemanticEmbeddingError(f"embedding {name} contains empty text")
@@ -45,8 +41,6 @@ def _validate_vectors(
     dimension: int,
     normalized: bool,
 ) -> tuple[tuple[float, ...], ...]:
-    """逐向量校验 count、dimension、finite 和 normalized contract。"""
-
     to_list = getattr(encoded, "tolist", None)
     value = to_list() if callable(to_list) else encoded
     if expected_count == 1 and isinstance(value, Sequence) and value and isinstance(value[0], (int, float)):
@@ -77,9 +71,6 @@ def _validate_vectors(
         if any(not math.isfinite(item) for item in vector):
             raise SemanticEmbeddingError("embedding row contains a non-finite value")
         if normalized:
-            # Qwen3 的 Normalize 模块可能在 bfloat16/fp16 输出下留下约 1e-3 的范数误差；
-            # 在转换为 Python float 后再次做一次确定性 float64 归一化，确保写入 vec0 的
-            # 实际向量满足 identity，而不是用放宽阈值掩盖“normalized”语义漂移。
             norm = math.sqrt(sum(item * item for item in vector))
             if norm <= 0.0 or not math.isfinite(norm):
                 raise SemanticEmbeddingError("embedding row has an invalid normalization norm")
@@ -94,8 +85,6 @@ def _validate_vectors(
 
 
 class SentenceTransformerEmbeddingProvider:
-    """惰性加载官方 sentence-transformers 模型，并严格校验向量 contract。"""
-
     def __init__(
         self,
         *,
@@ -136,30 +125,20 @@ class SentenceTransformerEmbeddingProvider:
 
     @property
     def identity(self) -> EmbeddingModelIdentity:
-        """返回 provider 可追踪身份；不会触发模型加载或网络访问。"""
-
         return self._identity
 
     @property
     def document_batch_size(self) -> int:
-        """返回 build 侧使用的 bounded batch size。"""
-
         return self._batch_size
 
     def preload(self) -> None:
-        """显式预加载模型，供启动检查或真实 smoke 使用。"""
-
         self._load_model()
 
     def warmup(self) -> None:
-        """预加载模型并执行一次轻量推理，提前触发 Metal/MPS 着色器编译。"""
-
         self._load_model()
         self.embed_query("warmup")
 
     def embed_documents(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
-        """对 document 原文编码；document 不添加 query instruction。"""
-
         normalized_texts = _normalize_texts(texts, "documents")
         if not normalized_texts:
             return ()
@@ -176,8 +155,6 @@ class SentenceTransformerEmbeddingProvider:
         return vectors
 
     def embed_query(self, text: str) -> tuple[float, ...]:
-        """只给 query 添加 Qwen3 retrieval instruction，并返回单个向量。"""
-
         normalized_texts = _normalize_texts((text,), "query")
         instructed = _format_query_text(self.identity.query_instruction, normalized_texts[0])
         encoded = self._encode((instructed,))
@@ -191,8 +168,6 @@ class SentenceTransformerEmbeddingProvider:
         return vectors[0]
 
     def _release_mps_cache(self) -> None:
-        """在真实 MPS cache 增长 Failure Case 下释放未占用 allocation，不改变模型权重。"""
-
         model = self._model
         if model is None or getattr(getattr(model, "device", None), "type", None) != "mps":
             return
@@ -205,8 +180,6 @@ class SentenceTransformerEmbeddingProvider:
             ) from exc
 
     def _load_model(self) -> Any:
-        """延迟导入可选重量依赖，优先复用本地缓存避免 HF Hub 网络阻塞。"""
-
         if self._model is not None:
             return self._model
         with self._load_lock:
@@ -230,8 +203,6 @@ class SentenceTransformerEmbeddingProvider:
             return model
 
     def _encode(self, texts: Sequence[str]) -> object:
-        """调用 sentence-transformers 的标准 encode API，不在 provider 内做降级分支。"""
-
         model = self._load_model()
         encode = getattr(model, "encode", None)
         if not callable(encode):

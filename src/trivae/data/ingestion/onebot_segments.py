@@ -1,5 +1,3 @@
-"""OneBot 11 字段校验与消息段 / CQ 码归一化辅助模块。"""
-
 from __future__ import annotations
 
 import re
@@ -49,7 +47,6 @@ def require_message_id(value: Any, field_name: str = "message_id") -> str:
 def require_timestamp_ms(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise RecordValidationError("OneBot event.time must be a positive Unix timestamp in seconds")
-    # OneBot 11 规范中 time 为秒级 Unix 时间戳；Trivae Canonical Store 统一保存毫秒级整数。
     return value * 1000 if value < 100_000_000_000 else value
 
 
@@ -71,8 +68,6 @@ def _cq_unescape(text: str, *, in_param: bool) -> str:
 
 
 def parse_cq_string_segments(raw_message: str) -> list[dict[str, Any]]:
-    """按 OneBot 11 字符串消息规范将 CQ 码字符串拆解为标准消息段数组。"""
-
     segments: list[dict[str, Any]] = []
     position = 0
     for match in _CQ_SEGMENT_RE.finditer(raw_message):
@@ -100,8 +95,6 @@ def parse_cq_string_segments(raw_message: str) -> list[dict[str, Any]]:
 
 
 def normalize_onebot_forward_nodes(raw_nodes: Any, *, depth: int = 0) -> list[dict[str, Any]]:
-    """将 OneBot 11 / NapCat forward.data.content 递归归一化为 qq_forward 标准 messages 列表。"""
-
     if not isinstance(raw_nodes, list) or not raw_nodes or depth >= _MAX_FORWARD_DEPTH:
         return []
     normalized: list[dict[str, Any]] = []
@@ -175,8 +168,6 @@ def normalize_segments(
     *,
     _depth: int = 0,
 ) -> tuple[list[dict[str, Any]], str, str | None]:
-    """把 OneBot 11 message 段数组（或标准 CQ 码字符串）归一化为 Canonical elements 与正文。"""
-
     segment_input: Any = raw_message
     if isinstance(raw_message, str):
         segment_input = parse_cq_string_segments(raw_message)

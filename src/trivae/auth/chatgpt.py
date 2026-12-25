@@ -1,5 +1,3 @@
-"""官方 ChatGPT plan OAuth、账号注册与受保护凭证存储。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -21,8 +19,6 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import jwt
-
-# Authlib 尚未发布 py.typed；此处仅使用其标准 PKCE S256 实现。
 from authlib.oauth2.rfc7636 import create_s256_code_challenge  # type: ignore[import-untyped]
 
 ISSUER = "https://auth.openai.com"
@@ -32,7 +28,6 @@ DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
 RESOURCE = "https://api.openai.com/v1"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 DIRECT_SCOPE = "chatgpt.tokens.use.direct"
-# 实测官方认证时间比本机快约 3.5 秒；仅允许十秒时钟偏差，不关闭任何时间或签名校验。
 OIDC_CLOCK_SKEW_SECONDS = 10
 TERMINAL_REFRESH_ERRORS = {
     "invalid_grant",
@@ -45,8 +40,6 @@ TERMINAL_REFRESH_ERRORS = {
 
 
 class ChatGPTAuthError(RuntimeError):
-    """显式认证错误；message 只包含脱敏后的诊断。"""
-
     def __init__(
         self,
         code: str,
@@ -65,8 +58,6 @@ class ChatGPTAuthError(RuntimeError):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _Credential:
-    """禁止默认 repr 输出令牌；安全状态由 metadata 单独投影。"""
-
     client_id: str
     subject: str
     email: str
@@ -79,7 +70,6 @@ class _Credential:
     token_type: str = "Bearer"
 
     def metadata(self) -> dict[str, object]:
-        """返回可展示的注册信息，不暴露任何凭证。"""
         signed_in = bool(self.access_token and (self.expires_at > time.time() or self.refresh_token))
         return {
             "account_id": self.client_id,
@@ -95,11 +85,8 @@ class _Credential:
 
 
 class ChatGPTAuthStore:
-    """仓库外、0700 目录、0600 原子文件；同一文件锁串行化所有写入。"""
-
     def __init__(self, directory: Path | None = None) -> None:
         self.directory = (directory or Path.home() / ".config" / "trivae" / "chatgpt").resolve()
-        # 凭证位置是显式边界：包括 Git worktree 在内的仓库都不允许存储令牌。
         if any((parent / ".git").exists() for parent in (self.directory, *self.directory.parents)):
             raise ChatGPTAuthError("AUTH_STORAGE", "Credential directory must be outside a Git repository")
         self.path = self.directory / "credentials.json"
@@ -116,7 +103,6 @@ class ChatGPTAuthStore:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
-        """短本地操作使用阻塞锁，锁文件从不删除，防止不同 inode 分裂锁。"""
         fd = self._lock_fd()
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -126,7 +112,6 @@ class ChatGPTAuthStore:
 
     @asynccontextmanager
     async def async_locked(self) -> AsyncIterator[None]:
-        """刷新等待锁时让出 event loop；取消后 finally 关闭 fd 释放锁。"""
         fd = self._lock_fd()
         try:
             while True:
@@ -134,7 +119,6 @@ class ChatGPTAuthStore:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
-                    # 这里只等待本地互斥锁，不重试 OAuth 或推理请求。
                     await asyncio.sleep(0.05)
             yield
         finally:
@@ -158,11 +142,9 @@ class ChatGPTAuthStore:
                 raise ValueError("missing host identity")
             return value
         except (ValueError, OSError) as exc:
-            # JSON 内容可能包含令牌，不将原始文档附到诊断里。
             raise ChatGPTAuthError("AUTH_STORAGE", f"Cannot read credential records: {exc}") from None
 
     def _write(self, data: Mapping[str, Any]) -> None:
-        # mkstemp 在替换前已经是 0600，避免先创建可读文件再 chmod 的时间窗口。
         fd, name = tempfile.mkstemp(prefix=".credentials-", dir=self.directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -186,7 +168,6 @@ class ChatGPTAuthStore:
             raise ChatGPTAuthError("AUTH_STORAGE", f"Invalid credential record: {type(exc).__name__}") from None
 
     def host_id(self) -> str:
-        """首次授权之前持久化主机 ID；退出登录不会删除它。"""
         with self.locked():
             data = self._read()
             self._write(data)
@@ -198,7 +179,6 @@ class ChatGPTAuthStore:
         data["auth_generation"] = (raw if isinstance(raw, int) and not isinstance(raw, bool) else 0) + 1
 
     def select_account(self, account_id: str) -> None:
-        """只按签发 client ID 选择注册，邮箱和 subject 不作为工作区键。"""
         with self.locked():
             data = self._read()
             self._credential(data, account_id)
@@ -207,7 +187,6 @@ class ChatGPTAuthStore:
             self._write(data)
 
     async def async_select_account(self, account_id: str) -> None:
-        """异步切号：复用 async_locked 避免与同事件循环中的令牌刷新死锁。"""
         async with self.async_locked():
             data = self._read()
             self._credential(data, account_id)
@@ -216,8 +195,6 @@ class ChatGPTAuthStore:
             self._write(data)
 
     def status(self) -> dict[str, object]:
-        """本地状态检查不联网，也不刷新令牌。"""
-        # 文件原子替换保证读取完整快照；读状态不等待持锁中的网络刷新，避免同 event loop 死锁。
         data = self._read()
         accounts = [self._credential(data, key).metadata() for key in data["accounts"]]
         selected = next((item for item in accounts if item["account_id"] == data["selected_account"]), None)
@@ -234,8 +211,6 @@ class ChatGPTAuthStore:
 
 
 class ChatGPTAuthManager:
-    """认证层独占令牌；Runtime 只通过 access_token 获取本次 Bearer。"""
-
     def __init__(
         self,
         store: ChatGPTAuthStore | None = None,
@@ -254,7 +229,6 @@ class ChatGPTAuthManager:
         )
 
     def redact(self, message: str) -> str:
-        """诊断保留错误原因，但删除 Bearer、授权 URL 与已知会话秘密。"""
         result = re.sub(
             r"https://auth\.openai\.com/api/accounts/authorize\?[^\s\"']+", "[redacted authorization URL]", message
         )
@@ -272,11 +246,9 @@ class ChatGPTAuthManager:
         try:
             response = await self._client.request(method, url, **kwargs)
         except httpx.HTTPError as exc:
-            # 连接失败尚无 HTTP 状态；保留失败端点、异常类型和底层消息定位阶段。
             raise ChatGPTAuthError("AUTH_NETWORK", self.redact(f"{method} {url}: {type(exc).__name__}: {exc}")) from None
         if not response.is_success:
             oauth_code = None
-            # 服务端可能在诊断中回显 token；先收集已知字段再投影错误。
             try:
                 payload = response.json()
                 self._remember_payload(payload)
@@ -320,7 +292,6 @@ class ChatGPTAuthManager:
         document = self._json(await self._request("GET", DISCOVERY_URL))
         if document.get("issuer") != ISSUER:
             raise ChatGPTAuthError("AUTH_OIDC", "Discovery issuer does not match OpenAI")
-        # discovery 只允许官方 HTTPS endpoint，令牌不跟随重定向到其它主机。
         for key in ("jwks_uri", "revocation_endpoint"):
             endpoint = urlsplit(str(document.get(key, "")))
             if endpoint.scheme != "https" or endpoint.netloc != "auth.openai.com":
@@ -332,7 +303,6 @@ class ChatGPTAuthManager:
         jwks = self._json(await self._request("GET", str(discovery["jwks_uri"])))
         try:
             header = jwt.get_unverified_header(token)
-            # 仅采用已核对的官方签名算法；不能由 token 自己决定信任算法。
             if header.get("alg") != "RS256":
                 raise jwt.InvalidTokenError("ID token requires RS256")
             keys = jwt.PyJWKSet.from_dict(jwks).keys
@@ -345,7 +315,6 @@ class ChatGPTAuthManager:
                 algorithms=["RS256"],
                 audience=client_id,
                 issuer=ISSUER,
-                # 使用 PyJWT 标准容差统一处理 iat/nbf/exp，超出十秒仍按原合同拒绝。
                 leeway=OIDC_CLOCK_SKEW_SECONDS,
                 options={"require": ["iss", "aud", "exp", "sub"]},
             )
@@ -367,7 +336,6 @@ class ChatGPTAuthManager:
         if not isinstance(refresh_token, str):
             raise ChatGPTAuthError("AUTH_RESPONSE", "Refresh token must be a string")
         if previous and nonce is None and not refresh_token:
-            # 官方刷新成功必须返回 replacement；缺失时不能静默复用已轮换的旧令牌。
             raise ChatGPTAuthError("AUTH_RESPONSE", "Refresh response did not include a replacement refresh token")
         token = payload.get("id_token")
         if token is not None and not isinstance(token, str):
@@ -381,7 +349,6 @@ class ChatGPTAuthManager:
             subject = claims["sub"]
             email = str(claims.get("email", ""))
         elif previous:
-            # 标准 refresh grant 可以不返回 ID token，继续使用已验证的注册身份。
             subject, email = previous.subject, previous.email
         else:
             raise ChatGPTAuthError("AUTH_OIDC", "Verified identity is required")
@@ -397,7 +364,6 @@ class ChatGPTAuthManager:
                 raise ValueError("expires_in must be positive")
         except (ValueError, KeyError, TypeError) as exc:
             raise ChatGPTAuthError("AUTH_RESPONSE", self.redact(f"Invalid token expiry: {exc}")) from None
-        # refresh 省略 scope 表示保留原授权；首次登录缺 scope 不推断获得了推理权限。
         if "scope" in payload and not isinstance(payload["scope"], str):
             raise ChatGPTAuthError("AUTH_RESPONSE", "Granted scope must be a space-separated string")
         scopes = (
@@ -418,11 +384,9 @@ class ChatGPTAuthManager:
         )
 
     async def access_token(self) -> str:
-        """锁内重读磁盘，保证不同进程不会用同一个旋转 refresh token 并发刷新。"""
         async with self.store.async_locked():
             data = self.store._read()
             credential = self.store._credential(data, self.account_id)
-            # Runtime 首次使用后固定注册，外部 CLI 切账号不能把 A 的目录与 B 的 token 混用。
             if self.account_id is None:
                 self.account_id = credential.client_id
             self._remember(credential)
@@ -450,7 +414,6 @@ class ChatGPTAuthManager:
                     )
                 except ChatGPTAuthError as exc:
                     if exc.oauth_code in TERMINAL_REFRESH_ERRORS:
-                        # 服务端已确认会话无法恢复；清除令牌，身份/client 映射仍供本人重新登录。
                         data["accounts"][credential.client_id] = asdict(
                             replace(
                                 credential,
@@ -464,7 +427,6 @@ class ChatGPTAuthManager:
                     raise
                 credential = await self._tokens(self._json(response), credential.client_id, None, credential)
                 self._remember(credential)
-                # 访问令牌、授权范围、到期时间与最新 refresh token 同时写入同一文件。
                 data["accounts"][credential.client_id] = asdict(credential)
                 self.store._write(data)
             if not {DIRECT_SCOPE, "resource.invoke"}.issubset(credential.scopes):
@@ -472,7 +434,6 @@ class ChatGPTAuthManager:
             return credential.access_token
 
     async def list_models(self) -> list[dict[str, object]]:
-        """只返回当前账号官方目录中可展示的模型，保留服务器排序。"""
         token = await self.access_token()
         payload = self._json(
             await self._request("GET", f"{RESOURCE}/models", headers={"Authorization": f"Bearer {token}"})
@@ -508,7 +469,6 @@ class ChatGPTAuthManager:
         timeout_seconds: float = 300,
         browser_opener: Callable[[str], object] | None = None,
     ) -> dict[str, object]:
-        """启动 loopback 后打开系统浏览器；用户本人完成登录和授权。"""
         async with self.store.async_locked():
             data = self.store._read()
             self.store._write(data)
@@ -520,7 +480,6 @@ class ChatGPTAuthManager:
                 if selected and selected not in pending and not new_account
                 else None
             )
-            # 未完成 code exchange 的 issued ID 仅作为 pending 保存，不能伪造已验证账号。
             returning_client = (
                 previous.client_id
                 if previous
@@ -532,7 +491,6 @@ class ChatGPTAuthManager:
             )
         if previous:
             self._remember(previous)
-        # 每次尝试独立生成 state / nonce / verifier，绝不复用上一次的随机材料。
         state, nonce, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32), secrets.token_urlsafe(48)
         self._secrets.update((state, nonce, verifier))
         future: asyncio.Future[dict[str, str]] = asyncio.get_running_loop().create_future()
@@ -592,12 +550,10 @@ class ChatGPTAuthManager:
             if previous.email:
                 params["login_hint"] = previous.email
             if DIRECT_SCOPE not in previous.scopes:
-                # 用户明确重新登录以启用 plan usage 时重新请求 consent，普通重登录不强制弹窗。
                 params["prompt"] = "consent"
         elif returning_client is None:
             params["agent_name_hint"] = "Trivae"
         try:
-            # URL 可能含 ID token hint，禁止将它打印、记录或返回到 CLI。
             opened = (browser_opener or webbrowser.open)(f"{AUTHORIZE_URL}?{urlencode(params)}")
             if opened is False:
                 raise ChatGPTAuthError("AUTH_BROWSER", "System browser could not be opened")
@@ -651,19 +607,16 @@ class ChatGPTAuthManager:
                 and self.store._credential(current, client_id).subject != credential.subject
             ):
                 raise ChatGPTAuthError("AUTH_IDENTITY", "Issued client ID belongs to a different verified account")
-            # 新尝试到这里已通过签名、nonce、client 和身份校验，才替换凭证并选为 active。
             current["accounts"][client_id] = asdict(credential)
             current["selected_account"] = client_id
             if client_id in current.get("pending_registrations", []):
                 current["pending_registrations"].remove(client_id)
             self.store._bump_generation(current)
             self.store._write(current)
-        # 此 manager 的后续 models / inference 都绑定刚验证成功的同一注册。
         self.account_id = credential.client_id
         return credential.metadata()
 
     async def logout(self) -> None:
-        """尝试撤销 renewable session，然后清除令牌；保留注册身份和 host。"""
         failure: ChatGPTAuthError | None = None
         async with self.store.async_locked():
             data = self.store._read()
@@ -683,7 +636,6 @@ class ChatGPTAuthManager:
                     )
             except ChatGPTAuthError as exc:
                 failure = exc
-            # 即使远端撤销失败，也不能让用户退出后继续使用本地凭证。
             data["accounts"][credential.client_id] = asdict(
                 replace(
                     credential,
@@ -702,6 +654,5 @@ class ChatGPTAuthManager:
             ) from None
 
     async def aclose(self) -> None:
-        """只关闭认证层自己创建的 HTTP client。"""
         if self._owns_client:
             await self._client.aclose()

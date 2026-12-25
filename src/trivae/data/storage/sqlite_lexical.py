@@ -1,5 +1,3 @@
-"""SQLite词法主索引、独立Han单字索引与合并转发投影的事务重建边界。"""
-
 from __future__ import annotations
 
 import json
@@ -29,8 +27,6 @@ from trivae.retrieval.structured import LexicalIndexError, MessageProjection
 
 @dataclass(frozen=True)
 class LexicalIndexStats:
-    """一次 derived rebuild 的摘要；canonical 与内部 occurrence 单独计数。"""
-
     indexed_messages: int
     rebuild_latency_ms: float
     fts5_available: bool
@@ -40,20 +36,14 @@ class LexicalIndexStats:
 
 
 class SQLiteLexicalIndex:
-    """只拥有 FTS 与转发投影，不向 canonical messages 插入内部子消息。"""
-
     def __init__(self, database_path: Path) -> None:
         self._connection = sqlite3.connect(str(database_path), check_same_thread=False)
         configure_sqlite_connection(self._connection, readonly=False)
 
     def close(self) -> None:
-        """关闭 derived-index connection。"""
-
         self._connection.close()
 
     def probe_fts5(self) -> bool:
-        """实际探测当前 SQLite runtime，而不是凭版本号猜测能力。"""
-
         try:
             self._connection.execute("CREATE VIRTUAL TABLE temp.trivae_fts5_probe USING fts5(content)")
             self._connection.execute("DROP TABLE temp.trivae_fts5_probe")
@@ -62,15 +52,12 @@ class SQLiteLexicalIndex:
             return False
 
     def rebuild(self) -> LexicalIndexStats:
-        """在一个事务中替换投影、FTS 和版本；任何解析/写入失败保留旧索引。"""
-
         if not self.probe_fts5():
             raise LexicalIndexError("Current SQLite runtime does not provide FTS5")
         started = perf_counter()
         self._connection.execute("BEGIN")
         try:
             ensure_canonical_revision(self._connection)
-            # writer 事务内读取 revision，期间 canonical 写入无法交叉提交。
             revision_row = self._connection.execute(
                 "SELECT value FROM trivae_derived_meta WHERE key = 'canonical_revision'"
             ).fetchone()
@@ -85,7 +72,6 @@ class SQLiteLexicalIndex:
             self._connection.execute(
                 "CREATE INDEX idx_forwarded_session_time ON forwarded_messages(session_id, timestamp, seq)"
             )
-            # 两种查询各有自己的主索引；单字频次不改变原bigram文档长度和BM25。
             for table in ("messages_fts", "messages_han_fts"):
                 self._connection.execute(
                     f"CREATE VIRTUAL TABLE {table} USING fts5("
@@ -95,7 +81,6 @@ class SQLiteLexicalIndex:
             self._connection.create_function("trivae_han_unigrams", 1, normalize_lexical_unigram_text)
             self._connection.create_function("trivae_normalize_lexical_text", 1, normalize_lexical_index_text)
             register_forward_own_text(self._connection)
-            # 普通消息沿用原正文；forward 容器只索引真实 text element，不索引 preview。
             self._connection.execute(
                 f"""
                 INSERT INTO messages_fts(internal_message_id, session_id, source_message_id, content_text)
@@ -104,7 +89,6 @@ class SQLiteLexicalIndex:
                 FROM messages AS m
                 """
             )
-            # 单字索引仅保存含Han正文的消息，空文本/英文无需重复占用索引空间。
             self._connection.execute(
                 f"""
                 WITH source AS MATERIALIZED (
@@ -138,7 +122,6 @@ class SQLiteLexicalIndex:
             indexed_row = self._connection.execute("SELECT COUNT(*) AS total FROM messages_fts").fetchone()
             if indexed_row is None or int(indexed_row["total"]) != canonical_count + forwarded_count:
                 raise LexicalIndexError("FTS5 rebuild count does not match canonical plus forward occurrences")
-            # 索引版本与精确 revision 必须一起提交，不能让读取端接受半完成的新投影。
             self._connection.executemany(
                 """
                 INSERT INTO trivae_derived_meta(key, value) VALUES (?, ?)
@@ -155,7 +138,6 @@ class SQLiteLexicalIndex:
             )
             self._connection.commit()
         except Exception:
-            # DROP/CREATE、投影与 FTS 内容都受同一事务保护，失败不损坏原来的可用索引。
             self._connection.rollback()
             raise
         return LexicalIndexStats(
@@ -168,8 +150,6 @@ class SQLiteLexicalIndex:
         )
 
     def drop(self) -> None:
-        """只删除可重建的数据，保留单调 canonical revision 及其触发器。"""
-
         self._connection.execute("DROP TABLE IF EXISTS messages_fts")
         self._connection.execute("DROP TABLE IF EXISTS messages_han_fts")
         self._connection.execute("DROP TABLE IF EXISTS forwarded_messages")
@@ -186,8 +166,6 @@ _REQUIRED_LEXICAL_TABLES = frozenset({
 
 
 def _insert_forwarded_projection(connection: sqlite3.Connection, message: MessageProjection) -> None:
-    """将单条转发子消息写入 forwarded_messages 与双词法索引；rebuild 与实时入库共用。"""
-
     provenance = message.forward
     if provenance is None:
         raise LexicalIndexError("Forward projection is missing its canonical locator")
@@ -228,8 +206,6 @@ def _synced_lexical_counts(
     *,
     revision_before: int,
 ) -> tuple[int, int, int] | None:
-    """确认派生词法索引在本次写入前已完整且同步；未同步时绝不伪造就绪水位。"""
-
     tables = {
         str(row[0])
         for row in connection.execute(
@@ -271,8 +247,6 @@ def sync_lexical_inserted_message(
     *,
     revision_before: int,
 ) -> bool:
-    """在同一写入事务内将单条新插入消息（含展开后的合并转发子树）增量写入 FTS5。"""
-
     counts = _synced_lexical_counts(connection, revision_before=revision_before)
     if counts is None:
         return False
@@ -368,8 +342,6 @@ def sync_lexical_enriched_forward_message(
     *,
     revision_before: int,
 ) -> bool:
-    """当既有未展开合并转发收到单调补齐的子树时，增量补写新增子消息并推进词法水位。"""
-
     counts = _synced_lexical_counts(connection, revision_before=revision_before)
     if counts is None or '"type":"forward"' not in message.content_json:
         return False
@@ -449,8 +421,6 @@ def sync_lexical_metadata_revision(
     *,
     revision_before: int,
 ) -> bool:
-    """对不改变索引正文的元数据更新（如撤回标记）推进词法 revision 水位。"""
-
     if _synced_lexical_counts(connection, revision_before=revision_before) is None:
         return False
     revision_row = connection.execute(

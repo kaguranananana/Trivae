@@ -1,4 +1,3 @@
-"""网页只接收当前管理员的单份 QCE 文件，不加载真实群聊或向量模型。"""
 from contextlib import closing
 from unittest.mock import patch
 from urllib.parse import quote

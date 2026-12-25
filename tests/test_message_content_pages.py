@@ -1,5 +1,3 @@
-"""真实SDK回归：长消息要能读到尾部，并让引用仍对应读取过的原文段。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -22,7 +20,6 @@ from trivae.query.runtime.openai_tools import GetMessageContextSDKToolAdapter
 
 
 def application_with_text(tmp_path, text):
-    """走正式导入和Canonical读取，不用手写检索投影替代主链路。"""
     raw = tmp_path / "raw"
     raw.mkdir()
     write_export(raw, "long(100).json", [make_message("long", 1, 1000, text)],
@@ -33,7 +30,6 @@ def application_with_text(tmp_path, text):
 
 
 async def read_page(app, context, **arguments):
-    """每页仍使用同一运行账本与来源解析，禁止逐页重置预算。"""
     call_id = f"read-{len(context.tool_results) + 1}"
     context.allocate_tool_call_id(call_id)
     wrapper = ToolContext(context=context, tool_name="get_message_context", tool_call_id=call_id,
@@ -44,7 +40,6 @@ async def read_page(app, context, **arguments):
 
 
 def test_explicit_read_recovers_useful_tail_after_1000_characters(tmp_path):
-    """复现1103字面经：有用问题在原1000字引用摘录之外。"""
     text = "前面是项目背景和面试官提问。" * 90 + "\n最后的提问：岗位偏全栈还是前端？目前有哪些强需求？"
     app = application_with_text(tmp_path, text)
     try:
@@ -59,7 +54,6 @@ def test_explicit_read_recovers_useful_tail_after_1000_characters(tmp_path):
 
 
 def test_content_pages_reassemble_exact_text_and_persist_tail_citation(tmp_path):
-    """连续分页不能重复或跳过字符；尾页引用摘录不能又变回原消息开头。"""
     text = "不同问题要看上下文。\n" * 770 + "尾部唯一建议：确认未来三个月的交付目标。"
     app = application_with_text(tmp_path, text)
     try:
@@ -104,7 +98,6 @@ def test_content_pages_reassemble_exact_text_and_persist_tail_citation(tmp_path)
         restored = deserialize_answer_artifact(serialize_answer_artifact(artifact))
         assert restored == artifact
 
-        # 同一来源的多页共用消息编号，但每页的证据保留自己的偏移，来源回读取得完整正文。
         both = finalize_answer(
             f"开头 [m1-1]，末尾 [{tail['source_id']}]。", run_id=context.run_id,
             tool_results=tuple(context.tool_results), scope=context.scope,
@@ -121,7 +114,6 @@ def test_content_pages_reassemble_exact_text_and_persist_tail_citation(tmp_path)
 
 
 def test_budget_shortening_continues_at_actual_visible_end(tmp_path):
-    """当页抓取成功但投影被预算压缩，续读不能按原请求页长跳过未读正文。"""
     text = "中文和🙂字符都按原文位置读取。" * 300
     app = application_with_text(tmp_path, text)
     try:
@@ -133,7 +125,6 @@ def test_budget_shortening_continues_at_actual_visible_end(tmp_path):
         import re
 
         projected = project_tool_result_for_model(envelope, record, token_budget=1_000)
-        # 正式工具只将未裁剪页面的结束位置写入宿主记录，避免和可见的续读位置冲突。
         assert envelope.data.metadata.details["content_page"]["next_offset"] is None
         assert "content_page" not in projected["meta"]
         transcript1 = projected["data"]["transcript"]

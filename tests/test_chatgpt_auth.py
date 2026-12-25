@@ -1,5 +1,3 @@
-"""官方 OAuth 契约回归：本地签名 ID token，HTTP mock 不读取真实凭证。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -21,8 +19,6 @@ from trivae.auth.chatgpt import DISCOVERY_URL, ISSUER, RESOURCE, SCOPES, TOKEN_U
 
 
 class OAuthServer:
-    """Mock 官方服务器及浏览器回调，仍通过真实 loopback socket 接收 code。"""
-
     def __init__(self) -> None:
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key()))
@@ -127,7 +123,6 @@ class OAuthServer:
 
 
 def run(coroutine: object) -> object:
-    """测试统一使用 asyncio.run，不依赖额外 pytest 插件。"""
     return asyncio.run(coroutine)  # type: ignore[arg-type]
 
 
@@ -256,14 +251,12 @@ def test_running_manager_pins_account_across_external_selection(tmp_path: Path) 
     async def scenario() -> None:
         await manager.login(browser_opener=server.browser)
         assert manager.account_id == "oaiapp_test"
-        # 第二个 manager 模拟另一个 CLI 进程注册账号 B，然后把 active 切到 B。
         other = ChatGPTAuthManager(store, client=httpx.AsyncClient(transport=httpx.MockTransport(server.handle)))
         server.client_id = "oaiapp_second_workspace"
         await other.login(new_account=True, browser_opener=server.browser)
         assert other.account_id == "oaiapp_second_workspace"
         assert len(store.status()["accounts"]) == 2
         assert store.status()["selected_account"] == "oaiapp_second_workspace"
-        # 给 B 单独设置 token，以证实已运行的 A manager 没有读取 B 的凭证。
         with store.locked():
             data = store._read()
             data["accounts"]["oaiapp_second_workspace"]["access_token"] = "account-b-token"
@@ -483,7 +476,6 @@ def test_readiness_status_returns_during_refresh_network_wait(tmp_path: Path) ->
         manager._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         refresh = asyncio.create_task(manager.access_token())
         await asyncio.wait_for(started.wait(), 2)
-        # 同 event loop 的同步 status 必须直接读原子快照，不能等待刷新持有的锁。
         try:
             status = store.status()
             assert status["authenticated"]
@@ -513,7 +505,6 @@ def test_identity_only_reauthorization_explicitly_requests_consent(tmp_path: Pat
 
 def test_oidc_signature_rejects_an_untrusted_signing_key(tmp_path: Path) -> None:
     store, server, manager = setup(tmp_path)
-    # JWKS 保持原来的公钥，token 则用不被该 JWKS 信任的另一私钥签名。
     server.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     async def scenario() -> None:
@@ -595,7 +586,6 @@ def test_storage_refuses_repository_and_readable_credentials(tmp_path: Path) -> 
 
 
 def _process_lock(directory: str, ready: object, release: object) -> None:
-    """子进程持有真实文件锁，用于证明刷新等候其它进程释放。"""
     store = ChatGPTAuthStore(Path(directory))
     with store.locked():
         ready.set()  # type: ignore[attr-defined]
@@ -633,7 +623,6 @@ def test_refresh_waits_for_cross_process_lock(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("iat_offset", [3, 10])
 def test_oidc_accepts_small_real_clock_skew(tmp_path: Path, monkeypatch, iat_offset: int) -> None:
-    """实测官方时间快约 3.5 秒；真实登录链路应接受明确有界的正常时钟偏差。"""
     from datetime import datetime
 
     fixed_now = 1_800_000_000
@@ -641,7 +630,6 @@ def test_oidc_accepts_small_real_clock_skew(tmp_path: Path, monkeypatch, iat_off
     class FixedDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
-            # 固定 JWT 校验时刻，边界测试不依赖执行耗时或本机当时的秒数。
             return datetime.fromtimestamp(fixed_now, tz=tz)
 
     monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
@@ -649,7 +637,6 @@ def test_oidc_accepts_small_real_clock_skew(tmp_path: Path, monkeypatch, iat_off
     server.claim_changes = {"iat": fixed_now + iat_offset, "exp": fixed_now + 3600}
 
     async def scenario() -> None:
-        # 走完整浏览器回调、签名校验、身份落盘和 models 主链路，不只测 decode 参数。
         await manager.login(browser_opener=server.browser)
         assert (await manager.list_models())[0]["slug"] == "account-only-model"
         await asyncio.gather(*server.browser_tasks)
@@ -660,7 +647,6 @@ def test_oidc_accepts_small_real_clock_skew(tmp_path: Path, monkeypatch, iat_off
 
 @pytest.mark.parametrize("claim", ["iat", "nbf", "exp"])
 def test_oidc_rejects_time_claims_outside_clock_skew(tmp_path: Path, monkeypatch, claim: str) -> None:
-    """容差仅十秒，超界签发/生效时间及过期凭证仍显式拒绝，且不落盘。"""
     from datetime import datetime
 
     fixed_now = 1_800_000_000
@@ -684,7 +670,6 @@ def test_oidc_rejects_time_claims_outside_clock_skew(tmp_path: Path, monkeypatch
 
 
 def test_list_models_preserves_provider_reasoning_capabilities_and_context_window(tmp_path: Path) -> None:
-    """官方 /models 返回 supported_reasoning_levels/default_reasoning_level/context_window 时原样提取保留。"""
     _, server, manager = setup(tmp_path)
     server.models = [
         {

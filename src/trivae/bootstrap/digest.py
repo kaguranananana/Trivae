@@ -1,5 +1,3 @@
-"""日报的 Composition Root，复用现有模型配置及只读 Canonical 投影。"""
-
 from __future__ import annotations
 
 import fcntl
@@ -38,8 +36,6 @@ logger = logging.getLogger(__name__)
 
 
 def probe_digest_lock_busy(state_path: Path) -> bool:
-    """只读探测日报锁文件是否被其他进程持有；不创建新锁文件或状态库。"""
-
     lock_path = state_path.with_suffix(".lock")
     if not lock_path.is_file():
         return False
@@ -57,8 +53,6 @@ def probe_digest_lock_busy(state_path: Path) -> bool:
 
 @contextmanager
 def digest_lock(state_path: Path) -> Iterator[None]:
-    """独立内核锁防止人工运行与导入触发同时生成或寄送同一期。"""
-
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with state_path.with_suffix(".lock").open("a") as stream:
         try:
@@ -77,8 +71,6 @@ def _resolve_digest_settings(
     model_id: str | None = None,
     database_path: Path | None = None,
 ) -> ModelSettings:
-    """优先使用 CLI 显式 --model，否则走用户模型目录 / 后台保存的每日日报模型设置。"""
-
     if model_id is not None:
         return load_settings(model_id=model_id, config_path=models_config_path(database_path=database_path))
     return resolve_effective_model_settings(
@@ -92,15 +84,12 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
                           after_revision: int | None = None, resume: bool = False,
                           model_id: str | None = None,
                           on_progress: DigestProgressCallback | None = None) -> dict[str, Any]:
-    """先读完一致性快照，再惰性创建模型；不加载语义向量或另一套检索服务。"""
-
     if on_progress is not None:
         on_progress({"phase": "loading", "completed": 0, "total": 0, "message": "正在读取群聊消息快照…"})
     control_config = read_control_config_readonly(default_control_database_path(database))
     excluded_sessions = excluded_digest_session_ids(control_config)
     priority_sessions = priority_digest_session_ids(control_config)
     preferences = "" if control_config is None else control_config.digest.preferences
-    # 断点续跑按原快照修订锁定上界，防止实时采集新消息推高全局 revision 误伤原窗口或提前跳过新消息。
     saved_bounds = read_saved_inventory_bounds(directory) if resume else None
     saved_revision = None if saved_bounds is None else saved_bounds[0]
     snapshot = read_digest_snapshot(
@@ -114,8 +103,6 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
     runtime: OpenAIAgentsRuntimeAdapter | None = None
 
     def get_runtime() -> OpenAIAgentsRuntimeAdapter:
-        """沿用后台日报模型或 CLI 覆盖配置与现有登录状态，不新增 Provider 或凭据。"""
-
         nonlocal runtime
         if runtime is None:
             runtime = OpenAIAgentsRuntimeAdapter(
@@ -124,8 +111,6 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         return runtime
 
     async def batch_completion(prompt: str) -> Any:
-        """多批首轮阅读省略人为 max_tokens 上限，避免长思考模型在综合/大群批次被 16k 截断。"""
-
         active = get_runtime()
         return await active.complete_text_with_observation(
             prompt,
@@ -134,8 +119,6 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         )
 
     async def synthesis_completion(prompt: str) -> Any:
-        """最终综合、单批终稿及校验重试交由模型原生输出上限控制，保留默认思考档位。"""
-
         active = get_runtime()
         return await active.complete_text_with_observation(
             prompt,
@@ -158,9 +141,7 @@ async def generate_report(database: Path, directory: Path, *, run_id: str, start
         write_digest_files(report, directory)
         return report
     except Exception:
-        # 原始失败完整保留后继续抛出；不会用空日报代替模型或格式错误。
         directory.mkdir(parents=True, exist_ok=True)
-        # 续跑仍失败时追加新错误，保留第一次中断的现场。
         with (directory / "error.log").open("a", encoding="utf-8") as stream:
             stream.write(traceback.format_exc() + "\n")
         raise
@@ -176,8 +157,6 @@ def deliver_report(
     *,
     on_progress: DigestProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """复用已落盘正文发送，失败不推进水位；再次发送必须显式选择 run_id。"""
-
     run = state.get(run_id)
     if run["status"] == "sent":
         return {"status": "already_sent", "run_id": run_id}
@@ -195,7 +174,6 @@ def deliver_report(
         with (directory / "mail-error.log").open("a", encoding="utf-8") as stream:
             stream.write(traceback.format_exc() + "\n")
         raise
-    # 邮件服务端已接受后才标记 sent；该事实与下一期读取水位使用同一行。
     state.update(run_id, "sent", sent_at=datetime.now(TIMEZONE).isoformat())
     return {"status": "sent", "run_id": run_id, "recipient": settings.recipient,
             "message_id": message_id, "report_directory": str(directory)}
@@ -205,8 +183,6 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
                            *, now: datetime | None = None, delivery_day: date | None = None,
                            model_id: str | None = None, scheduled: bool = False,
                            on_progress: DigestProgressCallback | None = None) -> dict[str, Any]:
-    """每个北京时间日期只发一期，只有成功邮件决定增量读取的起点。"""
-
     if scheduled:
         control_config = read_control_config_readonly(default_control_database_path(database))
         if control_config is not None and control_config.digest.schedule_paused:
@@ -224,7 +200,6 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             if pending is not None:
                 if pending["status"] not in ("ready", "send_not_submitted"):
                     raise RuntimeError(f"已有待确认的日报 {pending['run_id']}，请查看 digest status 并显式使用 digest send")
-                # 只有确定未提交的邮件才恢复；发送中断、结果不明仍须显式核对。
                 recovered = deliver_report(state, pending["run_id"], settings, on_progress=on_progress)
                 if pending["day"] == day:
                     return recovered
@@ -233,7 +208,6 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             start = int((current - timedelta(days=1)).timestamp() * 1000) if previous is None else previous["end_timestamp"]
             first_start = state.first_window_start()
             if previous is None and first_start is not None:
-                # 首次生成服务中断后，下一次运行继续原窗口，不能把失败当天的数据漏掉。
                 start = min(start, first_start)
             after_revision = None if previous is None else previous["through_revision"]
             run_id = current.strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8]
@@ -250,7 +224,6 @@ async def run_daily_digest(database: Path, state_path: Path, output: Path, setti
             except Exception as exc:
                 state.update(run_id, "generation_failed", error=f"{type(exc).__name__}: {exc}")
                 raise
-            # 补发使用真实生成时间和读取截止，只单独记录对应的日报日期，不能伪造时钟。
             report["delivery_day"] = day
             (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             state.update(run_id, "ready", revision=report["revision"])
@@ -268,8 +241,6 @@ async def resume_and_deliver_report(
     model_id: str | None = None,
     on_progress: DigestProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """断点续跑中断的正式日报并投递邮件；CLI 与 Web 后台共用同一契约。"""
-
     with digest_lock(state_path):
         state = SQLiteDigestState(state_path)
         try:
@@ -316,8 +287,6 @@ def deliver_existing_report(
     *,
     on_progress: DigestProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """持锁投递已生成但未发送完成的日报；CLI 与 Web 后台共用同一契约。"""
-
     with digest_lock(state_path):
         state = SQLiteDigestState(state_path)
         try:

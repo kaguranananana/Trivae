@@ -1,5 +1,3 @@
-"""search_messages Capability：scope 校验后委托 Retrieval Core。"""
-
 from __future__ import annotations
 
 from trivae.capabilities.contracts import (
@@ -15,8 +13,6 @@ from trivae.retrieval.structured import LexicalQuery, RetrievalResult
 
 
 class SearchMessagesCapability:
-    """把 trusted scope 继承和 lexical/context Retrieval 组合成业务能力。"""
-
     metadata = CapabilityMetadata(
         name="search_messages",
         description="Search canonical messages with bounded automatic local context.",
@@ -39,8 +35,6 @@ class SearchMessagesCapability:
         self.retrieval = retrieval
 
     def execute(self, request: SearchMessagesInput, scope: ExecutionScope) -> RetrievalResult:
-        """继承 trusted scope；显式拒绝越权 filter，而不是静默取交集。"""
-
         filters, window = search_scope(request, scope, self.retrieval)
         effective_maximum = min(scope.max_results, MAX_LEXICAL_RESULT_LIMIT)
         if request.limit > effective_maximum:
@@ -66,8 +60,6 @@ class SearchMessagesCapability:
 
 
 class LexicalSearchCapability(SearchMessagesCapability):
-    """canonical lexical_search metadata；实现仍唯一复用 SearchMessagesCapability。"""
-
     metadata = CapabilityMetadata(
         name="lexical_search",
         description="Search canonical messages by exact words with bounded local context.",

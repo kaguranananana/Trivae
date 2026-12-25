@@ -1,5 +1,3 @@
-"""web_search / web_fetch Capability 与 Tool：基于 TinyFish + fxtwitter + 本地链接缓存。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -35,8 +33,6 @@ MAX_WEB_FETCH_MAX_CHARS = MAX_STORED_FETCH_CHARS
 
 @dataclass(frozen=True)
 class WebSearchInput:
-    """联网搜索的显式输入契约。"""
-
     query: str
     limit: int = DEFAULT_WEB_SEARCH_LIMIT
 
@@ -55,8 +51,6 @@ class WebSearchInput:
 
 @dataclass(frozen=True)
 class WebFetchInput:
-    """抓取指定公开网页或 X 推文正文的输入契约。"""
-
     url: str
     max_chars: int = DEFAULT_WEB_FETCH_MAX_CHARS
 
@@ -75,8 +69,6 @@ class WebFetchInput:
 
 
 class WebSearchCapability:
-    """联网搜索公开网页线索（TinyFish Search）。"""
-
     metadata = CapabilityMetadata(
         name="web_search",
         description=(
@@ -101,8 +93,6 @@ class WebSearchCapability:
 
 
 class WebFetchCapability:
-    """读取单个公开网页或 X 推文正文（优先命中本地链接缓存，X 推文走 fxtwitter 快通道）。"""
-
     metadata = CapabilityMetadata(
         name="web_fetch",
         description=(
@@ -149,7 +139,6 @@ class WebFetchCapability:
                 text=fetched.text,
             )
         except Exception:
-            # 缓存写入失败不影响主流程交付。
             pass
         if len(fetched.text) > request.max_chars:
             return replace(fetched, text=fetched.text[: request.max_chars], truncated=True)
@@ -157,8 +146,6 @@ class WebFetchCapability:
 
 
 class WebSearchTool:
-    """CapabilityRegistry 中的 web_search ToolHandler。"""
-
     name = "web_search"
 
     def __init__(self, capability: WebSearchCapability) -> None:
@@ -194,8 +181,6 @@ class WebSearchTool:
 
 
 class WebFetchTool:
-    """CapabilityRegistry 中的 web_fetch ToolHandler。"""
-
     name = "web_fetch"
 
     def __init__(self, capability: WebFetchCapability) -> None:
@@ -237,8 +222,6 @@ def register_web_tools(
     client: WebSearchClient | None = None,
     cache_path: Path | None = None,
 ) -> Path:
-    """在 Composition Root 注册 web_search 与 web_fetch；仅注册能力，不主动建缓存库。"""
-
     resolved_client = client or WebSearchClient()
     resolved_cache_path = cache_path or default_web_cache_path(database_path)
     cache = LinkDigestCache(resolved_cache_path)
@@ -248,8 +231,6 @@ def register_web_tools(
 
 
 def is_web_capability_ready(registry: CapabilityRegistry) -> bool:
-    """判断当前应用注册的联网工具是否已具备可用凭据。"""
-
     tool = registry.get("web_search")
     capability = getattr(tool, "capability", None)
     client = getattr(capability, "client", None)
@@ -258,23 +239,7 @@ def is_web_capability_ready(registry: CapabilityRegistry) -> bool:
     return False
 
 
-def register_optional_tools(
-    registry: CapabilityRegistry,
-    database_path: Path,
-    *,
-    web_client: WebSearchClient | None = None,
-) -> None:
-    """在 Composition Root 统一注册记忆与联网可选能力。"""
-
-    from trivae.capabilities.search_memory import register_memory_tool
-
-    register_memory_tool(registry, database_path)
-    register_web_tools(registry, database_path, client=web_client)
-
-
 def with_web_capabilities(request: Any, registry: CapabilityRegistry) -> Any:
-    """当请求显式开启 web_search_enabled 且凭据就绪时，追加 web_search 与 web_fetch。"""
-
     if not getattr(request, "web_search_enabled", False):
         return request
     if not is_web_capability_ready(registry):
@@ -287,11 +252,3 @@ def with_web_capabilities(request: Any, registry: CapabilityRegistry) -> Any:
     if not extra:
         return request
     return replace(request, available_capabilities=(*request.available_capabilities, *extra))
-
-
-def with_optional_capabilities(request: Any, registry: CapabilityRegistry) -> Any:
-    """按运行态条件为请求附加记忆与联网可选能力。"""
-
-    from trivae.capabilities.search_memory import with_memory_capability
-
-    return with_web_capabilities(with_memory_capability(request, registry), registry)

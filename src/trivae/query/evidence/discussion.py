@@ -1,5 +1,3 @@
-"""讨论索引的可见范围、长文阅读与原消息资源。"""
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -12,8 +10,6 @@ from trivae.retrieval.structured import message_sort_key
 
 
 def discussion_selection(record: ToolResultRecord, *, index: bool) -> tuple[set[str], set[str]]:
-    """返回优先读全文和可从索引收起的消息 ID。明确回复和网址在两处共用同一判断。"""
-
     options = record.query_scope_snapshot.get("discussion")
     if not isinstance(options, Mapping):
         return set(), set()
@@ -38,7 +34,6 @@ def discussion_selection(record: ToolResultRecord, *, index: bool) -> tuple[set[
                 expand.add(msg.internal_message_id)
             if not compact or not item.is_hit:
                 continue
-            # 接话的人也可能分几条发完。按真实发送者身份保留近邻参与者的补充，不能按昵称合并。
             participants = {
                 turn.message.sender_user_id for turn in group[max(0, pos - 2):pos + 3] if turn.message.sender_user_id
             }
@@ -55,8 +50,6 @@ def add_resource_index(
     entries: Sequence[TranscriptLine],
     max_bytes: int,
 ) -> None:
-    """仅索引可见消息的完整原网址。长列表保留补读入口，不能挤光讨论正文。"""
-
     seen: set[str] = set()
     resources: dict[str, list[str]] = {}
     for line in entries:

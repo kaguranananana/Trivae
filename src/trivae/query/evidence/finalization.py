@@ -1,5 +1,3 @@
-"""模型回答严格解析、来源回填与确定性 finalization。"""
-
 from __future__ import annotations
 
 import json
@@ -82,10 +80,6 @@ def _parse_empty_outcome(decoded: Mapping[str, Any], kind: str) -> ModelAnswerNo
         return ModelAnswerNoResult(summary=summary_value, limitations=tuple(decoded.get("limitations") or ()))
     except (AnswerContractError, TypeError) as exc:
         raise _model_error("INVALID_MODEL_CANDIDATE", str(exc)) from exc
-
-
-def parse_model_no_result_candidate(output: str) -> ModelAnswerNoResult:
-    return _parse_empty_outcome(_decode_json_object(output, "no-result answer"), NO_RESULT_KIND)
 
 
 def compile_model_no_result_answer(candidate: ModelAnswerNoResult) -> AnswerArtifact:
@@ -216,8 +210,6 @@ def _parse_model_source(raw: object, path: str) -> tuple[str, SourceRelation]:
 
 
 def parse_model_answer_candidate(output: str) -> ModelAnswerCandidate:
-    """解析新的 semantic-only final contract，不接受 host-owned Artifact bookkeeping。"""
-
     return _parse_claims(_decode_json_object(output, "model answer candidate"))
 
 
@@ -260,8 +252,6 @@ def _parse_claims(decoded: Mapping[str, Any]) -> ModelAnswerCandidate:
 def compile_model_answer_candidate(
     candidate: ModelAnswerCandidate, *, has_tool_results: bool, allow_uncited_sections: bool = False
 ) -> AnswerArtifact:
-    """由 Host 确定性生成 block/evidence/binding identity，再交给同一 strict finalizer。"""
-
     blocks = tuple(AnswerContentBlock(f"claim-{i + 1}", c.text) for i, c in enumerate(candidate.claims))
     try:
         if not has_tool_results:
@@ -285,23 +275,6 @@ def compile_model_answer_candidate(
         return AnswerArtifact(blocks, tuple(bindings), tuple(evidence_items), (*candidate.limitations, *uncited_lims))
     except AnswerContractError as exc:
         raise _model_error("INVALID_ANSWER_ARTIFACT", str(exc)) from exc
-
-
-def parse_answer_output(output: str) -> AnswerArtifact:
-    """解析模型 final synthesis；plain text 只能形成无 citation 的内容块。"""
-
-    if not isinstance(output, str) or not output.strip():
-        raise _model_error("INVALID_FINAL_OUTPUT", "final answer must be non-empty text")
-    normalized = output.strip()
-    try:
-        decoded = json.loads(normalized)
-    except json.JSONDecodeError as exc:
-        if normalized.startswith(("{", "[", "```")):
-            raise _model_error("INVALID_ANSWER_ARTIFACT", "structured final answer is not valid JSON") from exc
-        return AnswerArtifact(content_blocks=(AnswerContentBlock("answer", normalized),))
-    if not isinstance(decoded, Mapping):
-        raise _model_error("INVALID_ANSWER_ARTIFACT", "structured final answer must be an object")
-    return _parse_candidate(decoded)
 
 
 def _replace_identity_prefix(identity: str, actual: str, alias: str) -> str:
@@ -337,8 +310,6 @@ def _scope_allows_message(message: MessageProjection, scope: ExecutionScope) -> 
 
 
 def _fallback_empty_excerpt(message: MessageProjection) -> str:
-    """为无文本正文的合法 Canonical 消息生成确定性只读摘要，避免单条空/未展开消息炸毁整篇回答。"""
-
     if message.unexpanded_forward_paths:
         return "[未展开合并转发]"
     if message.recalled:
@@ -476,8 +447,6 @@ def finalize_artifact_surface(
     artifact: AnswerArtifact,
     tool_results: tuple[ToolResultRecord, ...],
 ) -> AnswerArtifact:
-    """strict 与 recovery 共用的唯一产物收尾出口：挂载执行事实，剥离预写 `[[cite:N]]` 并编译/清理 handle。"""
-
     try:
         attached = _attach_execution_facts(artifact, tool_results)
         if tool_results:
@@ -506,8 +475,6 @@ def validate_answer_artifact(
     scope: ExecutionScope,
     accepted_run_ids: tuple[str, ...] = (),
 ) -> AnswerArtifact:
-    """执行确定性 validation/hydration；不判断自然语言 claim 的语义蕴含。"""
-
     if tool_results:
         if not artifact.evidence_items:
             raise _model_error("MISSING_EVIDENCE", "tool-backed answer must include evidence items", "evidence_items")
@@ -551,8 +518,6 @@ def finalize_answer(
     scope: ExecutionScope,
     accepted_run_ids: tuple[str, ...] = (),
 ) -> AnswerArtifact:
-    """完成“解析 → 结构校验 → provenance 校验 → trusted hydrate”的提交前流程。"""
-
     return _finalize_decoded_answer(
         decode_answer_output(output), run_id=run_id, tool_results=tool_results, scope=scope, accepted_run_ids=accepted_run_ids
     )

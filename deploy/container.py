@@ -1,5 +1,3 @@
-"""Initialize the private Compose volume before starting the existing Web CLI."""
-
 import os
 import secrets
 import shutil

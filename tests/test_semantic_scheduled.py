@@ -1,5 +1,3 @@
-"""定时入口的真实 sqlite-vec 扫描边界、跨进程水位和损坏回滚。"""
-
 from __future__ import annotations
 
 import json
@@ -54,7 +52,6 @@ def test_scheduled_checks_only_changed_ids_across_restarts(tmp_path: Path) -> No
         deletes = [q.lower() for q in statements if q.lower().startswith("delete from semantic_vectors_")]
         assert len(deletes) == stats.removed_chunk_count
         assert all(q.partition("where vector_id=")[2].isdigit() for q in deletes)
-        # 包含 sqlite-vec 的内部 SQL。IN 子查询在 vec0 上会退化为整个 rowids 表排序扫描。
         sql = " ".join(" ".join(statements).lower().split())
         for forbidden in (
             "intersect", "count(distinct parent_id)", "count(*) from semantic_chunks",

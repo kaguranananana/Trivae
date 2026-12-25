@@ -1,5 +1,3 @@
-"""Controlled Variant 身份与 Baseline/Candidate diff。"""
-
 from __future__ import annotations
 
 import json
@@ -39,8 +37,6 @@ _SENSITIVE_KEY_FRAGMENTS = (
 
 
 def _normalize(value: object, path: str = "config") -> object:
-    """递归排序 JSON 配置并拒绝 secret，保证 fingerprint 只含可公开实验身份。"""
-
     if isinstance(value, Mapping):
         normalized: dict[str, object] = {}
         for key, nested in value.items():
@@ -61,8 +57,6 @@ def _normalize(value: object, path: str = "config") -> object:
 
 @dataclass(frozen=True)
 class ControlledVariant:
-    """所有会影响结果的受控配置；不接受漂移的 main/current defaults 身份。"""
-
     variant_id: str
     code_version: str
     provider: str
@@ -104,8 +98,6 @@ class ControlledVariant:
             raise EvaluationContractError("variant execution_override is invalid")
 
     def configuration_dict(self) -> dict[str, object]:
-        """返回 fingerprint/diff 使用的 canonical configuration。"""
-
         return {
             "code_version": self.code_version,
             "provider": self.provider,
@@ -128,15 +120,11 @@ class ControlledVariant:
 
     @property
     def fingerprint(self) -> str:
-        """以 canonical normalized config 作为稳定文本身份，不使用密码学哈希。"""
-
         normalized = _normalize(self.configuration_dict())
         return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     @property
     def identity(self) -> str:
-        """Variant ID 与 fingerprint 同时用于结果追溯。"""
-
         return f"{self.variant_id}:{self.fingerprint}"
 
     def to_dict(self) -> dict[str, object]:
@@ -193,8 +181,6 @@ class ControlledVariant:
 
 
 def _diff_values(baseline: object, candidate: object, path: str, output: dict[str, object]) -> None:
-    """递归记录配置差异，不用单个关键词猜测 root cause。"""
-
     if isinstance(baseline, Mapping) and isinstance(candidate, Mapping):
         keys = sorted(set(baseline) | set(candidate))
         for key in keys:
@@ -211,8 +197,6 @@ def _diff_values(baseline: object, candidate: object, path: str, output: dict[st
 
 
 def variant_diff(baseline: ControlledVariant, candidate: ControlledVariant) -> dict[str, object]:
-    """生成可追溯的 Baseline/Candidate 显式 diff。"""
-
     if not isinstance(baseline, ControlledVariant) or not isinstance(candidate, ControlledVariant):
         raise EvaluationContractError("variant_diff requires ControlledVariant values")
     if baseline.fingerprint == candidate.fingerprint:

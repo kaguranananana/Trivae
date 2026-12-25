@@ -1,5 +1,3 @@
-"""管理后台控制面、OneBot 热重载权限、Trace 透视与 Admin HTTP 鉴权测试。"""
-
 from __future__ import annotations
 
 import os
@@ -76,7 +74,7 @@ class AdminControlPlaneTests(unittest.TestCase):
 
                 saved = store_writer.update_config(
                     {
-                        "models": {"web_model_id": "deepseek-flash", "max_tool_rounds": 4, "answer_calibration_enabled": False},
+                        "models": {"web_model_id": "deepseek-flash", "max_tool_rounds": 4},
                         "onebot": {
                             "admin_user_ids": ["10001", "10002"],
                             "default_group_daily_limit": 2,
@@ -91,16 +89,13 @@ class AdminControlPlaneTests(unittest.TestCase):
                     }
                 )
                 self.assertEqual(saved.version, 1)
-                # 另一个连接应通过 PRAGMA data_version 立即看到最新配置。
                 reloaded = store_reader.read_config()
                 self.assertEqual(reloaded.version, 1)
                 self.assertEqual(reloaded.models.web_model_id, "deepseek-flash")
                 self.assertEqual(reloaded.models.max_tool_rounds, 4)
-                self.assertFalse(reloaded.models.answer_calibration_enabled)
                 self.assertEqual(reloaded.onebot.admin_user_ids, ("10001", "10002"))
                 self.assertEqual(reloaded.onebot.groups["88888"].reply_mode, "admins_only")
 
-                # 非法参数必须显式失败
                 with self.assertRaises(RuntimeControlError):
                     store_writer.update_config({"models": {"web_model_id": "nonexistent-model"}})
                 with self.assertRaises(RuntimeControlError):
@@ -118,7 +113,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                 self.assertEqual(paused.version, 3)
                 self.assertEqual(store_reader.read_config(), paused)
 
-                # 每日配额原子校验
                 ok1, r1 = store_writer.check_and_record_daily_reply(
                     group_id="88888", user_id="10001", group_limit=2, user_limit=5, date_key="2026-12-11"
                 )
@@ -134,7 +128,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                 counts = store_reader.daily_reply_counts("2026-12-11")
                 self.assertEqual(counts["groups"]["88888"], 2)
 
-                # 系统事件记录与过滤
                 store_writer.record_event(level="warning", category="onebot", message="测试告警事件", detail={"code": 1})
                 events = store_reader.list_events(level="warning")
                 self.assertEqual(len(events), 1)
@@ -154,7 +147,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                             "onebot_model_id": "deepseek-flash",
                             "max_tool_rounds": 5,
                             "reasoning_effort": "high",
-                            "answer_calibration_enabled": False,
                         },
                         "onebot": {"groups": {"123456": {"model_id": "gpt-plus"}}},
                     }
@@ -164,14 +156,11 @@ class AdminControlPlaneTests(unittest.TestCase):
                 self.assertEqual(web_settings.model_name, "gpt-6.2-sol")
                 self.assertEqual(web_settings.chatgpt_reasoning_effort, "high")
                 self.assertEqual(web_settings.max_tool_rounds, 5)
-                self.assertFalse(web_settings.answer_calibration_enabled)
 
-                # DeepSeek 不支持 chatgpt_reasoning_effort，切换后不报错且清空该字段
                 ob_settings = resolve_effective_model_settings(cfg, channel="onebot", group_id="999999", environ=env)
                 self.assertEqual(ob_settings.model_name, "deepseek-flash")
                 self.assertIsNone(ob_settings.chatgpt_reasoning_effort)
 
-                # 单群独立模型覆盖生效
                 group_override = resolve_effective_model_settings(cfg, channel="onebot", group_id="123456", environ=env)
                 self.assertEqual(group_override.model_name, "gpt-6.1-sol")
                 self.assertEqual(group_override.chatgpt_reasoning_effort, "high")
@@ -183,12 +172,10 @@ class AdminControlPlaneTests(unittest.TestCase):
             db_path = Path(tmp) / "trivae.sqlite3"
             control = RuntimeControlStore.for_canonical_database(db_path)
             try:
-                # 1. 实时采集开关热生效
                 with OneBotIngestService(db_path, allowed_group_ids={"10001"}, control_store=control) as ingest:
                     ev_allowed = _make_group_mention_event(group_id=10001, user_id=20001)
                     self.assertEqual(ingest.ingest_event(ev_allowed).status, "inserted")
 
-                    # 后台动态关闭群 10001 采集并打开群 10002 采集
                     control.update_config(
                         {
                             "onebot": {
@@ -204,7 +191,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                     ev_new_group = {**_make_group_mention_event(group_id=10002, user_id=20001), "message_id": 1003}
                     self.assertEqual(ingest.ingest_event(ev_new_group).status, "inserted")
 
-                # 2. 群聊回复权限模式：off / admins_only / allowlist / everyone / reply_paused
                 async def fake_group_runner(gid: str, q: str) -> str:
                     return f"{gid}:{q}"
 
@@ -229,21 +215,16 @@ class AdminControlPlaneTests(unittest.TestCase):
                         }
                     }
                 )
-                # admins_only: 仅 7001 可触发，7002 不可
                 self.assertIsNotNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10002, user_id=7001)))
                 self.assertIsNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10002, user_id=7002)))
-                # allowlist: 7002 和管理员 7001 可触发，路人 7003 不可
                 self.assertIsNotNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10003, user_id=7002)))
                 self.assertIsNotNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10003, user_id=7001)))
                 self.assertIsNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10003, user_id=7003)))
-                # everyone: 路人 7003 也可触发
                 self.assertIsNotNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10004, user_id=7003)))
 
-                # 全局熔断暂停后全部拒绝
                 control.update_config({"onebot": {"reply_paused": True}})
                 self.assertIsNone(group_handler.matches_group_event(_make_group_mention_event(group_id=10004, user_id=7001)))
 
-                # 3. 私聊白名单热更新与暂停
                 async def fake_private_runner(q: str) -> str:
                     return q
 
@@ -377,14 +358,12 @@ class AdminControlPlaneTests(unittest.TestCase):
     def test_admin_http_api_auth_gate_and_end_to_end_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "trivae.sqlite3"
-            # 先写入一条测试群聊消息，确保 /api/admin/groups 有真实会话数据
             with OneBotIngestService(db_path, allowed_group_ids={"555666"}) as ingest:
                 ingest.ingest_event(_make_group_mention_event(group_id=555666, user_id=12345))
 
             catalog = Path(tmp) / "models.yaml"
             copyfile(Path(__file__).parent / "fixtures/admin-models.yaml", catalog)
             with patch.dict(os.environ, TRIVAE_MODELS_CONFIG=str(catalog), DEEPSEEK_API_KEY="fixture"), create_application(db_path) as app_facade:
-                # 1. 非回环且无密码：fail-closed 403
                 remote_app = create_web_app(
                     app_facade,
                     host="0.0.0.0",
@@ -395,7 +374,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                 self.assertEqual(remote_client.get("/api/admin/auth/status").json()["local_only_blocked"], True)
                 self.assertEqual(remote_client.get("/api/admin/overview").status_code, 403)
 
-                # 2. 配置口令后：未登录 401 -> 错误口令 401 -> 正确登录 Cookie 放行 -> 全接口读写
                 secured_app = create_web_app(
                     app_facade,
                     host="127.0.0.1",
@@ -458,7 +436,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                 self.assertEqual(logout_resp.status_code, 200)
                 self.assertEqual(client.get("/api/admin/overview").status_code, 401)
 
-                # 3. 回环监听但经公网反代（含 X-Forwarded-For 或非回环 Host）且未设口令：必须 fail-closed 403
                 local_no_pw_app = create_web_app(
                     app_facade,
                     host="127.0.0.1",
@@ -494,7 +471,6 @@ class AdminControlPlaneTests(unittest.TestCase):
             db_path = Path(tmp) / "trivae.sqlite3"
             store = RuntimeControlStore.for_canonical_database(db_path)
             try:
-                # 1. 只改 reply_mode 不得为白名单外群隐式开启采集
                 store.update_config({"onebot": {"groups": {"999888": {"reply_mode": "off"}}}})
                 self.assertFalse(
                     is_group_ingest_enabled(
@@ -504,7 +480,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                     )
                 )
 
-                # 2. 并发更新不同配置段不丢失任一方改动
                 def _upd_model() -> None:
                     store.update_config({"models": {"max_tool_rounds": 4}})
 
@@ -521,7 +496,6 @@ class AdminControlPlaneTests(unittest.TestCase):
                 self.assertEqual(merged.models.max_tool_rounds, 4)
                 self.assertTrue(merged.onebot.reply_paused)
 
-                # 3. SemanticUpdateRunner 重复触发不死锁
                 runner = SemanticUpdateRunner(db_path, store)
                 with runner._lock:
                     runner._running = True
@@ -534,7 +508,6 @@ class AdminControlPlaneTests(unittest.TestCase):
             finally:
                 store.close()
 
-            # 4. 引用核验失败的候选正文不得被标为 final_answer；成功会话的 process_projection 思考摘要可见
             with create_application(db_path) as app_facade:
                 conv = app_facade.create_conversation(ExecutionScope())
                 artifact = AnswerArtifact(

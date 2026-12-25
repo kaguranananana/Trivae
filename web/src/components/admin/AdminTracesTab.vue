@@ -179,7 +179,6 @@ onMounted(() => {
     <div v-if="error" class="admin-banner error" role="alert">{{ error }}</div>
 
     <div class="admin-trace-split">
-      <!-- 左侧列表 -->
       <div class="admin-trace-list" data-testid="admin-trace-list">
         <button
           v-for="item in items"
@@ -216,7 +215,6 @@ onMounted(() => {
         <p v-if="!loading && !items.length" class="admin-muted admin-empty-box">暂无符合条件的查询 Trace。</p>
       </div>
 
-      <!-- 右侧深度透视 -->
       <article class="admin-card admin-trace-detail" data-testid="admin-trace-detail">
         <div v-if="detailLoading" class="admin-muted">正在加载 Trace 详情…</div>
         <div v-else-if="detailError" class="admin-banner error">{{ detailError }}</div>
@@ -265,7 +263,7 @@ onMounted(() => {
           </div>
 
           <div class="admin-steps-section">
-            <h4>执行时间线（思考、工具调用与校准）</h4>
+            <h4>执行时间线（思考与工具调用）</h4>
             <div v-if="detail.steps.length" class="admin-steps-list">
               <div v-for="step in detail.steps" :key="`${step.sequence}-${step.kind}-${step.title}`" class="admin-step-card" :class="step.kind">
                 <div class="admin-step-head">

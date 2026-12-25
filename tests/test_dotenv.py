@@ -14,8 +14,6 @@ from trivae.config.settings import load_settings
 
 @contextmanager
 def _working_directory(path: Path) -> Iterator[None]:
-    """临时切换工作目录，确保默认 `.env` 测试不依赖仓库真实配置。"""
-
     original = Path.cwd()
     os.chdir(path)
     try:
@@ -25,11 +23,7 @@ def _working_directory(path: Path) -> Iterator[None]:
 
 
 class DotenvTests(unittest.TestCase):
-    """验证 CLI dotenv 的边界、优先级和显式错误。"""
-
     def test_default_file_supports_comments_quotes_export_and_literal_shell_text(self) -> None:
-        """默认文件只解析赋值文本，不执行值中的 shell 表达式。"""
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text(
@@ -60,8 +54,6 @@ class DotenvTests(unittest.TestCase):
         self.assertEqual(values["TRIVAE_MAX_TURNS"], "9")
 
     def test_existing_environment_values_win_including_empty_values(self) -> None:
-        """进程环境变量优先，空值也不能被 dotenv 悄悄补写。"""
-
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / "custom.env"
             env_file.write_text(
@@ -75,8 +67,6 @@ class DotenvTests(unittest.TestCase):
         self.assertEqual(values["TRIVAE_MODEL_PROVIDER"], "from-process")
 
     def test_missing_default_file_is_optional_but_missing_explicit_file_is_error(self) -> None:
-        """默认文件缺失保持旧启动语义，显式文件缺失必须可见。"""
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             values: dict[str, str] = {}
@@ -88,8 +78,6 @@ class DotenvTests(unittest.TestCase):
         self.assertEqual(values, {})
 
     def test_parse_errors_are_reported_before_any_assignment_is_injected(self) -> None:
-        """格式错误不能留下部分环境状态，也不能被静默忽略。"""
-
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / "broken.env"
             env_file.write_text("GOOD=value\nBROKEN\n", encoding="utf-8")
@@ -100,8 +88,6 @@ class DotenvTests(unittest.TestCase):
         self.assertEqual(values, {})
 
     def test_invalid_variable_name_and_unterminated_quote_are_errors(self) -> None:
-        """变量名和引号错误都必须在 Provider 创建前暴露。"""
-
         cases = ("NOT-VALID=value\n", 'VALUE="unterminated\n')
         for content in cases:
             with self.subTest(content=content):
@@ -112,8 +98,6 @@ class DotenvTests(unittest.TestCase):
                         load_environment_file(env_file, environ={})
 
     def test_load_settings_does_not_read_default_dotenv_implicitly(self) -> None:
-        """默认模型目录不等于隐式加载工作目录里的 `.env`。"""
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text(

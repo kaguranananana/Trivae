@@ -1,9 +1,3 @@
-"""AnswerArtifact 的显式 JSON codec。
-
-持久化层不使用 pickle 或隐式 dataclass 展开，所有 union/source 字段都在这里
-集中编码和解码，避免不同消费者各自解释同一个 JSON payload。
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,8 +23,6 @@ from .contracts import ConversationCodecError
 
 
 def _mapping(name: str, value: object) -> Mapping[str, object]:
-    """只接受 object mapping，拒绝把数组或字符串误当成结构化对象。"""
-
     if not isinstance(value, Mapping):
         raise ConversationCodecError(f"{name} must be an object")
     if any(not isinstance(key, str) for key in value):
@@ -39,32 +31,24 @@ def _mapping(name: str, value: object) -> Mapping[str, object]:
 
 
 def _sequence(name: str, value: object) -> Sequence[object]:
-    """只接受 JSON array 语义，避免字符串被逐字符解析。"""
-
     if not isinstance(value, list):
         raise ConversationCodecError(f"{name} must be an array")
     return value
 
 
 def _required(mapping: Mapping[str, object], name: str) -> object:
-    """集中处理必需字段，缺字段时保留清晰路径。"""
-
     if name not in mapping:
         raise ConversationCodecError(f"missing field: {name}")
     return mapping[name]
 
 
 def _text(name: str, value: object) -> str:
-    """codec 层先检查字符串类型，再交给领域对象执行内容约束。"""
-
     if not isinstance(value, str):
         raise ConversationCodecError(f"{name} must be a string")
     return value
 
 
 def _json_value(name: str, value: object) -> object:
-    """把领域允许的 bounded value 转成标准 JSON 值，不改变其数据层级。"""
-
     if value is None or isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float):
@@ -79,8 +63,6 @@ def _json_value(name: str, value: object) -> object:
 
 
 def _snapshot_to_dict(snapshot: MessageDisplaySnapshot | None) -> dict[str, object] | None:
-    """保存 trusted hydration 结果，而不是重新依赖 Canonical Store 回填。"""
-
     if snapshot is None:
         return None
     payload: dict[str, object] = {
@@ -96,7 +78,6 @@ def _snapshot_to_dict(snapshot: MessageDisplaySnapshot | None) -> dict[str, obje
         "urls": list(snapshot.urls),
     }
     if snapshot.forward is not None:
-        # 完整保存回答时的父子定位与双时间，历史回放不依赖索引仍然存在。
         payload["forward"] = snapshot.forward.to_dict()
     if snapshot.sender_platform_id is not None or snapshot.sender_uin is not None:
         payload["sender_platform_id"] = snapshot.sender_platform_id
@@ -107,8 +88,6 @@ def _snapshot_to_dict(snapshot: MessageDisplaySnapshot | None) -> dict[str, obje
 
 
 def _reference_to_dict(reference: SourceReference) -> dict[str, object]:
-    """用 discriminator 保留 Message/Structured source 的 union 语义。"""
-
     if isinstance(reference, MessageSource):
         return {
             "type": "message",
@@ -137,13 +116,10 @@ def _reference_to_dict(reference: SourceReference) -> dict[str, object]:
             "execution_limitations": list(reference.execution_limitations),
             "source_id": reference.source_id,
         }
-    # transient SourceHandleReference 不能进入持久化边界；只有 validated full source 才可 replay。
     raise ConversationCodecError("source reference must be a validated MessageSource or StructuredSource")
 
 
 def _artifact_to_dict(artifact: AnswerArtifact) -> dict[str, object]:
-    """按领域结构逐层展开 Artifact，确保所有可 replay 字段都有 owner。"""
-
     return {
         "content_blocks": [
             {"block_id": block.block_id, "text": block.text} for block in artifact.content_blocks
@@ -180,14 +156,11 @@ def _artifact_to_dict(artifact: AnswerArtifact) -> dict[str, object]:
             if artifact.retrieval_coverage is None
             else dict(artifact.retrieval_coverage)
         ),
-        # 逐窗编码，历史回放不能重新推导或丢失当时的覆盖状态。
         "retrieval_windows": [window.to_dict() for window in artifact.retrieval_windows],
     }
 
 
 def serialize_answer_artifact(artifact: AnswerArtifact) -> str:
-    """把 validated Artifact 编成稳定 JSON；候选对象不能绕过领域类型检查。"""
-
     if not isinstance(artifact, AnswerArtifact):
         raise ConversationCodecError("artifact must be an AnswerArtifact")
     try:
@@ -224,8 +197,6 @@ def _strict_int(name: str, value: object) -> int:
 
 
 def _optional_integer(name: str, value: object) -> int | None:
-    """原始时间允许未知；已保存的数值必须保持整数语义。"""
-
     if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
         raise ConversationCodecError(f"{name} must be an integer or null")
     return value
@@ -240,8 +211,6 @@ def _optional_mapping(mapping: Mapping[str, object], key: str, path: str) -> Map
 
 
 def _parse_forward(value: object, path: str) -> ForwardProvenance | None:
-    """仅恢复持久化的可信转发位置，旧普通消息没有这个可选字段。"""
-
     if value is None:
         return None
     raw = _mapping(path, value)
@@ -257,8 +226,6 @@ def _parse_forward(value: object, path: str) -> ForwardProvenance | None:
 
 
 def _parse_snapshot(value: object, path: str) -> MessageDisplaySnapshot | None:
-    """恢复可信展示 snapshot；历史回放不重新查询 canonical source。"""
-
     if value is None:
         return None
     raw = _mapping(path, value)
@@ -287,8 +254,6 @@ def _parse_snapshot(value: object, path: str) -> MessageDisplaySnapshot | None:
 
 
 def _parse_reference(value: object, path: str) -> MessageSource | StructuredSource:
-    """按 source discriminator 恢复 union，未知类型显式失败。"""
-
     raw = _mapping(path, value)
     source_type = _required_text(raw, "type", path)
     if source_type == "message":
@@ -317,8 +282,6 @@ def _parse_reference(value: object, path: str) -> MessageSource | StructuredSour
 
 
 def _parse_evidence_source(value: object, path: str) -> EvidenceSource:
-    """恢复 source relation，并把 relation 与 reference 保持在同一 EvidenceSource 内。"""
-
     raw = _mapping(path, value)
     return EvidenceSource(
         relation=_required_text(raw, "relation", path),  # type: ignore[arg-type]
@@ -327,8 +290,6 @@ def _parse_evidence_source(value: object, path: str) -> EvidenceSource:
 
 
 def _parse_artifact(value: object) -> AnswerArtifact:
-    """按 content → binding → evidence 顺序恢复，最终由 AnswerArtifact 做交叉引用校验。"""
-
     raw = _mapping("artifact", value)
     content_blocks = tuple(
         AnswerContentBlock(
@@ -367,7 +328,6 @@ def _parse_artifact(value: object) -> AnswerArtifact:
     raw_time_range = _optional_mapping(raw, "resolved_time_range", "")
     raw_retrieval_coverage = _optional_mapping(raw, "retrieval_coverage", "")
     try:
-        # 旧持久化记录没有此字段；缺省为空表示沿用其原有单窗事实。
         windows = tuple(
             RecentRetrievalWindow(
                 resolved_time_range=_mapping("window.resolved_time_range", _required(window, "resolved_time_range")),
@@ -394,8 +354,6 @@ def _parse_artifact(value: object) -> AnswerArtifact:
 
 
 def deserialize_answer_artifact(payload: str) -> AnswerArtifact:
-    """从 SQLite 文本恢复 Artifact；JSON 或领域错误均显式向 Application 暴露。"""
-
     if not isinstance(payload, str) or not payload.strip():
         raise ConversationCodecError("answer artifact JSON must be non-empty text")
     try:

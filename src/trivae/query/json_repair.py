@@ -1,5 +1,3 @@
-"""只对对象中的字符串值补转义引号，JSON 语法与转义交给标准库校验。"""
-
 from __future__ import annotations
 
 import json
@@ -14,7 +12,6 @@ def _next_non_ws(text: str, index: int) -> int:
 
 
 def _after_scalar(text: str, index: int) -> str:
-    """仅当后面是完整的 JSON 标量时，返回紧随其后的非空白字符。"""
     if index >= len(text) or text[index] in "[{":
         return ""
     try:
@@ -28,7 +25,6 @@ def _after_scalar(text: str, index: int) -> str:
 def _ends_value(text: str, index: int, container: str, *, quoted_phrase: bool) -> bool:
     token = text[index:index + 1]
     if token == ("}" if container == "{" else "]"):
-        # 字符串内可能包含示例对象，闭括号后仍有正文时不能提前结束。
         index = _next_non_ws(text, index + 1)
         if index == len(text) or text[index] in "}]":
             return True
@@ -36,7 +32,6 @@ def _ends_value(text: str, index: int, container: str, *, quoted_phrase: bool) -
         key = _next_non_ws(text, index + 1)
         return text.startswith('"', key) and _after_scalar(text, key) == ":"
     elif token == "," and container == "[" and quoted_phrase:
-        # 相邻元素内部的成对引号可独立修复，不能把它们算作当前元素的结束引号。
         while text.startswith(",", index):
             item = _next_non_ws(text, index + 1)
             if not text.startswith('"', item):
@@ -61,7 +56,6 @@ def _ends_value(text: str, index: int, container: str, *, quoted_phrase: bool) -
 
 
 def repair_unescaped_json_quotes(raw: object) -> tuple[str, int] | None:
-    """仅当插入反斜杠后能严格解码为对象时，返回修复结果与插入数。"""
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -102,17 +96,14 @@ def repair_unescaped_json_quotes(raw: object) -> tuple[str, int] | None:
                             text, following, container, quoted_phrase=quoted_phrase
                         ):
                             break
-                        # 两个独立字段或数组元素间缺少逗号，不能合并为同一字符串。
                         if text[following] == '"':
                             delimiter = _after_scalar(text, following)
                             if delimiter == ":" or (following > end and delimiter in (",", "]", "}")):
                                 return None
-                        # 示例中的 "key": "value" 不能被拆成新的对象字段。
                         quoted_field = start > index and text[start + 1:end - 1].strip() == ":"
                         parts.append(text[start:end - 1])
                         start = end - 1
                         fragment, end = _DECODER.raw_decode(text, start)
-                        # 只将边缘无空白的成对短语视为并列引用候选。
                         quoted_phrase = not quoted_phrase and bool(fragment) and fragment == fragment.strip()
                 index = end - 1
             previous = token

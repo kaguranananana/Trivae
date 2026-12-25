@@ -1,5 +1,3 @@
-"""Human-readable Execution Transcript 的 canonical projection 回归。"""
-
 from __future__ import annotations
 
 import unittest
@@ -21,8 +19,6 @@ def _event(
     limitations: tuple[str, ...] = (),
     failure: FailureInfo | None = None,
 ) -> NormalizedQueryEvent:
-    """构造固定 sequence 的 synthetic canonical event，避免从其他 Store 补数据。"""
-
     return NormalizedQueryEvent(
         schema_version=1,
         event_id=f"event-{sequence}",
@@ -43,8 +39,6 @@ def _event(
 
 
 def _build_trace() -> StoredTrace:
-    """构造包含 planner failure、tool round 和 truncation 的完整 Trace。"""
-
     tool_output = str(
         {
             "status": "partial",
@@ -115,39 +109,6 @@ def _build_trace() -> StoredTrace:
                     },
                     "trace_profile": "debug",
                 },
-            ),
-            _event(
-                2,
-                "router.decision",
-                stage="router",
-                phase="completed",
-                operation_id="router",
-                outcome="ok",
-                payload={
-                    "route": "planned_execution",
-                    "confidence": 0.9,
-                    "source": "llm",
-                    "reason": "Query requires bounded retrieval and evidence.",
-                    "degraded": False,
-                },
-            ),
-            _event(
-                3,
-                "planner.failed",
-                stage="planner",
-                phase="failed",
-                operation_id="planner",
-                outcome="partial",
-                payload={"error_code": "PLANNER_INVALID_OUTPUT", "failure_category": "invalid_output"},
-                limitations=("executed_without_plan",),
-                failure=FailureInfo(
-                    error_code="PLANNER_INVALID_OUTPUT",
-                    origin_stage="planner",
-                    observed_stage="planner",
-                    category="planner_failure",
-                    handling="executed_without_plan",
-                    cause_operation_id="planner",
-                ),
             ),
             _event(
                 4,
@@ -228,7 +189,6 @@ def _build_trace() -> StoredTrace:
                             "type": "function_call_output",
                             "call_id": "provider-call-1",
                             "output": tool_output,
-                            # 模拟 Debug 字符串被 bounded capture 截断后仍可用的同源结构化投影。
                             "output_projection": tool_output_projection,
                         },
                     ],
@@ -284,52 +244,12 @@ def _build_trace() -> StoredTrace:
 
 
 class TranscriptTests(unittest.TestCase):
-    """验证 Transcript 只从 StoredTrace 派生并保留人工定位所需事实。"""
-
-    def test_planner_started_transcript_shows_provider_request_projection(self) -> None:
-        trace = StoredTrace(
-            trace_id="trace-planner-started",
-            request_id="request-planner-started",
-            profile="debug",
-            started_at="2026-08-23T00:00:00+00:00",
-            terminal_at="2026-08-23T00:00:01+00:00",
-            terminal_outcome="completed",
-            events=(
-                _event(
-                    1,
-                    "planner.started",
-                    stage="planner",
-                    phase="started",
-                    operation_id="planner",
-                    payload={
-                        "route": "planned_execution",
-                        "completion_timeout_seconds": 20.0,
-                        "completion_request": {
-                            "provider": "deepseek",
-                            "model": "deepseek-v4-flash",
-                            "max_tokens": 2048,
-                            "json_mode": True,
-                        },
-                    },
-                ),
-            ),
-        )
-        transcript = format_execution_transcript(trace)
-
-        self.assertIn("status: started", transcript)
-        self.assertIn("provider: deepseek", transcript)
-        self.assertIn("completion timeout_seconds: 20.0", transcript)
-        self.assertIn("request max_tokens: 2048", transcript)
-        self.assertIn("json mode: true", transcript)
-
     def test_transcript_contains_execution_chain_and_model_visible_tool_result(self) -> None:
         trace = _build_trace()
         transcript = format_execution_transcript(trace)
 
         for marker in (
             "[USER]",
-            "[ROUTER]",
-            "[PLANNER]",
             "[MODEL TURN 1]",
             "[MODEL TURN 2]",
             "[TOOL CALL] search_messages",
@@ -341,7 +261,6 @@ class TranscriptTests(unittest.TestCase):
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, transcript)
-        self.assertIn("handling: executed_without_plan", transcript)
         self.assertIn("returned / total: 20 / 77", transcript)
         self.assertIn("truncated: true", transcript)
         self.assertIn("Archify 现在可以直接装进 DeepSeek Harness 了", transcript)
@@ -354,7 +273,6 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("terminal_outcome: completed", summary)
         self.assertIn("model_turns: 2", summary)
         self.assertIn("tool_calls: 1", summary)
-        self.assertIn("planner_failures: 1", summary)
         self.assertIn("retrieval_truncated_events: 1", summary)
         self.assertIn("final_answer: available", summary)
 

@@ -112,7 +112,6 @@ describe('App source scope navigation', () => {
     expect(wrapper.find('[data-testid="draft-state"]').exists()).toBe(true)
     expect(wrapper.get('textarea').attributes('disabled')).toBeUndefined()
 
-    // 切换到单群后记住偏好，下次重新挂载自动恢复该群
     await wrapper.get('[data-testid="current-scope"]').trigger('click')
     await wrapper.get('[data-testid="scope-session-s1"]').trigger('click')
     await flushPromises()
@@ -412,7 +411,6 @@ describe('App source scope navigation', () => {
     await wrapper.get('[data-testid="archive-conv-all"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="archive-toast"]').exists()).toBe(true)
-    // 撤销提示渲染在 <main> 之外，避免移动端侧栏打开时被 main[inert] 阻断点击。
     expect(wrapper.get('main.chat-main').find('[data-testid="archive-toast"]').exists()).toBe(false)
     await wrapper.get('[data-testid="undo-archive"]').trigger('click')
     await flushPromises()
@@ -581,7 +579,6 @@ describe('App source scope navigation', () => {
     const wrapper = mount(App, { attachTo: document.body, global: { plugins: [createPinia()] } })
     await flushPromises()
 
-    // 来源面板获焦后按 Esc 仍可正常关闭（即使面板带 role="dialog"）
     const citeBtn = wrapper.get('button.inline-cite-badge[data-cite-index="1"]')
     await citeBtn.trigger('click')
     await flushPromises()
@@ -592,7 +589,6 @@ describe('App source scope navigation', () => {
     await flushPromises()
     expect(wrapper.find('aside.source-pane').exists()).toBe(false)
 
-    // 再次打开并点击关闭按钮恢复焦点到触发按钮
     await citeBtn.trigger('click')
     await flushPromises()
     expect(wrapper.find('dialog').exists()).toBe(false)
@@ -604,7 +600,6 @@ describe('App source scope navigation', () => {
     expect(wrapper.find('aside.source-pane').exists()).toBe(false)
     expect(document.activeElement).toBe(citeBtn.element)
 
-    // 静默划词引用追问 + 失败重试保留 quote 元数据
     const blockEl = wrapper.get('section.answer-block').element
     const badgeEl = wrapper.get('button.inline-cite-badge[data-cite-index="1"]').element
     const fakeRange = {
@@ -713,7 +708,6 @@ describe('App source scope navigation', () => {
     await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="chat-model-option-gpt-6.3-astra"]').trigger('click')
-    // 切换模型后展示全部拉取档位，默认展示该模型原生默认 low，且不强行写入覆盖值
     expect(wrapper.find('[data-testid="chat-effort-option-xhigh"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="chat-effort-option-ultra"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="chat-effort-option-persistent"]').exists()).toBe(true)
@@ -725,7 +719,6 @@ describe('App source scope navigation', () => {
     expect(streamPayloads[0]?.model_profile_id).toBe('gpt-6.3-astra')
     expect(streamPayloads[0]?.reasoning_effort).toBeUndefined()
 
-    // 显式选择 persistent 时透传该档位
     await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="chat-effort-option-persistent"]').trigger('click')
@@ -793,12 +786,10 @@ describe('App source scope navigation', () => {
 
     const wrapper = mount(App, { global: { plugins: [createPinia()] } })
     await flushPromises()
-    // 1. 旧版 v1 localStorage 自动缓存的 low 被丢弃，不再继续注入人为默认档位，且已迁移为 v2
     expect(wrapper.get('[data-testid="chat-model-effort-badge"]').text()).toBe('high')
     const migrated = JSON.parse(window.localStorage.getItem('trivae:chat-model-selection') || '{}') as Record<string, unknown>
     expect(migrated).toEqual({ version: 2, profileId: 'deepseek-flash', reasoningEffort: null })
 
-    // 2. 切到另一模型时展示后端投影的 effective_reasoning_effort（high），与实际发送请求一致
     await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="chat-model-option-deepseek-pro"]').trigger('click')
@@ -809,7 +800,6 @@ describe('App source scope navigation', () => {
     expect(streamPayloads[0]?.model_profile_id).toBe('deepseek-pro')
     expect(streamPayloads[0]?.reasoning_effort).toBeUndefined()
 
-    // 3. 显式点选该模型原生默认 low 时，透传 low 以覆盖渠道级 high
     await wrapper.get('[data-testid="chat-model-picker"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="chat-effort-option-low"]').trigger('click')

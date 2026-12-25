@@ -1,5 +1,3 @@
-"""Small, secret-free model registry shared by normal queries and Eval."""
-
 from __future__ import annotations
 
 import hashlib
@@ -25,13 +23,11 @@ _CAPABILITY_KEYS = {"supported_reasoning_efforts", "default_reasoning_effort", "
 
 
 class ModelConfigurationError(ValueError):
-    """The model registry is missing, malformed, or names unsupported capabilities."""
+    pass
 
 
 @dataclass(frozen=True)
 class ModelProfile:
-    """Resolved non-secret model identity and authentication reference."""
-
     profile_id: str
     provider: str
     model: str
@@ -49,8 +45,6 @@ class ModelProfile:
     discovered_context_window_tokens: int | None = None
 
     def to_safe_dict(self) -> dict[str, object]:
-        """Return the selected profile without credentials or private auth state."""
-
         auth: dict[str, str] = {"type": self.auth_type}
         if self.auth_env is not None:
             auth["env"] = self.auth_env
@@ -78,8 +72,6 @@ class ModelProfile:
 
 @dataclass(frozen=True)
 class ModelCatalog:
-    """Validated model profiles and their small set of role defaults."""
-
     profiles: Mapping[str, ModelProfile]
     query_default: str
     agent_default: str
@@ -90,8 +82,6 @@ class ModelCatalog:
     source_path: Path | None = None
 
     def select(self, role: str, profile_id: str | None = None) -> ModelProfile:
-        """Resolve an explicit profile or the configured default for a known role."""
-
         if profile_id is None:
             if role == "query":
                 profile_id = self.query_default
@@ -110,8 +100,6 @@ class ModelCatalog:
 
 
 def default_user_models_path(database_path: Path) -> Path:
-    """Derive the runtime user model catalog path beside the canonical database."""
-
     return database_path.resolve().parent / "models.yaml"
 
 
@@ -133,8 +121,6 @@ def models_config_path(
 
 
 def load_model_catalog(path: Path = DEFAULT_MODELS_PATH) -> ModelCatalog:
-    """Load and validate the deliberately small YAML profile format."""
-
     try:
         content = path.read_bytes()
         raw = yaml.safe_load(content.decode("utf-8"))
@@ -143,6 +129,9 @@ def load_model_catalog(path: Path = DEFAULT_MODELS_PATH) -> ModelCatalog:
     except (UnicodeError, yaml.YAMLError) as exc:
         raise ModelConfigurationError(f"cannot parse model configuration: {path}") from exc
     return parse_catalog(raw, revision=hashlib.sha256(content).hexdigest(), source_path=path.resolve())
+
+
+LEGACY_IGNORED_CHANNEL_KEYS = frozenset({"answer_calibration_enabled"})
 
 
 def parse_catalog(raw: Any, *, revision: str, source_path: Path | None = None) -> ModelCatalog:
@@ -169,7 +158,7 @@ def parse_catalog(raw: Any, *, revision: str, source_path: Path | None = None) -
     channels = None
     if "channels" in raw:
         values = raw["channels"]
-        if not isinstance(values, Mapping) or set(values) - set(ModelControlConfig().to_dict()):
+        if not isinstance(values, Mapping) or set(values) - set(ModelControlConfig().to_dict()) - LEGACY_IGNORED_CHANNEL_KEYS:
             raise ModelConfigurationError("invalid channels")
         try:
             channels = ModelControlConfig.from_dict(values)

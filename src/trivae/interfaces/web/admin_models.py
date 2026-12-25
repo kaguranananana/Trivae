@@ -1,5 +1,3 @@
-"""管理员模型配置。定义和通道选择原子写入同一份 YAML，本机密钥单独持有。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +20,7 @@ from trivae.bootstrap.status import ProviderReadiness
 from trivae.config.limits import DEFAULT_MAX_TOOL_ROUNDS
 from trivae.config.models import (
     DEFAULT_MODELS_PATH,
+    LEGACY_IGNORED_CHANNEL_KEYS,
     ModelCatalog,
     ModelConfigurationError,
     load_model_catalog,
@@ -61,7 +60,6 @@ async def check_web_model(
     draft: dict[str, Any] | None = None,
     database_path: Path | None = None,
 ) -> dict[str, str]:
-    """Only send a fixed connection probe. No tools, sessions or chat data."""
     try:
         if draft is not None:
             settings = build_draft_model_settings(draft, database_path=database_path)
@@ -88,14 +86,12 @@ def _effective_reasoning_effort(settings: Any) -> str | None:
 
 
 def _service_defaults() -> dict[str, object]:
-    raw_cal = os.environ.get("TRIVAE_ANSWER_CALIBRATION_ENABLED", "").strip().lower()
     raw_rounds = os.environ.get("TRIVAE_MAX_TOOL_ROUNDS", "").strip()
     try:
         default_rounds = int(raw_rounds) if raw_rounds and int(raw_rounds) > 0 else DEFAULT_MAX_TOOL_ROUNDS
     except ValueError:
         default_rounds = DEFAULT_MAX_TOOL_ROUNDS
     return {
-        "answer_calibration_enabled": raw_cal in {"1", "true", "yes", "on"},
         "max_tool_rounds": default_rounds,
     }
 
@@ -114,15 +110,12 @@ def _effective(
             "status": status.status, "error": status.message, "error_code": status.error_code,
             "profile_id": settings.model_profile, "provider": settings.provider, "model": settings.model_name,
             "max_tool_rounds": settings.max_tool_rounds, "reasoning_effort": _effective_reasoning_effort(settings),
-            "answer_calibration_enabled": settings.answer_calibration_enabled,
         }
     except SettingsError as exc:
         return {"status": "not_configured", "error": str(exc)}
 
 
 def project_chat_models(config: RuntimeControlConfig, *, database_path: Path | None = None) -> dict[str, object]:
-    """返回对话界面内联模型选择器所需的非敏感模型目录与当前生效配置。"""
-
     try:
         catalog = load_model_catalog(models_config_path(database_path=database_path))
     except ModelConfigurationError as exc:
@@ -270,8 +263,6 @@ def require_selectable(catalog: ModelCatalog, pid: str) -> None:
 
 
 def _resolve_writable_target(database_path: Path | None) -> Path:
-    """解析真实写入目标路径（沿软链接定位到目标文件）；未显式指定 TRIVAE_MODELS_CONFIG 时拒绝覆盖受 Git 跟踪的模板。"""
-
     resolved = models_config_path(database_path=database_path, for_write=True).resolve()
     if not os.environ.get("TRIVAE_MODELS_CONFIG", "").strip():
         if resolved == DEFAULT_MODELS_PATH.resolve():
@@ -313,7 +304,6 @@ def _write_catalog(
             os.fsync(out.fileno())
             os.fchmod(out.fileno(), read_path.stat().st_mode & 0o777)
             dst_keys_dir = write_target.parent / ".trivae-keys"
-            # 首次由只读模板落盘到数据目录时，一并迁移最终 YAML 仍引用的已有本机密钥；任一步失败全量回滚。
             if read_path.resolve() != write_target.resolve():
                 src_keys_dir = read_path.parent / ".trivae-keys"
                 models_map = raw.get("models") if isinstance(raw, dict) else None
@@ -343,8 +333,6 @@ def models_catalog_lock(
     *,
     database_path: Path | None = None,
 ) -> Iterator[Path]:
-    """锁目标模型目录 inode，统一序列化写入与分群绑定；严格复用 models_config_path 解析读路径。"""
-
     lock_target = (path or models_config_path(database_path=database_path, for_write=True)).resolve()
     lock_dir = lock_target.parent
     lock_dir.mkdir(parents=True, exist_ok=True)
@@ -378,11 +366,16 @@ def save_models(
                 saved_pid, secret = _put_profile(
                     raw, payload.get("profile"), payload.get("edit") is True, capabilities=capabilities
                 )
+                if isinstance(raw.get("channels"), dict):
+                    for legacy_key in LEGACY_IGNORED_CHANNEL_KEYS:
+                        raw["channels"].pop(legacy_key, None)
             else:
                 changes = payload.get("models")
                 if not isinstance(changes, dict) or set(payload) - {"models", "revision"}:
                     raise ModelConfigurationError("请分别保存模型和群聊设置")
                 merged_channels = {**(catalog.channels or config.models).to_dict(), **changes}
+                for legacy_key in LEGACY_IGNORED_CHANNEL_KEYS:
+                    merged_channels.pop(legacy_key, None)
                 if merged_channels.get("api_reasoning_effort") is None:
                     merged_channels.pop("api_reasoning_effort", None)
                 if merged_channels.get("digest_model_id") is None:
@@ -416,8 +409,6 @@ def delete_model_profile(
     revision: str,
     database_path: Path | None = None,
 ) -> None:
-    """带目录锁、乐观锁与最新引用保护地删除未占用的可选模型配置，并清理无引用密钥文件。"""
-
     pid = profile_id.strip()
     if not pid:
         raise HTTPException(400, "请指定要删除的模型名称")
@@ -435,7 +426,6 @@ def delete_model_profile(
             if not isinstance(target, dict) or not target.get("selectable", True):
                 raise ModelConfigurationError("内置或不可选模型不能删除")
 
-            # 在持锁状态下读取最新控制库配置，并沿正式通道解析链路核对旧部署环境变量选择与当前通道占用。
             fresh_config = control_store.read_config()
             in_use: list[str] = []
             defaults = raw.get("defaults") or {}

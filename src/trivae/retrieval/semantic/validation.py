@@ -1,5 +1,3 @@
-"""定时任务的全检水位与事务内向量变更核验。"""
-
 from __future__ import annotations
 
 import json
@@ -20,7 +18,6 @@ from trivae.retrieval.semantic.contracts import (
 
 
 def validation_day() -> str:
-    """北京时间 03:00 换日，停机后首轮补检。"""
     return (datetime.now(timezone(timedelta(hours=8))) - timedelta(hours=3)).date().isoformat()
 
 
@@ -29,8 +26,6 @@ def _snapshot(state: SemanticIndexState) -> str:
 
 
 class ScheduledValidation:
-    """先独立提交凭据失效，强停或失败后下轮必须重新全检。"""
-
     def __init__(
         self, connection: sqlite3.Connection, state: Callable[[], SemanticIndexState | None],
         validate: Callable[[], SemanticIndexIntegrityReport],
@@ -100,8 +95,6 @@ class ScheduledValidation:
 
 @dataclass
 class VectorChanges:
-    """只跟踪受影响块的身份和主键，向量留在 SQLite。"""
-
     original_count: int
     pending: dict[str, int] = field(default_factory=dict)
     retained: list[int] = field(default_factory=list)
@@ -130,7 +123,6 @@ class VectorChanges:
                 f"SELECT chunk_id, vector_id, embedding_input FROM semantic_chunks WHERE {predicate} ORDER BY vector_id",
                 parameters,
             )
-            # vec0 对 IN (子查询) 会遍历所有编号。等值点查还可逐一拒绝缺失或无输入的旧块。
             for chunk_id, key, text in affected:
                 if chunk_id in self.pending:
                     continue

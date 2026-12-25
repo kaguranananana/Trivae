@@ -1,9 +1,3 @@
-"""Mac 本机 ChatGPT OAuth 私有桥接服务。
-
-仅监听用户私有目录下的 0600 Unix Socket，由独立 SSH -R 通道反向映射给云端回环端口使用。
-云端进程不接触任何 OAuth 凭证；所有令牌读取、刷新与上游官方端点访问都在本机完成。
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -27,8 +21,6 @@ from trivae.query.runtime.chatgpt_responses import RESPONSES_ENDPOINT
 
 
 def _proxy_snapshot() -> tuple[tuple[str, str], ...]:
-    """读取当前进程可见的代理配置快照（含 macOS 系统代理）。"""
-
     return tuple(sorted(urllib.request.getproxies().items()))
 
 
@@ -169,7 +161,6 @@ def create_bridge_app() -> FastAPI:
         nonlocal upstream_client, auth_manager, proxy_snapshot, login_task, login_in_progress
         proxy_snapshot = _proxy_snapshot()
         upstream_client = _new_upstream_client()
-        # 复用同一个 AuthManager，首次使用后固定账号，避免目录校验与请求切换不同账号。
         auth_manager = _new_manager()
         try:
             yield
@@ -398,7 +389,6 @@ def create_bridge_app() -> FastAPI:
         requested_account = (request.headers.get("x-trivae-account-id") or "").strip() or None
         ephemeral_manager: ChatGPTAuthManager | None = None
         if requested_account is not None and getattr(manager, "account_id", None) != requested_account:
-            # 在途查询携带其目录校验时绑定的账号 ID，切号后继续用同一账号完成剩余轮次。
             ephemeral_manager = _new_manager(requested_account)
             active_manager = ephemeral_manager
         else:
@@ -452,7 +442,6 @@ def create_bridge_app() -> FastAPI:
 
         async def iterate() -> AsyncIterator[bytes]:
             try:
-                # 使用 aiter_bytes() 透明解压上游可能的 gzip/deflate 响应，保证云端收到明文 SSE。
                 async for chunk in upstream_resp.aiter_bytes():
                     if chunk:
                         yield chunk
@@ -471,8 +460,6 @@ def create_bridge_app() -> FastAPI:
 
 
 def _bind_private_unix_socket(socket_path: Path) -> socket.socket:
-    """预绑定 0600 Unix Socket，避免 Uvicorn 的 uds 路径将其放宽为 0666。"""
-
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(socket_path.parent, 0o700)
     if socket_path.exists():

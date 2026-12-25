@@ -1,4 +1,3 @@
-"""隔离验证后台配置、实时群目录与轻量首屏。"""
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -297,7 +296,6 @@ def test_user_models_decouple_from_repo_config_into_data_dir(tmp_path, monkeypat
             keys = list((db_path.parent / ".trivae-keys").iterdir())
             assert len(keys) == 1 and (keys[0].stat().st_mode & 0o777) == 0o600
 
-            # 再次添加同名模型自动带域名后缀与递增序号防冲突
             second = client.post("/api/admin/models", json={
                 "revision": body["catalog_revision"],
                 "profile": {
@@ -324,7 +322,6 @@ def test_user_models_decouple_from_repo_config_into_data_dir(tmp_path, monkeypat
             assert third.status_code == 200
             assert third.json()["saved_profile_id"] == "megaseek-deepseek-v3-2"
 
-            # 通道切换写入 data/models.yaml，Web/Runtime/Digest 共享生效且不改仓库文件
             saved = client.patch("/api/admin/config", json={
                 "models": {"web_model_id": "deepseek-v3"},
                 "revision": third.json()["catalog_revision"],
@@ -344,7 +341,6 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
     client, catalog, app = admin
     rev = client.get("/api/admin/config").json()["catalog_revision"]
 
-    # 1. 拉取第三方 /models 列表（去重、排序、不回显 key，拒绝非 JSON 与非法 URL）
     assert client.post("/api/admin/models/discover").status_code == 415
     assert client.post("/api/admin/models/discover", json={
         "provider": "openai-compatible",
@@ -393,7 +389,6 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
         assert "sk-live-secret" not in resp.text
         assert ctor.call_args.kwargs["base_url"] == "https://api.megaseek.dev/v1"
 
-    # 2. 保存前草稿测试：不写盘、不生成密钥文件，且更换地址时拒绝复用旧密钥
     before_bytes = catalog.read_bytes()
     with patch("trivae.interfaces.web.admin_models.OpenAIAgentsRuntimeAdapter", autospec=True) as adapter:
         adapter.return_value.complete_text_with_observation.return_value.content = "OK"
@@ -412,7 +407,6 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
         assert catalog.read_bytes() == before_bytes
         assert not (catalog.parent / ".trivae-keys").exists()
 
-    # 先保存一个模型，再验证编辑态复用原密钥时若改换 base_url 必须被拒绝（防密钥外传）
     saved = client.post("/api/admin/models", json={
         "revision": rev,
         "profile": {
@@ -425,7 +419,6 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
     })
     assert saved.status_code == 200
 
-    # 同地址留空 key 可复用旧密钥拉取模型
     with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=fake_client) as ctor:
         reused = client.post("/api/admin/models/discover", json={
             "provider": "openai-compatible",
@@ -436,7 +429,6 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
         assert reused.status_code == 200
         assert ctor.call_args.kwargs["api_key"] == "sk-stored-secret"
 
-    # 改换地址却留空 key：discover 与 draft check 均必须拒绝
     assert client.post("/api/admin/models/discover", json={
         "provider": "openai-compatible",
         "base_url": "https://evil.example.test/v1",
@@ -453,7 +445,6 @@ def test_discover_models_and_draft_probe_contracts(admin, tmp_path):
         },
     }).status_code == 400
 
-    # 3. 密码门禁保护 /models/discover
     locked_app = create_application(tmp_path / "locked.db")
     try:
         locked_client = TestClient(create_web_app(locked_app, host="0.0.0.0", admin_password="secret-pw"))
@@ -480,7 +471,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
         monkeypatch.delenv(key, raising=False)
     repo_before = DEFAULT_MODELS_PATH.read_bytes()
 
-    # 1. 首次写入遇 409/400/500 均不得提前落盘 data/models.yaml 或遗留密钥
     db_path = tmp_path / "fresh" / "trivae.sqlite3"
     db_path.parent.mkdir(parents=True)
     user_models = db_path.parent / "models.yaml"
@@ -517,7 +507,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
             assert not user_models.exists()
             assert not keys_dir.exists() or list(keys_dir.iterdir()) == []
 
-            # 首次迁移已有密钥失败时，同样全量回滚不留下 models.yaml 或孤立密钥
             fake_template_dir = tmp_path / "tpl"
             fake_template_dir.mkdir()
             fake_tpl = fake_template_dir / "models.yaml"
@@ -560,7 +549,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
                 assert not user_models.exists()
                 assert list(keys_dir.iterdir()) == []
 
-                # 密钥文件已创建后 fsync 失败，也必须立即清理当前未完成密钥文件
                 import os as _os
 
                 real_fsync = _os.fsync
@@ -583,7 +571,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
                 assert not user_models.exists()
                 assert list(keys_dir.iterdir()) == []
 
-    # 1b. 显式 TRIVAE_MODELS_CONFIG 指向合法共享软链接时，保存后软链接与原目录凭据保持完整有效
     shared_dir = tmp_path / "shared_cfg"
     link_dir = tmp_path / "link_cfg"
     shared_dir.mkdir()
@@ -611,7 +598,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
             assert by_id["shared-m1"]["ready"] is True
     monkeypatch.delenv("TRIVAE_MODELS_CONFIG", raising=False)
 
-    # 2. 数据库与模板同目录或 symlink 指向仓库模板时，保存/通道/删除均必须拒绝，绝不覆盖模板
     symlink_dir = tmp_path / "symdata"
     symlink_dir.mkdir()
     (symlink_dir / "models.yaml").symlink_to(DEFAULT_MODELS_PATH)
@@ -631,7 +617,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
             assert client.delete(f"/api/admin/models/deepseek-flash?revision={rev}").status_code == 400
     assert DEFAULT_MODELS_PATH.read_bytes() == repo_before
 
-    # 3. 显式 TRIVAE_MODELS_CONFIG 指向不存在文件时，分群绑定不得回退模板
     monkeypatch.setenv("TRIVAE_MODELS_CONFIG", str(tmp_path / "nonexistent-models.yaml"))
     with create_application(tmp_path / "missing_cfg" / "trivae.sqlite3") as miss_app:
         with TestClient(create_web_app(miss_app, admin_password="", system_status_config=SystemStatusConfig())) as client:
@@ -639,7 +624,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
             assert resp.status_code == 400
             assert miss_app.control_store.read_config().onebot.groups.get("222") is None
 
-    # 4. 真实 CompletionProviderError 包装链的 HTTP 401/404/429 分类提示生效且脱敏
     monkeypatch.delenv("TRIVAE_MODELS_CONFIG", raising=False)
     from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
@@ -680,7 +664,6 @@ def test_first_write_failures_template_protection_missing_explicit_config_and_pr
 
 
 def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
-    """保存与同步模型时自动从服务商 /models 拉取真实可用思考强度与原生默认档位，不写死子集或人为默认。"""
     from types import SimpleNamespace
 
     import yaml
@@ -728,7 +711,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
     assert by_id["my-astra"]["default_reasoning_effort"] == "low"
     rev = added.json()["catalog_revision"]
 
-    # DeepSeek / OpenAI 兼容模型保存时自动从 /models 提取 effort.supported_levels 与 default_level
     fake_api_page = SimpleNamespace(data=[
         SimpleNamespace(
             id="deepseek-v4-pro",
@@ -760,7 +742,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
     assert by_id["ds-pro"]["supported_reasoning_efforts"] == ["low", "high", "max"]
     assert by_id["ds-pro"]["default_reasoning_effort"] == "high"
 
-    # 模拟旧配置缺少 capabilities，且 ds-pro 曾显式配置 parameters.reasoning_effort=max
     raw_yaml = yaml.safe_load(catalog.read_text(encoding="utf-8"))
     raw_yaml["models"]["my-astra"].pop("capabilities", None)
     raw_yaml["models"]["ds-pro"]["parameters"] = {"reasoning_effort": "max"}
@@ -768,10 +749,8 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
     stale_rev = rev
     fresh_rev = client.get("/api/admin/config").json()["catalog_revision"]
 
-    # 过期 revision 必须返回 409，不能绕过版本冲突保护
     assert client.post("/api/admin/models/sync", json={"revision": stale_rev}).status_code == 409
 
-    # 当 /models 仅返回模型 ID（未提供任何思考强度元数据字段）时，不得抹掉已有 capabilities 或 parameters
     metadata_free_page = SimpleNamespace(data=[SimpleNamespace(id="deepseek-v4-pro")])
     metadata_free_client = AsyncMock()
     metadata_free_client.__aenter__.return_value = metadata_free_client
@@ -795,7 +774,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
         "reasoning_effort": "max"
     }
 
-    # 拉取期间若文件被其他标签页并发修改，写锁内复核版本必须返回 409 且不落盘旧结果
     async def _mutate_during_fetch():
         mutated = yaml.safe_load(catalog.read_text(encoding="utf-8"))
         mutated["channels"] = {"web_model_id": "deepseek-flash", "max_tool_rounds": 9}
@@ -813,7 +791,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
     assert conflict_sync.status_code == 409
     assert "capabilities" not in yaml.safe_load(catalog.read_text(encoding="utf-8"))["models"]["my-astra"]
 
-    # 使用最新 revision 同步：服务商明确声明 ds-pro 仅支持 low/high，写入新能力并清理已失效的 parameters.reasoning_effort=max
     narrowed_api_page = SimpleNamespace(data=[
         SimpleNamespace(
             id="deepseek-v4-pro",
@@ -847,11 +824,9 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
     ]
     assert synced_by_id["my-astra"]["default_reasoning_effort"] == "low"
     assert synced_by_id["ds-pro"]["supported_reasoning_efforts"] == ["low", "high"]
-    # 服务商明确移除了 max，过时的 parameters.reasoning_effort 已被清理
     reloaded = yaml.safe_load(catalog.read_text(encoding="utf-8"))
     assert "parameters" not in reloaded["models"]["ds-pro"]
 
-    # 1. 服务商明确声明空档位列表时，落盘 supported_reasoning_efforts: []，重载不得回退旧版内置档位
     empty_api_page = SimpleNamespace(data=[
         SimpleNamespace(
             id="deepseek-flash",
@@ -881,7 +856,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
         "supported_reasoning_efforts": []
     }
 
-    # 2. 同步期间切换 ChatGPT 账号（auth_epoch 变化），写锁内必须返回 409 拒绝写入旧账号能力
     rev_before_switch = emptied.json()["catalog_revision"]
     epoch_state = {"val": ("local", 1)}
 
@@ -903,7 +877,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
         "supported_reasoning_efforts": []
     }
 
-    # 管理员密码门禁保护 POST /api/admin/models/sync
     locked_app = create_application(tmp_path / "sync_locked.db")
     try:
         locked_client = TestClient(create_web_app(locked_app, host="0.0.0.0", admin_password="secret-pw"))
@@ -914,7 +887,6 @@ def test_save_and_sync_model_reasoning_capabilities(admin, tmp_path):
 
 
 def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypatch) -> None:
-    """隔离外部网络：验证非法窗口前置拦截、自动发现与连续同步、手动覆盖优先、清空回退与环境变量覆盖。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch
 
@@ -932,7 +904,6 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
     try:
         rev = client.get("/api/admin/config").json()["catalog_revision"]
 
-        # 1. 非法上下文窗口值（0、负数、非数字、bool）必须在任何外网拉取前直接返回 400
         guard_client = AsyncMock()
         guard_client.__aenter__.return_value = guard_client
         guard_client.__aexit__.return_value = None
@@ -953,7 +924,6 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
                 assert resp.status_code == 400
         assert guard_client.models.list.await_count == 0
 
-        # 2. 留空保存时自动提取服务商 /models 的 context_length=128000 到 capabilities（不污染 parameters）
         auto_client = AsyncMock()
         auto_client.__aenter__.return_value = auto_client
         auto_client.__aexit__.return_value = None
@@ -981,7 +951,6 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
         assert raw_auto["capabilities"]["context_window_tokens"] == 128_000
         assert "parameters" not in raw_auto
 
-        # 3. 服务商声明变更为 64000 后调用 /api/admin/models/sync，必须更新 capabilities 且 changed=True
         clear_discovery_cache()
         sync_client = AsyncMock()
         sync_client.__aenter__.return_value = sync_client
@@ -1004,7 +973,6 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
         assert synced_item["discovered_context_window_tokens"] == 64_000
         assert synced_item["effective_context_window_tokens"] == 64_000
 
-        # 4. 手动设置 200000 覆盖服务商声明；再次清空后回退到 capabilities.context_window_tokens=64000
         clear_discovery_cache()
         with patch("trivae.interfaces.web.admin_model_probe.AsyncOpenAI", return_value=sync_client):
             manual = client.post(
@@ -1043,12 +1011,10 @@ def test_admin_model_context_window_save_clear_and_sync(tmp_path: Path, monkeypa
         assert cleared_item["discovered_context_window_tokens"] == 64_000
         assert cleared_item["effective_context_window_tokens"] == 64_000
 
-        # 5. 环境变量 TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS 覆盖必须同步反映在后台 effective_context_window_tokens 中
         monkeypatch.setenv("TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS", "32000")
         env_cfg = {p["id"]: p for p in client.get("/api/admin/config").json()["model_profiles"]}
         assert env_cfg["relay-ds"]["effective_context_window_tokens"] == 32_000
 
-        # 6. capabilities 仅含 context_window_tokens 时不得屏蔽旧版内置推理强度回退；显式空列表仍保持空集合
         monkeypatch.delenv("TRIVAE_MODEL_CONTEXT_WINDOW_TOKENS", raising=False)
         raw_doc = yaml.safe_load(catalog.read_text(encoding="utf-8"))
         raw_doc["models"]["deepseek-flash"]["capabilities"] = {"context_window_tokens": 1_000_000}

@@ -36,8 +36,6 @@ from trivae.retrieval.identity import FindMembersResult
 
 
 class StageBToolsTests(unittest.TestCase):
-    """验证 Stage B 的 context/member Tool 共享既有 canonical、Runtime 和 evidence 边界。"""
-
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
@@ -89,8 +87,6 @@ class StageBToolsTests(unittest.TestCase):
         group_card: str,
         remark: str,
     ) -> dict:
-        """构造具有不同 UserIdentity/Membership 字段的 canonical import fixture。"""
-
         message = make_message(source_id, timestamp, timestamp, text, sender_uid=user_id)
         message["sender"].update(
             {
@@ -104,8 +100,6 @@ class StageBToolsTests(unittest.TestCase):
         return message
 
     def test_get_message_context_reuses_bounded_context_and_marks_explicit_deepening(self) -> None:
-        """显式 context 保留 anchor、同 conversation 边界和 truncation 事实。"""
-
         envelope = self.application.invoke_tool(
             "get_message_context",
             GetMessageContextInput("qq:100:a2", context_before=3, context_after=3),
@@ -123,8 +117,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertFalse(envelope.data.metadata.details["automatic_search_context"])
 
     def test_get_message_context_enforces_message_and_time_scope(self) -> None:
-        """anchor 越权、时间越界和 context 邻居都必须在 Capability/SQL 边界显式失败或裁剪。"""
-
         outside_session = self.application.invoke_tool(
             "get_message_context",
             GetMessageContextInput("qq:200:b1"),
@@ -164,8 +156,6 @@ class StageBToolsTests(unittest.TestCase):
         )
 
     def test_get_message_context_invalid_locator_and_input_bound_are_explicit(self) -> None:
-        """不存在的 message_id 与过大的窗口不能被 fallback 成搜索结果。"""
-
         missing = self.application.invoke_tool(
             "get_message_context",
             GetMessageContextInput("qq:100:missing"),
@@ -178,8 +168,6 @@ class StageBToolsTests(unittest.TestCase):
             GetMessageContextInput("qq:100:a2", context_before=100, context_after=1)
 
     def test_find_members_returns_ambiguous_candidates_and_match_reasons(self) -> None:
-        """同昵称返回多个 stable UserIdentity，不强行 resolve 为唯一人物。"""
-
         envelope = self.application.invoke_tool(
             "find_members",
             FindMembersInput("same-nick", limit=10),
@@ -204,8 +192,6 @@ class StageBToolsTests(unittest.TestCase):
         )
 
     def test_find_members_supports_alias_multiple_sessions_and_no_result(self) -> None:
-        """remark 作为当前 schema 的 alias-like 字段返回依据，稳定用户可关联多个 session。"""
-
         alias = self.application.invoke_tool(
             "find_members",
             FindMembersInput("alice-alias", limit=10),
@@ -230,8 +216,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertEqual(no_result.data.total_candidates, 0)
 
     def test_find_members_scope_and_result_bound_are_explicit(self) -> None:
-        """成员查询只能看到 trusted session，模型不能通过 session_ids 扩大范围。"""
-
         scoped = self.application.invoke_tool(
             "find_members",
             FindMembersInput("Alice", session_ids=("qq:100",), limit=10),
@@ -262,8 +246,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertEqual(over_bound.error.code, "INVALID_ARGUMENT")
 
     def test_stage_b_trace_distinguishes_context_member_and_counts_public_tool_calls_once(self) -> None:
-        """Trace 同时记录内部 attribution 与公开 tool count，避免内部 event 重复计数。"""
-
         collector = TraceCollector(
             self.application._trace_store,
             trace_id="trace-stage-b",
@@ -301,8 +283,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertIn("[MEMBER LOOKUP]", transcript)
 
     def test_member_structured_source_passes_existing_finalizer_contract(self) -> None:
-        """成员候选 row 使用 structured locator/value_snapshot，而不是伪装成 message source。"""
-
         envelope = self.application.invoke_tool(
             "find_members",
             FindMembersInput("same-nick", limit=10),
@@ -357,8 +337,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertIsInstance(validated.evidence_items[0].sources[0].reference, StructuredSource)
 
     def test_runtime_registers_stage_b_surface_and_keeps_same_runtime_for_member_then_search(self) -> None:
-        """SDK adapter 只做参数/record 投影，成员查询后可在同一 Runtime 继续 lexical。"""
-
         self.application.rebuild_lexical_index()
         runtime = OpenAIAgentsRuntimeAdapter(
             self.application.capability_registry,
@@ -408,7 +386,6 @@ class StageBToolsTests(unittest.TestCase):
         self.assertEqual({record.run_id for record in result.tool_results}, {result.run_id})
 
     def test_explicit_context_restores_long_message_tail_through_sdk(self) -> None:
-        """搜索短预览看不到的清单尾部，显式补读必须在原预算内送达模型。"""
         import json
 
         from agents.tool_context import ToolContext
@@ -468,7 +445,6 @@ class StageBToolsTests(unittest.TestCase):
             app.close()
 
     def test_context_resolves_visible_handles_in_either_field_and_preserves_canonical_lookup(self) -> None:
-        """只有当前可见的消息编号可解析，真正缺失的 canonical ID 仍报 MESSAGE_NOT_FOUND。"""
         import json
 
         from agents.tool_context import ToolContext
@@ -524,7 +500,6 @@ class StageBToolsTests(unittest.TestCase):
         asyncio.run(check())
 
     def test_runtime_observation_keeps_raw_handle_while_capability_trace_uses_canonical(self) -> None:
-        """实际 SDK loop 的 model_output 原始参数与 normalized Trace 保持不同 ownership。"""
         import json
 
         from trivae.observability.collector import TraceCollector

@@ -24,8 +24,6 @@ def make_message(
     message_type: str = "text",
     reply_to: str | None = None,
 ) -> dict:
-    """生成最小 QQ fixture；实际 raw 文件仍由 QQExportParser 负责验证。"""
-
     elements: list[dict] = [{"type": "text", "data": {"text": text}}]
     if reply_to is not None:
         elements.insert(
@@ -55,7 +53,6 @@ def make_message(
         "recalled": False,
         "system": False,
     }
-    # 允许 fixture 显式省略 seq，覆盖上游合法空序号的契约。
     if seq is not None:
         message["seq"] = str(seq)
     return message
@@ -70,8 +67,6 @@ def write_export(
     peer_uid: str | None,
     version: str,
 ) -> Path:
-    """写入测试输入，不触碰项目真实 data/raw。"""
-
     chat_info = {
         "name": chat_name,
         "type": "group",
@@ -217,7 +212,6 @@ class SharedImporterTests(unittest.TestCase):
                 self.assertEqual(store.count("message_variants"), 1)
                 self.assertEqual(store.count("message_sources"), 5)
 
-                # 第二次导入不新增 canonical message，也不膨胀同一来源 occurrence。
                 rerun = SharedImporter(store).import_paths([first, second, third])
                 self.assertEqual(rerun.to_dict()["totals"]["inserted_count"], 0)
                 self.assertEqual(store.count("messages"), 4)

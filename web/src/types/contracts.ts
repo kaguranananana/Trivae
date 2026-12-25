@@ -1,4 +1,3 @@
-/** 与 backend contract 一一对应的 TS 类型（NDJSON / JSON payloads）。 */
 
 export type ScopeMode = 'all' | 'sessions'
 
@@ -142,7 +141,6 @@ export interface SystemStatusDTO {
   }
 }
 
-/** 子消息在当前群转发记录中的位置；original_timestamp 与外层转发时间分开。 */
 export interface ForwardProvenanceDTO {
   root_message_id: string
   parent_message_id: string
@@ -160,7 +158,6 @@ export interface SourceSnapshot {
   timezone: string
   excerpt: string
   excerpt_truncated: boolean
-  // 摘录保留实际原文位置，完整消息由来源查看接口按需读取。
   excerpt_offset?: number
   content_total_chars?: number | null
   source_message_id: string | null
@@ -310,8 +307,6 @@ export interface RetrievalWindowDTO {
 
 export interface ProcessProjection {
   schema_version: number
-  router?: Record<string, unknown> | null
-  plan?: Record<string, unknown> | null
   steps: ProcessStep[]
   usage?: Record<string, number> | null
   error?: Record<string, unknown> | null
@@ -346,7 +341,6 @@ export interface MessageDTO {
   retrieval_windows?: RetrievalWindowDTO[]
 }
 
-/** 后端正式内容块与去重来源编号的绑定，不解析正文猜引用。 */
 export interface AnswerBlockDTO {
   block_id: string
   text: string
@@ -362,7 +356,6 @@ export interface ConversationDTO {
   messages: MessageDTO[]
 }
 
-/** stream.started / stream.end 信封事件。 */
 export interface StreamEnvelope {
   type: 'stream.started' | 'stream.end'
   request_id: string
@@ -388,8 +381,6 @@ export interface StreamEvent {
   trace_id?: string | null
   content?: string | null
   thinking_visibility?: 'public_summary' | 'provider_reasoning' | null
-  route?: string | null
-  plan?: Record<string, unknown> | null
   tool_name?: string | null
   tool_call_id?: string | null
   arguments?: Record<string, unknown> | null

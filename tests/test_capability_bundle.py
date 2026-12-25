@@ -1,4 +1,3 @@
-"""Private bundle checks retain context and do not claim semantic verification."""
 import json
 import sqlite3
 from dataclasses import replace

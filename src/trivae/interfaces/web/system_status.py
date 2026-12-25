@@ -1,5 +1,3 @@
-"""Web 运行状态聚合（今日新增、最近入库、语义索引、OneBot 实时连接与断线扫码）。"""
-
 from __future__ import annotations
 
 import hashlib
@@ -43,8 +41,6 @@ _qr_refresh_lock = threading.Lock()
 
 
 class OneBotQRCodeError(RuntimeError):
-    """读取 OneBot 登录二维码失败。"""
-
     def __init__(self, error_code: str, message: str, status_code: int = 503) -> None:
         super().__init__(message)
         self.error_code = error_code
@@ -54,8 +50,6 @@ class OneBotQRCodeError(RuntimeError):
 
 @dataclass(frozen=True)
 class SystemStatusConfig:
-    """可选的本机 OneBot 状态探活与扫码二维码只读来源。"""
-
     onebot_health_url: str | None = None
     qr_path: Path | None = None
     qr_docker_container: str | None = None
@@ -89,9 +83,6 @@ class SystemStatusConfig:
 
 
 def probe_onebot_health(health_url: str, *, timeout: float = _HEALTH_TIMEOUT_SECONDS) -> dict[str, Any]:
-    """探测本机 OneBot receiver `/healthz`，绝不抛未捕获网络异常到前端。"""
-
-    # 强制绕过系统 HTTP_PROXY，确保回环探活直连本机。
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(health_url, method="GET")
     try:
@@ -161,8 +152,6 @@ def collect_system_status(
     now: datetime | None = None,
     allow_qr: bool = True,
 ) -> dict[str, object]:
-    """汇总 WebUI 状态条所需的实时入库与系统健康信息。"""
-
     current = datetime.now(TIMEZONE) if now is None else now.astimezone(TIMEZONE)
     checked_at_ms = int(current.timestamp() * 1000)
     today_start_ms = _today_start_ms(current)
@@ -232,8 +221,6 @@ def _validate_png(raw: bytes) -> bytes:
 
 
 def read_onebot_qrcode(config: SystemStatusConfig) -> tuple[bytes, int | None]:
-    """只读获取最新 NapCat 登录二维码 PNG 及修改时间（毫秒）。"""
-
     if config.qr_path is not None:
         try:
             stat_result = config.qr_path.stat()
@@ -350,8 +337,6 @@ def _napcat_webui_post(
 
 
 def refresh_onebot_qrcode(config: SystemStatusConfig) -> tuple[bytes, int | None]:
-    """通知 NapCat 重新向腾讯申请登录二维码并读取最新 PNG 及修改时间。"""
-
     if config.qr_docker_container is None:
         if config.qr_path is not None:
             return read_onebot_qrcode(config)

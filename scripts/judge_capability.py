@@ -1,4 +1,3 @@
-"""Run one explicit offline model-assisted capability review, after the Agent run."""
 from __future__ import annotations
 
 import argparse
@@ -23,7 +22,6 @@ from trivae.query.runtime.model_completion import complete_json, completion_reco
 
 
 async def main_async(args: argparse.Namespace) -> None:
-    # Verify references independently before exposing the saved answer to the judge.
     if not args.skip_bundle_verification:
         verify(args.bundle_dir, args.suite, args.freeze_manifest, args.database)
     load_environment_file(args.env_file)
@@ -41,7 +39,6 @@ async def main_async(args: argparse.Namespace) -> None:
         if row is None:
             raise EvaluationContractError(f"source evaluation run not found: {args.run_id}")
         run = EvaluationRun.from_dict(json.loads(row["payload_json"]))
-        # The output Store is independent from the Baseline Store and keeps its own Run reference.
         store.save_run(run)
         case = EvaluationCaseBundle.from_json(args.bundle_dir / "cases" / f"{run.case_id}.json")
         truth = json.loads((args.bundle_dir / "ground-truth-v1.json").read_text(encoding="utf-8"))
@@ -101,7 +98,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument("--bundle-dir", type=Path, required=True)
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--freeze-manifest", type=Path, required=True)

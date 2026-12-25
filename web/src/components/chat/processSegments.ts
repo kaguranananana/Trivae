@@ -1,8 +1,3 @@
-/**
- * Process 分段逻辑（继承 ChatLab chatMessageProcessSegments.ts）：
- * - timeline（运行中）：连续的 process 块成组，不可折叠块（如 error）切段；
- * - completed（完成后）：所有 process 块合并为单个组，不可折叠块保持在组外。
- */
 
 export type ProcessSegment<T> = { type: 'process'; blocks: T[] } | { type: 'visible'; block: T }
 

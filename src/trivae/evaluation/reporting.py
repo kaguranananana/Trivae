@@ -1,4 +1,3 @@
-"""Read local runs, reviews, diagnoses and judge outcomes without aggregating them into accuracy."""
 from __future__ import annotations
 
 import json

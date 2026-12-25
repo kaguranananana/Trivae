@@ -13,11 +13,7 @@ from trivae.interfaces import cli
 
 
 class CliTests(unittest.TestCase):
-    """验证 CLI parser 子命令、semantic 状态引导和 Application read facade。"""
-
     def test_cli_parser_subcommands(self) -> None:
-        """CLI parser 应识别保留的子命令并保持默认数据库与参数契约。"""
-
         parser = cli.build_parser()
         web = parser.parse_args(["web"])
         self.assertEqual((web.command, web.database, web.host, web.port, web.no_open), ("web", Path("data/trivae.sqlite3"), "127.0.0.1", 8710, False))
@@ -43,8 +39,6 @@ class CliTests(unittest.TestCase):
         self.assertEqual((export_defaults.view, export_defaults.context), ("transcript", "delta"))
 
     def test_semantic_status_explains_the_next_explicit_command(self) -> None:
-        """缺失 index 的普通 CLI 输出必须同时说明状态和下一条可复制命令。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "app.sqlite3"
             output = StringIO()
@@ -65,8 +59,6 @@ class CliTests(unittest.TestCase):
         self.assertIn(str(database), guidance["next_command"])
 
     def test_application_lists_sessions_through_the_read_facade(self) -> None:
-        """session 列表来自 Application，且按稳定名称顺序返回真实 Canonical 数据。"""
-
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             raw_directory = root / "raw"

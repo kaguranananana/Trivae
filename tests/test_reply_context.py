@@ -1,5 +1,3 @@
-"""用真实导入、SDK 工具和模型投影复现远距离回复丢失。"""
-
 from __future__ import annotations
 
 import asyncio
@@ -24,14 +22,12 @@ from trivae.query.runtime.openai_tools import GetMessageContextSDKToolAdapter
 
 @pytest.fixture
 def reply_application(tmp_path):
-    """让简短评价与原分享之间隔着 143 条无关消息。"""
     raw = tmp_path / "raw"
     raw.mkdir()
     messages = [make_message("anchor", 0, 1_000, "分享一个技术项目")]
     messages.extend(make_message(f"noise-{i}", i, 1_000 + i, "无关讨论") for i in range(1, 144))
     messages.append(make_message("reply", 144, 2_000, "实际用过，值得推荐", reply_to="anchor"))
     messages.append(make_message("future", 145, 3_000, "时间范围外回复", reply_to="anchor"))
-    # 两个转发容器重复使用平台 ID，关系查找必须按当前 occurrence 的直接容器隔离。
     children = [make_message("anchor", 0, 100, "转发分享"),
         make_message("reply", 1, 200, "转发内部评价", reply_to="anchor"),
         make_forward_message("nested", 250, [make_message("reply", 0, 260, "另一容器回复", reply_to="anchor")])]
@@ -49,7 +45,6 @@ def reply_application(tmp_path):
 
 
 def invoke_context(application, *, scope=None, return_context=False, **arguments):
-    """经过生产 SDK、Capability 和投影，检查模型实际拿到的消息。"""
     registry = application.capability_registry
     context = RuntimeContext(scope=scope or ExecutionScope(end_timestamp=2_500, max_results=10), capability_registry=registry,
         available_capabilities=("get_message_context",), run_id="reply-test")
@@ -62,7 +57,6 @@ def invoke_context(application, *, scope=None, return_context=False, **arguments
 
 
 def test_explicit_reply_context_delivers_distant_reply_to_model(reply_application):
-    """关系补查必须找回窗口之外的真实回复，且不带回中间 143 条噪声。"""
     payload = invoke_context(reply_application, context_before=0, context_after=0, include_replies=True)
     assert payload["status"] == "ok"
     transcript = payload["data"]["transcript"]
@@ -73,14 +67,12 @@ def test_explicit_reply_context_delivers_distant_reply_to_model(reply_applicatio
 
 
 def test_default_context_remains_local(reply_application):
-    """默认窗口不暗中追加关系查询，显式开关区分两种读取意图。"""
     payload = invoke_context(reply_application, context_before=0, context_after=0)
     assert payload["data"]["shown_messages"] == 1
     assert "分享一个技术项目" in payload["data"]["transcript"]
 
 
 def test_search_automatically_delivers_distant_direct_reply(reply_application):
-    """搜索的上下文应优先交付明确回复，避免模型盲选另一个无回复锚点。"""
     reply_application.rebuild_lexical_index()
     result = reply_application.invoke_tool("lexical_search", SearchMessagesInput(keyword="分享一个技术项目",
         limit=10, context_before=2, context_after=2), ExecutionScope(end_timestamp=2_500)).data
@@ -90,7 +82,6 @@ def test_search_automatically_delivers_distant_direct_reply(reply_application):
 
 
 def test_search_reply_recovery_is_not_limited_to_twenty_neighbor_anchors(reply_application, tmp_path):
-    """排名靠后的命中仍能带回直接回复，20来源限制只约束普通邻居读取。"""
     raw = tmp_path / "late-anchors"
     raw.mkdir()
     messages = [make_message(f"a{index}", index, 4_000 + index, "项目候选") for index in range(30)]
@@ -105,7 +96,6 @@ def test_search_reply_recovery_is_not_limited_to_twenty_neighbor_anchors(reply_a
 
 
 def test_batch_reply_reads_keep_session_time_and_forward_container_boundaries(reply_application):
-    """批量查询混合原生消息和两个转发时，不得混入同名跨群或嵌套容器回复。"""
     from trivae.retrieval.structured import ScopeFilters
 
     repository = reply_application.read_repository
@@ -119,7 +109,6 @@ def test_batch_reply_reads_keep_session_time_and_forward_container_boundaries(re
 
 @pytest.mark.parametrize("capacity", [1, 2])
 def test_reply_overflow_is_disclosed_and_anchor_retained(reply_application, capacity):
-    """总容量同时约束 anchor 和回复，未返回的回复必须显式披露。"""
     payload = invoke_context(reply_application, scope=ExecutionScope(max_results=capacity),
         context_before=0, context_after=0, include_replies=True)
     assert payload["data"]["shown_messages"] == capacity
@@ -129,7 +118,6 @@ def test_reply_overflow_is_disclosed_and_anchor_retained(reply_application, capa
 
 
 def test_reply_lookup_obeys_half_open_time_scope(reply_application):
-    """回复恰好位于结束边界时不能返回；其他群同名回复也不能混入。"""
     payload = invoke_context(reply_application, scope=ExecutionScope(end_timestamp=2_000, max_results=10),
         context_before=0, context_after=0, include_replies=True)
     assert payload["data"]["shown_messages"] == 1
@@ -138,7 +126,6 @@ def test_reply_lookup_obeys_half_open_time_scope(reply_application):
 
 
 def test_reply_lookup_does_not_cross_forward_container(reply_application):
-    """同群、跨转发和嵌套容器中重复的原始 ID 都不构成当前回复边。"""
     payload = invoke_context(reply_application, message_id="qq:100:forward-a#forward:0.0",
         context_before=0, context_after=0, include_replies=True)
     assert payload["data"]["shown_messages"] == 2
@@ -147,7 +134,6 @@ def test_reply_lookup_does_not_cross_forward_container(reply_application):
 
 
 def test_missing_source_identity_is_an_explicit_error(reply_application):
-    """不能建立回复关系时返回错误，而不是制造零回复的结论。"""
     repository = reply_application.read_repository
     anchor = repository.read_message_by_id("qq:100:anchor")
     with patch.object(repository, "read_message_by_id", return_value=replace(anchor, source_message_id=None)):
@@ -157,7 +143,6 @@ def test_missing_source_identity_is_an_explicit_error(reply_application):
 
 
 def test_reply_and_anchor_survive_neighbor_omission_under_token_budget(reply_application):
-    """在有容量返回噪声时，投影预算应先省略普通邻居，再省略显式请求的回复。"""
     scope = ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=2_500, max_results=30)
     envelope = reply_application.invoke_tool("get_message_context",
         GetMessageContextInput("qq:100:anchor", context_before=0, context_after=20, include_replies=True), scope)
@@ -173,7 +158,6 @@ def test_reply_and_anchor_survive_neighbor_omission_under_token_budget(reply_app
 
 
 def test_sdk_loop_source_handle_reply_citation_and_trace(reply_application):
-    """生产链路贯通搜索 handle、关系补查、最终 Citation 与 Trace 参数。"""
     reply_application.rebuild_lexical_index()
     answer = json.dumps({"claims": [{"text": "有人实际使用并推荐。", "finding": "有人实际使用并推荐。",
         "criterion": "直接回复原分享", "sufficiency": "sufficient", "sources": ["m2-2"], "limitations": []}],
@@ -201,7 +185,6 @@ def test_sdk_loop_source_handle_reply_citation_and_trace(reply_application):
 
 
 def test_reply_handle_does_not_point_to_omitted_neighbor():
-    """搜索保留回复命中、裁掉原消息时，只能保留原始关系，不能公开悬空 handle。"""
     from tests.test_tool_result_budget import _message
     from trivae.retrieval.structured import Coverage, LexicalQuery, MessageHit, RetrievalMetadata, RetrievalResult
 
@@ -228,7 +211,6 @@ def test_reply_handle_does_not_point_to_omitted_neighbor():
 
 
 def test_search_automatically_delivers_distant_upstream_reply_target(reply_application):
-    """命中一条远距离回复消息时，搜索上下文必须自动带回它所回复的上游原消息并建立 reply_to_source_id。"""
     reply_application.rebuild_lexical_index()
     envelope = reply_application.invoke_tool(
         "lexical_search",
@@ -254,7 +236,6 @@ def test_search_automatically_delivers_distant_upstream_reply_target(reply_appli
 
 
 def test_batch_reply_target_reads_respect_session_time_and_forward_boundaries(reply_application):
-    """上游被回复目标批量查询同样严守会话、时间半开边界与转发容器隔离。"""
     from trivae.retrieval.structured import ScopeFilters
 
     repository = reply_application.read_repository
@@ -273,7 +254,6 @@ def test_batch_reply_target_reads_respect_session_time_and_forward_boundaries(re
 
 
 def test_get_message_context_marks_truncated_when_upstream_parent_evicted_by_replies(tmp_path):
-    """锚点同时有上游原消息与下游回复且容量为 2 时，上游目标被挤出必须标为 truncated=True。"""
     raw = tmp_path / "chain"
     raw.mkdir()
     messages = [

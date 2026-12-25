@@ -1,5 +1,3 @@
-"""Composition Root 与 Application facade。"""
-
 from __future__ import annotations
 
 import inspect
@@ -48,7 +46,7 @@ from trivae.capabilities.tools import (
     SearchMessagesTool,
     SemanticSearchTool,
 )
-from trivae.capabilities.web_search import register_optional_tools, with_optional_capabilities
+from trivae.capabilities.web_search import register_web_tools, with_web_capabilities
 from trivae.config.runtime_control import default_control_database_path
 from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.config.settings import ModelSettings
@@ -125,8 +123,6 @@ from trivae.retrieval.structured import (
 
 
 class TrivaeApplication:
-    """集中拥有 Store、read adapter、Retrieval 与 Capability lifecycle。"""
-
     def __init__(
         self,
         store: SQLiteCanonicalStore,
@@ -224,8 +220,6 @@ class TrivaeApplication:
         return self._evaluation_runner_instance
 
     def warmup_background(self) -> None:
-        """在后台守护线程非阻塞预热 Runtime 与语义嵌入模型，消除首问冷启动卡顿。"""
-
         with self._warmup_lock:
             if self._warmup_started or self._closed:
                 return
@@ -249,21 +243,13 @@ class TrivaeApplication:
         threading.Thread(target=_run, name="trivae-warmup", daemon=True).start()
 
     def import_directory(self, raw_directory: Path) -> ImportRunSummary:
-        """让 CLI 通过 Application 进入 data ingestion，而不是直接读 Store。"""
-
         return self.importer.import_directory(raw_directory)
 
     def list_sessions(self) -> tuple[ChatSession, ...]:
-        """通过 Application facade 读取可供接口层选择的 Canonical sessions。"""
-
-        # 接口层不直接接触 read repository；Application 负责生命周期和边界检查。
         self._ensure_open()
-        # 读取由既有只读 adapter 完成，Application 不复制 SQL 或 session projection 逻辑。
         return self.read_repository.list_sessions()
 
     def readiness(self) -> ApplicationReadiness:
-        """读取启动所需的本地状态，不扫描重建 derived index，也不访问网络。"""
-
         self._ensure_open()
         database_status: Literal["ready", "unavailable"] = "ready"
         session_count: int | None = None
@@ -302,27 +288,21 @@ class TrivaeApplication:
         )
 
     def rebuild_lexical_index(self) -> LexicalIndexStats:
-        """显式重建 derived FTS index；导入不会静默伪装为已同步。"""
-
         if self._lexical_index is None:
             self._lexical_index = SQLiteLexicalIndex(self.store.database_path)
         return self._lexical_index.rebuild()
 
     def rebuild_semantic_index(self, *, resume: bool = False) -> SemanticBuildStats:
-        """显式重建或续建同一 semantic index；模型/向量错误原样暴露。"""
-
         self._ensure_open()
         if self._semantic_builder is None:
             raise RuntimeError("semantic index builder is not configured")
         return self._semantic_builder.rebuild(resume=resume)
 
     def read_snapshot(self) -> AbstractContextManager[None]:
-        """在只读仓储连接上固定单次已提交快照，供更新与校验共享同一水位。"""
         self._ensure_open()
         return self.read_repository.read_snapshot()
 
     def update_semantic_index(self) -> SemanticBuildStats:
-        """增量更新 semantic index，仅重算变更连通段并复用其余向量。"""
         self._ensure_open()
         if self._semantic_builder is None:
             raise RuntimeError("semantic index builder is not configured")
@@ -335,12 +315,9 @@ class TrivaeApplication:
             return self._semantic_index.scheduled_update(self.update_semantic_index, self.validate_semantic_index)
 
     def semantic_index_status(self) -> SemanticIndexStatusReport:
-        """返回当前 provider/chunker 与 derived index 的可运维状态。"""
-
         self._ensure_open()
         if self._semantic_builder is None or self._semantic_index is None:
             raise RuntimeError("semantic index status is not configured")
-        # 当前 canonical message count 是 stale 判断的 watermark，不把 chunk 数当作覆盖范围。
         canonical_count = self.read_repository.count_messages(MessageQuery(limit=1))
         return SemanticIndexStatusReport.from_state(
             self._semantic_builder.identity,
@@ -350,13 +327,10 @@ class TrivaeApplication:
         )
 
     def validate_semantic_index(self, *, sample_size: int = 16) -> SemanticIndexIntegrityReport:
-        """验证 derived rows，并从 Canonical Store 抽样恢复真实 message range。"""
-
         self._ensure_open()
         if self._semantic_builder is None or self._semantic_index is None:
             raise RuntimeError("semantic index validation is not configured")
         identity = self._semantic_builder.identity
-        # 同计数的正文/嵌套 JSON 修改也会让恢复核验失效，不能报告旧向量为有效。
         state = self._semantic_index.state()
         if state is not None and state.canonical_revision != self.read_repository.canonical_revision():
             raise SemanticIndexStale("canonical messages changed; rebuild semantic index before validation")
@@ -368,7 +342,6 @@ class TrivaeApplication:
             messages = self.read_repository.read_message_range(
                 item.session_id, item.start_message_id, item.end_message_id, item.message_count
             )
-            # 长度、session 与首尾 locator 必须同时匹配，避免“能读到一些消息”被误报为成功。
             matches = (
                 len(messages) == item.message_count
                 and bool(messages)
@@ -387,10 +360,7 @@ class TrivaeApplication:
         )
 
     def materialize_evaluation_snapshot(self) -> DatasetSnapshot:
-        """通过 Application facade 生成不含聊天正文的当前 Canonical Snapshot。"""
-
         self._ensure_open()
-        # Snapshot contract 自己使用 read-only connection；Application 不复制其 SQL 语义。
         return DatasetSnapshot.from_database(self.store.database_path)
 
     def invoke_tool(
@@ -407,17 +377,13 @@ class TrivaeApplication:
         ),
         scope: ExecutionScope,
     ) -> ToolEnvelope:
-        """通过显式 registry 调用 agent-facing Tool。"""
-
         return self.capability_registry.invoke(name, request, scope)
 
     def create_conversation(self, scope: ExecutionScope | None = None) -> Conversation:
-        """通过 Application facade 创建带 trusted scope 的 Conversation。"""
         self._ensure_open()
         return self.conversation_store.create_conversation(scope)
 
     def read_conversation(self, conversation_id: str) -> Conversation:
-        """读取可 replay 的 User/Assistant 历史及结构化 AnswerArtifact。"""
         self._ensure_open()
         return self.conversation_store.get_conversation(conversation_id)
 
@@ -430,30 +396,24 @@ class TrivaeApplication:
         offset: int = 0,
         archived: bool = False,
     ) -> tuple[ConversationSummary, ...]:
-        """读取 bounded conversation history metadata，范围与归档过滤由 Store 在 SQL 层执行。"""
         self._ensure_open()
         return self.conversation_store.list_summaries(
             limit, selector=selector, query=query, offset=offset, archived=archived
         )
 
     def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
-        """通过 Application facade 显式 rename 一个 AI conversation。"""
         self._ensure_open()
         return self.conversation_store.rename_conversation(conversation_id, title)
 
     def set_conversation_archived(self, conversation_id: str, archived: bool) -> Conversation:
-        """通过 Application facade 归档或恢复一个 AI conversation。"""
         self._ensure_open()
         return self.conversation_store.set_archived(conversation_id, archived)
 
     def delete_conversation(self, conversation_id: str) -> None:
-        """删除 AI conversation 聚合；canonical chat 数据不受影响。"""
         self._ensure_open()
         self.conversation_store.delete_conversation(conversation_id)
 
     def resume_conversation(self, conversation_id: str) -> Conversation:
-        """恢复带有明确 scope contract 的 Conversation，拒绝猜测旧权限。"""
-
         conversation = self.read_conversation(conversation_id)
         if conversation.scope is None:
             raise ConversationScopeError(
@@ -469,8 +429,6 @@ class TrivaeApplication:
         before: int = 2,
         after: int = 2,
     ) -> tuple[MessageProjection, ...]:
-        """在 trusted scope 内重新读取来源及 bounded 上下文，绝不依赖 Answer 快照正文。"""
-
         self._ensure_open()
         if not isinstance(source, MessageSource):
             raise SourceInspectionError("source inspection requires a message source")
@@ -479,7 +437,6 @@ class TrivaeApplication:
         if scope.allowed_session_ids is not None and source.session_id not in scope.allowed_session_ids:
             raise SourceInspectionError("message source is outside the current scope")
 
-        # 来源查看复用 canonical read adapter，并由同一个 scope_filters 编译边界。
         try:
             messages = self.read_repository.read_message_context_scoped(
                 source.session_id,
@@ -489,7 +446,6 @@ class TrivaeApplication:
                 scope_filters(scope),
             )
         except RetrievalError as exc:
-            # 读取失败保留明确的来源查看语义，调用方仍可看到原始异常作为 cause。
             raise SourceInspectionError("canonical source context is unavailable") from exc
 
         if not messages or not any(message.internal_message_id == source.internal_message_id for message in messages):
@@ -499,8 +455,6 @@ class TrivaeApplication:
         return messages
 
     def read_trace(self, trace_id: str) -> TraceProjection:
-        """从 Application facade 读取 deterministic Trace projection，不暴露 raw SQL。"""
-
         self._ensure_open()
         return project_trace(self._trace_store.read_trace(trace_id))
 
@@ -512,10 +466,7 @@ class TrivaeApplication:
         view: TraceTextView = "transcript",
         context_mode: TranscriptContextMode = "delta",
     ) -> Path:
-        """从既有 Trace 事实生成可直接打开的纯文本日志。"""
-
         self._ensure_open()
-        # 先读取 canonical StoredTrace，再交给 observability writer 做纯 projection。
         stored_trace = self._trace_store.read_trace(trace_id)
         try:
             return self._trace_log_writer.export(
@@ -525,7 +476,6 @@ class TrivaeApplication:
                 context_mode=context_mode,
             )
         except TraceTextLogError as exc:
-            # Application 向 CLI 暴露稳定 TraceStoreError，而不是泄漏 writer 实现类型。
             raise TraceStoreError("trace text log export failed") from exc
 
     async def evaluate_case(
@@ -535,8 +485,6 @@ class TrivaeApplication:
         *,
         repetitions: int = 1,
     ) -> tuple[EvaluationRun, ...]:
-        """Evaluation 只通过 Application facade 调用生产 QueryOrchestrator。"""
-
         self._ensure_open()
         return await self._evaluation_runner.run_case(case, variant, repetitions=repetitions)
 
@@ -549,8 +497,6 @@ class TrivaeApplication:
         repetitions: int = 1,
         selected_cases: Sequence[str] | None = None,
     ) -> tuple[EvaluationRun, ...]:
-        """Suite orchestration 复用同一个 Runner，不复制业务执行链。"""
-
         self._ensure_open()
         if selected_cases is None:
             return await self._evaluation_runner.run_suite(suite, cases, variant, repetitions=repetitions)
@@ -559,8 +505,6 @@ class TrivaeApplication:
         )
 
     def read_evaluation_run(self, run_id: str) -> EvaluationRun:
-        """读取 Evaluation Store 中的单次 Run，不重新执行 Query。"""
-
         self._ensure_open()
         get_run = getattr(self.evaluation_store, "get_run", None)
         if not callable(get_run):
@@ -577,8 +521,6 @@ class TrivaeApplication:
         *,
         randomization_seed: str | None = None,
     ) -> PairedComparison:
-        """在 Application 边界验证 Run 后持久化 blind PairedComparison。"""
-
         self._ensure_open()
         get_run = getattr(self.evaluation_store, "get_run", None)
         if not callable(get_run):
@@ -602,14 +544,10 @@ class TrivaeApplication:
         source_file: str | None = None,
         batch_id: str | None = None,
     ) -> ImportDiagnosticsProjection:
-        """读取既有 ImportBatch/ImportError 事实的诊断 projection。"""
-
         self._ensure_open()
         return self._import_diagnostics_reader.read(source_file=source_file, batch_id=batch_id)
 
     async def run_agent(self, request: AgentRunRequest) -> RuntimeResult:
-        """通过同一 Application composition path 执行 Agent Runtime。"""
-
         self._ensure_open()
         return await self._get_agent_runtime().run(request)
 
@@ -623,29 +561,18 @@ class TrivaeApplication:
         provisional_answer_streaming: bool = False,
         model_group_id: str | None = None,
     ) -> QueryResult:
-        """Query 的正式 Application 入口，standard/planned 共享同一 runtime。
-
-        ``abort_event`` 是可选优雅取消信号；提供 is_set()/wait() 的对象即可，
-        终态为 aborted。``thinking_visibility_policy`` 控制哪些 provider reasoning
-        delta 进入实时事件（默认保持 CLI/TUI 的 public_summary 保守行为）。
-        """
-
         self._ensure_open()
         request_id = request.request_id or f"request-{uuid.uuid4().hex}"
         trace_id = f"trace-{uuid.uuid4().hex}"
-        traced_request = with_optional_capabilities(replace(request, request_id=request_id), self.capability_registry)
-        # 过程摘要收集与 live streaming 共用同一个 adapter 事件流；两个消费者互不影响顺序。
+        traced_request = with_web_capabilities(replace(request, request_id=request_id), self.capability_registry)
         process_collector = TurnProcessCollector()
         user_handler = on_event
 
         def dispatch_stream_event(event: QueryStreamEvent) -> None:
-            """单一分发点：先持久化事实收集，再通知 interface handler。"""
-
             process_collector.handle(event)
             if user_handler is not None:
                 user_handler(event)
 
-        # 一个 adapter 同时消费 normalized facts 与 Runtime delta，并独立分配 Query live sequence。
         stream_adapter = QueryStreamAdapter(
             dispatch_stream_event,
             thinking_visibility_policy=self._resolve_thinking_policy(thinking_visibility_policy),
@@ -667,7 +594,6 @@ class TrivaeApplication:
                 "query": request.query,
                 "conversation_id": request.conversation_id,
                 "trace_profile": request.trace_profile,
-                # Scope/override 是 Evaluation identity；这里仅记录 trusted contract 快照。
                 "scope": scope_snapshot(traced_request.scope),
                 "execution_override": traced_request.execution_override.to_dict(),
             },
@@ -682,7 +608,6 @@ class TrivaeApplication:
             conversation = self._conversation_for_request(traced_request)
             effective_request = traced_request
             if traced_request.conversation_id is not None:
-                # 有持久化 conversation 时，Store 是 history source of truth，拒绝混入手工历史。
                 if traced_request.prior_context:
                     raise QueryContractError(
                         "prior_context cannot be combined with a persisted conversation_id"
@@ -751,7 +676,6 @@ class TrivaeApplication:
     ) -> int | None:
         artifact = result.answer_artifact
         if artifact is None:
-            # QueryResult contract 若出现不一致必须显式暴露，不能伪造持久化成功。
             raise RuntimeError("successful query is missing its validated answer artifact")
         trace.emit(
             stage="conversation",
@@ -878,7 +802,6 @@ class TrivaeApplication:
             payload={
                 "termination": result.termination,
                 "error_code": error_code,
-                # Finalizer/Runtime message 已是 Trivae-owned secret-safe contract。
                 "error_message": error_message,
             },
             failure=FailureInfo(
@@ -893,7 +816,6 @@ class TrivaeApplication:
 
     @staticmethod
     def _emit_query_exception(trace: TraceCollector, exc: Exception) -> None:
-        # 只有 Provider-neutral 安全异常允许公开根因，未知异常仍沿用类型诊断。
         safe_error = exc if isinstance(exc, CompletionProviderError) else None
         observation = None if safe_error is None else safe_error.completion_observation
         transport = None if observation is None else observation.transport
@@ -904,7 +826,6 @@ class TrivaeApplication:
             "error_message": "query execution failed" if safe_error is None else str(safe_error),
         }
         if observation is not None:
-            # HTTP 状态、请求 ID 与公开错误形状已经在 Provider 边界完成脱敏。
             failure_payload.update({
                 "provider": observation.provider,
                 "model": observation.model,
@@ -933,8 +854,6 @@ class TrivaeApplication:
     def _resolve_thinking_policy(
         thinking_visibility_policy: Collection[str] | None,
     ) -> "ThinkingVisibilityPolicy":
-        """校验可见性策略取值；未知值显式失败，不静默丢弃。"""
-
         if thinking_visibility_policy is None:
             return DEFAULT_THINKING_VISIBILITY_POLICY
         values = tuple(thinking_visibility_policy)
@@ -945,8 +864,6 @@ class TrivaeApplication:
         return cast("ThinkingVisibilityPolicy", frozenset(values))
 
     def _conversation_for_request(self, request: QueryRequest) -> Conversation:
-        """解析 conversation identity，并拒绝跨 scope 复用持久化历史。"""
-
         if request.conversation_id is None:
             return self.create_conversation(request.scope)
         conversation = self.read_conversation(request.conversation_id)
@@ -962,14 +879,10 @@ class TrivaeApplication:
         return self._runtime_manager.get_runtime()
 
     def _ensure_open(self) -> None:
-        """关闭后的 Application 不能静默重建资源或继续发起请求。"""
-
         if self._closed:
             raise RuntimeError("application is closed")
 
     async def aclose(self) -> None:
-        """先关闭 runtime/provider，再关闭 data resources；重复调用安全且无副作用。"""
-
         if self._closed:
             return
         self._closed = True
@@ -1007,8 +920,6 @@ class TrivaeApplication:
             self._control_store = None
 
     def close(self) -> None:
-        """同步 lifecycle 包装；运行中的 event loop 必须显式使用 await aclose。"""
-
         try:
             import asyncio
 
@@ -1035,8 +946,6 @@ class TrivaeApplication:
 
 
 def _reject_frozen_master_write(database_path: Path, manifest_file_field: str, label: str) -> None:
-    """Prevent writable Application stores from opening a database declared as a frozen master."""
-
     manifest_path = database_path.parent / "freeze.json"
     if not manifest_path.exists():
         return
@@ -1068,8 +977,6 @@ def create_application(
     control_store: RuntimeControlStore | None = None,
     runtime_channel: Literal["web", "onebot"] = "web",
 ) -> TrivaeApplication:
-    """Composition Root 统一装配 write/read/derived/retrieval/capability 组件。"""
-
     if agent_runtime is not None and agent_settings is not None:
         raise ValueError("provide either agent_runtime or agent_settings, not both")
 
@@ -1123,10 +1030,9 @@ def create_application(
     capability_registry.register(RecentMessagesTool(RecentMessagesCapability(structured_retrieval)))
     capability_registry.register(GetMessageContextTool(GetMessageContextCapability(read_repository)))
     capability_registry.register(FindMembersTool(FindMembersCapability(read_repository)))
-    # Stage C 继续复用同一个 canonical read adapter；SQL Tool 不建立第二套查询管线。
     capability_registry.register(GetSchemaTool(GetSchemaCapability(read_repository)))
     capability_registry.register(ExecuteSQLTool(ExecuteSQLCapability(read_repository)))
-    register_optional_tools(capability_registry, database_path)
+    register_web_tools(capability_registry, database_path)
     resolved_agent_runtime = agent_runtime
     if agent_settings is not None:
         from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter

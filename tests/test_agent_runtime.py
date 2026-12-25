@@ -39,8 +39,6 @@ from trivae.query.streaming import QueryStreamEvent
 
 
 class _RecordingSearchTool:
-    """仅用于验证 SDK 工具把 typed input 和 trusted scope 原样交给 registry。"""
-
     name = "search_messages"
 
     def __init__(self) -> None:
@@ -55,14 +53,10 @@ async def _collect_runtime_events(
     runtime: OpenAIAgentsRuntimeAdapter,
     request: AgentRunRequest,
 ) -> list[RuntimeEvent]:
-    """完整消费 Runtime stream，确保 hook 事件已经进入可断言的顺序。"""
-
     return [event async for event in runtime.stream(request)]
 
 
 class SettingsTests(unittest.TestCase):
-    """配置读取必须有默认值、明确校验和 secret-safe 投影。"""
-
     def test_new_provider_variables_take_priority_over_legacy_deepseek_values(self) -> None:
         settings = load_settings(
             {
@@ -160,8 +154,6 @@ class SettingsTests(unittest.TestCase):
 
 
 class RuntimeAdapterTests(unittest.TestCase):
-    """用 SDK ScriptedModel 验证真实 tool pipeline 和 max_turns 边界。"""
-
     def setUp(self) -> None:
         self.registry = CapabilityRegistry()
         self.tool = _RecordingSearchTool()
@@ -175,8 +167,6 @@ class RuntimeAdapterTests(unittest.TestCase):
             AgentRunRequest("query", self.scope, None)
 
     def test_deepseek_flash_uses_verified_context_reasoning_and_standard_json_tools(self) -> None:
-        """官方 DeepSeek identity 使用 registry 能力，不继承 OpenCode Go 兼容层。"""
-
         settings = load_settings(
             {
                 "TRIVAE_MODEL_PROVIDER": "deepseek",
@@ -197,7 +187,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(runtime.max_turns, 3)
         self.assertEqual(runtime._tool_result_budget_config.context_window_tokens, 1_000_000)
         self.assertEqual(runtime._tool_result_budget_config.context_window_source, "verified_model_registry")
-        # 未显式指定 reasoning_effort 时不注入人为默认档位，沿用服务商原生默认。
         self.assertIsNone(agent.model_settings.reasoning)
         self.assertIsNone(agent.model_settings.extra_args)
         self.assertEqual(agent.model_settings.max_tokens, 16384)
@@ -218,7 +207,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(explicit_agent.model_settings.reasoning.effort, "low")
         asyncio.run(explicit_runtime.aclose())
 
-        # 服务商动态高档位（如 ultra/persistent）通过 SDK 主链路透传至真实 HTTP 请求体，不触发 SDK Literal 校验失败。
         import json
 
         import httpx
@@ -272,8 +260,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         asyncio.run(dynamic_runtime.aclose())
 
     def test_provider_completion_observation_projects_finish_usage_and_empty_content(self) -> None:
-        """验证 Planner 所需的 finish_reason、usage 和空 content 都来自公开 response 字段。"""
-
         class _FakeChunkStream:
             def __init__(self, chunks: list[object], *, fail_after: Exception | None = None,
                          headers: dict[str, str] | None = None, status_code: int = 200) -> None:
@@ -363,8 +349,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(result.observation.transport["request_id"], "req-length")
 
     def test_provider_completion_uses_verified_deepseek_reasoning_effort(self) -> None:
-        """Router/Planner 纯 completion 也必须带官方 DeepSeek 的显式 low 档位。"""
-
         class RecordingCompletions:
             def __init__(self) -> None:
                 self.kwargs: dict[str, object] | None = None
@@ -407,13 +391,11 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(completions.kwargs["max_tokens"], 2048)
         self.assertNotIn("reasoning_effort", completions.kwargs)
         self.assertNotIn("reasoning_effort", runtime.completion_request_projection())
-        # 校准阶段对已验证的 DeepSeek Flash 关闭思考，常规 completion 保持未覆盖状态（交由服务商默认）。
-        cal_result = asyncio.run(runtime.complete_calibration_text_with_observation("return a JSON object"))
+        rec_result = asyncio.run(runtime.complete_recovery_text_with_observation("return markdown"))
         self.assertEqual(completions.kwargs["reasoning_effort"], "none")
-        self.assertEqual(cal_result.observation.request["reasoning_effort"], "none")
+        self.assertEqual(rec_result.observation.request["reasoning_effort"], "none")
         self.assertNotIn("reasoning_effort", runtime.completion_request_projection())
 
-        # 显式指定 reasoning_effort 时，常规 completion 透传显式档位。
         explicit_runtime = OpenAIAgentsRuntimeAdapter(
             self.registry,
             model=ScriptedModel([]),
@@ -432,8 +414,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(explicit_runtime.completion_request_projection()["reasoning_effort"], "low")
 
     def test_openai_compatible_completion_omits_unset_reasoning_effort(self) -> None:
-        """第三方 OpenAI 兼容模型未登记推理档位时，不得发送 reasoning_effort=None，且一律流式请求。"""
-
         class RecordingCompletions:
             def __init__(self) -> None:
                 self.kwargs: dict[str, object] | None = None
@@ -475,7 +455,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertNotIn("reasoning_effort", completions.kwargs)
         self.assertNotIn("reasoning_effort", runtime.completion_request_projection(json_mode=False))
 
-        # max_tokens_override="omit" 时不向第三方网关发送人为 max_tokens 上限。
         omitted = asyncio.run(
             runtime.complete_text_with_observation("Reply with OK.", json_mode=False, max_tokens_override="omit")
         )
@@ -484,7 +463,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertNotIn("max_tokens", runtime.completion_request_projection(json_mode=False, max_tokens_override="omit"))
 
     def test_official_openai_completion_requests_stream_usage_and_midstream_drop_reports_transport(self) -> None:
-        """官方 OpenAI 流式补全附加 include_usage；中途断流必须关闭流并上报脱敏 transport。"""
         from unittest.mock import AsyncMock
 
         import httpx
@@ -542,7 +520,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(obs.transport["exception_type"], "RemoteProtocolError")
         self.assertIsInstance(ctx.exception.__cause__, httpx.RemoteProtocolError)
 
-        # 建连前返回 HTTP 524 时仍以流式 transport 记录并保留原始 APIStatusError 因果链。
         status_err = APIStatusError(
             "origin timeout",
             response=httpx.Response(
@@ -568,7 +545,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertFalse(obs_524.transport["stream_completed"])
 
     def test_real_openai_sdk_sse_stream_rejects_premature_eof_and_corrupt_utf8(self) -> None:
-        """真实 OpenAI SDK + MockTransport 覆盖完整 SSE、无终态静默 EOF 与损坏 UTF-8 观测。"""
         import httpx
         from openai import AsyncOpenAI
 
@@ -601,7 +577,6 @@ class RuntimeAdapterTests(unittest.TestCase):
                 rt._provider_client = client
                 return rt, client
 
-            # 1) 合法 SSE：思考分片 + 正文分片 + stop 终态 + 末尾 usage 空 choices 分片 + [DONE]
             valid_sse = (
                 b'data: {"id":"cmpl-ok","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"step 1"},"finish_reason":null}]}\n\n'
                 b'data: {"id":"cmpl-ok","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}]}\n\n'
@@ -620,7 +595,6 @@ class RuntimeAdapterTests(unittest.TestCase):
             finally:
                 await client_ok.close()
 
-            # 2) 无异常静默 EOF（未收到 finish_reason 也无 [DONE]）：不得把残缺内容判成成功
             eof_sse = (
                 b'data: {"id":"cmpl-eof","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"part"},"finish_reason":null}]}\n\n'
             )
@@ -639,7 +613,6 @@ class RuntimeAdapterTests(unittest.TestCase):
             finally:
                 await client_eof.close()
 
-            # 3) SSE 中途出现损坏 UTF-8 字节：纳入统一 CompletionProviderError 与脱敏 transport
             corrupt_sse = (
                 b'data: {"id":"cmpl-bad","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}]}\n\n'
                 b"data: \xff\xfe\n\n"
@@ -661,8 +634,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_deepseek_tool_turn_replays_reasoning_content_for_next_request(self) -> None:
-        """锁定 Agents SDK 的 DeepSeek reasoning_content 回放，防止多轮工具请求 400。"""
-
         messages = Converter.items_to_messages(
             [
                 {"role": "user", "content": "find evidence"},
@@ -713,8 +684,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         )
 
     def test_provider_response_shape_keeps_empty_text_and_output_kinds(self) -> None:
-        """Trace 应能区分空 assistant、reasoning、tool 和 metadata-only output。"""
-
         shape = _provider_response_shape(
             SimpleNamespace(
                 output=[
@@ -744,8 +713,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(shape["metadata_only_item_count"], 1)
 
     def test_provider_stream_observation_keeps_finish_status_and_request_id(self) -> None:
-        """原始 stream 的 finish/status/request id 应进入 bounded provider observation。"""
-
         class FakeStream:
             response = SimpleNamespace(status_code=200, headers={"x-request-id": "req-provider"})
 
@@ -800,8 +767,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         ])
 
     def test_provider_stream_failure_observation_is_emitted_on_failed_terminal(self) -> None:
-        """provider 在 model callback 前断流时，失败 RuntimeEvent 仍保留 transport facts。"""
-
         class FailingProviderStream:
             response = SimpleNamespace(status_code=502, headers={"x-request-id": "req-failed"})
 
@@ -823,7 +788,6 @@ class RuntimeAdapterTests(unittest.TestCase):
             async def stream_events(self):
                 stream = _ObservedProviderStream(FailingProviderStream())
                 async for chunk in stream:
-                    # 让 fake SDK stream 保持 async iterator 形态，并在下一次读取时暴露断流。
                     yield chunk
 
         runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]), max_turns=2)
@@ -847,8 +811,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         )
 
     def test_search_tool_schema_exposes_trusted_result_bound(self) -> None:
-        """验证 provider schema 暴露本次 trusted result bound 与默认 lexical budget。"""
-
         runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
         request = AgentRunRequest("find alpha", self.scope)
         agent = runtime._build_agent(request, runtime._build_context(request), object())
@@ -867,9 +829,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(default_limit["default"], DEFAULT_LEXICAL_RESULT_LIMIT)
 
     def test_empty_sdk_final_output_is_an_explicit_runtime_failure(self) -> None:
-        """Provider 空正文不能以 completed 结果进入 Finalizer。"""
-
-        # 用真实 SDK ScriptedModel 模拟兼容修复后没有可见正文的 terminal response。
         model = ScriptedModel([ModelStep(output=[assistant_message("")])])
         runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=model, max_turns=2)
 
@@ -892,11 +851,7 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(result.error.diagnostic_type, "empty_final_output")
 
     def test_model_visible_projector_keeps_tool_items_and_omits_reasoning(self) -> None:
-        """模型输入投影保留真实 tool item，但不复制 hidden reasoning/SDK 字段。"""
-
         class TypedToolResult:
-            """模拟 SDK typed input item；adapter 只读取公开 model_dump。"""
-
             type = "function_call_output"
 
             def model_dump(self, **_: object) -> dict[str, object]:
@@ -947,8 +902,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertNotIn("internal_sdk_field", serialized)
 
     def test_runtime_trace_captures_next_turn_model_input_exact_tool_result(self) -> None:
-        """下一轮 input 的 function_call_output 必须和 SDK model call 收到的内容一致。"""
-
         model = ScriptedModel(
             [
                 ModelStep(
@@ -1000,8 +953,6 @@ class RuntimeAdapterTests(unittest.TestCase):
 
 
 class ApplicationRuntimeIntegrationTests(unittest.TestCase):
-    """验证 Application 惰性 composition 与 SQLite → capability → SDK 全链路。"""
-
     def test_sqlite_retrieval_reaches_sdk_tool_and_final_answer(self) -> None:
         with self._temporary_application() as application:
             self.assertIsNotNone(application.capability_registry)
@@ -1040,8 +991,6 @@ class ApplicationRuntimeIntegrationTests(unittest.TestCase):
             self.assertNotIn("qq:100", str(model.calls[0].input))
 
     def _temporary_application(self) -> object:
-        """构造已导入且已建 lexical index 的小型 SQLite application。"""
-
         import tempfile
 
         directory = Path(tempfile.mkdtemp())
@@ -1062,8 +1011,6 @@ class ApplicationRuntimeIntegrationTests(unittest.TestCase):
 
 
 class _ApplicationContext:
-    """测试专用 context manager，确保临时目录和 Application lifecycle 都释放。"""
-
     def __init__(self, application: object, directory: Path) -> None:
         self.application = application
         self.directory = directory
@@ -1079,16 +1026,6 @@ class _ApplicationContext:
 
 
 class CrossSourceToolProjectionTests(unittest.TestCase):
-    """RuntimeEvent 与 normalized 双源同时到达时，一次真实 tool call 只能收敛为一个完整 block。
-
-    背景（handoff A2）：TUI 的 tool 行由两条流合并——runtime `tool_completed`
-    携带 result_detail，normalized `tool.call.started/completed` 携带 arguments 与
-    summary。若两条流给出不同的 identity 字符串，reducer 会拆成两个 block：
-    用户看到重复行，且每行各缺一半事实，展开后即"无内容"。
-    本测试端到端走真实 OpenAI adapter + registry tool + TraceCollector 双源，
-    不对 ID 字符串形状做任何假设。
-    """
-
     def test_two_tool_calls_collapse_into_single_blocks_with_full_triad(self) -> None:
         directory = Path(tempfile.mkdtemp())
         raw = directory / "raw"
@@ -1141,8 +1078,6 @@ class CrossSourceToolProjectionTests(unittest.TestCase):
         completed_events = [event for event in events if event.type == "tool.completed"]
         terminal_ids = {event.tool_call_id for event in completed_events}
         retrieval_ids = {event.tool_call_id for event in events if event.type == "retrieval.completed"}
-        # runtime detail 终态与 normalized summary 终态必须指向同一 identity 集合，
-        # 且 retrieval 的宿主 identity 不能超出真实 tool 调用集合。
         self.assertEqual(len(started_by_id), 2)
         self.assertEqual(terminal_ids, set(started_by_id))
         self.assertTrue(retrieval_ids.issubset(started_by_id))
@@ -1165,7 +1100,6 @@ class CrossSourceToolProjectionTests(unittest.TestCase):
 
 
 def test_http_rejection_before_stream_keeps_router_and_runtime_transport(tmp_path) -> None:
-    """流建立前的 HTTP 错误也必须保留在正式 Trace。"""
     from unittest.mock import AsyncMock, patch
 
     import httpx
@@ -1226,7 +1160,6 @@ def test_http_rejection_before_stream_keeps_router_and_runtime_transport(tmp_pat
 
 
 def test_prompt_cache_prefix_remains_byte_identical_across_turns_and_finalizing() -> None:
-    """多轮工具调用与 finalizing 必须保持 system、tools 和历史前缀完全一致，动态提示仅出现在末尾。"""
     from trivae.query.contracts import ModelContextMessage
     from trivae.query.runtime.prompt import SYSTEM_PROMPT
 
@@ -1262,13 +1195,11 @@ def test_prompt_cache_prefix_remains_byte_identical_across_turns_and_finalizing(
     standard_runtime = OpenAIAgentsRuntimeAdapter(registry, model=standard_model, max_turns=4, max_tool_rounds=2)
     asyncio.run(standard_runtime.run(AgentRunRequest("标准问题", ExecutionScope())))
 
-    # 所有轮次及多轮/单轮请求共用字节级相同的 SYSTEM_PROMPT、tools 与 tool_choice。
     for call in (*planned_model.calls, *standard_model.calls):
         assert call.system_instructions == SYSTEM_PROMPT
         assert [tool.name for tool in call.tools] == ["search_messages"]
         assert call.model_settings.tool_choice is None
 
-    # 历史输入必须保持严格只增前缀：前一轮的尾部动态提示不得残留到下一轮。
     c0, c1, c2 = planned_model.calls
     assert c0.input[:2] == [
         {"role": "user", "content": "第一轮问题"},
@@ -1284,7 +1215,6 @@ def test_prompt_cache_prefix_remains_byte_identical_across_turns_and_finalizing(
 
 
 def test_finalizing_rejects_spurious_tool_call_without_executing_capability() -> None:
-    """即使模型在 finalizing 忽略尾部禁用工具指令，Runtime 也必须记录输出与用量并拦截工具执行。"""
     from agents.usage import Usage
 
     tool = _RecordingSearchTool()
@@ -1317,16 +1247,3 @@ def test_finalizing_rejects_spurious_tool_call_without_executing_capability() ->
     assert "forbidden" in str(model_outputs[-1].observable_output)
     assert len(usage_updates) == 2
     assert usage_updates[-1].usage is not None and usage_updates[-1].usage["input_tokens"] == 200
-
-
-def test_calibration_prompt_places_static_instructions_before_dynamic_inputs() -> None:
-    """Calibration 提示词必须把静态审计清单放在动态问题与证据之前以命中前缀缓存。"""
-    from trivae.query.calibration_evidence import build_calibration_prompt
-
-    cal_prompt = build_calibration_prompt(
-        QueryRequest("UNIQUE_USER_QUERY", ExecutionScope()),
-        "UNIQUE_EVIDENCE_PACK",
-        {"claims": []},
-    )
-    assert cal_prompt.index("## Audit & Calibration Checklist") < cal_prompt.index("UNIQUE_USER_QUERY")
-    assert cal_prompt.index("UNIQUE_USER_QUERY") < cal_prompt.index("UNIQUE_EVIDENCE_PACK")
