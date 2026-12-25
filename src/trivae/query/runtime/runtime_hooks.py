@@ -50,7 +50,7 @@ def _supplemental_keywords(question: str, output: tuple[dict[str, object], ...])
             keyword = args.get("query")
         if not isinstance(keyword, str) or not keyword.strip():
             continue
-        if not args.get("discussion", name == "hybrid_search"):
+        if not args.get("discussion", name in ("lexical_search", "hybrid_search")):
             continue
         # 只有同一工具、除字面词外参数一致的讨论请求能相互替代。混合检索的语义问题也必须一致。
         # 不在调度层复制参数校验，越界 limit 等不同约束不能提前占用合法请求的补搜词。

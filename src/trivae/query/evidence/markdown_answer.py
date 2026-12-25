@@ -36,6 +36,8 @@ _STRUCTURED_ENVELOPE_PREFIX_RE = re.compile(
 )
 # 预留行内句柄 [mN-K] 编译为 [[cite:N]] 后的长度余量，避免近上限分块编译后越过 MAX_FIELD_CHARS。
 _SAFE_BLOCK_SPLIT_CHARS = MAX_FIELD_CHARS - 400
+# 仅将紧贴首个标题前的短小无引用总领导语并入首节校验，不放行大段无来源论述或独立无引用章节。
+_MAX_UNCITED_LEAD_CHARS = 400
 
 
 def decode_answer_output(output: str) -> str | Mapping[str, Any]:
@@ -273,6 +275,22 @@ def split_markdown_sections(text: str) -> tuple[str, ...]:
                 sub_chunks[0] = f"{heading_prefix}{sub_chunks[0]}"
             section_pieces.extend(sub_chunks)
         refined.extend(_pack_section_pieces(section_pieces))
+
+    if (
+        len(refined) >= 2
+        and not _SECTION_HEADING_RE.match(refined[0])
+        and not extract_inline_citation_handles(refined[0])
+        and len(refined[0]) <= _MAX_UNCITED_LEAD_CHARS
+        and _SECTION_HEADING_RE.match(refined[1])
+        and extract_inline_citation_handles(refined[1])
+    ):
+        merged_lead = f"{refined[0]}\n\n{refined[1]}"
+        if (
+            len(merged_lead) <= _SAFE_BLOCK_SPLIT_CHARS
+            and len(extract_inline_citation_handles(merged_lead)) <= MAX_SOURCES_PER_EVIDENCE
+        ):
+            refined[0] = merged_lead
+            del refined[1]
 
     if len(refined) > MAX_CONTENT_BLOCKS:
         refined = _merge_small_tail_blocks(refined)

@@ -2201,6 +2201,30 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertIn("按具体岗位临场调整即可", packed_artifact.content_blocks[1].text)
         self.assertEqual(sum(len(ev.sources) for ev in packed_artifact.evidence_items), 23)
 
+        # 6. 首个标题前的短小无引用总领导语并入紧随的有引用首节；独立无引用章节与超长无引用导语仍严格拒绝
+        md_with_lead = (
+            "本周没有新讨论，最近一轮相关聊天集中在 12 月上旬。\n\n"
+            "## 最近这轮的评价\n\n"
+            "群友觉得这套方案偏重但值得参考 [m1-1, m1-2]。\n\n"
+            "## 更早的讨论\n\n"
+            "也有人给出落地裁剪建议 [m1-3]。"
+        )
+        lead_artifact = finalize_answer(md_with_lead, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(len(lead_artifact.content_blocks), 2)
+        self.assertEqual(len(lead_artifact.evidence_items), 2)
+        self.assertIn("最近一轮相关聊天集中在 12 月上旬", lead_artifact.content_blocks[0].text)
+        self.assertIn("## 最近这轮的评价", lead_artifact.content_blocks[0].text)
+
+        md_uncited_heading = "## 概览\n\n这一节完全没有引用。\n\n## 详情\n\n这里有引用 [m1-1]。"
+        with self.assertRaises(AnswerFinalizationError) as uncited_heading_err:
+            finalize_answer(md_uncited_heading, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(uncited_heading_err.exception.code, "MISSING_EVIDENCE")
+
+        md_long_uncited_lead = ("这里是一段没有标注来源的冗长背景说明。" * 30) + "\n\n## 详情\n\n有来源 [m1-1]。"
+        with self.assertRaises(AnswerFinalizationError) as long_lead_err:
+            finalize_answer(md_long_uncited_lead, run_id="run-md", tool_results=(record,), scope=scope)
+        self.assertEqual(long_lead_err.exception.code, "MISSING_EVIDENCE")
+
 
 if __name__ == "__main__":
     unittest.main()

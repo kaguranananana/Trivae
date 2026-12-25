@@ -164,18 +164,28 @@ def test_calendar_conflicting_filters_rejected(discussion, mixed):
     assert result["status"] == "error" and result["error"]["code"] == "INVALID_ARGUMENT"
 
 
-def test_discussion_is_opt_in_for_exact_lookup_and_keeps_explicit_neighbors(discussion):
-    args = {"keyword": "Alpha", "calendar": "today", "limit": 30}
-    _, ctx = invoke(discussion, "lexical_search", args)
-    assert len(ctx.tool_results[0].message_items) == 30
-    assert all(item.is_hit for item in ctx.tool_results[0].message_items)
-    _, ctx = invoke(discussion, "lexical_search", {**args, "discussion": True})
-    assert [m.message.source_message_id for m in ctx.tool_results[0].message_items if not m.is_hit] == [
-        "interrupt",
-        "qualifier",
-        "reply",
-        "late",
+def test_discussion_is_default_for_lexical_and_respects_explicit_zero_or_raw_neighbors(indexed_chat):
+    rows = [
+        make_message("anchor", 1, MIDNIGHT + 1000, "Alpha 体验不错", sender_uid="author"),
+        make_message("near", 2, MIDNIGHT + 2000, "赞同", sender_uid="peer1"),
+        make_message("mid1", 3, MIDNIGHT + 3000, "路人甲", sender_uid="peer2"),
+        make_message("mid2", 4, MIDNIGHT + 4000, "路人乙", sender_uid="peer3"),
+        make_message("far", 5, MIDNIGHT + 5000, "远处无关闲聊", sender_uid="bystander"),
     ]
+    registry = indexed_chat(rows)
+    args = {"keyword": "Alpha", "calendar": "today", "limit": 30}
+    default_payload, ctx = invoke(registry, "lexical_search", args)
+    assert len(ctx.tool_results[0].message_items) == 5
+    assert "赞同" in default_payload["data"]["transcript"]
+    assert "远处无关闲聊" not in default_payload["data"]["transcript"]
+    _, opt_out = invoke(registry, "lexical_search", {**args, "discussion": False})
+    assert len(opt_out.tool_results[0].message_items) == 1
+    assert all(item.is_hit for item in opt_out.tool_results[0].message_items)
+    _, explicit_zero = invoke(registry, "lexical_search", {**args, "context_before": 0, "context_after": 0})
+    assert len(explicit_zero.tool_results[0].message_items) == 1
+    assert all(item.is_hit for item in explicit_zero.tool_results[0].message_items)
+    raw_wide, _ = invoke(registry, "lexical_search", {**args, "context_before": 0, "context_after": 8})
+    assert "远处无关闲聊" in raw_wide["data"]["transcript"]
 
 
 def test_scoped_neighbor_hydration_does_not_walk_group_history(indexed_chat, tmp_path):
@@ -599,7 +609,7 @@ def test_discussion_expands_hit_previously_only_seen_as_preview(indexed_chat):
     rows = [make_message("a", 1, 1000, "Orchid " + "使用过程" * 200 + "最终导出失败")]
     registry = indexed_chat(rows)
     model = ScriptedModel([
-        ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid"}, call_id="a")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid", "discussion": False}, call_id="a")]),
         ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid", "discussion": True}, call_id="b")]),
         ModelStep(output=[assistant_message("已读。")]),
     ])
@@ -767,9 +777,11 @@ def test_compact_transcript_elides_same_minute_and_reports_cross_call_reuse(inde
     ]
     registry = indexed_chat(rows)
     model = ScriptedModel([
-        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha"}, call_id="c1")]),
-        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha"}, call_id="c2")]),
-        ModelStep(output=[function_call("lexical_search", {"keyword": "Beta", "context_before": 1}, call_id="c3")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha", "discussion": False}, call_id="c1")]),
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha", "discussion": False}, call_id="c2")]),
+        ModelStep(
+            output=[function_call("lexical_search", {"keyword": "Beta", "discussion": False, "context_before": 1}, call_id="c3")]
+        ),
         ModelStep(output=[assistant_message("已查到 [m1-1]。")]),
     ])
     runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
@@ -793,8 +805,12 @@ def test_cross_call_reuse_counts_expanded_long_message_while_rendering_full_body
     rows = [make_message("long1", 1, MIDNIGHT + 10_000, long_body)]
     registry = indexed_chat(rows)
     model = ScriptedModel([
-        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha", "detail": "index"}, call_id="c1")]),
-        ModelStep(output=[function_call("lexical_search", {"keyword": "Alpha", "detail": "full"}, call_id="c2")]),
+        ModelStep(
+            output=[function_call("lexical_search", {"keyword": "Alpha", "discussion": False, "detail": "index"}, call_id="c1")]
+        ),
+        ModelStep(
+            output=[function_call("lexical_search", {"keyword": "Alpha", "discussion": False, "detail": "full"}, call_id="c2")]
+        ),
         ModelStep(output=[assistant_message("已查到 [m2-1]。")]),
     ])
     runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
@@ -807,3 +823,34 @@ def test_cross_call_reuse_counts_expanded_long_message_while_rendering_full_body
     assert outputs[1]["new_messages"] == 0 and outputs[1]["reused_messages"] == 1
     assert long_tail in outputs[1]["transcript"]
     assert "same_as=" not in outputs[1]["transcript"]
+
+
+def test_lexical_default_runs_version_expansion_and_partial_recent_reports_shown_time_span(indexed_chat):
+    rows = [
+        make_message("a", 1, MIDNIGHT + 60_000, "Orchid 发布说明"),
+        make_message("b", 2, MIDNIGHT + 3_600_000, "8.7 一次就改到满意 https://example.org/notes"),
+        make_message("c", 3, MIDNIGHT + 7_200_000, "下午继续聊"),
+    ]
+    registry = indexed_chat(rows)
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Orchid 8.7"}, call_id="c1")]),
+        ModelStep(output=[assistant_message("已查到 [m1-2]。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    result = asyncio.run(
+        runtime.run(AgentRunRequest("Orchid 8.7 群里评价如何", ExecutionScope(), available_capabilities=("lexical_search",)))
+    )
+    assert result.termination == "completed"
+    hits = {item.message.source_message_id for item in result.tool_results[0].message_items if item.is_hit}
+    assert hits == {"a", "b"}
+    out = next(json.loads(m["output"])["data"] for m in model.calls[-1].input if m.get("type") == "function_call_output")
+    assert "https://example.org/notes" in str(out.get("resources"))
+
+    partial_recent, _ = invoke(registry, "get_recent_messages", {"calendar": "today", "limit": 2})
+    assert partial_recent["status"] == "partial"
+    assert "2026-12-12 01:00:00" in partial_recent["data"]["shown_time_span"]
+    assert "2026-12-12 02:00:00" in partial_recent["data"]["shown_time_span"]
+    assert partial_recent["data"]["resources"] == {"m1-1": ["https://example.org/notes"]}
+    full_recent, _ = invoke(registry, "get_recent_messages", {"calendar": "today", "limit": 10})
+    assert full_recent["status"] == "ok"
+    assert "shown_time_span" not in full_recent["data"]
