@@ -49,14 +49,23 @@ def effective_sessions(request: _HasSessionIds, scope: ExecutionScope) -> tuple[
     return request.session_ids
 
 
-def effective_start(request: CapabilitySearchInput, scope: ExecutionScope) -> int | None:
+class _HasTimeBounds(Protocol):
+    @property
+    def start_timestamp(self) -> int | None: ...
+    @property
+    def end_timestamp(self) -> int | None: ...
+    @property
+    def time_range(self) -> object | None: ...
+
+
+def effective_start(request: _HasTimeBounds, scope: ExecutionScope) -> int | None:
     start = request.start_timestamp if request.start_timestamp is not None else scope.start_timestamp
     if scope.start_timestamp is not None and (start is None or start < scope.start_timestamp):
         raise CapabilityScopeError("requested start timestamp is outside trusted scope")
     return start
 
 
-def effective_end(request: CapabilitySearchInput, scope: ExecutionScope) -> int | None:
+def effective_end(request: _HasTimeBounds, scope: ExecutionScope) -> int | None:
     end = request.end_timestamp if request.end_timestamp is not None else scope.end_timestamp
     if scope.end_timestamp is not None and (end is None or end > scope.end_timestamp):
         raise CapabilityScopeError("requested end timestamp is outside trusted scope")
@@ -111,7 +120,7 @@ def search_scope(
 
 
 def resolve_relative_time_range(
-    request: CapabilitySearchInput,
+    request: _HasTimeBounds,
     scope: ExecutionScope,
     *,
     latest_timestamp: int | None,

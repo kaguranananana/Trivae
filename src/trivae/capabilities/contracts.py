@@ -30,6 +30,7 @@ from trivae.retrieval.structured import (
     StructuredAggregateResult,
     StructuredMessageResult,
 )
+from trivae.sandbox.contracts import PythonAnalysisResult
 from trivae.web_search.client import WebFetchResult, WebSearchResult
 
 ToolData = (
@@ -44,6 +45,7 @@ ToolData = (
     | SQLQueryResult
     | WebSearchResult
     | WebFetchResult
+    | PythonAnalysisResult
 )
 
 
@@ -541,7 +543,15 @@ class ToolEnvelope:
             }
         elif isinstance(
             self.data,
-            (MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult, WebSearchResult, WebFetchResult),
+            (
+                MessageContextResult,
+                FindMembersResult,
+                SchemaResult,
+                SQLQueryResult,
+                WebSearchResult,
+                WebFetchResult,
+                PythonAnalysisResult,
+            ),
         ):
             data = self.data.to_dict()
         else:

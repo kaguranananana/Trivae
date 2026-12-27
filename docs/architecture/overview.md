@@ -69,7 +69,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 | `get_schema` | 了解可查询的结构化字段 | 返回公开的 SQLite Schema |
 | `execute_sql` | 计数、排名、聚合和结构化筛选 | 范围内的有界只读 SQL |
 
-默认 Agent 工具面暴露表中七个正交工具；注册表另保留 `semantic_search`（供 CLI 与评测消融显式指定）及历史名称 `search_messages`。
+默认 Agent 工具面暴露表中七个正交工具；注册表另保留 `semantic_search`（供 CLI 与评测消融显式指定）、`web_search`/`web_fetch`（联网开关启用时开放）、`run_python_analysis`（配置 `TRIVAE_SANDBOX_ENABLED=true` 且具备 `execute_sql` 权限时开放，在断网只读 Docker / gVisor 容器内对按 `ExecutionScope` 导出的临时只读 SQLite 切片运行短 Python 脚本做批量提取、清洗与统计，产出 `[sN-1]` 结构化句柄）及历史名称 `search_messages`。
 
 **按时间查话题**。搜索和 `get_recent_messages` 的 SDK 接口接受 `calendar`，可选 `today`、`yesterday`、`this_week`、`last_week`。同一次提问固定北京时间，周一为一周起点，今天和本周只读到提问时刻。系统把日期转成左闭右开的毫秒区间，再检查访问范围。该选项与显式时间戳、`time_range`、分页游标互斥。续页沿用返回的游标。滚动时段如“最近 24 小时”仍以所选范围内的归档最新消息为锚点。
 

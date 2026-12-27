@@ -4,6 +4,15 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-27 · 新增 Docker / gVisor 隔离 Python 分析沙箱工具（`run_python_analysis`）
+
+- **背景与设计**：面向大时间窗全量资源提取、正则清洗与复杂定量统计（避免将海量原始消息灌入上下文或依赖弱 SQL 清洗），新增独立沙箱子包 [sandbox/](../src/trivae/sandbox/__init__.py)（[contracts.py](../src/trivae/sandbox/contracts.py)、[slice_export.py](../src/trivae/sandbox/slice_export.py)、[runner.py](../src/trivae/sandbox/runner.py)）与能力接入 [python_sandbox.py](../src/trivae/capabilities/python_sandbox.py) / [sandbox_tools.py](../src/trivae/query/runtime/sandbox_tools.py)。
+- **核心边界**：
+  - **数据物理隔离**：每次调用前在单 WAL 只读快照内按 `ExecutionScope`（授权群、半开时间窗与上限）导出临时只读 SQLite 切片（`chat_sessions` / `messages` / `forwarded_messages`，附 `session_name` 与北京时间、`0o444` 权限），以 `:ro` 挂至 `/data/messages.sqlite3`，不挂载主库。
+  - **容器与 gVisor 运行时隔离**：通过无 shell 的 `docker run --rm` 启一次性容器，固定 `--network none`、`--read-only`、`--tmpfs /tmp:rw,noexec,nosuid,size=64m`、`--cap-drop ALL`、`--security-opt no-new-privileges:true`、`--user 65534:65534`、CPU/内存（禁 swap）/PID 限额与 `python3 -I`；支持 `TRIVAE_SANDBOX_RUNTIME=runsc` 一键启用 gVisor 用户态内核；超时与 `CancelledError` 下终止进程组并强制 `docker rm -f` 回收。
+  - **显式开关与引用衔接**：默认关闭（`TRIVAE_SANDBOX_ENABLED=false`），并在 `QueryRequest` 新增显式 `sandbox_enabled: bool = False`（仅 Web 与 OneBot 私聊显式启用，不污染 `trivae eval run` 与无 `execute_sql` 的 QQ 单群 `@bot`）；成功输出映射为 `[sN-1]` 结构化引用并仅放行 `stdout` 与切片真实 URL 的交集防伪造外链，非零退出码返回错误信封禁止产出可引用句柄；紧预算下自动剥离 `stderr` 并二分截断 `stdout`。同步更新 [.env.example](../.env.example)、[overview.md](architecture/overview.md) 与 [configuration.md](guides/configuration.md)。
+- **审查与验证**：本地 Codex CLI OAuth 返回 `401 token_revoked`，起独立只读审查 Subagent 完成两轮审查：第 1 轮报 3 项 Important（环境变量静默注入污染评测、`start>=end` 单边时间戳越界未捕获、沙箱与联网联用 URL 核验误杀）与 2 项 Nit（紧预算未裁 `stderr`、默认 `max_messages` 二次封顶），全部根因修复并补齐 [test_python_sandbox.py](../tests/test_python_sandbox.py) 回归；第 2 轮复检 `No issues found.`。复验通过：`ruff check src tests`、`mypy`（194 文件）、受影响 8 组 `pytest` **150 passed**（含 `test_repo_guardrails.py`；此前全量 `pytest` **1,153 passed, 1 skipped**，仅存量 `tests/test_web_search.py::_fake_deliver` 缺 `on_progress`）及 `.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，`3,920ms`，`trace-7fd14bc2920442a7aeb1f8b807e85073`）。本机未启动 Docker Daemon，容器执行路径由本地隔离 stub 与参数契约回归验证，尚未在真实 Docker/gVisor 宿主机执行实机容器冒烟。无数据库迁移；回滚方式：关闭 `TRIVAE_SANDBOX_ENABLED` 或 `git revert` 本次合并提交。
+
 ## 2026-12-27 · 日报引用契约统一收口为纯片段编号（根治手抄 `quote` 校验失败与 `ctx` 连坐整批）
 
 - **根因排查（云端 12-23 ~ 12-26 预览日报连续失败）**：核对云端 `/opt/trivae/data/digests/` 全部 13 次运行记录与 `trace.jsonl`，确认切用 `deepseek-v4.1-flash` 后几乎每次失败均来自同一结构性瓶颈：(1) 分批阶段要求模型在单次输出中逐字手抄 45–63 条口语群聊原文并通过 `quote in text` 字节级校验，实际只要漏抄 1 个口语字（`以为我提示词` → `以为提示词`）或中英文间多 1 个空格（`一个code agent` → `一个 code agent`）即整批作废；盲目重试未携带上次输出导致第 2 次在另一条上再错 1 个空格即整份失败（12-26 `preview-20261226-165536-241792`、12-24 多次重试）；(2) 12-25（`preview-20261225-002816-311585`）首轮仅因 1 条话题单引了带 `ctx` 标记的旧前情 `m4707` 就推翻整批其余 3 条有效话题，重试时顺眼错位 1 行（`m4870` 抄了 `m4869`）直接失败。下游 `render.py` 与 `digest_routes.py` 本身只用原文做 URL 提取与折叠原话展示，主程序已持有全部完整原文。

@@ -30,6 +30,7 @@ from trivae.capabilities.find_members import FindMembersCapability
 from trivae.capabilities.get_message_context import GetMessageContextCapability
 from trivae.capabilities.get_schema import GetSchemaCapability
 from trivae.capabilities.hybrid_search import HybridSearchCapability
+from trivae.capabilities.python_sandbox import register_sandbox_tool, with_sandbox_capability
 from trivae.capabilities.recent_messages import RecentMessagesCapability
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.capabilities.scope import scope_filters
@@ -564,7 +565,10 @@ class TrivaeApplication:
         self._ensure_open()
         request_id = request.request_id or f"request-{uuid.uuid4().hex}"
         trace_id = f"trace-{uuid.uuid4().hex}"
-        traced_request = with_web_capabilities(replace(request, request_id=request_id), self.capability_registry)
+        traced_request = with_sandbox_capability(
+            with_web_capabilities(replace(request, request_id=request_id), self.capability_registry),
+            self.capability_registry,
+        )
         process_collector = TurnProcessCollector()
         user_handler = on_event
 
@@ -1033,6 +1037,7 @@ def create_application(
     capability_registry.register(GetSchemaTool(GetSchemaCapability(read_repository)))
     capability_registry.register(ExecuteSQLTool(ExecuteSQLCapability(read_repository)))
     register_web_tools(capability_registry, database_path)
+    register_sandbox_tool(capability_registry, database_path, read_repository)
     resolved_agent_runtime = agent_runtime
     if agent_settings is not None:
         from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter

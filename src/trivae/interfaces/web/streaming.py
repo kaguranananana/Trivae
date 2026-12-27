@@ -214,6 +214,7 @@ async def _event_generator(
                 model_profile_id=getattr(payload, "model_profile_id", None),
                 reasoning_effort=getattr(payload, "reasoning_effort", None),
                 web_search_enabled=bool(getattr(payload, "web_search_enabled", False)),
+                sandbox_enabled=True,
             ),
             on_event=on_event,
             abort_event=abort_event,

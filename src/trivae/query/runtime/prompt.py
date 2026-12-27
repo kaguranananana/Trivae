@@ -102,10 +102,24 @@ You have live web tools (`web_search` and `web_fetch`) in addition to group chat
 """
 
 
+SANDBOX_PROMPT_APPENDIX = """
+## Isolated Python Analysis (`run_python_analysis`)
+
+You have `run_python_analysis` to execute short Python 3 scripts inside a network-disabled, read-only container mounted with a scoped SQLite slice at `/data/messages.sqlite3` (`chat_sessions`, `messages`, `forwarded_messages`):
+
+- Use it when a task needs batch regex/URL extraction, deduplication, quantitative statistics, numeric normalization, or cross-day/week trend analysis over hundreds or thousands of messages—instead of pulling raw chat dumps into context.
+- Keep scripts focused and print concise summaries alongside representative `internal_message_id` values. Follow up with `get_message_context(message_id=...)` on key samples when quoting or explaining member opinions so you cite verbatim `[mN-K]` chat handles alongside `[sN-1]` statistics.
+- Check `slice_truncated` and `exported_messages` vs `total_matching_messages`; narrow the time/group filter if the slice was capped.
+"""
+
+
 def build_system_prompt(available_capabilities: Collection[str]) -> str:
+    parts = [SYSTEM_PROMPT]
+    if "run_python_analysis" in available_capabilities:
+        parts.append(SANDBOX_PROMPT_APPENDIX)
     if "web_search" in available_capabilities or "web_fetch" in available_capabilities:
-        return f"{SYSTEM_PROMPT}\n{WEB_SEARCH_PROMPT_APPENDIX}"
-    return SYSTEM_PROMPT
+        parts.append(WEB_SEARCH_PROMPT_APPENDIX)
+    return "\n".join(parts)
 
 
 def build_runtime_dynamic_instructions(

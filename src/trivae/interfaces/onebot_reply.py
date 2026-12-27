@@ -10,6 +10,7 @@ from typing import Any
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
 from trivae.capabilities.contracts import ExecutionScope
+from trivae.capabilities.python_sandbox import is_sandbox_capability_ready
 from trivae.capabilities.web_search import is_web_capability_ready
 from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.ingestion.onebot_segments import POSITIVE_INT_RE, normalize_segments
@@ -158,6 +159,7 @@ async def run_trivae_query(
         request_id=request_id,
         available_capabilities=capabilities,
         web_search_enabled=registry is not None and is_web_capability_ready(registry),
+        sandbox_enabled=registry is not None and is_sandbox_capability_ready(registry),
     )
     if model_group_id is not None and isinstance(application, TrivaeApplication):
         result = await application.query(request, model_group_id=model_group_id)
