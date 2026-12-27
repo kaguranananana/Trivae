@@ -61,7 +61,7 @@ def _evidence_url_key(raw_url: str) -> str | None:
     return urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment))
 
 
-def _url_match_keys(raw_url: str) -> tuple[str, ...]:
+def url_match_keys(raw_url: str) -> tuple[str, ...]:
     cleaned = raw_url.strip()
     if not cleaned:
         return ()
@@ -70,6 +70,9 @@ def _url_match_keys(raw_url: str) -> tuple[str, ...]:
     if canonical and canonical not in keys:
         keys.append(canonical)
     return tuple(keys)
+
+
+_url_match_keys = url_match_keys
 
 
 def collect_verified_urls(tool_results: tuple[ToolResultRecord, ...]) -> set[str]:

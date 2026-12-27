@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from trivae.data.storage.sqlite_pragmas import _readonly_uri, configure_sqlite_connection, read_snapshot
@@ -67,8 +68,11 @@ CREATE TABLE forwarded_messages (
 SLICE_INDEXES_SQL = """
 CREATE INDEX idx_slice_messages_time ON messages(timestamp, internal_message_id);
 CREATE INDEX idx_slice_messages_session_time ON messages(session_id, timestamp, internal_message_id);
+CREATE INDEX idx_slice_messages_reply ON messages(session_id, reply_to_source_message_id);
+CREATE INDEX idx_slice_messages_source ON messages(session_id, source_message_id);
 CREATE INDEX idx_slice_forwarded_time ON forwarded_messages(timestamp, internal_message_id);
 CREATE INDEX idx_slice_forwarded_session_time ON forwarded_messages(session_id, timestamp, internal_message_id);
+ANALYZE;
 """
 
 
@@ -81,6 +85,9 @@ class ScopedSliceExport:
     total_matching_forwarded_messages: int
     slice_truncated: bool
     slice_urls: frozenset[str] = frozenset()
+    exported_start_beijing: str | None = None
+    exported_end_beijing: str | None = None
+    export_duration_ms: float = 0.0
 
 
 def _scope_where(scope: ScopeFilters, alias: str) -> tuple[str, list[Any]]:
@@ -119,6 +126,7 @@ def export_scoped_sqlite_slice(
     max_messages: int,
     url_extractor: Callable[[str], Sequence[str]] | None = None,
 ) -> ScopedSliceExport:
+    started = perf_counter()
     where_msg, params_msg = _scope_where(scope, "m")
     where_fwd, params_fwd = _scope_where(scope, "f")
 
@@ -295,6 +303,12 @@ def export_scoped_sqlite_slice(
 
     os.chmod(destination_path, 0o444)
     slice_truncated = len(ordered_messages) < total_messages or len(ordered_forwarded) < total_forwarded
+    exported_start_beijing = (
+        _format_timestamp_beijing(int(ordered_messages[0]["timestamp"])) if ordered_messages else None
+    )
+    exported_end_beijing = (
+        _format_timestamp_beijing(int(ordered_messages[-1]["timestamp"])) if ordered_messages else None
+    )
     return ScopedSliceExport(
         slice_path=destination_path,
         exported_messages=len(ordered_messages),
@@ -303,4 +317,7 @@ def export_scoped_sqlite_slice(
         total_matching_forwarded_messages=total_forwarded,
         slice_truncated=slice_truncated,
         slice_urls=frozenset(slice_urls),
+        exported_start_beijing=exported_start_beijing,
+        exported_end_beijing=exported_end_beijing,
+        export_duration_ms=(perf_counter() - started) * 1000.0,
     )

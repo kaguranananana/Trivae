@@ -7,6 +7,7 @@ import os
 import signal
 import tempfile
 import uuid
+import weakref
 from pathlib import Path
 from time import perf_counter
 
@@ -18,14 +19,31 @@ from trivae.sandbox.contracts import (
     SandboxExecutionOutput,
 )
 
-_RAW_STDOUT_BYTES_CAP = 65_536
+_RAW_STDOUT_BYTES_CAP = 131_072
 _RAW_STDERR_BYTES_CAP = 16_384
 _CLEANUP_TIMEOUT_SECONDS = 5.0
 
 
-async def _read_bounded(stream: asyncio.StreamReader | None, max_bytes: int) -> tuple[bytes, bool]:
+async def _read_bounded(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+    *,
+    keep_tail: bool = False,
+) -> tuple[bytes, bool]:
     if stream is None:
         return b"", False
+    if keep_tail:
+        buf = bytearray()
+        truncated = False
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                del buf[: len(buf) - max_bytes]
+                truncated = True
+        return bytes(buf), truncated
     chunks: list[bytes] = []
     collected = 0
     truncated = False
@@ -47,11 +65,39 @@ async def _read_bounded(stream: asyncio.StreamReader | None, max_bytes: int) -> 
     return b"".join(chunks), truncated
 
 
-def _decode_bounded(raw: bytes, *, raw_truncated: bool, max_chars: int) -> tuple[str, bool]:
+def _decode_bounded(
+    raw: bytes,
+    *,
+    raw_truncated: bool,
+    max_chars: int,
+    keep_tail: bool = False,
+) -> tuple[str, bool]:
     text = raw.decode("utf-8", errors="replace")
+    if keep_tail:
+        if len(text) > max_chars:
+            cut = text[-max_chars:]
+            nl = cut.find("\n")
+            if 0 <= nl <= max_chars // 2:
+                cut = cut[nl + 1 :]
+            return cut, True
+        if raw_truncated:
+            nl = text.find("\n")
+            if 0 <= nl <= len(text) // 2:
+                text = text[nl + 1 :]
+            return text, True
+        return text, False
     if len(text) > max_chars:
-        return text[:max_chars], True
-    return text, raw_truncated
+        cut = text[:max_chars]
+        nl = cut.rfind("\n")
+        if nl >= max_chars // 2:
+            cut = cut[:nl]
+        return cut, True
+    if raw_truncated:
+        nl = text.rfind("\n")
+        if nl >= len(text) // 2:
+            text = text[:nl]
+        return text, True
+    return text, False
 
 
 def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -65,6 +111,18 @@ def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
 class DockerSandboxRunner:
     def __init__(self, config: SandboxConfig | None = None) -> None:
         self._explicit_config = config
+        self._semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    def _semaphore_for_current_loop(self, max_concurrent: int) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        cached = self._semaphores.get(loop)
+        if cached is not None and cached[0] == max_concurrent:
+            return cached[1]
+        sem = asyncio.Semaphore(max_concurrent)
+        self._semaphores[loop] = (max_concurrent, sem)
+        return sem
 
     def current_config(self) -> SandboxConfig:
         return self._explicit_config if self._explicit_config is not None else SandboxConfig.from_env()
@@ -144,11 +202,35 @@ class DockerSandboxRunner:
             logging.getLogger(__name__).warning("sandbox container cleanup failed for %s: %s", container_name, exc)
             return
 
+    async def _cleanup_after_abort(
+        self,
+        proc: asyncio.subprocess.Process,
+        docker_bin: str,
+        container_name: str,
+    ) -> None:
+        _terminate_process_group(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("sandbox process wait failed for %s: %s", container_name, exc)
+        await self._force_remove_container(docker_bin, container_name)
+
     async def execute(self, *, code: str, slice_path: Path) -> SandboxExecutionOutput:
         config = self.current_config()
         if not config.enabled:
             raise SandboxError("SANDBOX_DISABLED", "python sandbox is disabled (set TRIVAE_SANDBOX_ENABLED=true)")
 
+        semaphore = self._semaphore_for_current_loop(config.max_concurrent)
+        async with semaphore:
+            return await self._execute_locked(code=code, slice_path=slice_path, config=config)
+
+    async def _execute_locked(
+        self,
+        *,
+        code: str,
+        slice_path: Path,
+        config: SandboxConfig,
+    ) -> SandboxExecutionOutput:
         container_name = f"trivae-sbx-{uuid.uuid4().hex[:16]}"
         started = perf_counter()
 
@@ -183,7 +265,7 @@ class DockerSandboxRunner:
             async def _collect() -> tuple[bytes, bool, bytes, bool, int]:
                 (out_raw, out_trunc), (err_raw, err_trunc) = await asyncio.gather(
                     _read_bounded(proc.stdout, _RAW_STDOUT_BYTES_CAP),
-                    _read_bounded(proc.stderr, _RAW_STDERR_BYTES_CAP),
+                    _read_bounded(proc.stderr, _RAW_STDERR_BYTES_CAP, keep_tail=True),
                 )
                 rc = await proc.wait()
                 return out_raw, out_trunc, err_raw, err_trunc, rc
@@ -194,19 +276,20 @@ class DockerSandboxRunner:
                     timeout=config.timeout_seconds,
                 )
             except TimeoutError as exc:
-                _terminate_process_group(proc)
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                await self._force_remove_container(config.docker_bin, container_name)
+                await asyncio.shield(self._cleanup_after_abort(proc, config.docker_bin, container_name))
                 raise SandboxError(
                     "SANDBOX_TIMEOUT",
                     f"python sandbox timed out after {config.timeout_seconds:g}s",
                 ) from exc
             except asyncio.CancelledError:
-                _terminate_process_group(proc)
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                await self._force_remove_container(config.docker_bin, container_name)
+                cleanup_task = asyncio.ensure_future(
+                    self._cleanup_after_abort(proc, config.docker_bin, container_name)
+                )
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
                 raise
 
         duration_ms = (perf_counter() - started) * 1000.0
@@ -219,6 +302,7 @@ class DockerSandboxRunner:
             err_raw,
             raw_truncated=err_trunc,
             max_chars=MAX_SANDBOX_STDERR_CHARS,
+            keep_tail=True,
         )
         return SandboxExecutionOutput(
             stdout=stdout,

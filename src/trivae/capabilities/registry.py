@@ -74,14 +74,20 @@ class CapabilityRegistry:
         return tuple(sorted(self._tools))
 
     async def invoke_async(
-        self, name: str, request: ToolRequest, scope: ExecutionScope, *, trace_context: object | None = None,
+        self,
+        name: str,
+        request: ToolRequest,
+        scope: ExecutionScope,
+        *,
+        trace_context: object | None = None,
+        **extra: Any,
     ) -> ToolEnvelope:
         tool = self._tools.get(name)
         if tool is None:
             raise KeyError(f"Unknown tool: {name}")
         invoke = getattr(tool, "invoke_async", None)
         if callable(invoke):
-            return await invoke(request, scope, trace_context=trace_context)
+            return await invoke(request, scope, trace_context=trace_context, **extra)
         return self.invoke(name, request, scope, trace_context=trace_context)
 
     def metadata(self) -> tuple[CapabilityMetadata, ...]:

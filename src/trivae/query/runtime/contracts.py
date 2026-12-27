@@ -24,6 +24,7 @@ from trivae.query.runtime.budget import (
     compute_round_search_budget,
 )
 from trivae.retrieval.discussion import DiscussionSearch
+from trivae.sandbox.slice_cache import SandboxSliceCache
 
 SEARCH_TOOL_NAMES = frozenset({"search_messages", "lexical_search", "semantic_search", "hybrid_search"})
 CalendarPeriod = Literal["today", "yesterday", "this_week", "last_week"]
@@ -144,10 +145,14 @@ class RuntimeContext:
     tool_result_budget_exhausted: bool = False
     seen_projected_messages: SeenMessages = field(default_factory=dict, repr=False)
     tool_execution_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    sandbox_slice_cache: SandboxSliceCache = field(default_factory=SandboxSliceCache, repr=False)
 
     question: str = ""
     query_time: datetime = field(default_factory=lambda: datetime.now(BEIJING_TIMEZONE))
     supplemental_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def cleanup(self) -> None:
+        self.sandbox_slice_cache.close()
 
     def configure_round_search_budget(
         self, search_calls: list[tuple[str, int]], *, all_search_calls: bool,

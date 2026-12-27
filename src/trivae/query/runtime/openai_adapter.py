@@ -317,6 +317,8 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
                 usage=self._project_usage(streamed_result, observed=state.response_usage),
             ))
         finally:
+            if context is not None:
+                context.cleanup()
             if provider_observer_token is not None:
                 _PROVIDER_RESPONSE_OBSERVER.reset(provider_observer_token)
             if abort_task is not None:

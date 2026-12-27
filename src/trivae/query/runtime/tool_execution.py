@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -205,6 +205,12 @@ def _patch_schema_bound(
     field_schema = properties.get(field)
     if not isinstance(field_schema, dict):
         raise TypeError(f"{tool_name} schema did not expose {field}")
+    any_of = field_schema.get("anyOf")
+    if isinstance(any_of, list):
+        for branch in any_of:
+            if isinstance(branch, dict) and branch.get("type") == "integer":
+                branch["minimum"] = 1
+                branch["maximum"] = maximum
     field_schema["minimum"] = 1
     field_schema["maximum"] = maximum
     if default is not None:
@@ -317,6 +323,7 @@ async def _execute_sdk_tool(
     build_request: Callable[[RuntimeContext], ToolRequest],
     invoke_async: bool = False,
     detail: DetailLevel = "full",
+    invoke_kwargs: Callable[[RuntimeContext], Mapping[str, Any]] | None = None,
 ) -> dict[str, object]:
     runtime_context, tool_call_id, trace_context, budget_call = _tool_runtime_context(context, tool_name)
     try:
@@ -339,8 +346,9 @@ async def _execute_sdk_tool(
             raise RuntimeError("SDK local context registry does not match the registered tool adapter")
         try:
             if invoke_async:
+                extra = dict(invoke_kwargs(runtime_context)) if invoke_kwargs is not None else {}
                 envelope = await runtime_context.capability_registry.invoke_async(
-                    tool_name, request, runtime_context.scope, trace_context=trace_context,
+                    tool_name, request, runtime_context.scope, trace_context=trace_context, **extra,
                 )
             else:
                 def _invoke_sync() -> ToolEnvelope:

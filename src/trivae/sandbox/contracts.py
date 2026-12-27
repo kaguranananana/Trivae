@@ -18,13 +18,15 @@ MAX_SANDBOX_CPUS = 4.0
 DEFAULT_SANDBOX_PIDS_LIMIT = 32
 MIN_SANDBOX_PIDS_LIMIT = 8
 MAX_SANDBOX_PIDS_LIMIT = 256
-DEFAULT_SANDBOX_MAX_SLICE_MESSAGES = 20_000
+DEFAULT_SANDBOX_MAX_CONCURRENT = 2
+MAX_SANDBOX_MAX_CONCURRENT = 16
+DEFAULT_SANDBOX_MAX_SLICE_MESSAGES = 50_000
 MAX_SANDBOX_SLICE_MESSAGES = 50_000
 MAX_SANDBOX_CODE_CHARS = 16_000
-MAX_SANDBOX_STDOUT_CHARS = 8_000
+MAX_SANDBOX_STDOUT_CHARS = 24_000
 MAX_SANDBOX_STDERR_CHARS = 2_000
 MAX_SANDBOX_SUMMARY_STDOUT_CHARS = 1_000
-MAX_SANDBOX_VERIFIED_URLS = 64
+MAX_SANDBOX_VERIFIED_URLS = 100
 
 _RUNTIME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}$")
@@ -78,6 +80,7 @@ class SandboxConfig:
     cpus: float = DEFAULT_SANDBOX_CPUS
     pids_limit: int = DEFAULT_SANDBOX_PIDS_LIMIT
     max_slice_messages: int = DEFAULT_SANDBOX_MAX_SLICE_MESSAGES
+    max_concurrent: int = DEFAULT_SANDBOX_MAX_CONCURRENT
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -144,6 +147,15 @@ class SandboxConfig:
                 "SANDBOX_CONFIG_ERROR",
                 f"sandbox max_slice_messages must be in [1, {MAX_SANDBOX_SLICE_MESSAGES}]",
             )
+        if (
+            isinstance(self.max_concurrent, bool)
+            or not isinstance(self.max_concurrent, int)
+            or not (1 <= self.max_concurrent <= MAX_SANDBOX_MAX_CONCURRENT)
+        ):
+            raise SandboxError(
+                "SANDBOX_CONFIG_ERROR",
+                f"sandbox max_concurrent must be in [1, {MAX_SANDBOX_MAX_CONCURRENT}]",
+            )
 
     @property
     def runtime_label(self) -> str:
@@ -182,6 +194,11 @@ class SandboxConfig:
                 source.get("TRIVAE_SANDBOX_MAX_SLICE_MESSAGES"),
                 DEFAULT_SANDBOX_MAX_SLICE_MESSAGES,
             ),
+            max_concurrent=_parse_int_env(
+                "TRIVAE_SANDBOX_MAX_CONCURRENT",
+                source.get("TRIVAE_SANDBOX_MAX_CONCURRENT"),
+                DEFAULT_SANDBOX_MAX_CONCURRENT,
+            ),
         )
 
 
@@ -212,6 +229,11 @@ class PythonAnalysisResult:
     scope_filters: Mapping[str, object]
     resolved_time_range: Mapping[str, object] | None = None
     verified_urls: tuple[str, ...] = ()
+    slice_limit: int = DEFAULT_SANDBOX_MAX_SLICE_MESSAGES
+    exported_start_beijing: str | None = None
+    exported_end_beijing: str | None = None
+    slice_export_ms: float = 0.0
+    slice_cache_hit: bool = False
 
     @property
     def partial(self) -> bool:
@@ -222,7 +244,7 @@ class PythonAnalysisResult:
         return self.slice_truncated or self.stdout_truncated
 
     def structured_summary(self) -> dict[str, object]:
-        return {
+        summary: dict[str, object] = {
             "stdout_excerpt": self.stdout[:MAX_SANDBOX_SUMMARY_STDOUT_CHARS],
             "stdout_truncated": self.stdout_truncated,
             "exit_code": self.exit_code,
@@ -232,8 +254,13 @@ class PythonAnalysisResult:
             "total_matching_messages": self.total_matching_messages,
             "exported_forwarded_messages": self.exported_forwarded_messages,
             "total_matching_forwarded_messages": self.total_matching_forwarded_messages,
+            "slice_limit": self.slice_limit,
             "slice_truncated": self.slice_truncated,
+            "slice_cache_hit": self.slice_cache_hit,
         }
+        if self.exported_start_beijing is not None and self.exported_end_beijing is not None:
+            summary["exported_time_span_beijing"] = [self.exported_start_beijing, self.exported_end_beijing]
+        return summary
 
     def query_snapshot(self) -> dict[str, object]:
         snapshot: dict[str, object] = {
@@ -242,9 +269,13 @@ class PythonAnalysisResult:
             "total_matching_messages": self.total_matching_messages,
             "exported_forwarded_messages": self.exported_forwarded_messages,
             "total_matching_forwarded_messages": self.total_matching_forwarded_messages,
+            "slice_limit": self.slice_limit,
             "slice_truncated": self.slice_truncated,
+            "slice_cache_hit": self.slice_cache_hit,
             "scope": dict(self.scope_filters),
         }
+        if self.exported_start_beijing is not None and self.exported_end_beijing is not None:
+            snapshot["exported_time_span_beijing"] = [self.exported_start_beijing, self.exported_end_beijing]
         if self.resolved_time_range is not None:
             snapshot["resolved_time_range"] = dict(self.resolved_time_range)
         if self.verified_urls:
@@ -262,8 +293,11 @@ class PythonAnalysisResult:
             "total_matching_messages": self.total_matching_messages,
             "exported_forwarded_messages": self.exported_forwarded_messages,
             "total_matching_forwarded_messages": self.total_matching_forwarded_messages,
+            "slice_limit": self.slice_limit,
             "slice_truncated": self.slice_truncated,
         }
+        if self.exported_start_beijing is not None and self.exported_end_beijing is not None:
+            entry["exported_time_span_beijing"] = [self.exported_start_beijing, self.exported_end_beijing]
         if self.stderr:
             entry["stderr"] = self.stderr
         return {

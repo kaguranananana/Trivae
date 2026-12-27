@@ -225,12 +225,15 @@ def _is_valid_http_url(url: str) -> bool:
     return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc) and bool(hostname)
 
 
-def extract_urls(value: object) -> tuple[str, ...]:
+def extract_urls(value: object, *, maximum: int | None = MAX_SOURCE_URLS) -> tuple[str, ...]:
     urls: list[str] = []
     seen: set[str] = set()
 
+    def _reached_limit() -> bool:
+        return maximum is not None and len(urls) >= maximum
+
     def visit(candidate: object) -> None:
-        if len(urls) >= MAX_SOURCE_URLS:
+        if _reached_limit():
             return
         if isinstance(candidate, str):
             for match in _URL_PATTERN.findall(candidate):
@@ -239,17 +242,17 @@ def extract_urls(value: object) -> tuple[str, ...]:
                     continue
                 seen.add(url)
                 urls.append(url)
-                if len(urls) >= MAX_SOURCE_URLS:
+                if _reached_limit():
                     return
         elif isinstance(candidate, Mapping):
             for nested in candidate.values():
                 visit(nested)
-                if len(urls) >= MAX_SOURCE_URLS:
+                if _reached_limit():
                     return
         elif isinstance(candidate, (list, tuple)):
             for nested in candidate:
                 visit(nested)
-                if len(urls) >= MAX_SOURCE_URLS:
+                if _reached_limit():
                     return
 
     visit(value)

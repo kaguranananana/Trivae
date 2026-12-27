@@ -7,6 +7,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 from trivae.capabilities.contracts import (
@@ -29,7 +30,9 @@ from trivae.capabilities.scope import (
     effective_start,
     resolve_relative_time_range,
 )
+from trivae.observability.contracts import FailureInfo
 from trivae.query.evidence.types import MAX_SOURCE_URL_CHARS, extract_urls
+from trivae.query.evidence.web_evidence import url_match_keys
 from trivae.retrieval.structured import CanonicalReadRepository, RetrievalError, ScopeFilters
 from trivae.sandbox.contracts import (
     MAX_SANDBOX_CODE_CHARS,
@@ -39,9 +42,11 @@ from trivae.sandbox.contracts import (
     SandboxError,
 )
 from trivae.sandbox.runner import DockerSandboxRunner
+from trivae.sandbox.slice_cache import SandboxSliceCache
 from trivae.sandbox.slice_export import export_scoped_sqlite_slice
 
 _DOCKER_CLI_EXIT_CODES = frozenset({125, 126, 127})
+_OOM_EXIT_CODE = 137
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,21 @@ class PythonAnalysisInput:
             _require_positive_int(self.max_messages, "max_messages must be a positive integer")
             if self.max_messages > MAX_SANDBOX_SLICE_MESSAGES:
                 raise CapabilityContractError(f"max_messages must not exceed {MAX_SANDBOX_SLICE_MESSAGES}")
+
+
+def _extract_all_urls(text: str) -> tuple[str, ...]:
+    return extract_urls(text, maximum=None)
+
+
+def _tail_excerpt(text: str, limit: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    tail = cleaned[-limit:]
+    nl = tail.find("\n")
+    if 0 <= nl <= limit // 3:
+        tail = tail[nl + 1 :]
+    return "…" + tail
 
 
 class PythonAnalysisCapability:
@@ -132,7 +152,13 @@ class PythonAnalysisCapability:
             raise CapabilityScopeError("requested time range is empty or outside trusted scope")
         return ScopeFilters(session_ids=sessions, start_timestamp=start, end_timestamp=end), window
 
-    async def execute_async(self, request: PythonAnalysisInput, scope: ExecutionScope) -> PythonAnalysisResult:
+    async def execute_async(
+        self,
+        request: PythonAnalysisInput,
+        scope: ExecutionScope,
+        *,
+        slice_cache: SandboxSliceCache | None = None,
+    ) -> PythonAnalysisResult:
         if not isinstance(request, PythonAnalysisInput):
             raise CapabilityContractError("run_python_analysis received an invalid request type")
         config = self.runner.current_config()
@@ -146,39 +172,60 @@ class PythonAnalysisCapability:
             else min(request.max_messages, config.max_slice_messages)
         )
 
-        with tempfile.TemporaryDirectory(prefix="trivae-sbx-data-") as data_dir:
-            os.chmod(data_dir, 0o711)
-            slice_path = Path(data_dir) / "messages.sqlite3"
+        slice_cache_hit = False
+        if slice_cache is not None:
             try:
-                exported = await asyncio.to_thread(
-                    export_scoped_sqlite_slice,
+                exported, slice_cache_hit = await slice_cache.get_or_export(
                     self.database_path,
-                    slice_path,
                     filters,
                     max_messages=effective_max,
-                    url_extractor=extract_urls,
+                    url_extractor=_extract_all_urls,
                 )
             except sqlite3.Error as exc:
                 raise SandboxError("SANDBOX_SLICE_ERROR", f"failed to export scoped slice: {exc}") from exc
             output = await self.runner.execute(code=request.code, slice_path=exported.slice_path)
+        else:
+            with tempfile.TemporaryDirectory(prefix="trivae-sbx-data-") as data_dir:
+                os.chmod(data_dir, 0o711)
+                slice_path = Path(data_dir) / "messages.sqlite3"
+                try:
+                    exported = await asyncio.to_thread(
+                        export_scoped_sqlite_slice,
+                        self.database_path,
+                        slice_path,
+                        filters,
+                        max_messages=effective_max,
+                        url_extractor=_extract_all_urls,
+                    )
+                except sqlite3.Error as exc:
+                    raise SandboxError("SANDBOX_SLICE_ERROR", f"failed to export scoped slice: {exc}") from exc
+                output = await self.runner.execute(code=request.code, slice_path=exported.slice_path)
 
         if output.exit_code != 0:
-            detail = (output.stderr or output.stdout).strip()[:1000]
-            if output.exit_code in _DOCKER_CLI_EXIT_CODES and "docker" in detail.lower():
+            raw_detail = (output.stderr or output.stdout).strip()
+            detail = _tail_excerpt(raw_detail, 1000)
+            if output.exit_code in _DOCKER_CLI_EXIT_CODES and "docker" in raw_detail.lower():
                 raise SandboxError(
                     "SANDBOX_UNAVAILABLE",
                     f"sandbox container failed to start (exit {output.exit_code}): {detail}",
+                )
+            if output.exit_code == _OOM_EXIT_CODE and "traceback (most recent call last)" not in raw_detail.lower():
+                raise SandboxError(
+                    "SANDBOX_OOM",
+                    f"python sandbox exceeded its memory limit ({config.memory_mb}MB, exit 137); "
+                    "aggregate in SQL or stream rows instead of loading all messages into memory",
                 )
             raise SandboxError(
                 "SANDBOX_SCRIPT_ERROR",
                 f"python script exited with code {output.exit_code}" + (f": {detail}" if detail else ""),
             )
 
+        slice_url_keys = {key for raw in exported.slice_urls for key in url_match_keys(raw)}
         verified_urls = tuple(
             dict.fromkeys(
                 url
-                for url in extract_urls(output.stdout)
-                if url in exported.slice_urls and len(url) <= MAX_SOURCE_URL_CHARS
+                for url in extract_urls(output.stdout, maximum=None)
+                if len(url) <= MAX_SOURCE_URL_CHARS and any(key in slice_url_keys for key in url_match_keys(url))
             )
         )[:MAX_SANDBOX_VERIFIED_URLS]
 
@@ -197,7 +244,40 @@ class PythonAnalysisCapability:
             scope_filters=filters.scope_dict(),
             resolved_time_range=resolved_window,
             verified_urls=verified_urls,
+            slice_limit=effective_max,
+            exported_start_beijing=exported.exported_start_beijing,
+            exported_end_beijing=exported.exported_end_beijing,
+            slice_export_ms=0.0 if slice_cache_hit else exported.export_duration_ms,
+            slice_cache_hit=slice_cache_hit,
         )
+
+
+def _trace_request_summary(request: Any) -> dict[str, object]:
+    if not isinstance(request, PythonAnalysisInput):
+        return {"invalid_request_type": type(request).__name__}
+    tr = request.time_range
+    time_range_payload = tr.to_dict() if isinstance(tr, RelativeTimeRange) else (dict(tr) if tr is not None else None)
+    return {
+        "code_chars": len(request.code),
+        "time_range": time_range_payload,
+        "start_timestamp": request.start_timestamp,
+        "end_timestamp": request.end_timestamp,
+        "session_ids": None if request.session_ids is None else list(request.session_ids),
+        "max_messages": request.max_messages,
+    }
+
+
+def _emit_trace(trace_context: object | None, **kwargs: Any) -> None:
+    if trace_context is None:
+        return
+    emit = getattr(trace_context, "emit", None)
+    if not callable(emit):
+        return
+    emit(
+        operation_id=getattr(trace_context, "operation_id", "run_python_analysis"),
+        parent_operation_id=getattr(trace_context, "parent_operation_id", None),
+        **kwargs,
+    )
 
 
 class PythonAnalysisTool:
@@ -215,31 +295,110 @@ class PythonAnalysisTool:
         scope: ExecutionScope,
         *,
         trace_context: object | None = None,
+        slice_cache: SandboxSliceCache | None = None,
     ) -> ToolEnvelope:
-        _ = trace_context
+        started = perf_counter()
+        _emit_trace(
+            trace_context,
+            stage="tool",
+            operation="tool.call.started",
+            phase="started",
+            payload={"tool_name": self.name, "request": _trace_request_summary(request)},
+        )
+        error_code: str | None = None
+        error_message: str | None = None
+        failure_category = "sandbox"
         try:
-            result = await self.capability.execute_async(request, scope)
+            result = await self.capability.execute_async(request, scope, slice_cache=slice_cache)
         except CapabilityContractError as exc:
-            return ToolEnvelope(
-                status="error",
-                data=None,
-                meta={"truncated": False},
-                error=ToolError(code=exc.error_code, message=str(exc)),
-            )
+            error_code, error_message, failure_category = exc.error_code, str(exc), "contract"
         except SandboxError as exc:
-            return ToolEnvelope(
-                status="error",
-                data=None,
-                meta={"truncated": False},
-                error=ToolError(code=exc.error_code, message=str(exc)),
-            )
+            error_code, error_message, failure_category = exc.error_code, str(exc), "sandbox"
         except RetrievalError as exc:
+            error_code, error_message, failure_category = "INVALID_QUERY", str(exc), "sandbox"
+        except Exception as exc:
+            elapsed_ms = (perf_counter() - started) * 1000.0
+            op_id = getattr(trace_context, "operation_id", None) if trace_context is not None else None
+            _emit_trace(
+                trace_context,
+                stage="tool",
+                operation="tool.call.failed",
+                phase="failed",
+                outcome="error",
+                duration_ms=elapsed_ms,
+                payload={
+                    "tool_name": self.name,
+                    "error_code": "TOOL_EXCEPTION",
+                    "error_message": _tail_excerpt(f"{type(exc).__name__}: {exc}", 500),
+                },
+                failure=FailureInfo(
+                    error_code="TOOL_EXCEPTION",
+                    origin_stage="tool",
+                    observed_stage="tool",
+                    category="sandbox",
+                    handling="propagated",
+                    cause_operation_id=op_id if isinstance(op_id, str) and op_id.strip() else None,
+                ),
+            )
+            raise
+
+        elapsed_ms = (perf_counter() - started) * 1000.0
+        if error_code is not None:
+            assert error_message is not None
+            op_id = getattr(trace_context, "operation_id", None) if trace_context is not None else None
+            _emit_trace(
+                trace_context,
+                stage="tool",
+                operation="tool.call.failed",
+                phase="failed",
+                outcome="error",
+                duration_ms=elapsed_ms,
+                payload={
+                    "tool_name": self.name,
+                    "error_code": error_code,
+                    "error_message": _tail_excerpt(error_message, 500),
+                },
+                failure=FailureInfo(
+                    error_code=error_code,
+                    origin_stage="tool",
+                    observed_stage="tool",
+                    category=failure_category,
+                    handling="returned_to_agent",
+                    cause_operation_id=op_id if isinstance(op_id, str) and op_id.strip() else None,
+                ),
+            )
             return ToolEnvelope(
                 status="error",
                 data=None,
                 meta={"truncated": False},
-                error=ToolError(code="INVALID_QUERY", message=str(exc)),
+                error=ToolError(code=error_code, message=error_message),
             )
+
+        status: str = "partial" if result.partial else "ok"
+        _emit_trace(
+            trace_context,
+            stage="tool",
+            operation="tool.call.completed",
+            phase="completed",
+            outcome="partial" if result.partial else "ok",
+            duration_ms=elapsed_ms,
+            payload={
+                "tool_name": self.name,
+                "status": status,
+                "error_code": None,
+                "runtime": result.runtime,
+                "container_exec_ms": round(result.duration_ms, 1),
+                "slice_export_ms": round(result.slice_export_ms, 1),
+                "slice_cache_hit": result.slice_cache_hit,
+                "exported_messages": result.exported_messages,
+                "total_matching_messages": result.total_matching_messages,
+                "slice_limit": result.slice_limit,
+                "slice_truncated": result.slice_truncated,
+                "stdout_truncated": result.stdout_truncated,
+                "verified_url_count": len(result.verified_urls),
+                "exit_code": result.exit_code,
+            },
+        )
         return ToolEnvelope(
             status="partial" if result.partial else "ok",
             data=result,
@@ -247,6 +406,8 @@ class PythonAnalysisTool:
                 "truncated": result.truncated,
                 "runtime": result.runtime,
                 "duration_ms": round(result.duration_ms, 1),
+                "slice_export_ms": round(result.slice_export_ms, 1),
+                "slice_cache_hit": result.slice_cache_hit,
             },
             error=None,
         )

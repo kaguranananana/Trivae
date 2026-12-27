@@ -4,6 +4,24 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-27 · Python 沙箱真实 Trace 迭代加固（索引与 `ANALYZE`、Run 级切片复用、Schema/URL 上限对齐与全链路 Trace）
+
+- **真实 Trace 诊断（云端 `trace-0506b5ac419341549389b0d99cd60495` + 本地隔离 138 万行快照 6 场景 `deepseek-flash` 实测）**：
+  - 切片表缺失回复/源消息索引导致 Case 6 回复热度查询 O(N²) 触发 `SANDBOX_TIMEOUT`（单查询 18.8s；首版局部索引在 SQLite 3.46 自连接下被规划器拒绝仍耗 11.3s）；
+  - Tool Schema 暴露 `max_messages <= 50000` 而后台默认 `20000` 静默截断，导致 27.8k/周（Case 2）与 25.1k/3天（Case 3）反复截断、Case 2 被迫估算且降级；
+  - 同次查询内重复导出相同只读 SQLite 切片 3–5 次；
+  - `PythonAnalysisTool.invoke_async` 丢弃 `trace_context` 导致沙箱耗时与错误对 Trace 面板和 `scripts/trace_failures.py` 不可见；
+  - `stdout` 8k 上限与头部截断 `stderr` 易切掉 Python Traceback 末尾异常行，且 `extract_urls` 32 条上限及无并发/OOM 分类存在稳定性隐患。
+- **根因落地**：
+  - **切片完整索引 + `ANALYZE` + 覆盖时间窗**：[slice_export.py](../src/trivae/sandbox/slice_export.py) 补齐非部分索引 `idx_slice_messages_reply` / `idx_slice_messages_source` 并执行 `ANALYZE;`（真 Docker 实测自连接 `11,319.8ms → 19.3ms`，提速 586×），同时导出 `exported_start_beijing` / `exported_end_beijing` 与 `export_duration_ms`。
+  - **Run 级只读切片复用**：新增 [slice_cache.py](../src/trivae/sandbox/slice_cache.py) 挂入 [RuntimeContext](../src/trivae/query/runtime/contracts.py) 并在 [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) `_stream()` `finally` 中确定性释放（含并发关闭孤儿文件清理与 `extract_urls` 键隔离），同 Run 相同解析范围复用 `0o444` 只读切片（`slice_export_ms=0.0`）。
+  - **Schema 与 URL 上限单源对齐**：[contracts.py](../src/trivae/sandbox/contracts.py) 将默认切片上限调至 `50_000`、`MAX_SANDBOX_STDOUT_CHARS` 提至 `24_000`、`MAX_SANDBOX_VERIFIED_URLS` 对齐 `ToolResultRecord` 数组上限 `100`；[tool_execution.py](../src/trivae/query/runtime/tool_execution.py) `_patch_schema_bound` 同步更新 `anyOf` 整数分支并由 [sandbox_tools.py](../src/trivae/query/runtime/sandbox_tools.py) 动态绑定生效上限；[types.py](../src/trivae/query/evidence/types.py) 为 `extract_urls` 增加可选 `maximum` 参数，[python_sandbox.py](../src/trivae/capabilities/python_sandbox.py) 改用 [web_evidence.py](../src/trivae/query/evidence/web_evidence.py) 共享 `url_match_keys` 规范化交集校验。
+  - **稳定性与全链路 Trace**：[runner.py](../src/trivae/sandbox/runner.py) 新增跨请求并发信号量 `TRIVAE_SANDBOX_MAX_CONCURRENT`（默认 `2`）、`asyncio.shield` 防二次取消清理孤儿容器、按行边界截断 `stdout` 与尾部环形截断 `stderr`；[python_sandbox.py](../src/trivae/capabilities/python_sandbox.py) 新增 `SANDBOX_OOM`（exit 137）精准分类、尾部异常摘要与规范 `tool.call.started/completed/failed`（含未捕获异常 `TOOL_EXCEPTION`）全链路落盘，兼容 `scripts/trace_failures.py`。同步更新 [.env.example](../.env.example)、[configuration.md](guides/configuration.md) 与 [test_python_sandbox.py](../tests/test_python_sandbox.py)。
+- **对照实测与审查验证**：
+  - **6 场景真实 `deepseek-flash` + 真 Docker 前后对照（138 万行隔离快照）**：Case 2（27.8k/周）`degraded → valid`、`52.4s → 18.1s`（2.9×）、Token `120k → 55k`（-54%）、全量精确 `27,795/27,795`；Case 3（5 群 25.1k/3天）`52.9s → 38.7s`、截断 `5/5 → 0/4`、3/4 命中缓存；Case 6（高回复热度）由 `53.1s` `SANDBOX_TIMEOUT` 变为 `26.1s`（2.0×）、4/4 `ok`（3/4 命中缓存）、`valid`；Case 1/4/5 均 `valid`（Case 5 保持 0 跨群泄漏）。另实测真 Docker `SANDBOX_OOM`、缓存命中与 Traceback 尾部保留全过。
+  - **两轮 High 风险独立审查（`~/.agents/skills/code-review/run-review.sh --deep`）**：第 1 轮报 2 项 Important（`extract_urls` 32 条截断 / `ToolResultRecord` 100 条数组上限冲突、`_patch_schema_bound` 未更新 `anyOf` 整数分支）+ 2 项 Nit（未捕获异常配对 `tool.call.failed`、`SandboxSliceCache` 并发关闭竞态与 key 完整度），全部根因修复并补回归；第 2 轮复审 **`No issues found.`**。
+  - **全量验证**：`uv run ruff check src tests`（0 错）、`uv run mypy`（206 文件 0 错）、`uv run pytest -q`（**1,029 passed, 1 skipped**，含全部仓库护栏）、`.agents/skills/verify-trivae/verify-agent.sh --model deepseek-flash`（`valid`，`3,576ms`，`trace-94ac4957648f44feb825bdd22ed83166`）。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端旧版备份后重启服务。
+
 ## 2026-12-27 · 全仓底座瘦身：26 个历史超限模块全部降至 ≤500 行、静默吞错清零与冗余去重
 
 - **护栏棘轮彻底清零**：在 [test_repo_guardrails.py](../tests/test_repo_guardrails.py) 将 `LEGACY_MODULE_LINE_LIMITS`（原 26 个历史豁免模块：19 Python + 7 Web）与 `SILENT_EXCEPT_LIMITS`（原 4 处存量静默异常）全部清空为 `{}`，全仓所有常规生产模块均 `≤500` 行、全仓 0 处静默宽泛 `except Exception: pass` 及前端空 `.catch(() => {})`。

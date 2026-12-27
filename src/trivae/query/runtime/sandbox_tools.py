@@ -10,7 +10,17 @@ from trivae.capabilities.python_sandbox import PythonAnalysisInput
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.query.runtime.contracts import CalendarPeriod, RuntimeContext
 from trivae.query.runtime.openai_tools import _execute_sdk_tool
+from trivae.query.runtime.tool_execution import _patch_schema_bound
 from trivae.sandbox.contracts import MAX_SANDBOX_CODE_CHARS, MAX_SANDBOX_SLICE_MESSAGES
+from trivae.sandbox.runner import DockerSandboxRunner
+
+
+def _active_slice_limit(registry: CapabilityRegistry) -> int:
+    tool = registry.get("run_python_analysis")
+    runner = getattr(getattr(tool, "capability", None), "runner", None)
+    if isinstance(runner, DockerSandboxRunner):
+        return runner.current_config().max_slice_messages
+    return MAX_SANDBOX_SLICE_MESSAGES
 
 
 class PythonAnalysisSDKToolAdapter:
@@ -80,8 +90,15 @@ class PythonAnalysisSDKToolAdapter:
                 tool_name="run_python_analysis",
                 build_request=_build,
                 invoke_async=True,
+                invoke_kwargs=lambda ctx: {"slice_cache": ctx.sandbox_slice_cache},
             )
 
+        _patch_schema_bound(
+            run_python_analysis,
+            "run_python_analysis",
+            "max_messages",
+            maximum=_active_slice_limit(self.registry),
+        )
         return run_python_analysis
 
 

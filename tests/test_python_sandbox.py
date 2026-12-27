@@ -26,6 +26,9 @@ from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_forward import FORWARDED_SCHEMA_SQL
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.interfaces.onebot_group_reply import _GROUP_FULL_CAPABILITIES
+from trivae.observability import SQLiteTraceStore
+from trivae.observability.collector import TraceCollector
+from trivae.observability.text import format_trace_text
 from trivae.query.contracts import DEFAULT_AVAILABLE_CAPABILITIES, QueryRequest
 from trivae.query.evidence.finalization import finalize_answer
 from trivae.query.evidence.models import StructuredSource
@@ -37,7 +40,8 @@ from trivae.query.runtime.prompt import SYSTEM_PROMPT, build_system_prompt
 from trivae.query.runtime.sandbox_tools import PythonAnalysisSDKToolAdapter
 from trivae.retrieval.structured import ScopeFilters
 from trivae.sandbox.contracts import SandboxConfig, SandboxError
-from trivae.sandbox.runner import DockerSandboxRunner
+from trivae.sandbox.runner import DockerSandboxRunner, _decode_bounded
+from trivae.sandbox.slice_cache import SandboxSliceCache
 from trivae.sandbox.slice_export import export_scoped_sqlite_slice
 from trivae.web_search.client import WebSearchHit, WebSearchResult
 
@@ -415,7 +419,7 @@ print(json.dumps({"top": counts.most_common(), "samples": samples}, ensure_ascii
             repo = SQLiteCanonicalReadRepository(db_path)
             scope = ExecutionScope(allowed_session_ids=("qq:100",))
 
-            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=0.4)
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=1.5)
             tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(cfg)))
 
             with patch.dict(os.environ, {"STUB_DOCKER_LOG": str(log_path)}, clear=False):
@@ -626,6 +630,288 @@ print(json.dumps({"top": counts.most_common(), "samples": samples}, ensure_ascii
             with patch("trivae.capabilities.python_sandbox.export_scoped_sqlite_slice", side_effect=_spy_export):
                 tool.invoke(PythonAnalysisInput(code="print('ok')"), scope)
             self.assertEqual(seen_max, [35_000])
+
+    def test_slice_reply_indexes_and_exported_time_span(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            slice_path = root / "slice.sqlite3"
+            exported = export_scoped_sqlite_slice(
+                db_path, slice_path, ScopeFilters(session_ids=("qq:100",)), max_messages=10
+            )
+            self.assertIsNotNone(exported.exported_start_beijing)
+            self.assertIsNotNone(exported.exported_end_beijing)
+            self.assertGreaterEqual(exported.export_duration_ms, 0.0)
+            with closing(sqlite3.connect(f"file:{slice_path}?mode=ro", uri=True)) as conn:
+                plan_reply = " ".join(
+                    str(row[-1])
+                    for row in conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages WHERE session_id = 'qq:100' AND reply_to_source_message_id = 's1'"
+                    )
+                )
+                plan_source = " ".join(
+                    str(row[-1])
+                    for row in conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT * FROM messages WHERE session_id = 'qq:100' AND source_message_id = 's1'"
+                    )
+                )
+                plan_join = " ".join(
+                    str(row[-1])
+                    for row in conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT p.source_message_id, COUNT(*) "
+                        "FROM messages p JOIN messages r "
+                        "ON r.reply_to_source_message_id = p.source_message_id AND r.session_id = p.session_id "
+                        "WHERE p.timestamp >= 0 AND p.recalled = 0 GROUP BY p.source_message_id"
+                    )
+                )
+            self.assertIn("idx_slice_messages_reply", plan_reply)
+            self.assertIn("idx_slice_messages_source", plan_source)
+            self.assertTrue(
+                "idx_slice_messages_source" in plan_join or "idx_slice_messages_reply" in plan_join,
+                f"expected reply/source index in self-join plan: {plan_join}",
+            )
+
+    def test_slice_cache_reuses_identical_scope_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            repo = SQLiteCanonicalReadRepository(db_path)
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=5.0)
+            tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(cfg)))
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+            cache = SandboxSliceCache()
+            export_calls = 0
+            orig_export = export_scoped_sqlite_slice
+
+            def _counting_export(*args: object, **kwargs: object) -> object:
+                nonlocal export_calls
+                export_calls += 1
+                return orig_export(*args, **kwargs)  # type: ignore[arg-type]
+
+            with patch("trivae.sandbox.slice_cache.export_scoped_sqlite_slice", side_effect=_counting_export):
+                first = asyncio.run(tool.invoke_async(PythonAnalysisInput(code="print('first')"), scope, slice_cache=cache))
+                second = asyncio.run(tool.invoke_async(PythonAnalysisInput(code="print('second')"), scope, slice_cache=cache))
+                third = asyncio.run(
+                    tool.invoke_async(PythonAnalysisInput(code="print('third')", max_messages=5), scope, slice_cache=cache)
+                )
+            self.assertEqual(export_calls, 2)
+            self.assertEqual(first.status, "ok")
+            self.assertFalse(first.meta["slice_cache_hit"])
+            self.assertTrue(second.meta["slice_cache_hit"])
+            self.assertFalse(third.meta["slice_cache_hit"])
+            cache_dir = cache._dir
+            self.assertIsNotNone(cache_dir)
+            assert cache_dir is not None
+            self.assertTrue(cache_dir.exists())
+            cache.close()
+            self.assertFalse(cache_dir.exists())
+
+    def test_schema_bound_syncs_with_config_and_canonical_urls_and_oom_and_trace_events(self) -> None:
+        from scripts.trace_failures import failures as parse_trace_failures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            repo = SQLiteCanonicalReadRepository(db_path)
+            cfg = SandboxConfig(
+                enabled=True,
+                docker_bin=str(stub_docker),
+                timeout_seconds=5.0,
+                max_slice_messages=12_345,
+                max_concurrent=1,
+            )
+            registry = CapabilityRegistry()
+            register_sandbox_tool(registry, db_path, repo, runner=DockerSandboxRunner(cfg))
+
+            sdk_tool = PythonAnalysisSDKToolAdapter(registry).as_sdk_tool()
+            max_msg_schema = sdk_tool.params_json_schema["properties"]["max_messages"]
+            int_branches = [b for b in max_msg_schema.get("anyOf", []) if isinstance(b, dict) and b.get("type") == "integer"]
+            self.assertEqual(len(int_branches), 1)
+            self.assertEqual(int_branches[0]["maximum"], 12_345)
+            self.assertEqual(max_msg_schema["maximum"], 12_345)
+
+            for bad_conc in (0, 17, True):
+                with self.assertRaises(SandboxError) as cm:
+                    SandboxConfig(enabled=True, max_concurrent=bad_conc)  # type: ignore[arg-type]
+                self.assertEqual(cm.exception.error_code, "SANDBOX_CONFIG_ERROR")
+            self.assertEqual(SandboxConfig.from_env({"TRIVAE_SANDBOX_MAX_CONCURRENT": "4"}).max_concurrent, 4)
+
+            tool = registry.get("run_python_analysis")
+            assert isinstance(tool, PythonAnalysisTool)
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+
+            trace_store = SQLiteTraceStore(root / "traces.sqlite3")
+            collector = TraceCollector(trace_store, trace_id="trace-" + "a" * 32, request_id="req-1")
+            ok_env = asyncio.run(
+                tool.invoke_async(
+                    PythonAnalysisInput(code="print('canonical https://GITHUB.COM:443/foo/bar?tab=readme')"),
+                    scope,
+                    trace_context=collector.operation_context("req-1/tool-call/1"),
+                )
+            )
+            self.assertEqual(ok_env.status, "ok")
+            assert ok_env.data is not None
+            self.assertEqual(ok_env.data.slice_limit, 12_345)
+            self.assertIn("https://GITHUB.COM:443/foo/bar?tab=readme", ok_env.data.verified_urls)
+
+            oom_env = asyncio.run(
+                tool.invoke_async(
+                    PythonAnalysisInput(code="import sys; sys.exit(137)"),
+                    scope,
+                    trace_context=collector.operation_context("req-1/tool-call/2"),
+                )
+            )
+            self.assertEqual(oom_env.status, "error")
+            assert oom_env.error is not None
+            self.assertEqual(oom_env.error.code, "SANDBOX_OOM")
+            self.assertIn("256MB", oom_env.error.message)
+
+            stored = trace_store.read_trace(collector.trace_id)
+            ops = [(ev.operation, ev.phase, ev.outcome) for ev in stored.events]
+            self.assertIn(("tool.call.started", "started", None), ops)
+            self.assertIn(("tool.call.completed", "completed", "ok"), ops)
+            self.assertIn(("tool.call.failed", "failed", "error"), ops)
+            rendered = format_trace_text(stored, view="raw")
+            detected = parse_trace_failures(rendered)
+            self.assertEqual(len(detected), 1)
+            self.assertEqual(detected[0]["tool"], "run_python_analysis")
+            self.assertEqual(detected[0]["code"], "SANDBOX_OOM")
+            trace_store.close()
+
+            # Concurrency gate (max_concurrent=1) serializes overlapping runs cleanly.
+            runner = DockerSandboxRunner(cfg)
+            slice_path = root / "slice.sqlite3"
+            export_scoped_sqlite_slice(db_path, slice_path, ScopeFilters(session_ids=("qq:100",)), max_messages=10)
+            active = 0
+            peak = 0
+            orig_locked = runner._execute_locked
+
+            async def _spy_locked(*args: object, **kwargs: object) -> object:
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                try:
+                    await asyncio.sleep(0.05)
+                    return await orig_locked(*args, **kwargs)  # type: ignore[arg-type]
+                finally:
+                    active -= 1
+
+            with patch.object(runner, "_execute_locked", side_effect=_spy_locked):
+                async def _two() -> None:
+                    await asyncio.gather(
+                        runner.execute(code="print(1)", slice_path=slice_path),
+                        runner.execute(code="print(2)", slice_path=slice_path),
+                    )
+                asyncio.run(_two())
+            self.assertEqual(peak, 1)
+
+            # Line-boundary truncation preserves clean complete lines (stdout head, stderr tail).
+            truncated_text, was_trunc = _decode_bounded(b"line1\nline2\nline3_long_tail", raw_truncated=False, max_chars=16)
+            self.assertTrue(was_trunc)
+            self.assertEqual(truncated_text, "line1\nline2")
+
+            noisy_err = tool.invoke(
+                PythonAnalysisInput(
+                    code="import sys\nfor i in range(120): sys.stderr.write(f'warn line {i}: ' + 'x'*20 + '\\n')\nraise ValueError('FINAL_ROOT_CAUSE_MARKER')"
+                ),
+                scope,
+            )
+            self.assertEqual(noisy_err.status, "error")
+            assert noisy_err.error is not None
+            self.assertEqual(noisy_err.error.code, "SANDBOX_SCRIPT_ERROR")
+            self.assertIn("FINAL_ROOT_CAUSE_MARKER", noisy_err.error.message)
+
+            # Unexpected exception emits paired tool.call.failed before re-raising.
+            err_store = SQLiteTraceStore(root / "err_traces.sqlite3")
+            err_collector = TraceCollector(err_store, trace_id="trace-" + "b" * 32, request_id="req-2")
+            with patch.object(tool.capability, "execute_async", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(
+                        tool.invoke_async(
+                            PythonAnalysisInput(code="print(1)"),
+                            scope,
+                            trace_context=err_collector.operation_context("req-2/tool-call/1"),
+                        )
+                    )
+            err_trace = err_store.read_trace(err_collector.trace_id)
+            self.assertEqual(
+                [(ev.operation, ev.outcome) for ev in err_trace.events],
+                [("tool.call.started", None), ("tool.call.failed", "error")],
+            )
+            err_store.close()
+
+    def test_large_url_batch_passes_record_and_web_validation_without_32_clip_or_100_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            many_urls = [f"https://example.org/repo/{i}" for i in range(120)]
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute(
+                    "INSERT INTO messages(internal_message_id, session_id, platform, source_message_id, seq, timestamp, "
+                    "message_type, content_text, sender_user_id, sender_platform_id, sender_uin, sender_name, "
+                    "reply_to_source_message_id, recalled, system, canonical_source_id, canonical_source_record_index, "
+                    "content_json, raw_payload_json, canonical_projection_json) "
+                    "VALUES (?, 'qq:100', 'qq', 's_many', 99, 1766500090000, 'text', ?, 'qq:user:1', 'u1', '10001', 'Alice', "
+                    "NULL, 0, 0, 'src:1', 99, '{}', '{}', '{}')",
+                    ("qq:100:m_many", " ".join(many_urls)),
+                )
+                conn.commit()
+            stub_docker = _write_stub_docker(root)
+            repo = SQLiteCanonicalReadRepository(db_path)
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=5.0)
+            tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(cfg)))
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+            env = tool.invoke(
+                PythonAnalysisInput(
+                    code=(
+                        "import sqlite3; con = sqlite3.connect('/data/messages.sqlite3'); "
+                        "print(con.execute(\"select content_text from messages where source_message_id='s_many'\").fetchone()[0])"
+                    )
+                ),
+                scope,
+            )
+            self.assertEqual(env.status, "ok")
+            assert env.data is not None
+            self.assertEqual(len(env.data.verified_urls), 100)
+            self.assertIn("https://example.org/repo/50", env.data.verified_urls)
+            sbx_rec = build_tool_result_record(
+                run_id="run-many",
+                tool_call_id="run-many/1",
+                tool_result_id="res-1",
+                tool_name="run_python_analysis",
+                envelope=env,
+                scope=scope,
+            )
+            web_rec = build_tool_result_record(
+                run_id="run-many",
+                tool_call_id="run-many/2",
+                tool_result_id="res-2",
+                tool_name="web_search",
+                envelope=ToolEnvelope(
+                    status="ok",
+                    data=WebSearchResult(
+                        query="repo",
+                        hits=(WebSearchHit(position=1, title="Ref", url="https://docs.example.org/x", snippet="ok", site_name="docs"),),
+                        provider="tinyfish",
+                    ),
+                    meta={"truncated": False},
+                    error=None,
+                ),
+                scope=scope,
+            )
+            finalized = finalize_answer(
+                "第 50 个仓库 https://example.org/repo/50 [s1-1]，文档见 https://docs.example.org/x [w2-1]。",
+                run_id="run-many",
+                tool_results=(sbx_rec, web_rec),
+                scope=scope,
+            )
+            self.assertEqual(len(finalized.citation_bindings), 1)
 
 
 if __name__ == "__main__":
