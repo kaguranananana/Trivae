@@ -58,6 +58,8 @@ Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两�
 | `TRIVAE_SANDBOX_MEMORY_MB` / `TRIVAE_SANDBOX_CPUS` / `TRIVAE_SANDBOX_PIDS_LIMIT` | `256` / `0.5` / `32` | 容器内存（同步禁用 swap）、CPU 与进程数上限 |
 | `TRIVAE_SANDBOX_MAX_SLICE_MESSAGES` | `50000` | 单次按 `ExecutionScope` 导出只读 SQLite 切片的消息上限（范围 `1–50000`，自动同步至工具 Schema；同次查询 Run 内按相同切片范围与上限复用只读切片） |
 | `TRIVAE_SANDBOX_MAX_CONCURRENT` | `2` | 同一进程内并发执行沙箱容器的上限（范围 `1–16`，超出时排队保护宿主机内存与 Docker 守护进程） |
+| `TRIVAE_SANDBOX_WARM_POOL_SIZE` | `0`（常驻服务可设 `1`） | 预热空白沙箱容器池大小（范围 `0–8`）；开启后提前引导 gVisor/Python 常驻进程消除首调冷启动，同次查询 Run 内多轮复用变量，Run 结束整容器销毁防跨请求污染 |
+| `TRIVAE_SANDBOX_WARM_IDLE_SECONDS` | `600` | 预热空白容器最大空闲存活秒数（超时自动回收） |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。
 

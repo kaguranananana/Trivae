@@ -10,6 +10,7 @@ import uuid
 import weakref
 from pathlib import Path
 from time import perf_counter
+from typing import Literal
 
 from trivae.sandbox.contracts import (
     MAX_SANDBOX_STDERR_CHARS,
@@ -18,6 +19,7 @@ from trivae.sandbox.contracts import (
     SandboxError,
     SandboxExecutionOutput,
 )
+from trivae.sandbox.session import RunSandboxSession, SandboxSlot, WarmSandboxPool
 
 _RAW_STDOUT_BYTES_CAP = 131_072
 _RAW_STDERR_BYTES_CAP = 16_384
@@ -114,6 +116,10 @@ class DockerSandboxRunner:
         self._semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = (
             weakref.WeakKeyDictionary()
         )
+        self._pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, WarmSandboxPool] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._all_pools: set[WarmSandboxPool] = set()
 
     def _semaphore_for_current_loop(self, max_concurrent: int) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -124,24 +130,47 @@ class DockerSandboxRunner:
         self._semaphores[loop] = (max_concurrent, sem)
         return sem
 
+    def _pool_for_current_loop(self) -> WarmSandboxPool:
+        loop = asyncio.get_running_loop()
+        pool = self._pools.get(loop)
+        if pool is None:
+            pool = WarmSandboxPool(self, loop=loop)
+            self._pools[loop] = pool
+            self._all_pools.add(pool)
+        return pool
+
+    def start_warmup(self) -> None:
+        config = self.current_config()
+        if not config.enabled or config.warm_pool_size <= 0:
+            return
+        self._pool_for_current_loop().schedule_refill(config)
+
+    async def _acquire_slot(self, config: SandboxConfig) -> tuple[SandboxSlot, Literal["warm_pool", "cold_start"]]:
+        return await self._pool_for_current_loop().acquire(config)
+
+    async def aclose(self) -> None:
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        pools = list(self._all_pools)
+        self._all_pools.clear()
+        self._pools.clear()
+        for pool in pools:
+            if current_loop is not None and pool.loop is current_loop and not current_loop.is_closed():
+                await pool.aclose()
+            else:
+                await pool.aclose_cross_loop()
+
     def current_config(self) -> SandboxConfig:
         return self._explicit_config if self._explicit_config is not None else SandboxConfig.from_env()
 
-    def build_command(
-        self,
-        *,
-        container_name: str,
-        slice_path: Path,
-        script_path: Path,
-        config: SandboxConfig,
-    ) -> list[str]:
-        cmd = [
-            config.docker_bin,
-            "run",
-            "--rm",
-            "--name",
-            container_name,
-        ]
+    @staticmethod
+    def _base_docker_flags(*, container_name: str, config: SandboxConfig, interactive: bool = False) -> list[str]:
+        cmd = [config.docker_bin, "run"]
+        if interactive:
+            cmd.append("-i")
+        cmd.extend(["--rm", "--name", container_name])
         if config.runtime:
             cmd.extend(["--runtime", config.runtime])
         cmd.extend(
@@ -175,17 +204,50 @@ class DockerSandboxRunner:
                 "PYTHONUNBUFFERED=1",
                 "-e",
                 "TRIVAE_DB_PATH=/data/messages.sqlite3",
-                "-v",
-                f"{slice_path}:/data/messages.sqlite3:ro",
-                "-v",
-                f"{script_path}:/sandbox/script.py:ro",
-                config.image,
-                "python3",
-                "-I",
-                "/sandbox/script.py",
             ]
         )
         return cmd
+
+    def build_command(
+        self,
+        *,
+        container_name: str,
+        slice_path: Path,
+        script_path: Path,
+        config: SandboxConfig,
+    ) -> list[str]:
+        return [
+            *self._base_docker_flags(container_name=container_name, config=config, interactive=False),
+            "-v",
+            f"{slice_path}:/data/messages.sqlite3:ro",
+            "-v",
+            f"{script_path}:/sandbox/script.py:ro",
+            config.image,
+            "python3",
+            "-I",
+            "/sandbox/script.py",
+        ]
+
+    def build_worker_command(
+        self,
+        *,
+        container_name: str,
+        data_dir: Path,
+        worker_path: Path,
+        config: SandboxConfig,
+    ) -> list[str]:
+        return [
+            *self._base_docker_flags(container_name=container_name, config=config, interactive=True),
+            "-v",
+            f"{data_dir}:/data:ro",
+            "-v",
+            f"{worker_path}:/sandbox/worker.py:ro",
+            config.image,
+            "python3",
+            "-I",
+            "-u",
+            "/sandbox/worker.py",
+        ]
 
     async def _force_remove_container(self, docker_bin: str, container_name: str) -> None:
         try:
@@ -223,6 +285,28 @@ class DockerSandboxRunner:
         semaphore = self._semaphore_for_current_loop(config.max_concurrent)
         async with semaphore:
             return await self._execute_locked(code=code, slice_path=slice_path, config=config)
+
+    async def execute_in_session(
+        self,
+        session: RunSandboxSession,
+        *,
+        code: str,
+        slice_path: Path,
+    ) -> SandboxExecutionOutput:
+        config = self.current_config()
+        if not config.enabled:
+            raise SandboxError("SANDBOX_DISABLED", "python sandbox is disabled (set TRIVAE_SANDBOX_ENABLED=true)")
+
+        semaphore = self._semaphore_for_current_loop(config.max_concurrent)
+        async with semaphore:
+            return await session.execute(
+                self,
+                code=code,
+                slice_path=slice_path,
+                config=config,
+                max_stdout_bytes=_RAW_STDOUT_BYTES_CAP,
+                max_stderr_bytes=_RAW_STDERR_BYTES_CAP,
+            )
 
     async def _execute_locked(
         self,

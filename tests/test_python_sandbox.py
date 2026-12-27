@@ -41,6 +41,7 @@ from trivae.query.runtime.sandbox_tools import PythonAnalysisSDKToolAdapter
 from trivae.retrieval.structured import ScopeFilters
 from trivae.sandbox.contracts import SandboxConfig, SandboxError
 from trivae.sandbox.runner import DockerSandboxRunner, _decode_bounded
+from trivae.sandbox.session import RunSandboxSession
 from trivae.sandbox.slice_cache import SandboxSliceCache
 from trivae.sandbox.slice_export import export_scoped_sqlite_slice
 from trivae.web_search.client import WebSearchHit, WebSearchResult
@@ -70,6 +71,8 @@ if os.environ.get("STUB_DOCKER_FAIL_DAEMON") == "1":
 
 slice_host = None
 script_host = None
+data_dir_host = None
+worker_host = None
 i = 1
 while i < len(args):
     if args[i] == "-v" and i + 1 < len(args):
@@ -79,9 +82,25 @@ while i < len(args):
             slice_host = host
         elif container == "/sandbox/script.py":
             script_host = host
+        elif container == "/data":
+            data_dir_host = host
+        elif container == "/sandbox/worker.py":
+            worker_host = host
         i += 2
         continue
     i += 1
+
+if data_dir_host and worker_host:
+    worker_src = Path(worker_host).read_text(encoding="utf-8")
+    host_db = str(Path(data_dir_host) / "messages.sqlite3")
+    patched = worker_src.replace(
+        'code = str(req.get("code", ""))',
+        'code = str(req.get("code", "")).replace("/data/messages.sqlite3", ' + repr(host_db) + ')',
+    ).replace(
+        'db_path = str(req.get("db_path", "/data/messages.sqlite3"))',
+        'db_path = ' + repr(host_db),
+    )
+    os.execv(sys.executable, [sys.executable, "-I", "-u", "-c", patched])
 
 assert slice_host and script_host, f"missing mounts in {{args!r}}"
 env = dict(os.environ)
@@ -912,6 +931,237 @@ print(json.dumps({"top": counts.most_common(), "samples": samples}, ensure_ascii
                 scope=scope,
             )
             self.assertEqual(len(finalized.citation_bindings), 1)
+
+    def test_warm_pool_session_persistence_isolation_fault_recovery_and_config(self) -> None:
+        for bad_pool in (-1, 9, True):
+            with self.assertRaises(SandboxError) as cm:
+                SandboxConfig(enabled=True, warm_pool_size=bad_pool)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.error_code, "SANDBOX_CONFIG_ERROR")
+        for bad_idle in (0, -5, 3601, True):
+            with self.assertRaises(SandboxError) as cm:
+                SandboxConfig(enabled=True, warm_idle_seconds=bad_idle)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.error_code, "SANDBOX_CONFIG_ERROR")
+        parsed = SandboxConfig.from_env(
+            {"TRIVAE_SANDBOX_WARM_POOL_SIZE": "2", "TRIVAE_SANDBOX_WARM_IDLE_SECONDS": "120"}
+        )
+        self.assertEqual(parsed.warm_pool_size, 2)
+        self.assertEqual(parsed.warm_idle_seconds, 120.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            log_path = root / "pool.log"
+            repo = SQLiteCanonicalReadRepository(db_path)
+            cfg = SandboxConfig(
+                enabled=True,
+                docker_bin=str(stub_docker),
+                timeout_seconds=1.5,
+                warm_pool_size=1,
+            )
+            runner = DockerSandboxRunner(cfg)
+            tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, runner))
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+
+            async def _exercise() -> None:
+                runner.start_warmup()
+                pool = runner._pool_for_current_loop()
+                await asyncio.gather(*list(pool._refill_tasks))
+
+                # Run 1: acquires warm slot, persists variables across rounds, survives script error, recovers after timeout.
+                run1_session = RunSandboxSession()
+                run1_cache = SandboxSliceCache()
+                r1 = await tool.invoke_async(
+                    PythonAnalysisInput(code="import sqlite3\nshared_val = sqlite3.connect('/data/messages.sqlite3').execute('select count(*) from messages').fetchone()[0]\nprint('r1', shared_val)"),
+                    scope,
+                    slice_cache=run1_cache,
+                    sandbox_session=run1_session,
+                )
+                self.assertEqual(r1.status, "ok")
+                self.assertEqual(r1.meta["execution_mode"], "warm_pool")
+                self.assertFalse(r1.meta["session_reused"])
+
+                r2 = await tool.invoke_async(
+                    PythonAnalysisInput(code="print('r2', shared_val * 10)"),
+                    scope,
+                    slice_cache=run1_cache,
+                    sandbox_session=run1_session,
+                )
+                self.assertEqual(r2.status, "ok")
+                self.assertEqual(r2.meta["execution_mode"], "session_reuse")
+                self.assertTrue(r2.meta["session_reused"])
+                assert r2.data is not None
+                self.assertIn("r2 30", r2.data.stdout)
+
+                # Script error does not destroy session or wipe prior variables.
+                r_err = await tool.invoke_async(
+                    PythonAnalysisInput(code="raise ValueError('bad_step')"),
+                    scope,
+                    slice_cache=run1_cache,
+                    sandbox_session=run1_session,
+                )
+                self.assertEqual(r_err.status, "error")
+                assert r_err.error is not None
+                self.assertEqual(r_err.error.code, "SANDBOX_SCRIPT_ERROR")
+
+                r3 = await tool.invoke_async(
+                    PythonAnalysisInput(code="print('still', shared_val)"),
+                    scope,
+                    slice_cache=run1_cache,
+                    sandbox_session=run1_session,
+                )
+                self.assertEqual(r3.status, "ok")
+                self.assertEqual(r3.meta["execution_mode"], "session_reuse")
+                assert r3.data is not None
+                self.assertIn("still 3", r3.data.stdout)
+
+                # Timeout destroys tainted slot; next call recovers cleanly on a fresh slot (old vars gone).
+                r_to = await tool.invoke_async(
+                    PythonAnalysisInput(code="import time; time.sleep(5)"),
+                    scope,
+                    slice_cache=run1_cache,
+                    sandbox_session=run1_session,
+                )
+                self.assertEqual(r_to.status, "error")
+                assert r_to.error is not None
+                self.assertEqual(r_to.error.code, "SANDBOX_TIMEOUT")
+
+                r4 = await tool.invoke_async(
+                    PythonAnalysisInput(code="print('has_old', 'shared_val' in globals())"),
+                    scope,
+                    slice_cache=run1_cache,
+                    sandbox_session=run1_session,
+                )
+                self.assertEqual(r4.status, "ok")
+                self.assertIn(r4.meta["execution_mode"], ("warm_pool", "cold_start"))
+                assert r4.data is not None
+                self.assertIn("has_old False", r4.data.stdout)
+
+                await run1_session.aclose()
+                run1_cache.close()
+
+                # Run 2: completely isolated virgin container (no cross-run leakage).
+                await asyncio.sleep(0.35)
+                run2_session = RunSandboxSession()
+                run2_cache = SandboxSliceCache()
+                r_iso = await tool.invoke_async(
+                    PythonAnalysisInput(code="print('leaked', 'shared_val' in globals())"),
+                    scope,
+                    slice_cache=run2_cache,
+                    sandbox_session=run2_session,
+                )
+                self.assertEqual(r_iso.status, "ok")
+                assert r_iso.data is not None
+                self.assertIn("leaked False", r_iso.data.stdout)
+                await run2_session.aclose()
+                run2_cache.close()
+                await runner.aclose()
+
+            with patch.dict(os.environ, {"STUB_DOCKER_LOG": str(log_path)}, clear=False):
+                asyncio.run(_exercise())
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("'rm', '-f', 'trivae-sbx-pool-", log_text)
+
+    def test_sandbox_2_0_review_regressions_frame_expansion_cross_loop_close_and_slice_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            log_path = root / "review2.log"
+            repo = SQLiteCanonicalReadRepository(db_path)
+            cfg = SandboxConfig(
+                enabled=True,
+                docker_bin=str(stub_docker),
+                timeout_seconds=3.0,
+                warm_pool_size=1,
+            )
+            runner = DockerSandboxRunner(cfg)
+            tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, runner))
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+
+            async def _loop1() -> None:
+                sess = RunSandboxSession()
+                cache = SandboxSliceCache()
+                # 1. Control-char 6x JSON expansion does not exceed frame limit or break session.
+                ctrl = await tool.invoke_async(
+                    PythonAnalysisInput(code="print('\\x1b' * 100000)"),
+                    scope,
+                    slice_cache=cache,
+                    sandbox_session=sess,
+                )
+                self.assertEqual(ctrl.status, "partial")
+
+                # 2. Heavy OS fd 2 write does not deadlock.
+                fd2 = await tool.invoke_async(
+                    PythonAnalysisInput(code="import os\nos.write(2, b'E' * 100000)\nprint('fd2_ok')"),
+                    scope,
+                    slice_cache=cache,
+                    sandbox_session=sess,
+                )
+                self.assertEqual(fd2.status, "ok")
+                assert fd2.data is not None
+                self.assertIn("fd2_ok", fd2.data.stdout)
+
+                # 3. Switching slice closes stale sqlite3.Connection while keeping regular Python vars.
+                open_res = await tool.invoke_async(
+                    PythonAnalysisInput(
+                        code="import sqlite3\nconn = sqlite3.connect('/data/messages.sqlite3')\nkept = 42\nprint(conn.execute('select count(*) from messages').fetchone()[0])",
+                        max_messages=10,
+                    ),
+                    scope,
+                    slice_cache=cache,
+                    sandbox_session=sess,
+                )
+                self.assertEqual(open_res.status, "ok")
+                assert open_res.data is not None
+                self.assertEqual(open_res.data.stdout.strip(), "3")
+
+                stale_err = await tool.invoke_async(
+                    PythonAnalysisInput(
+                        code="print(conn.execute('select count(*) from messages').fetchone()[0])",
+                        max_messages=1,
+                    ),
+                    scope,
+                    slice_cache=cache,
+                    sandbox_session=sess,
+                )
+                self.assertEqual(stale_err.status, "error")
+                assert stale_err.error is not None
+                self.assertEqual(stale_err.error.code, "SANDBOX_SCRIPT_ERROR")
+                self.assertIn("closed database", stale_err.error.message.lower())
+
+                fresh_res = await tool.invoke_async(
+                    PythonAnalysisInput(
+                        code="import sqlite3\nprint(kept, sqlite3.connect('/data/messages.sqlite3').execute('select count(*) from messages').fetchone()[0])",
+                        max_messages=1,
+                    ),
+                    scope,
+                    slice_cache=cache,
+                    sandbox_session=sess,
+                )
+                self.assertEqual(fresh_res.status, "partial")
+                assert fresh_res.data is not None
+                self.assertEqual(fresh_res.data.stdout.strip(), "42 1")
+
+                await sess.aclose()
+                cache.close()
+                pool = runner._pool_for_current_loop()
+                if pool._refill_tasks:
+                    await asyncio.gather(*list(pool._refill_tasks))
+
+            with patch.dict(os.environ, {"STUB_DOCKER_LOG": str(log_path)}, clear=False):
+                asyncio.run(_loop1())
+                # Loop 1 is now closed; closing runner in Loop 2 must still destroy the warm container.
+                self.assertGreaterEqual(len(runner._all_pools), 1)
+                asyncio.run(runner.aclose())
+            self.assertEqual(len(runner._all_pools), 0)
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            run_count = sum(1 for ln in lines if ln.startswith("['run',"))
+            rm_count = sum(1 for ln in lines if ln.startswith("['rm', '-f',"))
+            self.assertGreaterEqual(run_count, 2)
+            self.assertEqual(rm_count, run_count)
 
 
 if __name__ == "__main__":

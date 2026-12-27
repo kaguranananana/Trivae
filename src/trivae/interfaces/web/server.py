@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from trivae.bootstrap.application import TrivaeApplication, create_application
+from trivae.capabilities.python_sandbox import aclose_sandbox_tool, warmup_sandbox_tool
 from trivae.config.dotenv import load_environment_file
 
 from .routes import create_api_router
@@ -56,7 +57,11 @@ def create_web_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if enable_warmup:
             application.warmup_background()
-        yield
+            warmup_sandbox_tool(application.capability_registry)
+        try:
+            yield
+        finally:
+            await aclose_sandbox_tool(application.capability_registry)
 
     app = FastAPI(title="Trivae Local Web", docs_url=None, redoc_url=None, lifespan=lifespan)
     allow_reveal = host in LOCAL_HOSTS

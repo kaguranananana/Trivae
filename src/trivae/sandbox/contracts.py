@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 DEFAULT_SANDBOX_IMAGE = "python:3.12-slim"
 DEFAULT_SANDBOX_DOCKER_BIN = "docker"
@@ -20,6 +21,10 @@ MIN_SANDBOX_PIDS_LIMIT = 8
 MAX_SANDBOX_PIDS_LIMIT = 256
 DEFAULT_SANDBOX_MAX_CONCURRENT = 2
 MAX_SANDBOX_MAX_CONCURRENT = 16
+DEFAULT_SANDBOX_WARM_POOL_SIZE = 0
+MAX_SANDBOX_WARM_POOL_SIZE = 8
+DEFAULT_SANDBOX_WARM_IDLE_SECONDS = 600.0
+MAX_SANDBOX_WARM_IDLE_SECONDS = 3600.0
 DEFAULT_SANDBOX_MAX_SLICE_MESSAGES = 50_000
 MAX_SANDBOX_SLICE_MESSAGES = 50_000
 MAX_SANDBOX_CODE_CHARS = 16_000
@@ -27,6 +32,8 @@ MAX_SANDBOX_STDOUT_CHARS = 24_000
 MAX_SANDBOX_STDERR_CHARS = 2_000
 MAX_SANDBOX_SUMMARY_STDOUT_CHARS = 1_000
 MAX_SANDBOX_VERIFIED_URLS = 100
+
+SandboxExecutionMode = Literal["ephemeral", "cold_start", "warm_pool", "session_reuse"]
 
 _RUNTIME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}$")
@@ -81,6 +88,8 @@ class SandboxConfig:
     pids_limit: int = DEFAULT_SANDBOX_PIDS_LIMIT
     max_slice_messages: int = DEFAULT_SANDBOX_MAX_SLICE_MESSAGES
     max_concurrent: int = DEFAULT_SANDBOX_MAX_CONCURRENT
+    warm_pool_size: int = DEFAULT_SANDBOX_WARM_POOL_SIZE
+    warm_idle_seconds: float = DEFAULT_SANDBOX_WARM_IDLE_SECONDS
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -156,6 +165,27 @@ class SandboxConfig:
                 "SANDBOX_CONFIG_ERROR",
                 f"sandbox max_concurrent must be in [1, {MAX_SANDBOX_MAX_CONCURRENT}]",
             )
+        if (
+            isinstance(self.warm_pool_size, bool)
+            or not isinstance(self.warm_pool_size, int)
+            or not (0 <= self.warm_pool_size <= MAX_SANDBOX_WARM_POOL_SIZE)
+        ):
+            raise SandboxError(
+                "SANDBOX_CONFIG_ERROR",
+                f"sandbox warm_pool_size must be in [0, {MAX_SANDBOX_WARM_POOL_SIZE}]",
+            )
+        if (
+            isinstance(self.warm_idle_seconds, bool)
+            or not isinstance(self.warm_idle_seconds, (int, float))
+            or not math.isfinite(self.warm_idle_seconds)
+            or self.warm_idle_seconds <= 0
+            or self.warm_idle_seconds > MAX_SANDBOX_WARM_IDLE_SECONDS
+        ):
+            raise SandboxError(
+                "SANDBOX_CONFIG_ERROR",
+                f"sandbox warm_idle_seconds must be in (0, {MAX_SANDBOX_WARM_IDLE_SECONDS}]",
+            )
+        object.__setattr__(self, "warm_idle_seconds", float(self.warm_idle_seconds))
 
     @property
     def runtime_label(self) -> str:
@@ -199,6 +229,16 @@ class SandboxConfig:
                 source.get("TRIVAE_SANDBOX_MAX_CONCURRENT"),
                 DEFAULT_SANDBOX_MAX_CONCURRENT,
             ),
+            warm_pool_size=_parse_int_env(
+                "TRIVAE_SANDBOX_WARM_POOL_SIZE",
+                source.get("TRIVAE_SANDBOX_WARM_POOL_SIZE"),
+                DEFAULT_SANDBOX_WARM_POOL_SIZE,
+            ),
+            warm_idle_seconds=_parse_float_env(
+                "TRIVAE_SANDBOX_WARM_IDLE_SECONDS",
+                source.get("TRIVAE_SANDBOX_WARM_IDLE_SECONDS"),
+                DEFAULT_SANDBOX_WARM_IDLE_SECONDS,
+            ),
         )
 
 
@@ -211,6 +251,7 @@ class SandboxExecutionOutput:
     stderr_truncated: bool
     duration_ms: float
     runtime: str
+    execution_mode: SandboxExecutionMode = "ephemeral"
 
 
 @dataclass(frozen=True)
@@ -234,6 +275,8 @@ class PythonAnalysisResult:
     exported_end_beijing: str | None = None
     slice_export_ms: float = 0.0
     slice_cache_hit: bool = False
+    execution_mode: SandboxExecutionMode = "ephemeral"
+    session_reused: bool = False
 
     @property
     def partial(self) -> bool:
@@ -250,6 +293,8 @@ class PythonAnalysisResult:
             "exit_code": self.exit_code,
             "duration_ms": round(self.duration_ms, 1),
             "runtime": self.runtime,
+            "execution_mode": self.execution_mode,
+            "session_reused": self.session_reused,
             "exported_messages": self.exported_messages,
             "total_matching_messages": self.total_matching_messages,
             "exported_forwarded_messages": self.exported_forwarded_messages,
@@ -265,6 +310,8 @@ class PythonAnalysisResult:
     def query_snapshot(self) -> dict[str, object]:
         snapshot: dict[str, object] = {
             "runtime": self.runtime,
+            "execution_mode": self.execution_mode,
+            "session_reused": self.session_reused,
             "exported_messages": self.exported_messages,
             "total_matching_messages": self.total_matching_messages,
             "exported_forwarded_messages": self.exported_forwarded_messages,
@@ -289,6 +336,8 @@ class PythonAnalysisResult:
             "exit_code": self.exit_code,
             "duration_ms": round(self.duration_ms, 1),
             "runtime": self.runtime,
+            "execution_mode": self.execution_mode,
+            "session_reused": self.session_reused,
             "exported_messages": self.exported_messages,
             "total_matching_messages": self.total_matching_messages,
             "exported_forwarded_messages": self.exported_forwarded_messages,

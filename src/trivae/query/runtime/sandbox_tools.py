@@ -90,7 +90,10 @@ class PythonAnalysisSDKToolAdapter:
                 tool_name="run_python_analysis",
                 build_request=_build,
                 invoke_async=True,
-                invoke_kwargs=lambda ctx: {"slice_cache": ctx.sandbox_slice_cache},
+                invoke_kwargs=lambda ctx: {
+                    "slice_cache": ctx.sandbox_slice_cache,
+                    "sandbox_session": ctx.sandbox_session,
+                },
             )
 
         _patch_schema_bound(

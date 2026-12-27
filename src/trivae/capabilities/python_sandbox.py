@@ -42,6 +42,7 @@ from trivae.sandbox.contracts import (
     SandboxError,
 )
 from trivae.sandbox.runner import DockerSandboxRunner
+from trivae.sandbox.session import RunSandboxSession
 from trivae.sandbox.slice_cache import SandboxSliceCache
 from trivae.sandbox.slice_export import export_scoped_sqlite_slice
 
@@ -158,6 +159,7 @@ class PythonAnalysisCapability:
         scope: ExecutionScope,
         *,
         slice_cache: SandboxSliceCache | None = None,
+        sandbox_session: RunSandboxSession | None = None,
     ) -> PythonAnalysisResult:
         if not isinstance(request, PythonAnalysisInput):
             raise CapabilityContractError("run_python_analysis received an invalid request type")
@@ -172,6 +174,11 @@ class PythonAnalysisCapability:
             else min(request.max_messages, config.max_slice_messages)
         )
 
+        async def _run_code(path: Path) -> Any:
+            if sandbox_session is not None:
+                return await self.runner.execute_in_session(sandbox_session, code=request.code, slice_path=path)
+            return await self.runner.execute(code=request.code, slice_path=path)
+
         slice_cache_hit = False
         if slice_cache is not None:
             try:
@@ -183,7 +190,7 @@ class PythonAnalysisCapability:
                 )
             except sqlite3.Error as exc:
                 raise SandboxError("SANDBOX_SLICE_ERROR", f"failed to export scoped slice: {exc}") from exc
-            output = await self.runner.execute(code=request.code, slice_path=exported.slice_path)
+            output = await _run_code(exported.slice_path)
         else:
             with tempfile.TemporaryDirectory(prefix="trivae-sbx-data-") as data_dir:
                 os.chmod(data_dir, 0o711)
@@ -199,7 +206,7 @@ class PythonAnalysisCapability:
                     )
                 except sqlite3.Error as exc:
                     raise SandboxError("SANDBOX_SLICE_ERROR", f"failed to export scoped slice: {exc}") from exc
-                output = await self.runner.execute(code=request.code, slice_path=exported.slice_path)
+                output = await _run_code(exported.slice_path)
 
         if output.exit_code != 0:
             raw_detail = (output.stderr or output.stdout).strip()
@@ -249,6 +256,8 @@ class PythonAnalysisCapability:
             exported_end_beijing=exported.exported_end_beijing,
             slice_export_ms=0.0 if slice_cache_hit else exported.export_duration_ms,
             slice_cache_hit=slice_cache_hit,
+            execution_mode=output.execution_mode,
+            session_reused=output.execution_mode == "session_reuse",
         )
 
 
@@ -296,6 +305,7 @@ class PythonAnalysisTool:
         *,
         trace_context: object | None = None,
         slice_cache: SandboxSliceCache | None = None,
+        sandbox_session: RunSandboxSession | None = None,
     ) -> ToolEnvelope:
         started = perf_counter()
         _emit_trace(
@@ -309,7 +319,9 @@ class PythonAnalysisTool:
         error_message: str | None = None
         failure_category = "sandbox"
         try:
-            result = await self.capability.execute_async(request, scope, slice_cache=slice_cache)
+            result = await self.capability.execute_async(
+                request, scope, slice_cache=slice_cache, sandbox_session=sandbox_session
+            )
         except CapabilityContractError as exc:
             error_code, error_message, failure_category = exc.error_code, str(exc), "contract"
         except SandboxError as exc:
@@ -387,6 +399,8 @@ class PythonAnalysisTool:
                 "status": status,
                 "error_code": None,
                 "runtime": result.runtime,
+                "execution_mode": result.execution_mode,
+                "session_reused": result.session_reused,
                 "container_exec_ms": round(result.duration_ms, 1),
                 "slice_export_ms": round(result.slice_export_ms, 1),
                 "slice_cache_hit": result.slice_cache_hit,
@@ -405,6 +419,8 @@ class PythonAnalysisTool:
             meta={
                 "truncated": result.truncated,
                 "runtime": result.runtime,
+                "execution_mode": result.execution_mode,
+                "session_reused": result.session_reused,
                 "duration_ms": round(result.duration_ms, 1),
                 "slice_export_ms": round(result.slice_export_ms, 1),
                 "slice_cache_hit": result.slice_cache_hit,
@@ -431,13 +447,27 @@ def register_sandbox_tool(
     )
 
 
-def is_sandbox_capability_ready(registry: CapabilityRegistry) -> bool:
+def _sandbox_runner(registry: CapabilityRegistry) -> DockerSandboxRunner | None:
     tool = registry.get("run_python_analysis")
-    capability = getattr(tool, "capability", None)
-    runner = getattr(capability, "runner", None)
-    if isinstance(runner, DockerSandboxRunner):
-        return runner.current_config().enabled
-    return False
+    runner = getattr(getattr(tool, "capability", None), "runner", None)
+    return runner if isinstance(runner, DockerSandboxRunner) else None
+
+
+def is_sandbox_capability_ready(registry: CapabilityRegistry) -> bool:
+    runner = _sandbox_runner(registry)
+    return runner.current_config().enabled if runner is not None else False
+
+
+def warmup_sandbox_tool(registry: CapabilityRegistry) -> None:
+    runner = _sandbox_runner(registry)
+    if runner is not None:
+        runner.start_warmup()
+
+
+async def aclose_sandbox_tool(registry: CapabilityRegistry) -> None:
+    runner = _sandbox_runner(registry)
+    if runner is not None:
+        await runner.aclose()
 
 
 def with_sandbox_capability(request: Any, registry: CapabilityRegistry) -> Any:

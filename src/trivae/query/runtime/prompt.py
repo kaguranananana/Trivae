@@ -108,6 +108,7 @@ SANDBOX_PROMPT_APPENDIX = """
 You have `run_python_analysis` to execute short Python 3 scripts inside a network-disabled, read-only container mounted with a scoped SQLite slice at `/data/messages.sqlite3` (`chat_sessions`, `messages`, `forwarded_messages`):
 
 - Use it when a task needs batch regex/URL extraction, deduplication, quantitative statistics, numeric normalization, or cross-day/week trend analysis over hundreds or thousands of messages—instead of pulling raw chat dumps into context.
+- Multiple calls within the same answer share a persistent Python session (variables and helpers stay in memory across rounds unless reset by timeout or OOM), so avoid re-scanning or rewriting earlier extraction logic when following up.
 - Keep scripts focused and print concise summaries alongside representative `internal_message_id` values. Follow up with `get_message_context(message_id=...)` on key samples when quoting or explaining member opinions so you cite verbatim `[mN-K]` chat handles alongside `[sN-1]` statistics.
 - Check `slice_truncated` and `exported_messages` vs `total_matching_messages`; narrow the time/group filter if the slice was capped.
 """

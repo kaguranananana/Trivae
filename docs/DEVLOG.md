@@ -4,6 +4,16 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-27 · Python 沙箱 2.0：预热容器池 + 单 Run 持久 Python 会话与开/关沙箱 A/B 评测
+
+- **架构升级（消除单次冷启 + 跨轮变量复用 + 跨请求严格物理隔离）**：
+  - **容器内常驻 Worker 协议**：新增 [worker.py](../src/trivae/sandbox/worker.py)（`python3 -I -u /sandbox/worker.py`），预导入常用标准库，通过复制独立 fd 0/1 并将 OS fd 0/1/2 重定向至 `/dev/null` 隔离用户脚本噪声与管道阻塞，以 NDJSON 帧收发请求/结果；维护持久 `namespace` 并在切换切片（`slice_changed=True`）时自动关闭旧 `sqlite3.Connection` 防止静默读旧 inode。
+  - **空白预热池 + 单 Run 持久会话**：新增 [session.py](../src/trivae/sandbox/session.py)（`SandboxSlot` / `WarmSandboxPool` / `RunSandboxSession`），与 [runner.py](../src/trivae/sandbox/runner.py) 共享 `_base_docker_flags()` 保持全部安全参数对等；每个槽位挂载专属 `:ro` 只读目录并通过原子硬链接零拷贝投放切片，预热池仅保留从未接触任何用户数据/代码的空白容器，Run 结束通过 [RuntimeContext.acleanup](../src/trivae/query/runtime/contracts.py) / [openai_adapter.py](../src/trivae/query/runtime/openai_adapter.py) 无条件 `docker rm -f` 销毁并异步补池；[server.py](../src/trivae/interfaces/web/server.py) `lifespan` 启动预热并在退场时清理，[application.py](../src/trivae/bootstrap/application.py) 与 `DockerSandboxRunner.aclose()` 支持跨事件循环回收防止 `onebot` 同步关闭泄漏容器。超时或 `SANDBOX_OOM` 时熔断销毁脏槽位，同 Run 下次调用自动透明换领新槽位。同步更新 [contracts.py](../src/trivae/sandbox/contracts.py)、[python_sandbox.py](../src/trivae/capabilities/python_sandbox.py)、[sandbox_tools.py](../src/trivae/query/runtime/sandbox_tools.py)、[prompt.py](../src/trivae/query/runtime/prompt.py)、[.env.example](../.env.example)、[configuration.md](guides/configuration.md) 与 [test_python_sandbox.py](../tests/test_python_sandbox.py)。
+- **实测基准与开/关沙箱 A/B 对照**：
+  - **真 Docker 延迟与安全压测（`n=5`）**：一次性冷启 `P50 = 495.2ms` → 预热池首调 `P50 = 42.1ms`（**11.8×**）→ 同 Run 会话续跑 `P50 = 1.2ms`（**412×**）；真容器验证 `uid=65534`、断网、只读切片、C 级 `fd 1` 噪声不破帧、64MB `SANDBOX_OOM` 后同 Run 自愈及 **0 孤儿容器**。
+  - **138 万行隔离快照开/关沙箱真实 A/B 评测（`deepseek-flash`，6 题 × 双组，对比成熟「混合检索 + 只读 SQL」基线）**：4 题大窗口抽取/统计任务总 Token **`325,937 → 237,958`（-27.0%）**（跨 5 群域名统计 **`147k → 49k`，-66.7%**、单群一周 GitHub 去重 **`90k → 51k`，-43.7%**），端到端总耗时 **`104.3s → 90.4s`（-13.3%）**，严格 `valid` **`3/4 → 4/4`**，客观仓库与 Top 10 域名召回率全部 **100%**；全部沙箱查询 **5/5 首调命中 `warm_pool`**、**10/10 续跑命中 `session_reuse`**（最低 `6.6ms`）。
+- **两轮 High 风险独立审查与验证**：`run-review.sh --deep` 5 分钟打印超时，改由独立只读 High 风险审查 Subagent 完成两轮审查——第 1 轮揪出 3 项 Important（6× 控制字符 JSON 膨胀超 512 KiB 帧限、`onebot`/跨循环 `aclose()` 漏清预热池、同 Run 切切片时旧 `sqlite3.Connection` 读旧 inode）与 2 项 Nit（`aclose()` 并发重入与 fd 2 写阻塞），全部根因修复并补回归；第 2 轮复审 **`No issues found.`**。全量验证：`uv run ruff check src tests`（0 错）、`uv run mypy`（208 文件 0 错）、全量 `pytest` 全绿（含 20 项沙箱与仓库护栏回归）。无数据库迁移；回滚方式：`git revert` 本提交或暂设 `TRIVAE_SANDBOX_WARM_POOL_SIZE=0` / `TRIVAE_SANDBOX_ENABLED=false` 并恢复云端旧版备份。
+
 ## 2026-12-27 · Python 沙箱真实 Trace 迭代加固（索引与 `ANALYZE`、Run 级切片复用、Schema/URL 上限对齐与全链路 Trace）
 
 - **真实 Trace 诊断（云端 `trace-0506b5ac419341549389b0d99cd60495` + 本地隔离 138 万行快照 6 场景 `deepseek-flash` 实测）**：

@@ -25,6 +25,7 @@ from trivae.capabilities.contracts import (
     SemanticSearchInput,
     ToolEnvelope,
 )
+from trivae.capabilities.python_sandbox import aclose_sandbox_tool
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.capabilities.scope import scope_filters
 from trivae.config.runtime_control import default_control_database_path
@@ -446,7 +447,10 @@ class TrivaeApplication:
         if self._closed:
             return
         self._closed = True
-        closers: list[Callable[[], object]] = [self._runtime_manager.aclose] + [
+        closers: list[Callable[[], object]] = [
+            self._runtime_manager.aclose,
+            lambda: aclose_sandbox_tool(self.capability_registry),
+        ] + [
             fn for target in (
                 self._lexical_index, self._semantic_index, self.conversation_store,
                 self.read_repository, self._import_diagnostics_reader, self._trace_store,
