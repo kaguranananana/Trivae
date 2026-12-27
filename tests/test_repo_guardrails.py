@@ -7,9 +7,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src" / "trivae"
+WEB_SRC_ROOT = REPO_ROOT / "web" / "src"
 TESTS_ROOT = REPO_ROOT / "tests"
 
 NEW_MODULE_LINE_LIMIT = 500
+WEB_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".vue", ".js", ".jsx")
 
 LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
     "src/trivae/query/runtime/openai_adapter.py": 930,
@@ -35,6 +37,31 @@ LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
     "src/trivae/observability/transcript.py": 600,
     "src/trivae/retrieval/semantic/builder.py": 600,
     "src/trivae/query/evidence/finalization.py": 600,
+    "web/src/App.vue": 769,
+    "web/src/components/admin/AdminGroupRow.vue": 520,
+    "web/src/components/admin/AdminModelsTab.vue": 1028,
+    "web/src/components/admin/AdminOverviewTab.vue": 686,
+    "web/src/components/chat/AssistantTurn.vue": 549,
+    "web/src/components/digest/DigestView.vue": 1032,
+    "web/src/stores/chat.ts": 773,
+}
+
+# 架构分层依赖禁飞名单：(源码路径前缀, 禁止引入的模块前缀, 违规原因)
+FORBIDDEN_IMPORTS: tuple[tuple[str, str, str], ...] = (
+    ("src/trivae/data/", "trivae.interfaces", "数据层禁止反向依赖接口层"),
+    ("src/trivae/data/", "trivae.query", "数据层禁止反向依赖查询编排层"),
+    ("src/trivae/data/", "trivae.evaluation", "数据层禁止反向依赖评测层"),
+    ("src/trivae/retrieval/", "trivae.interfaces", "检索层禁止反向依赖接口层"),
+    ("src/trivae/query/", "trivae.interfaces", "查询层禁止反向依赖接口层"),
+    ("src/trivae/query/", "trivae.evaluation", "查询层禁止反向依赖评测层"),
+    ("src/trivae/capabilities/", "trivae.interfaces", "能力工具层禁止反向依赖接口层"),
+)
+
+# 存量明确允许的尽力而为静默异常数量棘轮（只许降不许涨；预热/可选缓存/可选控制事件记录，新增须架构评审）
+SILENT_EXCEPT_LIMITS: dict[str, int] = {
+    "src/trivae/bootstrap/application.py": 2,
+    "src/trivae/capabilities/web_search.py": 1,
+    "src/trivae/interfaces/onebot_cli.py": 1,
 }
 
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -53,22 +80,139 @@ def _active_markdown_files() -> list[Path]:
     return [path for path in files if path.is_file()]
 
 
+def _iter_web_files() -> list[Path]:
+    if not WEB_SRC_ROOT.exists():
+        return []
+    return [
+        path
+        for path in sorted(WEB_SRC_ROOT.rglob("*"))
+        if path.is_file() and path.suffix in WEB_EXTENSIONS
+    ]
+
+
+def _module_name_for_path(path: Path) -> str:
+    rel = path.relative_to(REPO_ROOT / "src").with_suffix("")
+    parts = list(rel.parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _extract_imports(path: Path) -> list[tuple[int, str]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    current_mod = _module_name_for_path(path)
+    current_pkg = current_mod.rsplit(".", 1)[0] if "." in current_mod else ""
+    if path.name == "__init__.py":
+        current_pkg = current_mod
+
+    imports: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                base = node.module or ""
+            else:
+                pkg_parts = current_pkg.split(".") if current_pkg else []
+                trim = node.level - 1
+                prefix_parts = pkg_parts[: len(pkg_parts) - trim] if trim <= len(pkg_parts) else []
+                base = ".".join(prefix_parts + ([node.module] if node.module else []))
+            if base:
+                imports.append((node.lineno, base))
+                for alias in node.names:
+                    if alias.name != "*":
+                        imports.append((node.lineno, f"{base}.{alias.name}"))
+    return imports
+
+
+def _is_broad_exception_type(exc_type: ast.expr | None) -> bool:
+    if exc_type is None:
+        return True
+    if isinstance(exc_type, ast.Name):
+        return exc_type.id in {"Exception", "BaseException"}
+    if isinstance(exc_type, ast.Tuple):
+        return any(_is_broad_exception_type(elt) for elt in exc_type.elts)
+    return False
+
+
+def _is_silent_broad_except(handler: ast.ExceptHandler) -> bool:
+    if not _is_broad_exception_type(handler.type) or len(handler.body) != 1:
+        return False
+    stmt = handler.body[0]
+    if isinstance(stmt, ast.Pass):
+        return True
+    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis
+
+
 class RepoGuardrailsTests(unittest.TestCase):
     def test_production_modules_respect_line_limits(self) -> None:
         violations: list[str] = []
         existing_paths: set[str] = set()
 
-        for path in sorted(SRC_ROOT.rglob("*.py")):
+        for path in list(sorted(SRC_ROOT.rglob("*.py"))) + _iter_web_files():
             rel = path.relative_to(REPO_ROOT).as_posix()
             existing_paths.add(rel)
             line_count = len(path.read_text(encoding="utf-8").splitlines())
             limit = LEGACY_MODULE_LINE_LIMITS.get(rel, NEW_MODULE_LINE_LIMIT)
             if line_count > limit:
-                violations.append(f"{rel}: {line_count} lines > limit {limit}")
+                violations.append(
+                    f"{rel}: {line_count} lines > limit {limit} "
+                    "(请按垂直功能/职责拆模块，禁止拆成无内聚的 *_helpers 垃圾桶)"
+                )
 
         stale_exemptions = sorted(set(LEGACY_MODULE_LINE_LIMITS) - existing_paths)
         self.assertEqual(stale_exemptions, [], f"Remove deleted files from LEGACY_MODULE_LINE_LIMITS: {stale_exemptions}")
         self.assertEqual(violations, [], "Production module size guardrail failed:\n" + "\n".join(violations))
+
+    def test_import_boundaries(self) -> None:
+        violations: list[str] = []
+        for path in sorted(SRC_ROOT.rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            applicable = [rule for rule in FORBIDDEN_IMPORTS if rel.startswith(rule[0])]
+            if not applicable:
+                continue
+            reported: set[tuple[int, str]] = set()
+            for lineno, imported in _extract_imports(path):
+                for _, forbidden_prefix, reason in applicable:
+                    if (lineno, forbidden_prefix) in reported:
+                        continue
+                    if imported == forbidden_prefix or imported.startswith(f"{forbidden_prefix}."):
+                        reported.add((lineno, forbidden_prefix))
+                        violations.append(f"{rel}:{lineno} forbidden import `{imported}` — {reason}")
+        self.assertEqual(violations, [], "Architecture import boundary violated:\n" + "\n".join(violations))
+
+    def test_no_silent_broad_excepts(self) -> None:
+        violations: list[str] = []
+        stale_allowlist: list[str] = []
+        existing_paths: set[str] = set()
+        for path in sorted(SRC_ROOT.rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            existing_paths.add(rel)
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            hits = [
+                node.lineno
+                for node in ast.walk(tree)
+                if isinstance(node, ast.ExceptHandler) and _is_silent_broad_except(node)
+            ]
+            allowed = SILENT_EXCEPT_LIMITS.get(rel, 0)
+            if len(hits) > allowed:
+                lines = ", ".join(str(lineno) for lineno in hits)
+                violations.append(
+                    f"{rel}: {len(hits)} silent broad excepts (lines {lines}) > limit {allowed}"
+                )
+            elif allowed > 0 and len(hits) < allowed:
+                stale_allowlist.append(f"{rel}: actual {len(hits)} < limit {allowed}")
+
+        stale_allowlist.extend(
+            f"{rel}: deleted" for rel in sorted(set(SILENT_EXCEPT_LIMITS) - existing_paths)
+        )
+        self.assertEqual(
+            stale_allowlist,
+            [],
+            "Tighten or remove obsolete entries in SILENT_EXCEPT_LIMITS:\n" + "\n".join(stale_allowlist),
+        )
+        self.assertEqual(violations, [], "Silent exception swallowing detected:\n" + "\n".join(violations))
 
     def test_no_testcase_subclass_inheritance_across_tests(self) -> None:
         class_defs: list[tuple[str, int, str, list[str]]] = []

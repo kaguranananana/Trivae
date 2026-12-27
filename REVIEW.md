@@ -18,8 +18,8 @@
 
 | 风险 | 范围 | 验证通过后 |
 | --- | --- | --- |
-| High | `src/trivae/auth/`、`src/trivae/data/`、`src/trivae/evaluation/`、`src/trivae/config/`、`config/models.yaml`、`.github/workflows/`、`AGENTS.md`、`REVIEW.md`、`.codex/`、`.agents/` | `~/.agents/skills/codex-review/run-review.sh --deep` |
-| Medium | 常规生产代码、`web/`、`scripts/`、契约文档及其他非低风险改动 | `~/.agents/skills/codex-review/run-review.sh` |
+| High | `src/trivae/auth/`、`src/trivae/data/`、`src/trivae/evaluation/`、`src/trivae/config/`、`config/models.yaml`、`tests/test_repo_guardrails.py`、`.github/workflows/`、`AGENTS.md`、`REVIEW.md`、`.codex/`、`.agents/` | `~/.agents/skills/code-review/run-review.sh --deep` |
+| Medium | 常规生产代码、`web/`、`scripts/`、契约文档及其他非低风险改动 | `~/.agents/skills/code-review/run-review.sh` |
 | Low | 非契约文档、README、纯注释或文案、仅补单测、局部无行为变化整理 | 可直接交付 |
 
 ## 3. 审查范围

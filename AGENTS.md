@@ -1,10 +1,5 @@
-# Trivae 开发约定
+# Trivae
 
-- 开工先读 [项目状态](docs/PROJECT_STATUS.md)，按需查 [开发日志](docs/DEVLOG.md)。以当前源码、`config/models.yaml` 和运行环境为准。实质开发、排障或评测后在日志顶部简记结果，契约变化时同步[现行文档](docs/README.md)，历史留在 Git。
-- 先复现再修根因，优先删减和复用。每条规则由一处维护，确定性约束落在代码、类型、Lint 或行为测试中，避免用 Prompt 补漏。
-- 面向更强模型设计底座：每次修复或新增功能前，先检验未来模型变强后该改动是否仍干净通用、会不会变成冗余或束缚；优先修底层瓶颈、提供诚实信息与正交接口，不为迁就弱模型硬加干预或特化补丁。
-- 评测只用 `trivae eval run` 或 `EvaluationWorkspace` 隔离。禁止触碰线上库、清理 master freeze 或现行评测结果。不可逆线上操作、大批量付费评测或重大产品方向变更须先确认。
-- 交付前按 [verify-trivae](.agents/skills/verify-trivae/SKILL.md) 验证。Web 交互按受影响页面跑浏览器并逐张看对应截图，查询链路须跑已授权的真实模型冒烟。再按 [REVIEW.md](REVIEW.md) 最高风险级别完成审查。
-- 重实验或跨多步大改动用 `exp/` 或 `feat/` 分支。只暂存本任务文件，禁用 `git add .`、`--amend`、`--force`。验证与审查通过后直接提交推送，用户另有要求时遵从。
-- 用户已授权 Codex 在本项目完成可上线的改动后自动部署。验证和审查通过后，将本任务已验收的提交合入并推送 `main`，随即发布到现有 Trivae 云端，无需另行确认。用户明确暂缓时遵从。纯文档、测试、项目指令和未验收实验不触发发布。不可逆线上操作仍须先确认。
-- 发布前核对线上版本与待发布差异，避免捎带无关改动。只更新受影响的应用文件，保留可恢复的旧版和线上配置。避开运行中的索引任务和查询。发布后核对文件、Web 就绪状态与 OneBot 连接，失败时恢复旧版并复查。
+- **文档**：状态看 [PROJECT_STATUS.md](docs/PROJECT_STATUS.md)，配置以 `config/models.yaml` 为准；实质改动后在 [DEVLOG.md](docs/DEVLOG.md) 顶部简记，契约变更同步[现行文档](docs/README.md)。
+- **验证与评测**：评测用 `trivae eval run` 或 `EvaluationWorkspace` 隔离（不动 master freeze）；交付前按 [verify-trivae](.agents/skills/verify-trivae/SKILL.md) 验证，按 [REVIEW.md](REVIEW.md) 审查。
+- **发布授权**：验收通过后可合入推送 `main`；仅可上线改动同步发布云端（纯文档/测试/指令不触发），发布前避开运行中任务并保留可回滚旧版，发布后核对 Web 就绪与 OneBot 连接。
