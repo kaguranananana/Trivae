@@ -736,6 +736,10 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
     def fast_completion_reasoning_effort(self) -> ReasoningEffort | Literal["none"] | None:
         if self._provider_name == "deepseek" and self._model_name == "deepseek-flash":
             return "none"
+        supported = () if self._runtime_settings is None else self._runtime_settings.supported_reasoning_efforts
+        for candidate in ("none", "minimal", "low"):
+            if candidate in supported:
+                return candidate
         return self._resolved_reasoning_effort()
 
     def _resolved_reasoning_effort(self) -> ReasoningEffort | None:

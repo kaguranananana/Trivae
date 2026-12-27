@@ -1715,3 +1715,37 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
     resumed = Mock(return_value=json.dumps({"items": [_item("m1")]}, ensure_ascii=False))
     final_report = asyncio.run(DigestGenerator(resumed).generate(snap2, out_synth, run_id="synth-exhaust", resume=True))
     assert resumed.call_count == 1 and len(final_report["items"]) == 1
+
+
+def test_fast_completion_reasoning_effort_uses_lowest_declared_capability() -> None:
+    from trivae.config.settings import ModelSettings
+    from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+    def _effort_for(
+        *,
+        provider: str = "openai-compatible",
+        model_name: str = "custom-flash",
+        supported: tuple[str, ...] = (),
+        configured: str | None = None,
+    ) -> str | None:
+        settings = ModelSettings(
+            api_key="test-key",
+            base_url="https://example.com/v1",
+            provider=provider,
+            model_name=model_name,
+            max_turns=4,
+            model_context_window_tokens=128_000,
+            reasoning_effort=configured,
+            supported_reasoning_efforts=supported,
+        )
+        adapter = OpenAIAgentsRuntimeAdapter(settings=settings)
+        return adapter.fast_completion_reasoning_effort()
+
+    assert _effort_for(supported=("none", "low", "high")) == "none"
+    assert _effort_for(supported=("none", "low", "high"), configured="high") == "none"
+    assert _effort_for(supported=("minimal", "low", "high")) == "minimal"
+    assert _effort_for(supported=("low", "high")) == "low"
+    assert _effort_for(supported=("high", "max"), configured="high") == "high"
+    assert _effort_for(supported=(), configured="low") == "low"
+    assert _effort_for(supported=()) is None
+    assert _effort_for(provider="deepseek", model_name="deepseek-flash", supported=("low", "high")) == "none"

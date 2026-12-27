@@ -8,6 +8,6 @@ Type=oneshot
 WorkingDirectory=/opt/trivae
 EnvironmentFile=/opt/trivae/.env
 ExecStart=/opt/trivae/.venv/bin/python -m trivae digest run --database /opt/trivae/data/trivae.sqlite3 --output-dir /opt/trivae/data/digests --mail-env-file /opt/trivae/.env.digest --scheduled-hour 22
-TimeoutStartSec=900
+TimeoutStartSec=3600
 Nice=10
 IOSchedulingClass=idle
