@@ -1,0 +1,632 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from trivae.bootstrap.application import create_application
+from trivae.capabilities.contracts import ExecutionScope, GetMessageContextInput, ToolEnvelope
+from trivae.capabilities.python_sandbox import (
+    PythonAnalysisCapability,
+    PythonAnalysisInput,
+    PythonAnalysisTool,
+    register_sandbox_tool,
+    with_sandbox_capability,
+)
+from trivae.capabilities.registry import CapabilityRegistry
+from trivae.data.storage.sqlite import SQLiteCanonicalStore
+from trivae.data.storage.sqlite_forward import FORWARDED_SCHEMA_SQL
+from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
+from trivae.interfaces.onebot_group_reply import _GROUP_FULL_CAPABILITIES
+from trivae.query.contracts import DEFAULT_AVAILABLE_CAPABILITIES, QueryRequest
+from trivae.query.evidence.finalization import finalize_answer
+from trivae.query.evidence.models import StructuredSource
+from trivae.query.evidence.projection import project_tool_result_for_model
+from trivae.query.evidence.tool_records import build_tool_result_record
+from trivae.query.evidence.types import AnswerFinalizationError
+from trivae.query.evidence.zero_result import classify_empty_result
+from trivae.query.runtime.prompt import SYSTEM_PROMPT, build_system_prompt
+from trivae.query.runtime.sandbox_tools import PythonAnalysisSDKToolAdapter
+from trivae.retrieval.structured import ScopeFilters
+from trivae.sandbox.contracts import SandboxConfig, SandboxError
+from trivae.sandbox.runner import DockerSandboxRunner
+from trivae.sandbox.slice_export import export_scoped_sqlite_slice
+from trivae.web_search.client import WebSearchHit, WebSearchResult
+
+_STUB_DOCKER_SCRIPT = f"""#!{sys.executable}
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = os.environ.get("STUB_DOCKER_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(repr(args) + "\\n")
+
+if args and args[0] == "rm":
+    sys.exit(0)
+
+if not args or args[0] != "run":
+    sys.stderr.write("docker: unsupported command\\n")
+    sys.exit(125)
+
+if os.environ.get("STUB_DOCKER_FAIL_DAEMON") == "1":
+    sys.stderr.write("docker: Cannot connect to the Docker daemon.\\n")
+    sys.exit(125)
+
+slice_host = None
+script_host = None
+i = 1
+while i < len(args):
+    if args[i] == "-v" and i + 1 < len(args):
+        spec = args[i + 1]
+        host, container, *_ = spec.split(":")
+        if container == "/data/messages.sqlite3":
+            slice_host = host
+        elif container == "/sandbox/script.py":
+            script_host = host
+        i += 2
+        continue
+    i += 1
+
+assert slice_host and script_host, f"missing mounts in {{args!r}}"
+env = dict(os.environ)
+env["TRIVAE_DB_PATH"] = slice_host
+code = Path(script_host).read_text(encoding="utf-8").replace("/data/messages.sqlite3", slice_host)
+completed = subprocess.run([sys.executable, "-I", "-c", code], env=env)
+sys.exit(completed.returncode)
+"""
+
+
+def _seed_canonical_db(db_path: Path) -> None:
+    with SQLiteCanonicalStore(db_path):
+        pass
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO sources(source_id, adapter, format_version, file_name, platform, external_chat_id, chat_name, created_at) "
+            "VALUES ('src:1', 'test', '1', 'test.json', 'qq', '100', 'AI技术群', '2026-12-24T00:00:00Z')"
+        )
+        conn.executemany(
+            "INSERT INTO chat_sessions(session_id, platform, external_chat_id, name, chat_type) VALUES (?, 'qq', ?, ?, 'group')",
+            [
+                ("qq:100", "100", "AI技术群"),
+                ("qq:200", "200", "私密群"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO users(user_id, platform, platform_user_id, platform_uin, display_name) VALUES (?, 'qq', ?, ?, ?)",
+            [
+                ("qq:user:1", "u1", "10001", "Alice"),
+                ("qq:user:2", "u2", "10002", "Bob"),
+                ("qq:user:9", "u9", "10009", "Eve"),
+            ],
+        )
+        rows = [
+            (
+                "qq:100:m1", "qq:100", "qq", "s1", 1, 1_766_500_000_000, "text",
+                "刚试了 https://github.com/foo/bar?tab=readme 挺好用",
+                "qq:user:1", "u1", "10001", "Alice", None, 0, 0, "src:1", 1,
+            ),
+            (
+                "qq:100:m2", "qq:100", "qq", "s2", 2, 1_766_500_060_000, "text",
+                "我也提了 PR https://github.com/foo/bar/issues/42 还有 https://github.com/baz/qux",
+                "qq:user:2", "u2", "10002", "Bob", "s1", 0, 0, "src:1", 2,
+            ),
+            (
+                "qq:100:m3", "qq:100", "qq", "s3", 3, 1_766_500_120_000, "text",
+                "未来边界消息 https://github.com/future/secret",
+                "qq:user:1", "u1", "10001", "Alice", None, 0, 0, "src:1", 3,
+            ),
+            (
+                "qq:200:secret", "qq:200", "qq", "s9", 1, 1_766_500_030_000, "text",
+                "其他群机密 https://github.com/private/leak",
+                "qq:user:9", "u9", "10009", "Eve", None, 0, 0, "src:1", 4,
+            ),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO messages(
+                internal_message_id, session_id, platform, source_message_id, seq, timestamp,
+                message_type, content_text, sender_user_id, sender_platform_id, sender_uin,
+                sender_name, reply_to_source_message_id, recalled, system,
+                canonical_source_id, canonical_source_record_index,
+                content_json, raw_payload_json, canonical_projection_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', '{}')
+            """,
+            rows,
+        )
+        conn.execute(FORWARDED_SCHEMA_SQL)
+        conn.executemany(
+            """
+            INSERT INTO forwarded_messages(
+                internal_message_id, session_id, source_message_id, sender_user_id, sender_platform_id,
+                sender_uin, sender_name, timestamp, seq, message_type, content_text,
+                reply_to_source_message_id, recalled, system, root_message_id, parent_message_id,
+                path, original_timestamp, source_file, source_record_index, unexpanded_forward_paths_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]')
+            """,
+            [
+                (
+                    "qq:100:m1#fwd/0", "qq:100", "f1", "qq:user:2", "u2", "10002", "Bob",
+                    1_766_500_010_000, 1, "text", "转发推荐 https://github.com/foo/bar",
+                    None, 0, 0, "qq:100:m1", "qq:100:m1", "0", 1_766_499_000_000, "test.json", 1,
+                ),
+                (
+                    "qq:200:secret#fwd/0", "qq:200", "f9", "qq:user:9", "u9", "10009", "Eve",
+                    1_766_500_030_000, 1, "text", "跨群转发 https://github.com/private/leak",
+                    None, 0, 0, "qq:200:secret", "qq:200:secret", "0", 1_766_499_000_000, "test.json", 4,
+                ),
+            ],
+        )
+        conn.commit()
+
+
+def _write_stub_docker(directory: Path) -> Path:
+    stub = directory / "docker-stub"
+    stub.write_text(_STUB_DOCKER_SCRIPT, encoding="utf-8")
+    os.chmod(stub, 0o755)
+    return stub
+
+
+class PythonSandboxTests(unittest.TestCase):
+    def test_sandbox_config_validation_and_env_parsing(self) -> None:
+        default_cfg = SandboxConfig.from_env({})
+        self.assertFalse(default_cfg.enabled)
+        self.assertIsNone(default_cfg.runtime)
+        self.assertEqual(default_cfg.runtime_label, "docker")
+
+        gvisor_cfg = SandboxConfig.from_env(
+            {
+                "TRIVAE_SANDBOX_ENABLED": "true",
+                "TRIVAE_SANDBOX_RUNTIME": "runsc",
+                "TRIVAE_SANDBOX_MEMORY_MB": "512",
+                "TRIVAE_SANDBOX_CPUS": "1.0",
+                "TRIVAE_SANDBOX_TIMEOUT_SECONDS": "15",
+                "TRIVAE_SANDBOX_PIDS_LIMIT": "64",
+                "TRIVAE_SANDBOX_MAX_SLICE_MESSAGES": "30000",
+            }
+        )
+        self.assertTrue(gvisor_cfg.enabled)
+        self.assertEqual(gvisor_cfg.runtime, "runsc")
+        self.assertEqual(gvisor_cfg.runtime_label, "docker:runsc")
+        self.assertEqual(gvisor_cfg.memory_mb, 512)
+        self.assertEqual(gvisor_cfg.max_slice_messages, 30000)
+
+        for bad_kwargs in (
+            {"runtime": "--privileged"},
+            {"image": "-evil"},
+            {"timeout_seconds": 0},
+            {"memory_mb": 16},
+            {"cpus": 0},
+            {"pids_limit": 2},
+            {"max_slice_messages": 100_001},
+        ):
+            with self.assertRaises(SandboxError):
+                SandboxConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+        with self.assertRaises(SandboxError):
+            SandboxConfig.from_env({"TRIVAE_SANDBOX_ENABLED": "maybe"})
+
+    def test_scoped_slice_enforces_group_time_truncation_and_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+
+            slice_path = root / "slice.sqlite3"
+            exported = export_scoped_sqlite_slice(
+                db_path,
+                slice_path,
+                ScopeFilters(
+                    session_ids=("qq:100",),
+                    start_timestamp=1_766_500_000_000,
+                    end_timestamp=1_766_500_120_000,
+                ),
+                max_messages=10,
+            )
+            self.assertEqual(exported.exported_messages, 2)
+            self.assertEqual(exported.total_matching_messages, 2)
+            self.assertEqual(exported.exported_forwarded_messages, 1)
+            self.assertEqual(exported.total_matching_forwarded_messages, 1)
+            self.assertFalse(exported.slice_truncated)
+            self.assertEqual(stat.S_IMODE(slice_path.stat().st_mode), 0o444)
+            self.assertFalse(slice_path.with_name(slice_path.name + "-wal").exists())
+
+            with closing(sqlite3.connect(f"file:{slice_path}?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                sessions = [r["session_id"] for r in conn.execute("SELECT session_id FROM chat_sessions")]
+                msgs = [dict(r) for r in conn.execute("SELECT internal_message_id, session_name, timestamp_beijing FROM messages ORDER BY timestamp ASC")]
+                fwds = [r["internal_message_id"] for r in conn.execute("SELECT internal_message_id FROM forwarded_messages")]
+                self.assertEqual(sessions, ["qq:100"])
+                self.assertEqual([m["internal_message_id"] for m in msgs], ["qq:100:m1", "qq:100:m2"])
+                self.assertEqual(msgs[0]["session_name"], "AI技术群")
+                self.assertRegex(msgs[0]["timestamp_beijing"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+                self.assertEqual(fwds, ["qq:100:m1#fwd/0"])
+
+            capped_path = root / "capped.sqlite3"
+            capped = export_scoped_sqlite_slice(
+                db_path,
+                capped_path,
+                ScopeFilters(session_ids=("qq:100",)),
+                max_messages=2,
+            )
+            self.assertEqual(capped.exported_messages, 2)
+            self.assertEqual(capped.total_matching_messages, 3)
+            self.assertTrue(capped.slice_truncated)
+            with closing(sqlite3.connect(f"file:{capped_path}?mode=ro", uri=True)) as conn:
+                ids = [r[0] for r in conn.execute("SELECT internal_message_id FROM messages ORDER BY rowid ASC")]
+                self.assertEqual(ids, ["qq:100:m2", "qq:100:m3"])
+
+    def test_docker_command_includes_hardening_and_gvisor_runtime(self) -> None:
+        cfg = SandboxConfig(
+            enabled=True,
+            image="python:3.12-slim",
+            runtime="runsc",
+            memory_mb=256,
+            cpus=0.5,
+            pids_limit=32,
+        )
+        runner = DockerSandboxRunner(cfg)
+        cmd = runner.build_command(
+            container_name="trivae-sbx-test",
+            slice_path=Path("/tmp/a/messages.sqlite3"),
+            script_path=Path("/tmp/b/script.py"),
+            config=cfg,
+        )
+        self.assertEqual(cmd[:5], ["docker", "run", "--rm", "--name", "trivae-sbx-test"])
+        self.assertIn("--runtime", cmd)
+        self.assertEqual(cmd[cmd.index("--runtime") + 1], "runsc")
+        self.assertEqual(cmd[cmd.index("--network") + 1], "none")
+        self.assertIn("--read-only", cmd)
+        self.assertEqual(cmd[cmd.index("--tmpfs") + 1], "/tmp:rw,noexec,nosuid,size=64m")
+        self.assertEqual(cmd[cmd.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(cmd[cmd.index("--security-opt") + 1], "no-new-privileges:true")
+        self.assertEqual(cmd[cmd.index("--user") + 1], "65534:65534")
+        self.assertEqual(cmd[cmd.index("--memory") + 1], "256m")
+        self.assertEqual(cmd[cmd.index("--memory-swap") + 1], "256m")
+        self.assertEqual(cmd[cmd.index("--pids-limit") + 1], "32")
+        self.assertIn("/tmp/a/messages.sqlite3:/data/messages.sqlite3:ro", cmd)
+        self.assertIn("/tmp/b/script.py:/sandbox/script.py:ro", cmd)
+        self.assertEqual(cmd[-3:], ["python3", "-I", "/sandbox/script.py"])
+
+    def test_end_to_end_github_aggregation_grounding_and_scope_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            repo = SQLiteCanonicalReadRepository(db_path)
+
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), runtime="runsc", timeout_seconds=5.0)
+            capability = PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(cfg))
+            tool = PythonAnalysisTool(capability)
+
+            scope = ExecutionScope(
+                allowed_session_ids=("qq:100",),
+                start_timestamp=1_766_500_000_000,
+                end_timestamp=1_766_500_120_000,
+            )
+
+            out_of_scope = tool.invoke(
+                PythonAnalysisInput(code="print('hi')", session_ids=("qq:200",)),
+                scope,
+            )
+            self.assertEqual(out_of_scope.status, "error")
+            self.assertIsNotNone(out_of_scope.error)
+            assert out_of_scope.error is not None
+            self.assertEqual(out_of_scope.error.code, "SCOPE_VIOLATION")
+
+            script = """
+import collections, json, os, re, sqlite3
+conn = sqlite3.connect(f"file:{os.environ['TRIVAE_DB_PATH']}?mode=ro", uri=True)
+pattern = re.compile(r"https://github\\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+counts = collections.Counter()
+samples = {}
+for table in ("messages", "forwarded_messages"):
+    for mid, text in conn.execute(f"SELECT internal_message_id, content_text FROM {table}"):
+        for repo_name in set(pattern.findall(text or "")):
+            counts[repo_name] += 1
+            samples.setdefault(repo_name, []).append(mid)
+print(json.dumps({"top": counts.most_common(), "samples": samples}, ensure_ascii=False))
+"""
+            envelope = tool.invoke(PythonAnalysisInput(code=script), scope)
+            self.assertEqual(envelope.status, "ok")
+            self.assertIsNotNone(envelope.data)
+            payload = envelope.to_dict()["data"]
+            assert isinstance(payload, dict)
+            entry = payload["analysis"][0]
+            parsed = json.loads(entry["stdout"])
+            self.assertEqual(parsed["top"], [["foo/bar", 3], ["baz/qux", 1]])
+            self.assertNotIn("private/leak", dict(parsed["top"]))
+            self.assertNotIn("future/secret", dict(parsed["top"]))
+
+            record = build_tool_result_record(
+                run_id="run-1",
+                tool_call_id="run-1/1",
+                tool_result_id="res-1",
+                tool_name="run_python_analysis",
+                envelope=envelope,
+                scope=scope,
+            )
+            projected = project_tool_result_for_model(envelope, record, token_budget=2000)
+            proj_data = projected["data"]
+            assert isinstance(proj_data, dict)
+            self.assertEqual(proj_data["analysis"][0]["source_id"], "s1-1")
+            self.assertIsNone(classify_empty_result((record,)))
+
+            long_env = tool.invoke(PythonAnalysisInput(code="print('X' * 4000)"), scope)
+            long_rec = build_tool_result_record(
+                run_id="run-1",
+                tool_call_id="run-1/2",
+                tool_result_id="res-2",
+                tool_name="run_python_analysis",
+                envelope=long_env,
+                scope=scope,
+            )
+            tight = project_tool_result_for_model(long_env, long_rec, token_budget=500)
+            self.assertTrue(tight["model_projection"]["truncated"])  # type: ignore[index]
+            tight_data = tight["data"]
+            assert isinstance(tight_data, dict)
+            self.assertIn("预算截断", tight_data["analysis"][0]["stdout"])
+
+            artifact = finalize_answer(
+                "本周 `foo/bar` 被提及 3 次，`baz/qux` 被提及 1 次 [s1-1]。",
+                run_id="run-1",
+                tool_results=(record,),
+                scope=scope,
+            )
+            self.assertEqual(len(artifact.citation_bindings), 1)
+            src_ref = artifact.evidence_items[0].sources[0].reference
+            self.assertIsInstance(src_ref, StructuredSource)
+            assert isinstance(src_ref, StructuredSource)
+            self.assertEqual(src_ref.locator, "analysis[0]")
+
+            with self.assertRaises(AnswerFinalizationError):
+                finalize_answer(
+                    "编造引用 [s1-9]。",
+                    run_id="run-1",
+                    tool_results=(record,),
+                    scope=scope,
+                )
+
+            sdk_registry = CapabilityRegistry()
+            sdk_registry.register(tool)
+            sdk_tool = PythonAnalysisSDKToolAdapter(sdk_registry).as_sdk_tool()
+            self.assertEqual(sdk_tool.name, "run_python_analysis")
+            self.assertIn("code", sdk_tool.params_json_schema["properties"])
+
+    def test_script_error_daemon_error_and_timeout_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            log_path = root / "docker.log"
+            repo = SQLiteCanonicalReadRepository(db_path)
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=0.4)
+            tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(cfg)))
+
+            with patch.dict(os.environ, {"STUB_DOCKER_LOG": str(log_path)}, clear=False):
+                bad_script = tool.invoke(PythonAnalysisInput(code="raise ValueError('boom')"), scope)
+                self.assertEqual(bad_script.status, "error")
+                assert bad_script.error is not None
+                self.assertEqual(bad_script.error.code, "SANDBOX_SCRIPT_ERROR")
+                self.assertIn("boom", bad_script.error.message)
+
+                timed_out = tool.invoke(PythonAnalysisInput(code="import time; time.sleep(5)"), scope)
+                self.assertEqual(timed_out.status, "error")
+                assert timed_out.error is not None
+                self.assertEqual(timed_out.error.code, "SANDBOX_TIMEOUT")
+                logged = log_path.read_text(encoding="utf-8")
+                self.assertIn("'rm', '-f', 'trivae-sbx-", logged)
+
+                with patch.dict(os.environ, {"STUB_DOCKER_FAIL_DAEMON": "1"}, clear=False):
+                    daemon_err = tool.invoke(PythonAnalysisInput(code="print(1)"), scope)
+                    self.assertEqual(daemon_err.status, "error")
+                    assert daemon_err.error is not None
+                    self.assertEqual(daemon_err.error.code, "SANDBOX_UNAVAILABLE")
+
+            missing_cfg = SandboxConfig(enabled=True, docker_bin="/nonexistent/docker-missing")
+            missing_tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(missing_cfg)))
+            missing = missing_tool.invoke(PythonAnalysisInput(code="print(1)"), scope)
+            self.assertEqual(missing.status, "error")
+            assert missing.error is not None
+            self.assertEqual(missing.error.code, "SANDBOX_UNAVAILABLE")
+
+            huge_cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=5.0)
+            huge_tool = PythonAnalysisTool(PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(huge_cfg)))
+            huge = huge_tool.invoke(PythonAnalysisInput(code="print('A' * 100000)"), scope)
+            self.assertEqual(huge.status, "partial")
+            self.assertTrue(huge.meta["truncated"])
+
+    def test_gating_respects_env_flag_qq_whitelist_and_prompt_stability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            repo = SQLiteCanonicalReadRepository(db_path)
+            registry = CapabilityRegistry()
+            register_sandbox_tool(registry, db_path, repo)
+
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+            eval_req = QueryRequest(query="统计链接", scope=scope, available_capabilities=DEFAULT_AVAILABLE_CAPABILITIES)
+            web_req = QueryRequest(
+                query="统计链接",
+                scope=scope,
+                available_capabilities=DEFAULT_AVAILABLE_CAPABILITIES,
+                sandbox_enabled=True,
+            )
+            qq_req = QueryRequest(
+                query="统计链接",
+                scope=scope,
+                available_capabilities=_GROUP_FULL_CAPABILITIES,
+                sandbox_enabled=True,
+            )
+
+            with patch.dict(os.environ, {"TRIVAE_SANDBOX_ENABLED": "false"}, clear=False):
+                self.assertNotIn("run_python_analysis", with_sandbox_capability(web_req, registry).available_capabilities)
+                self.assertEqual(build_system_prompt(DEFAULT_AVAILABLE_CAPABILITIES), SYSTEM_PROMPT)
+
+            with patch.dict(os.environ, {"TRIVAE_SANDBOX_ENABLED": "true"}, clear=False):
+                self.assertNotIn("run_python_analysis", with_sandbox_capability(eval_req, registry).available_capabilities)
+                enabled_req = with_sandbox_capability(web_req, registry)
+                self.assertIn("run_python_analysis", enabled_req.available_capabilities)
+                self.assertNotIn("run_python_analysis", with_sandbox_capability(qq_req, registry).available_capabilities)
+                prompt = build_system_prompt(enabled_req.available_capabilities)
+                self.assertIn("run_python_analysis", prompt)
+                self.assertIn("/data/messages.sqlite3", prompt)
+
+            app = create_application(db_path)
+            try:
+                self.assertIsNotNone(app.capability_registry.get("run_python_analysis"))
+                ctx_env = app.capability_registry.invoke(
+                    "get_message_context",
+                    GetMessageContextInput(message_id="qq:100:m1", context_before=0, context_after=0),
+                    scope,
+                )
+                self.assertEqual(ctx_env.status, "ok")
+            finally:
+                app.close()
+
+    def test_cancellation_triggers_container_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            log_path = root / "cancel.log"
+            slice_path = root / "slice.sqlite3"
+            export_scoped_sqlite_slice(db_path, slice_path, ScopeFilters(session_ids=("qq:100",)), max_messages=10)
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=10.0)
+            runner = DockerSandboxRunner(cfg)
+
+            async def _run_and_cancel() -> None:
+                task = asyncio.create_task(runner.execute(code="import time; time.sleep(5)", slice_path=slice_path))
+                await asyncio.sleep(0.15)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+            with patch.dict(os.environ, {"STUB_DOCKER_LOG": str(log_path)}, clear=False):
+                asyncio.run(_run_and_cancel())
+            self.assertIn("'rm', '-f', 'trivae-sbx-", log_path.read_text(encoding="utf-8"))
+
+    def test_review_regressions_single_sided_bounds_web_url_intersection_stderr_budget_and_slice_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            stub_docker = _write_stub_docker(root)
+            repo = SQLiteCanonicalReadRepository(db_path)
+
+            cfg = SandboxConfig(
+                enabled=True,
+                docker_bin=str(stub_docker),
+                timeout_seconds=5.0,
+                max_slice_messages=35_000,
+            )
+            capability = PythonAnalysisCapability(db_path, repo, DockerSandboxRunner(cfg))
+            tool = PythonAnalysisTool(capability)
+            scope = ExecutionScope(
+                allowed_session_ids=("qq:100",),
+                start_timestamp=1_766_500_000_000,
+                end_timestamp=1_766_500_120_000,
+            )
+
+            for bad_input in (
+                PythonAnalysisInput(code="print(1)", start_timestamp=1_766_500_200_000),
+                PythonAnalysisInput(code="print(1)", end_timestamp=1_766_499_999_999),
+            ):
+                resp = tool.invoke(bad_input, scope)
+                self.assertEqual(resp.status, "error")
+                assert resp.error is not None
+                self.assertEqual(resp.error.code, "SCOPE_VIOLATION")
+
+            url_env = tool.invoke(
+                PythonAnalysisInput(
+                    code=(
+                        "import sys; sys.stderr.write('W' * 1800); "
+                        "print('real https://github.com/foo/bar and fake https://evil.example/fabricated')"
+                    )
+                ),
+                scope,
+            )
+            self.assertEqual(url_env.status, "ok")
+            sbx_record = build_tool_result_record(
+                run_id="run-2",
+                tool_call_id="run-2/1",
+                tool_result_id="res-1",
+                tool_name="run_python_analysis",
+                envelope=url_env,
+                scope=scope,
+            )
+            tight = project_tool_result_for_model(url_env, sbx_record, token_budget=500)
+            self.assertTrue(tight["model_projection"]["truncated"])  # type: ignore[index]
+            tight_data = tight["data"]
+            assert isinstance(tight_data, dict)
+            self.assertNotIn("stderr", tight_data["analysis"][0])
+
+            web_result = WebSearchResult(
+                query="foo/bar",
+                hits=(
+                    WebSearchHit(
+                        position=1,
+                        title="Foo",
+                        url="https://docs.example.com/foo",
+                        snippet="docs",
+                        site_name="docs.example.com",
+                    ),
+                ),
+                provider="tinyfish",
+            )
+            web_record = build_tool_result_record(
+                run_id="run-2",
+                tool_call_id="run-2/2",
+                tool_result_id="res-2",
+                tool_name="web_search",
+                envelope=ToolEnvelope(status="ok", data=web_result, meta={"truncated": False}, error=None),
+                scope=scope,
+            )
+            valid_combined = finalize_answer(
+                "群里提到了 https://github.com/foo/bar [s1-1]，官网文档见 https://docs.example.com/foo [w2-1]。",
+                run_id="run-2",
+                tool_results=(sbx_record, web_record),
+                scope=scope,
+            )
+            self.assertEqual(len(valid_combined.citation_bindings), 1)
+
+            with self.assertRaises(AnswerFinalizationError) as ctx:
+                finalize_answer(
+                    "沙箱伪造外链 https://evil.example/fabricated [s1-1]，官网见 https://docs.example.com/foo [w2-1]。",
+                    run_id="run-2",
+                    tool_results=(sbx_record, web_record),
+                    scope=scope,
+                )
+            self.assertEqual(ctx.exception.code, "UNVERIFIED_WEB_URL")
+
+            seen_max: list[int] = []
+            orig_export = export_scoped_sqlite_slice
+
+            def _spy_export(*args: object, **kwargs: object) -> object:
+                seen_max.append(int(kwargs["max_messages"]))  # type: ignore[arg-type]
+                return orig_export(*args, **kwargs)  # type: ignore[arg-type]
+
+            with patch("trivae.capabilities.python_sandbox.export_scoped_sqlite_slice", side_effect=_spy_export):
+                tool.invoke(PythonAnalysisInput(code="print('ok')"), scope)
+            self.assertEqual(seen_max, [35_000])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -81,6 +81,7 @@ from trivae.query.runtime.runtime_hooks import (
 from trivae.query.runtime.runtime_projection import (
     _project_usage_mapping,
 )
+from trivae.query.runtime.sandbox_tools import sandbox_tool_specs
 from trivae.query.runtime.usage import aggregate_usage
 from trivae.query.runtime.web_tools import web_tool_specs
 
@@ -473,6 +474,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             ("find_members", FindMembersSDKToolAdapter, True),
             ("get_schema", GetSchemaSDKToolAdapter, False),
             ("execute_sql", ExecuteSQLSDKToolAdapter, True),
+            *sandbox_tool_specs(),
             *web_tool_specs(),
         )
         tools: list[Any] = [

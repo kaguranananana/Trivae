@@ -17,6 +17,7 @@ from trivae.capabilities.contracts import (
 )
 
 if TYPE_CHECKING:
+    from trivae.capabilities.python_sandbox import PythonAnalysisInput
     from trivae.capabilities.web_search import WebFetchInput, WebSearchInput
 
 ToolRequest: TypeAlias = Union[
@@ -30,6 +31,7 @@ ToolRequest: TypeAlias = Union[
     ExecuteSQLInput,
     "WebSearchInput",
     "WebFetchInput",
+    "PythonAnalysisInput",
 ]
 
 

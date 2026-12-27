@@ -44,6 +44,11 @@ _STRUCTURED_LIST_FIELDS = (
     ("rows", "SQL row"),
     ("web_results", "web search hit"),
     ("web_page", "web page"),
+    ("analysis", "python analysis"),
+)
+_TRUNCATABLE_STRUCTURED_TEXT_FIELDS = (
+    ("web_page", "text"),
+    ("analysis", "stdout"),
 )
 
 
@@ -69,19 +74,32 @@ def _structured_projection(envelope: ToolEnvelope, record: ToolResultRecord, bud
     payload["provenance"] = record.to_model_provenance(source_ids=_projected_source_ids(data))
     max_chars = budget * MODEL_TOKEN_CHAR_RATIO
     truncated = False
-    if isinstance(data, dict) and isinstance(pages := data.get("web_page"), list) and pages and isinstance(pages[0], dict):
-        raw_text = pages[0].get("text")
-        if isinstance(raw_text, str):
+    if isinstance(data, dict):
+        for list_field, text_field in _TRUNCATABLE_STRUCTURED_TEXT_FIELDS:
+            entries = data.get(list_field)
+            if not (isinstance(entries, list) and entries and isinstance(entries[0], dict)):
+                continue
+            raw_text = entries[0].get(text_field)
+            if not isinstance(raw_text, str):
+                continue
             probe = _set_projection_metrics(
                 payload, record, projected_messages=0, token_budget=budget, truncated=False,
                 omitted_context_messages=0, omitted_hit_messages=0,
             )
             if probe > max_chars:
+                if list_field == "analysis" and "stderr" in entries[0]:
+                    entries[0] = {k: v for k, v in entries[0].items() if k != "stderr"}
+                    truncated = True
+                    probe = _set_projection_metrics(
+                        payload, record, projected_messages=0, token_budget=budget, truncated=True,
+                        omitted_context_messages=0, omitted_hit_messages=0,
+                    )
+            if probe > max_chars:
                 suffix = "…(预算截断)"
                 lo, hi, best = 0, len(raw_text), 0
                 while lo <= hi:
                     mid = (lo + hi) // 2
-                    pages[0] = {**pages[0], "text": raw_text[:mid] + suffix}
+                    entries[0] = {**entries[0], text_field: raw_text[:mid] + suffix}
                     candidate_size = _set_projection_metrics(
                         payload, record, projected_messages=0, token_budget=budget, truncated=True,
                         omitted_context_messages=0, omitted_hit_messages=0,
@@ -91,8 +109,9 @@ def _structured_projection(envelope: ToolEnvelope, record: ToolResultRecord, bud
                         lo = mid + 1
                     else:
                         hi = mid - 1
-                pages[0] = {**pages[0], "text": raw_text[:best] + suffix}
+                entries[0] = {**entries[0], text_field: raw_text[:best] + suffix}
                 truncated = True
+            break
     size = _set_projection_metrics(
         payload, record, projected_messages=0, token_budget=budget, truncated=truncated,
         omitted_context_messages=0, omitted_hit_messages=0,

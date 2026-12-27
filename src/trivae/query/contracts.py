@@ -92,6 +92,7 @@ class QueryRequest:
     model_profile_id: str | None = None
     reasoning_effort: str | None = None
     web_search_enabled: bool = False
+    sandbox_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, str) or not self.query.strip():

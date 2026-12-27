@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import tempfile
+import uuid
+from pathlib import Path
+from time import perf_counter
+
+from trivae.sandbox.contracts import (
+    MAX_SANDBOX_STDERR_CHARS,
+    MAX_SANDBOX_STDOUT_CHARS,
+    SandboxConfig,
+    SandboxError,
+    SandboxExecutionOutput,
+)
+
+_RAW_STDOUT_BYTES_CAP = 65_536
+_RAW_STDERR_BYTES_CAP = 16_384
+_CLEANUP_TIMEOUT_SECONDS = 5.0
+
+
+async def _read_bounded(stream: asyncio.StreamReader | None, max_bytes: int) -> tuple[bytes, bool]:
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    collected = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        if collected < max_bytes:
+            remaining = max_bytes - collected
+            if len(chunk) <= remaining:
+                chunks.append(chunk)
+                collected += len(chunk)
+            else:
+                chunks.append(chunk[:remaining])
+                collected += remaining
+                truncated = True
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
+
+
+def _decode_bounded(raw: bytes, *, raw_truncated: bool, max_chars: int) -> tuple[str, bool]:
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > max_chars:
+        return text[:max_chars], True
+    return text, raw_truncated
+
+
+def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is None and proc.pid is not None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+
+
+class DockerSandboxRunner:
+    def __init__(self, config: SandboxConfig | None = None) -> None:
+        self._explicit_config = config
+
+    def current_config(self) -> SandboxConfig:
+        return self._explicit_config if self._explicit_config is not None else SandboxConfig.from_env()
+
+    def build_command(
+        self,
+        *,
+        container_name: str,
+        slice_path: Path,
+        script_path: Path,
+        config: SandboxConfig,
+    ) -> list[str]:
+        cmd = [
+            config.docker_bin,
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+        ]
+        if config.runtime:
+            cmd.extend(["--runtime", config.runtime])
+        cmd.extend(
+            [
+                "--network",
+                "none",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=64m",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--user",
+                "65534:65534",
+                "--cpus",
+                str(config.cpus),
+                "--memory",
+                f"{config.memory_mb}m",
+                "--memory-swap",
+                f"{config.memory_mb}m",
+                "--pids-limit",
+                str(config.pids_limit),
+                "--workdir",
+                "/tmp",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "PYTHONUNBUFFERED=1",
+                "-e",
+                "TRIVAE_DB_PATH=/data/messages.sqlite3",
+                "-v",
+                f"{slice_path}:/data/messages.sqlite3:ro",
+                "-v",
+                f"{script_path}:/sandbox/script.py:ro",
+                config.image,
+                "python3",
+                "-I",
+                "/sandbox/script.py",
+            ]
+        )
+        return cmd
+
+    async def _force_remove_container(self, docker_bin: str, container_name: str) -> None:
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                docker_bin,
+                "rm",
+                "-f",
+                container_name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+        except Exception:
+            return
+
+    async def execute(self, *, code: str, slice_path: Path) -> SandboxExecutionOutput:
+        config = self.current_config()
+        if not config.enabled:
+            raise SandboxError("SANDBOX_DISABLED", "python sandbox is disabled (set TRIVAE_SANDBOX_ENABLED=true)")
+
+        container_name = f"trivae-sbx-{uuid.uuid4().hex[:16]}"
+        started = perf_counter()
+
+        with tempfile.TemporaryDirectory(prefix="trivae-sbx-script-") as script_dir:
+            os.chmod(script_dir, 0o711)
+            script_path = Path(script_dir) / "script.py"
+            script_path.write_text(code, encoding="utf-8")
+            os.chmod(script_path, 0o444)
+
+            cmd = self.build_command(
+                container_name=container_name,
+                slice_path=slice_path,
+                script_path=script_path,
+                config=config,
+            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except FileNotFoundError as exc:
+                raise SandboxError(
+                    "SANDBOX_UNAVAILABLE",
+                    f"docker binary not found: {config.docker_bin}",
+                ) from exc
+            except OSError as exc:
+                raise SandboxError("SANDBOX_UNAVAILABLE", f"failed to launch sandbox: {exc}") from exc
+
+            async def _collect() -> tuple[bytes, bool, bytes, bool, int]:
+                (out_raw, out_trunc), (err_raw, err_trunc) = await asyncio.gather(
+                    _read_bounded(proc.stdout, _RAW_STDOUT_BYTES_CAP),
+                    _read_bounded(proc.stderr, _RAW_STDERR_BYTES_CAP),
+                )
+                rc = await proc.wait()
+                return out_raw, out_trunc, err_raw, err_trunc, rc
+
+            try:
+                out_raw, out_trunc, err_raw, err_trunc, exit_code = await asyncio.wait_for(
+                    _collect(),
+                    timeout=config.timeout_seconds,
+                )
+            except TimeoutError as exc:
+                _terminate_process_group(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                await self._force_remove_container(config.docker_bin, container_name)
+                raise SandboxError(
+                    "SANDBOX_TIMEOUT",
+                    f"python sandbox timed out after {config.timeout_seconds:g}s",
+                ) from exc
+            except asyncio.CancelledError:
+                _terminate_process_group(proc)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                await self._force_remove_container(config.docker_bin, container_name)
+                raise
+
+        duration_ms = (perf_counter() - started) * 1000.0
+        stdout, stdout_truncated = _decode_bounded(
+            out_raw,
+            raw_truncated=out_trunc,
+            max_chars=MAX_SANDBOX_STDOUT_CHARS,
+        )
+        stderr, stderr_truncated = _decode_bounded(
+            err_raw,
+            raw_truncated=err_trunc,
+            max_chars=MAX_SANDBOX_STDERR_CHARS,
+        )
+        return SandboxExecutionOutput(
+            stdout=stdout,
+            stderr=stderr,
+            exit_code=exit_code,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
+            duration_ms=duration_ms,
+            runtime=config.runtime_label,
+        )

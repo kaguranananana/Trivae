@@ -43,6 +43,7 @@ from trivae.retrieval.structured import (
     StructuredAggregateResult,
     StructuredMessageResult,
 )
+from trivae.sandbox.contracts import PythonAnalysisResult
 
 ReplyKey = tuple[str, str | None, str | None, str]
 
@@ -443,6 +444,9 @@ def build_tool_result_record(
     elif isinstance(data, SQLQueryResult):
         query_snapshot = {"query": data.query.to_dict(), "scope": dict(data.metadata.filters)}
         structured_items = tuple(ToolStructuredItem("row", f"rows[{i}]", dict(r)) for i, r in enumerate(data.rows))
+    elif isinstance(data, PythonAnalysisResult):
+        query_snapshot = data.query_snapshot()
+        structured_items = (ToolStructuredItem("row", "analysis[0]", data.structured_summary()),)
     elif (web_built := build_web_tool_items(data)) is not None:
         structured_items, query_snapshot = web_built
 

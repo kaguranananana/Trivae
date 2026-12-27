@@ -51,6 +51,12 @@ Web 与 OneBot 共用数据库和 `TRIVAE_ONEBOT_TOKEN`。升级后需重启两�
 | `TRIVAE_RUN_TOOL_EVIDENCE_CAP` | `256000` | 单次 Run 证据池预算上限 |
 | `TRIVAE_RUN_TOOL_EVIDENCE_BUDGET` | 未配置 | 显式覆盖单次 Run 的证据池预算 |
 | `TRIVAE_REASONING_EFFORT` | 未配置（沿用模型原生默认） | 覆盖已具备思考强度能力的 API key 模型 `reasoning_effort`（按 `models.yaml` 中从 `/models` 拉取的 `capabilities.supported_reasoning_efforts` 校验；对不支持思考强度的模型或订阅模式自动忽略，对超出支持列表的值显式失败） |
+| `TRIVAE_SANDBOX_ENABLED` | `false` | 显式启用 `run_python_analysis` 容器沙箱工具（仅对显式开启 `sandbox_enabled` 且具备 `execute_sql` 权限的 Web / QQ 私聊开放，不影响 `trivae eval run` 与 QQ 单群白名单） |
+| `TRIVAE_SANDBOX_IMAGE` | `python:3.12-slim` | 沙箱执行的只读容器镜像 |
+| `TRIVAE_SANDBOX_RUNTIME` | 未配置（Docker 默认） | 可选 OCI 运行时，Linux 云主机安装 gVisor 后可设为 `runsc` 启用用户态内核隔离 |
+| `TRIVAE_SANDBOX_TIMEOUT_SECONDS` | `10` | 单次沙箱脚本硬超时（秒，超时强制 `docker rm -f` 回收） |
+| `TRIVAE_SANDBOX_MEMORY_MB` / `TRIVAE_SANDBOX_CPUS` / `TRIVAE_SANDBOX_PIDS_LIMIT` | `256` / `0.5` / `32` | 容器内存（同步禁用 swap）、CPU 与进程数上限 |
+| `TRIVAE_SANDBOX_MAX_SLICE_MESSAGES` | `20000` | 单次按 `ExecutionScope` 导出只读 SQLite 切片的消息上限（最高 `50000`） |
 
 未能从显式设置或已登记能力中确认模型 context 时，dynamic 预算使用未知上下文边界，不按相似模型名称推断窗口。这些是执行预算，不是答案正确性指标。
 
