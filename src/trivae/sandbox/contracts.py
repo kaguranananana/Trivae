@@ -32,8 +32,45 @@ MAX_SANDBOX_STDOUT_CHARS = 24_000
 MAX_SANDBOX_STDERR_CHARS = 2_000
 MAX_SANDBOX_SUMMARY_STDOUT_CHARS = 1_000
 MAX_SANDBOX_VERIFIED_URLS = 100
+MAX_SANDBOX_TEXT_CONTAINS_TERMS = 16
+MAX_SANDBOX_TEXT_CONTAINS_TERM_CHARS = 128
 
 SandboxExecutionMode = Literal["ephemeral", "cold_start", "warm_pool", "session_reuse"]
+
+
+def normalize_sandbox_text_contains(raw: object) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValueError("text_contains must be a non-empty list of strings")
+    if not raw:
+        raise ValueError("text_contains must be a non-empty list of strings")
+    if len(raw) > MAX_SANDBOX_TEXT_CONTAINS_TERMS:
+        raise ValueError(f"text_contains must not exceed {MAX_SANDBOX_TEXT_CONTAINS_TERMS} terms")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("text_contains items must be non-empty strings")
+        if "\x00" in item:
+            raise ValueError("text_contains items must not contain NUL bytes")
+        cleaned = item.strip().casefold()
+        if len(cleaned) > MAX_SANDBOX_TEXT_CONTAINS_TERM_CHARS:
+            raise ValueError(
+                f"text_contains items must not exceed {MAX_SANDBOX_TEXT_CONTAINS_TERM_CHARS} characters"
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return tuple(normalized)
+
+
+def has_non_ascii_cased_terms(terms: tuple[str, ...]) -> bool:
+    return any(
+        ord(ch) > 127 and (ch.lower() != ch or ch.upper() != ch or ch.casefold() != ch)
+        for term in terms
+        for ch in term
+    )
 
 _RUNTIME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}$")
@@ -277,6 +314,7 @@ class PythonAnalysisResult:
     slice_cache_hit: bool = False
     execution_mode: SandboxExecutionMode = "ephemeral"
     session_reused: bool = False
+    text_contains: tuple[str, ...] | None = None
 
     @property
     def partial(self) -> bool:
@@ -305,6 +343,8 @@ class PythonAnalysisResult:
         }
         if self.exported_start_beijing is not None and self.exported_end_beijing is not None:
             summary["exported_time_span_beijing"] = [self.exported_start_beijing, self.exported_end_beijing]
+        if self.text_contains:
+            summary["text_contains"] = list(self.text_contains)
         return summary
 
     def query_snapshot(self) -> dict[str, object]:
@@ -327,6 +367,8 @@ class PythonAnalysisResult:
             snapshot["resolved_time_range"] = dict(self.resolved_time_range)
         if self.verified_urls:
             snapshot["page_urls"] = list(self.verified_urls)
+        if self.text_contains:
+            snapshot["text_contains"] = list(self.text_contains)
         return snapshot
 
     def to_dict(self) -> dict[str, object]:
@@ -347,6 +389,8 @@ class PythonAnalysisResult:
         }
         if self.exported_start_beijing is not None and self.exported_end_beijing is not None:
             entry["exported_time_span_beijing"] = [self.exported_start_beijing, self.exported_end_beijing]
+        if self.text_contains:
+            entry["text_contains"] = list(self.text_contains)
         if self.stderr:
             entry["stderr"] = self.stderr
         return {

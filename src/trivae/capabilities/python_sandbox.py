@@ -40,6 +40,7 @@ from trivae.sandbox.contracts import (
     MAX_SANDBOX_VERIFIED_URLS,
     PythonAnalysisResult,
     SandboxError,
+    normalize_sandbox_text_contains,
 )
 from trivae.sandbox.runner import DockerSandboxRunner
 from trivae.sandbox.session import RunSandboxSession
@@ -58,6 +59,7 @@ class PythonAnalysisInput:
     end_timestamp: int | None = None
     session_ids: tuple[str, ...] | None = None
     max_messages: int | None = None
+    text_contains: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, str) or not self.code.strip():
@@ -85,6 +87,10 @@ class PythonAnalysisInput:
             _require_positive_int(self.max_messages, "max_messages must be a positive integer")
             if self.max_messages > MAX_SANDBOX_SLICE_MESSAGES:
                 raise CapabilityContractError(f"max_messages must not exceed {MAX_SANDBOX_SLICE_MESSAGES}")
+        try:
+            object.__setattr__(self, "text_contains", normalize_sandbox_text_contains(self.text_contains))
+        except ValueError as exc:
+            raise CapabilityContractError(str(exc)) from exc
 
 
 def _extract_all_urls(text: str) -> tuple[str, ...]:
@@ -111,7 +117,9 @@ class PythonAnalysisCapability:
             "deduplication, and quantitative aggregation over large message windows."
         ),
         bounded=True,
-        input_fields=("code", "time_range", "start_timestamp", "end_timestamp", "session_ids", "max_messages"),
+        input_fields=(
+            "code", "time_range", "start_timestamp", "end_timestamp", "session_ids", "max_messages", "text_contains",
+        ),
     )
 
     def __init__(
@@ -186,6 +194,7 @@ class PythonAnalysisCapability:
                     self.database_path,
                     filters,
                     max_messages=effective_max,
+                    text_contains=request.text_contains,
                     url_extractor=_extract_all_urls,
                 )
             except sqlite3.Error as exc:
@@ -202,6 +211,7 @@ class PythonAnalysisCapability:
                         slice_path,
                         filters,
                         max_messages=effective_max,
+                        text_contains=request.text_contains,
                         url_extractor=_extract_all_urls,
                     )
                 except sqlite3.Error as exc:
@@ -258,6 +268,7 @@ class PythonAnalysisCapability:
             slice_cache_hit=slice_cache_hit,
             execution_mode=output.execution_mode,
             session_reused=output.execution_mode == "session_reuse",
+            text_contains=request.text_contains,
         )
 
 
@@ -273,6 +284,7 @@ def _trace_request_summary(request: Any) -> dict[str, object]:
         "end_timestamp": request.end_timestamp,
         "session_ids": None if request.session_ids is None else list(request.session_ids),
         "max_messages": request.max_messages,
+        "text_contains": None if request.text_contains is None else list(request.text_contains),
     }
 
 
@@ -436,15 +448,7 @@ def register_sandbox_tool(
     *,
     runner: DockerSandboxRunner | None = None,
 ) -> None:
-    registry.register(
-        PythonAnalysisTool(
-            PythonAnalysisCapability(
-                database_path=database_path,
-                repository=repository,
-                runner=runner,
-            )
-        )
-    )
+    registry.register(PythonAnalysisTool(PythonAnalysisCapability(database_path, repository, runner=runner)))
 
 
 def _sandbox_runner(registry: CapabilityRegistry) -> DockerSandboxRunner | None:

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from trivae.bootstrap.application import create_application
-from trivae.capabilities.contracts import ExecutionScope, GetMessageContextInput, ToolEnvelope
+from trivae.capabilities.contracts import CapabilityContractError, ExecutionScope, GetMessageContextInput, ToolEnvelope
 from trivae.capabilities.python_sandbox import (
     PythonAnalysisCapability,
     PythonAnalysisInput,
@@ -1162,6 +1162,136 @@ print(json.dumps({"top": counts.most_common(), "samples": samples}, ensure_ascii
             rm_count = sum(1 for ln in lines if ln.startswith("['rm', '-f',"))
             self.assertGreaterEqual(run_count, 2)
             self.assertEqual(rm_count, run_count)
+
+    def test_text_contains_predicate_pushdown_and_cache_isolation(self) -> None:
+        for bad in ([], ["   "], ["ok", "a\x00b"], ["x"] * 17, ["a" * 129], "http://"):
+            with self.assertRaises(CapabilityContractError):
+                PythonAnalysisInput(code="print(1)", text_contains=bad)  # type: ignore[arg-type]
+
+        normalized = PythonAnalysisInput(code="print(1)", text_contains=(" HTTPS:// ", "http://", "https://"))
+        self.assertEqual(normalized.text_contains, ("https://", "http://"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "trivae.sqlite3"
+            _seed_canonical_db(db_path)
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute(
+                    "INSERT INTO messages(internal_message_id, session_id, platform, source_message_id, seq, timestamp, "
+                    "message_type, content_text, sender_user_id, sender_platform_id, sender_uin, sender_name, "
+                    "reply_to_source_message_id, recalled, system, canonical_source_id, canonical_source_record_index, "
+                    "content_json, raw_payload_json, canonical_projection_json) "
+                    "VALUES (?, 'qq:100', 'qq', 's_pct', 50, 1766500050000, 'text', ?, 'qq:user:1', 'u1', '10001', 'Alice', "
+                    "NULL, 0, 0, 'src:1', 50, '{}', '{}', '{}')",
+                    ("qq:100:m_pct", "100% pure chat without links 推荐 ＡＩ 工具 Über"),
+                )
+                conn.execute(
+                    "INSERT INTO forwarded_messages(internal_message_id, session_id, source_message_id, sender_user_id, "
+                    "sender_platform_id, sender_uin, sender_name, timestamp, seq, message_type, content_text, "
+                    "reply_to_source_message_id, recalled, system, root_message_id, parent_message_id, path, "
+                    "original_timestamp, source_file, source_record_index, unexpanded_forward_paths_json) "
+                    "VALUES ('qq:100:m1#fwd/1', 'qq:100', 'f2', 'qq:user:1', 'u1', '10001', 'Alice', "
+                    "1766500051000, 2, 'text', '纯水聊转发不含链接', NULL, 0, 0, 'qq:100:m1', 'qq:100:m1', '1', "
+                    "1766500040000, 'test.json', 2, '[]')"
+                )
+                conn.commit()
+
+            # Direct public entrypoints enforce single authoritative validation (reject bare str / empty list).
+            for bad_direct in ("https://", [], ["  "]):
+                with self.assertRaises(ValueError):
+                    export_scoped_sqlite_slice(
+                        db_path, root / "bad.sqlite3", ScopeFilters(session_ids=("qq:100",)), max_messages=10, text_contains=bad_direct  # type: ignore[arg-type]
+                    )
+                bad_cache = SandboxSliceCache()
+                with self.assertRaises(ValueError):
+                    asyncio.run(
+                        bad_cache.get_or_export(
+                            db_path, ScopeFilters(session_ids=("qq:100",)), max_messages=10, text_contains=bad_direct  # type: ignore[arg-type]
+                        )
+                    )
+                bad_cache.close()
+
+            # Literal '%' must not act as SQL LIKE wildcard; forwarded non-matching rows excluded.
+            pct_slice = root / "pct.sqlite3"
+            pct_exp = export_scoped_sqlite_slice(
+                db_path, pct_slice, ScopeFilters(session_ids=("qq:100",)), max_messages=10, text_contains=("%",)
+            )
+            self.assertEqual(pct_exp.exported_messages, 1)
+            self.assertEqual(pct_exp.total_matching_messages, 1)
+            self.assertEqual(pct_exp.exported_forwarded_messages, 0)
+            self.assertEqual(pct_exp.total_matching_forwarded_messages, 0)
+            self.assertFalse(pct_exp.slice_truncated)
+
+            # Non-ASCII cased characters (full-width ＡＩ / accented Über) match case-insensitively.
+            uni_slice = root / "uni.sqlite3"
+            uni_exp = export_scoped_sqlite_slice(
+                db_path, uni_slice, ScopeFilters(session_ids=("qq:100",)), max_messages=10, text_contains=("ＡＩ", "über")
+            )
+            self.assertEqual(uni_exp.exported_messages, 1)
+
+            # Under max_messages=3, unfiltered qq:100 truncates whereas URL-filtered slice avoids truncation & leaks 0 qq:200 rows.
+            unfilt_exp = export_scoped_sqlite_slice(
+                db_path, root / "unfilt.sqlite3", ScopeFilters(session_ids=("qq:100",)), max_messages=3
+            )
+            self.assertTrue(unfilt_exp.slice_truncated)
+
+            url_slice = root / "url.sqlite3"
+            url_exp = export_scoped_sqlite_slice(
+                db_path,
+                url_slice,
+                ScopeFilters(session_ids=("qq:100",)),
+                max_messages=3,
+                text_contains=("HTTP://", "https://"),
+            )
+            self.assertEqual(url_exp.exported_messages, 3)
+            self.assertEqual(url_exp.total_matching_messages, 3)
+            self.assertEqual(url_exp.exported_forwarded_messages, 1)
+            self.assertEqual(url_exp.total_matching_forwarded_messages, 1)
+            self.assertFalse(url_exp.slice_truncated)
+            with closing(sqlite3.connect(f"file:{url_slice}?mode=ro", uri=True)) as conn:
+                rows = conn.execute("SELECT session_id, content_text FROM messages").fetchall()
+                fwd_texts = [row[0] for row in conn.execute("SELECT content_text FROM forwarded_messages").fetchall()]
+            self.assertEqual({r[0] for r in rows}, {"qq:100"})
+            self.assertTrue(all("http://" in r[1].lower() or "https://" in r[1].lower() for r in rows))
+            self.assertEqual(len(fwd_texts), 1)
+            self.assertIn("https://", fwd_texts[0].lower())
+
+            # Cache isolates unfiltered vs filtered, and shares key across case/order variants.
+            stub_docker = _write_stub_docker(root)
+            repo = SQLiteCanonicalReadRepository(db_path)
+            cfg = SandboxConfig(enabled=True, docker_bin=str(stub_docker), timeout_seconds=5.0)
+            registry = CapabilityRegistry()
+            register_sandbox_tool(registry, db_path, repo, runner=DockerSandboxRunner(cfg))
+            sdk_tool = PythonAnalysisSDKToolAdapter(registry).as_sdk_tool()
+            self.assertIn("text_contains", sdk_tool.params_json_schema["properties"])
+
+            tool = registry.get("run_python_analysis")
+            assert isinstance(tool, PythonAnalysisTool)
+            scope = ExecutionScope(allowed_session_ids=("qq:100",))
+            cache = SandboxSliceCache()
+            r_unfiltered = asyncio.run(tool.invoke_async(PythonAnalysisInput(code="print('u')"), scope, slice_cache=cache))
+            r_filt1 = asyncio.run(
+                tool.invoke_async(
+                    PythonAnalysisInput(code="print('f1')", text_contains=("https://", "http://")),
+                    scope,
+                    slice_cache=cache,
+                )
+            )
+            r_filt2 = asyncio.run(
+                tool.invoke_async(
+                    PythonAnalysisInput(code="print('f2')", text_contains=("HTTP://", "HTTPS://")),
+                    scope,
+                    slice_cache=cache,
+                )
+            )
+            cache.close()
+            self.assertFalse(r_unfiltered.meta["slice_cache_hit"])
+            self.assertFalse(r_filt1.meta["slice_cache_hit"])
+            self.assertTrue(r_filt2.meta["slice_cache_hit"])
+            assert r_filt1.data is not None
+            self.assertEqual(r_filt1.data.structured_summary()["text_contains"], ["https://", "http://"])
+            self.assertEqual(r_filt1.data.query_snapshot()["text_contains"], ["https://", "http://"])
+            self.assertEqual(r_filt1.data.to_dict()["analysis"][0]["text_contains"], ["https://", "http://"])
 
 
 if __name__ == "__main__":

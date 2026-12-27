@@ -4,6 +4,20 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-28 · Python 沙箱通用谓词下推（`text_contains`）与 `glm-5.4` 全群自然口语 A/B 验证
+
+- **背景与根因**：在 138 万条冻结快照（`frozen-20261224`）全部 16 群范围上用 `glm-5.4` 跑 3 道日常自然口语大窗口整理题（7 天 8.2 万条 / 30 天 30.6 万条）时，原沙箱切片按时间窗无过滤搬运全部水聊，撞上 `50,000` 条切片上限（7 天截断一半、30 天截断 84% 且单次导出耗 6 秒），导致 Q1 反而不如 `lexical_search`、Q3 被迫回退多次词法检索并消耗 `389.8k` Token。
+- **通用根因落地**：
+  - 在 [contracts.py](../src/trivae/sandbox/contracts.py) 新增单一权威校验/归一化函数 `normalize_sandbox_text_contains`（最多 16 项 × 128 字符，拒绝裸 `str`/空值/NUL，`casefold()` 保序去重）与 `has_non_ascii_cased_terms`；
+  - 在 [slice_export.py](../src/trivae/sandbox/slice_export.py) 将 `text_contains` 通用 OR 子串过滤同步下推至 `messages` 与 `forwarded_messages`（纯 ASCII/CJK 走 C 级 `instr(lower(...), ?)` 规避 `LIKE` 通配符语义，含非 ASCII 大小写字符时在只读连接注册确定性 `trivae_casefold` UDF 消除两侧折叠错配）；
+  - 在 [slice_cache.py](../src/trivae/sandbox/slice_cache.py) 复用同一归一化入口并纳入缓存键（大小写/顺序变体共享缓存，与未过滤切片隔离）；同步贯通 [python_sandbox.py](../src/trivae/capabilities/python_sandbox.py)、[sandbox_tools.py](../src/trivae/query/runtime/sandbox_tools.py)、[prompt.py](../src/trivae/query/runtime/prompt.py)（明确过滤切片不含非命中邻居/回复，不传时 100% 保持原样）与 [test_python_sandbox.py](../tests/test_python_sandbox.py)。
+- **三方实测对照（`glm-5.4` 200K · 全部 16 群 · 3 道自然口语题）**：
+  - **总计（无沙箱 → 旧 Sandbox 2.0 → Sandbox 2.0 + `text_contains`）**：总耗时 `542.1s → 682.8s → 380.8s`（较无沙箱 **-29.8%**、较旧沙箱 **-44.2%**），总 Token `569,963 → 639,316 → 364,254`（较无沙箱 **-36.1%**、较旧沙箱 **-43.0%**），完整交付 `2/3 → 3/3 → 3/3`；
+  - **Q1（7 天 GitHub 排序）**：`text_contains=['github.com']` 导出 `46/46`（0 截断、`41.3ms`），耗时 `115.5s → 56.1s`（-51.4%）、Token `61.4k → 43.3k`（-29.5%）、`valid`、`28/31`（90.3%）；
+  - **Q2（7 天网站/AI 工具）**：模型按需不传过滤分两段扫全 `83,196` 条，Token `258.0k → 194.2k`（-24.7%）、`valid`、5,712 字 89 引用；
+  - **Q3（30 天 30.6 万条学习资料/博客/开源清单）**：无沙箱崩溃 `0` 字；下推 `['http://', 'https://']` 导出全月 `1,392/1,392`（0 截断，后 2 轮 `session_reuse` 100% 命中切片缓存 `export_ms=0.0`），耗时 `258.7s → 144.5s`、Token `389.8k → 126.7k`（-67.5%）、交付 4,057 字 35 仓库。
+- **两轮 High 风险独立审查与验证**：`~/.agents/skills/code-review/run-review.sh --deep` 第 1 轮报 2 项 Important（Unicode `.lower()` 与 SQLite ASCII-only `lower()` 错配、`slice_export`/`slice_cache` 未复用单一归一化校验）+ 2 项 Nit（补强转发/跨群/非 ASCII 回归、拆分 `overview.md` 独立提交 `01718213`），全部根因修复；第 2 轮复审 **`No issues found.`**。验证通过：`uv run ruff check src tests`（0 错）、`uv run mypy`（208 文件 0 错）、全量 `pytest` **1,032 passed, 1 skipped** + 修复后定向 71 passed（含全部 6 项仓库护栏）、`verify-agent.sh --model glm-5.4`（`valid`，`13.1s`，`trace-8ce211ed154b4c759dc8efe5429dfc35`）。无数据库迁移；回滚方式：`git revert` 本提交并恢复云端旧版备份。
+
 ## 2026-12-27 · Python 沙箱 2.0：预热容器池 + 单 Run 持久 Python 会话与开/关沙箱 A/B 评测
 
 - **架构升级（消除单次冷启 + 跨轮变量复用 + 跨请求严格物理隔离）**：

@@ -11,7 +11,11 @@ from trivae.capabilities.registry import CapabilityRegistry
 from trivae.query.runtime.contracts import CalendarPeriod, RuntimeContext
 from trivae.query.runtime.openai_tools import _execute_sdk_tool
 from trivae.query.runtime.tool_execution import _patch_schema_bound
-from trivae.sandbox.contracts import MAX_SANDBOX_CODE_CHARS, MAX_SANDBOX_SLICE_MESSAGES
+from trivae.sandbox.contracts import (
+    MAX_SANDBOX_CODE_CHARS,
+    MAX_SANDBOX_SLICE_MESSAGES,
+    MAX_SANDBOX_TEXT_CONTAINS_TERMS,
+)
 from trivae.sandbox.runner import DockerSandboxRunner
 
 
@@ -70,6 +74,19 @@ class PythonAnalysisSDKToolAdapter:
                 int | None,
                 Field(strict=True, ge=1, le=MAX_SANDBOX_SLICE_MESSAGES),
             ] = None,
+            text_contains: Annotated[
+                list[str] | None,
+                Field(
+                    min_length=1,
+                    max_length=MAX_SANDBOX_TEXT_CONTAINS_TERMS,
+                    description=(
+                        "Optional case-insensitive OR substring pre-filter pushed down before exporting the slice "
+                        "(e.g. ['http://', 'https://'] for URLs or topic/product keywords over large multi-group "
+                        "windows to avoid the 50,000-row slice cap). Omit when you need unfiltered totals, "
+                        "all-member activity, or non-matching replies/neighbors inside the slice."
+                    ),
+                ),
+            ] = None,
         ) -> dict[str, object]:
             def _build(runtime_context: RuntimeContext) -> PythonAnalysisInput:
                 if calendar is not None and time_range is not None:
@@ -82,6 +99,7 @@ class PythonAnalysisSDKToolAdapter:
                     end_timestamp=end,
                     session_ids=None if session_ids is None else tuple(session_ids),
                     max_messages=max_messages,
+                    text_contains=None if text_contains is None else tuple(text_contains),
                 )
 
             return await _execute_sdk_tool(

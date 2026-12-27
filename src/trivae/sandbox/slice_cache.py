@@ -9,9 +9,18 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from trivae.retrieval.structured import ScopeFilters
+from trivae.sandbox.contracts import normalize_sandbox_text_contains
 from trivae.sandbox.slice_export import ScopedSliceExport, export_scoped_sqlite_slice
 
-SliceCacheKey = tuple[Path, tuple[str, ...] | None, int | None, int | None, int, bool]
+SliceCacheKey = tuple[
+    Path,
+    tuple[str, ...] | None,
+    int | None,
+    int | None,
+    int,
+    bool,
+    tuple[str, ...] | None,
+]
 
 
 class SandboxSliceCache:
@@ -38,9 +47,20 @@ class SandboxSliceCache:
         max_messages: int,
         *,
         extract_urls: bool,
+        text_contains: Sequence[str] | None = None,
     ) -> SliceCacheKey:
         sessions = None if scope.session_ids is None else tuple(sorted(scope.session_ids))
-        return (database_path.resolve(), sessions, scope.start_timestamp, scope.end_timestamp, max_messages, extract_urls)
+        normalized = normalize_sandbox_text_contains(text_contains)
+        terms = None if normalized is None else tuple(sorted(normalized))
+        return (
+            database_path.resolve(),
+            sessions,
+            scope.start_timestamp,
+            scope.end_timestamp,
+            max_messages,
+            extract_urls,
+            terms,
+        )
 
     async def get_or_export(
         self,
@@ -48,9 +68,17 @@ class SandboxSliceCache:
         scope: ScopeFilters,
         *,
         max_messages: int,
+        text_contains: Sequence[str] | None = None,
         url_extractor: Callable[[str], Sequence[str]] | None = None,
     ) -> tuple[ScopedSliceExport, bool]:
-        key = self._make_key(database_path, scope, max_messages, extract_urls=url_extractor is not None)
+        normalized = normalize_sandbox_text_contains(text_contains)
+        key = self._make_key(
+            database_path,
+            scope,
+            max_messages,
+            extract_urls=url_extractor is not None,
+            text_contains=normalized,
+        )
         async with self._lock:
             if self._closed:
                 raise RuntimeError("sandbox slice cache is closed")
@@ -66,6 +94,7 @@ class SandboxSliceCache:
                 slice_path,
                 scope,
                 max_messages=max_messages,
+                text_contains=normalized,
                 url_extractor=url_extractor,
             )
             if self._closed:

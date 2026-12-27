@@ -12,6 +12,7 @@ from typing import Any
 
 from trivae.data.storage.sqlite_pragmas import _readonly_uri, configure_sqlite_connection, read_snapshot
 from trivae.retrieval.structured import ScopeFilters
+from trivae.sandbox.contracts import has_non_ascii_cased_terms, normalize_sandbox_text_contains
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
 
@@ -90,7 +91,13 @@ class ScopedSliceExport:
     export_duration_ms: float = 0.0
 
 
-def _scope_where(scope: ScopeFilters, alias: str) -> tuple[str, list[Any]]:
+def _scope_where(
+    scope: ScopeFilters,
+    alias: str,
+    *,
+    text_contains: tuple[str, ...] | None = None,
+    use_unicode_casefold: bool = False,
+) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if scope.session_ids is not None:
@@ -105,6 +112,11 @@ def _scope_where(scope: ScopeFilters, alias: str) -> tuple[str, list[Any]]:
     if scope.end_timestamp is not None:
         clauses.append(f"{alias}.timestamp < ?")
         params.append(scope.end_timestamp)
+    if text_contains:
+        fold_fn = "trivae_casefold" if use_unicode_casefold else "lower"
+        or_clauses = " OR ".join(f"instr({fold_fn}({alias}.content_text), ?) > 0" for _ in text_contains)
+        clauses.append(f"({alias}.content_text IS NOT NULL AND ({or_clauses}))")
+        params.extend(text_contains)
     return (" AND ".join(clauses) if clauses else "1 = 1"), params
 
 
@@ -124,14 +136,28 @@ def export_scoped_sqlite_slice(
     scope: ScopeFilters,
     *,
     max_messages: int,
+    text_contains: Sequence[str] | None = None,
     url_extractor: Callable[[str], Sequence[str]] | None = None,
 ) -> ScopedSliceExport:
     started = perf_counter()
-    where_msg, params_msg = _scope_where(scope, "m")
-    where_fwd, params_fwd = _scope_where(scope, "f")
+    normalized_terms = normalize_sandbox_text_contains(text_contains)
+    use_unicode_casefold = normalized_terms is not None and has_non_ascii_cased_terms(normalized_terms)
+    where_msg, params_msg = _scope_where(
+        scope, "m", text_contains=normalized_terms, use_unicode_casefold=use_unicode_casefold
+    )
+    where_fwd, params_fwd = _scope_where(
+        scope, "f", text_contains=normalized_terms, use_unicode_casefold=use_unicode_casefold
+    )
 
     with closing(sqlite3.connect(_readonly_uri(database_path), uri=True)) as src:
         configure_sqlite_connection(src, readonly=True, cache_kb=16_384)
+        if use_unicode_casefold:
+            src.create_function(
+                "trivae_casefold",
+                1,
+                lambda val: None if val is None else str(val).casefold(),
+                deterministic=True,
+            )
         with read_snapshot(src):
             total_messages = int(
                 src.execute(f"SELECT COUNT(*) FROM messages m WHERE {where_msg}", params_msg).fetchone()[0]
