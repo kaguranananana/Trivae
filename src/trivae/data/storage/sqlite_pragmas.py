@@ -6,6 +6,7 @@ import threading
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
@@ -14,6 +15,10 @@ DEFAULT_MMAP_BYTES = 1_073_741_824
 DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 67_108_864
 ENV_SQLITE_CACHE_KB = "TRIVAE_SQLITE_CACHE_KB"
 ENV_SQLITE_MMAP_BYTES = "TRIVAE_SQLITE_MMAP_BYTES"
+
+
+def _readonly_uri(database_path: Path) -> str:
+    return f"{database_path.resolve().as_uri()}?mode=ro"
 
 
 def _env_non_negative_cap(name: str, value: int) -> tuple[int, bool]:

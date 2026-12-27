@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import json
-from collections.abc import Callable
-from dataclasses import replace
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 
 from agents import RunContextWrapper, function_tool
 from agents.exceptions import ModelBehaviorError
@@ -22,10 +19,8 @@ from trivae.capabilities.contracts import (
     RelativeTimeRange,
     SearchMessagesInput,
     SemanticSearchInput,
-    ToolEnvelope,
-    ToolError,
 )
-from trivae.capabilities.registry import CapabilityRegistry, ToolRequest
+from trivae.capabilities.registry import CapabilityRegistry
 from trivae.config.limits import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_LEXICAL_RESULT_LIMIT,
@@ -38,451 +33,52 @@ from trivae.config.limits import (
     MAX_RECENT_MESSAGES_LIMIT,
     MAX_SEMANTIC_RESULT_LIMIT,
 )
-from trivae.observability.contracts import FailureInfo
-from trivae.query.evidence import ToolResultProjectionError, build_tool_result_record, project_tool_result_for_model
-from trivae.query.evidence.projection_metrics import serialize_projection
-from trivae.query.evidence.transcript import DetailLevel
-from trivae.query.runtime.budget import ToolResultBudgetCall, ToolResultBudgetExhausted
-from trivae.query.runtime.contracts import SEARCH_TOOL_NAMES, CalendarPeriod, RuntimeContext, RuntimeToolCall
+from trivae.query.runtime.contracts import CalendarPeriod, RuntimeContext
+from trivae.query.runtime.tool_execution import (
+    _bounded_limit,
+    _clamp_context_window,
+    _execute_sdk_tool,
+    _patch_schema_bound,
+    _validate_trusted_max_results,
+    minimum_budget_stop_tokens,
+    protect_tool_result_budget,
+    reserve_budget_stop_results,
+)
 from trivae.retrieval.sql import MAX_SQL_RESULT_ROWS, SQL_QUERY_TIMEOUT_SECONDS
-from trivae.retrieval.structured import ScopeFilters
-
-if TYPE_CHECKING:
-    from trivae.observability.collector import TraceOperationContext
 
 
-def _budget_stop_envelope(reason: str = "ToolResultBudgetExhausted") -> ToolEnvelope:
-    return ToolEnvelope(
-        status="error",
-        data=None,
-        meta={"truncated": False, "budget_failure_type": reason},
-        error=ToolError(
-            code="TOOL_RESULT_BUDGET_EXHAUSTED",
-            message="Tool Result budget exhausted. Use existing evidence and state this limitation.",
-        ),
-    )
-
-
-def minimum_budget_stop_tokens(context: RuntimeContext, name: str, call_id: str) -> int:
-    envelope = _budget_stop_envelope()
-    record = build_tool_result_record(
-        run_id=context.run_id,
-        tool_call_id=call_id,
-        tool_result_id=f"{call_id}/result",
-        tool_name=name,
-        envelope=envelope,
-        scope=context.scope,
-    )
-    payload = project_tool_result_for_model(
-        envelope,
-        record,
-        token_budget=context.tool_result_budget_policy.config.per_call_ceiling,
-    )
-    metrics = cast(dict[str, Any], payload["model_projection"])
-    return cast(int, metrics["estimated_tokens"])
-
-
-def reserve_budget_stop_results(context: RuntimeContext, calls: list[tuple[str, str]]) -> None:
-    if context.tool_result_budget_policy.config.mode == "fixed":
-        return
-    required: list[tuple[str, int]] = []
-    for name, provider_id in calls:
-        call_id = context.resolve_tool_call_id(provider_id)
-        required.append((call_id, minimum_budget_stop_tokens(context, name, call_id)))
-    remaining = context.tool_result_budget_policy.remaining_run_tool_evidence_budget
-    total = sum(minimum for _, minimum in required)
-    if remaining is not None and total > remaining:
-        raise ToolResultBudgetExhausted(
-            f"Tool Result batch requires {total} control tokens; available {remaining}"
-        )
-    for call_id, minimum in required:
-        context.budget_stop_reservations[call_id] = context.tool_result_budget_policy.begin_call(
-            minimum_budget=minimum,
-            maximum_budget=minimum,
-        )
-    search_calls = [(cid, minimum) for (name, _), (cid, minimum) in zip(calls, required, strict=True) if name in SEARCH_TOOL_NAMES or name == "get_recent_messages"]
-    context.configure_round_search_budget(search_calls, all_search_calls=len(search_calls) == len(calls))
-
-
-def protect_tool_result_budget(tool: Any) -> None:
-    invoke = tool.on_invoke_tool
-
-    async def invoke_with_budget(context: Any, arguments: str) -> object:
-        runtime = context.context
-        async with runtime.tool_execution_lock:
-            call_id = runtime.resolve_tool_call_id(getattr(context, "tool_call_id", None))
-            control = runtime.budget_stop_reservations.get(call_id)
-            if control is None:
-                return await invoke(context, arguments)
-            policy = runtime.tool_result_budget_policy
-            remaining = policy.remaining_run_tool_evidence_budget
-            reason = "ToolResultBudgetExhausted"
-            if not runtime.tool_result_budget_exhausted and remaining is not None and remaining >= control.effective_per_call_budget:
-                try:
-                    return await invoke(context, arguments)
-                except (ToolResultProjectionError, ToolResultBudgetExhausted) as exc:
-                    reason = type(exc).__name__
-                except Exception:
-                    policy.cancel_call(control)
-                    runtime.budget_stop_reservations.pop(call_id)
-                    raise
-            runtime.tool_result_budget_exhausted = True
-            if runtime.trace_context is not None:
-                trace = runtime.trace_context.child(call_id)
-                trace.emit(
-                    stage="runtime",
-                    operation="runtime.tool.budget_stopped",
-                    phase="failed",
-                    operation_id=trace.operation_id,
-                    parent_operation_id=trace.parent_operation_id,
-                    outcome="error",
-                    payload={
-                        "tool_name": tool.name,
-                        "budget_failure_type": reason,
-                        "capability_executed": reason == "ToolResultProjectionError",
-                        "remaining_data_budget": policy.remaining_run_tool_evidence_budget,
-                    },
-                    failure=FailureInfo(
-                        error_code="TOOL_RESULT_BUDGET_EXHAUSTED",
-                        origin_stage="runtime",
-                        observed_stage="runtime",
-                        category="budget",
-                        handling="returned_to_agent",
-                        cause_operation_id=trace.operation_id,
-                    ),
-                )
-            return _append_runtime_tool_result(runtime, tool.name, call_id, _budget_stop_envelope(reason), control)
-
-    async def send_projection(context: Any, arguments: str) -> str:
-        payload = await invoke_with_budget(context, arguments)
-        if not isinstance(payload, dict):
-            raise TypeError("expected a tool result projection")
-        return serialize_projection(payload)
-
-    tool.on_invoke_tool = send_projection
-
-
-def _contract_error_envelope(error: CapabilityContractError) -> ToolEnvelope:
-    return ToolEnvelope(
-        status="error",
-        data=None,
-        meta={"truncated": False},
-        error=ToolError(code=error.error_code, message=str(error)),
-    )
-
-
-def _clamp_context_window(
-    runtime_context: RuntimeContext,
-    context_before: int | None,
-    context_after: int | None,
-    discussion: bool = False,
-) -> tuple[int, int]:
-    if context_before is None and context_after is None:
-        before = after = DEFAULT_CONTEXT_WINDOW if discussion else 0
-    else:
-        before = 0 if context_before is None else context_before
-        after = 0 if context_after is None else context_after
-    limit = runtime_context.context_window_limit
-    if limit is None:
-        return before, after
-    return min(before, limit), min(after, limit)
-
-
-def _int_or_none(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _model_projection_metrics(
-    payload: dict[str, object],
-) -> tuple[int | None, bool | None, int | None, int | None, int | None, int | None]:
-    metrics = payload.get("model_projection")
-    if not isinstance(metrics, dict):
-        return None, None, None, None, None, None
-    truncated = metrics.get("truncated")
-    return (
-        _int_or_none(metrics.get("estimated_tokens")),
-        truncated if isinstance(truncated, bool) else None,
-        _int_or_none(metrics.get("omitted_context_messages")),
-        _int_or_none(metrics.get("omitted_hit_messages")),
-        _int_or_none(metrics.get("projected_messages")),
-        _int_or_none(metrics.get("omitted_messages")),
-    )
-
-
-def _validate_trusted_max_results(trusted_max_results: int | None) -> int | None:
-    if trusted_max_results is None:
-        return None
-    if isinstance(trusted_max_results, bool) or not isinstance(trusted_max_results, int):
-        raise TypeError("trusted_max_results must be an integer when provided")
-    if trusted_max_results <= 0:
-        raise ValueError("trusted_max_results must be positive when provided")
-    return trusted_max_results
-
-
-def _bounded_limit(
-    trusted_max_results: int | None, *, default_limit: int, max_limit: int
-) -> tuple[int, int]:
-    validated = _validate_trusted_max_results(trusted_max_results)
-    effective_maximum = max_limit if validated is None else min(validated, max_limit)
-    return effective_maximum, min(default_limit, effective_maximum)
-
-
-def _patch_schema_bound(
-    tool: Any,
-    tool_name: str,
-    field: str,
-    *,
-    maximum: int,
-    default: int | None = None,
-) -> None:
-    schema = getattr(tool, "params_json_schema", None)
-    if not isinstance(schema, dict):
-        raise TypeError("SDK Function Tool did not expose params_json_schema")
-    properties = schema.get("properties")
-    if not isinstance(properties, dict):
-        raise TypeError("SDK Function Tool schema did not expose properties")
-    field_schema = properties.get(field)
-    if not isinstance(field_schema, dict):
-        raise TypeError(f"{tool_name} schema did not expose {field}")
-    field_schema["minimum"] = 1
-    field_schema["maximum"] = maximum
-    if default is not None:
-        field_schema["default"] = default
-
-
-def _tool_runtime_context(
-    context: RunContextWrapper[RuntimeContext],
-    tool_name: str,
-) -> tuple[RuntimeContext, str, TraceOperationContext | None, ToolResultBudgetCall]:
-    runtime_context = context.context
-    provider_tool_call_id = getattr(context, "tool_call_id", None)
-    if not isinstance(provider_tool_call_id, str):
-        provider_tool_call_id = None
-    tool_call_id = runtime_context.resolve_tool_call_id(provider_tool_call_id)
-    trace_context = runtime_context.trace_context
-    if trace_context is not None:
-        child = getattr(trace_context, "child", None)
-        if not callable(child):
-            raise TypeError("runtime trace_context must provide child()")
-        trace_context = child(tool_call_id)
-    if tool_name not in runtime_context.available_capabilities:
-        raise RuntimeError(f"{tool_name} was invoked outside the allowed capability set")
-    minimum = minimum_budget_stop_tokens(runtime_context, tool_name, tool_call_id)
-    maximum = runtime_context.search_call_budget_limit(tool_call_id, minimum)
-    budget_call = runtime_context.tool_result_budget_policy.begin_call(minimum_budget=minimum, maximum_budget=maximum)
-    return runtime_context, tool_call_id, trace_context, budget_call
-
-
-def _lookup_reply_counts(
-    runtime_context: RuntimeContext,
-    tool_name: str,
-    record: Any,
-    detail: DetailLevel,
-) -> dict[str, int] | None:
-    if detail != "index" or not record.message_items:
-        return None
-    tool = runtime_context.capability_registry.get(tool_name)
-    retrieval = getattr(getattr(tool, "capability", None), "retrieval", None)
-    repo = getattr(retrieval, "repository", None)
-    counter = getattr(repo, "count_direct_replies_for_messages", None)
-    if not callable(counter):
-        return None
-    scope = ScopeFilters(
-        session_ids=runtime_context.scope.allowed_session_ids,
-        start_timestamp=runtime_context.scope.start_timestamp,
-        end_timestamp=runtime_context.scope.end_timestamp,
-    )
-    return cast(dict[str, int], counter([item.message for item in record.message_items], scope))
-
-
-def _append_runtime_tool_result(
-    runtime_context: RuntimeContext,
-    tool_name: str,
-    tool_call_id: str,
-    envelope: ToolEnvelope,
-    budget_call: ToolResultBudgetCall,
-    *,
-    detail: DetailLevel = "full",
-) -> dict[str, object]:
-    error_code = envelope.error.code if envelope.error is not None else None
-    tool_result_id = f"{tool_call_id}/result"
-    record = build_tool_result_record(
-        run_id=runtime_context.run_id,
-        tool_call_id=tool_call_id,
-        tool_result_id=tool_result_id,
-        tool_name=tool_name,
-        envelope=envelope,
-        scope=runtime_context.scope,
-    )
-    projected_handles: set[str] = set()
-    full_handles: set[str] = set()
-    try:
-        result_payload = project_tool_result_for_model(
-            envelope,
-            record,
-            token_budget=budget_call.effective_per_call_budget,
-            detail=detail,
-            seen_messages=runtime_context.seen_projected_messages,
-            reply_counts=_lookup_reply_counts(runtime_context, tool_name, record, detail),
-            projected_message_handles=projected_handles, full_message_handles=full_handles,
-        )
-    except ToolResultProjectionError:
-        runtime_context.tool_result_budget_policy.cancel_call(budget_call)
-        raise
-    (
-        estimated_tokens,
-        truncated,
-        omitted_context,
-        omitted_hits,
-        projected_messages,
-        omitted_messages,
-    ) = _model_projection_metrics(result_payload)
-    if (
-        estimated_tokens is None
-        or truncated is None
-        or omitted_context is None
-        or omitted_hits is None
-        or projected_messages is None
-        or omitted_messages is None
-    ):
-        raise RuntimeError("model projection did not expose complete budget metrics")
-    runtime_context.consume_search_call_budget(tool_call_id, estimated_tokens)
-    control = runtime_context.budget_stop_reservations.pop(tool_call_id, None)
-    if control is not None and control != budget_call:
-        runtime_context.tool_result_budget_policy.cancel_call(control)
-    budget_snapshot = runtime_context.tool_result_budget_policy.complete_call(
-        budget_call,
-        projected_tool_result_tokens=estimated_tokens,
-        truncated=truncated,
-        omitted_context_messages=omitted_context,
-        omitted_hit_messages=omitted_hits,
-    )
-    runtime_context.tool_results.append(replace(
-        record, projected_message_handles=frozenset(projected_handles), full_message_handles=frozenset(full_handles),
-    ))
-    runtime_context.tool_calls.append(
-        RuntimeToolCall(
-            tool_name,
-            envelope.status,
-            error_code,
-            tool_call_id=tool_call_id,
-            tool_result_id=tool_result_id,
-            round=runtime_context.current_tool_round,
-            model_result_estimated_tokens=estimated_tokens,
-            model_result_truncated=truncated,
-            model_result_omitted_context_messages=omitted_context,
-            model_result_omitted_hit_messages=omitted_hits,
-            model_result_projected_messages=projected_messages,
-            model_result_omitted_messages=omitted_messages,
-            tool_result_budget=budget_snapshot,
-        )
-    )
-    return result_payload
-
-
-async def _execute_sdk_tool(
-    context: RunContextWrapper[RuntimeContext],
-    *,
-    registry: CapabilityRegistry,
-    tool_name: str,
-    build_request: Callable[[RuntimeContext], ToolRequest],
-    invoke_async: bool = False,
-    detail: DetailLevel = "full",
-) -> dict[str, object]:
-    runtime_context, tool_call_id, trace_context, budget_call = _tool_runtime_context(context, tool_name)
-    try:
-        request = build_request(runtime_context)
-    except CapabilityContractError as exc:
-        envelope = _contract_error_envelope(exc)
-        if trace_context is not None:
-            cast(Any, trace_context).emit(
-                stage="tool",
-                operation="tool.call.failed",
-                phase="failed",
-                operation_id=trace_context.operation_id,
-                parent_operation_id=getattr(trace_context, "parent_operation_id", None),
-                outcome="error",
-                payload={"tool_name": tool_name, "error_code": exc.error_code},
-                failure=FailureInfo(
-                    error_code=exc.error_code,
-                    origin_stage="tool",
-                    observed_stage="tool",
-                    category="contract",
-                    handling="returned_to_agent",
-                    cause_operation_id=trace_context.operation_id,
-                ),
-            )
-    else:
-        if runtime_context.capability_registry is not registry:
-            raise RuntimeError("SDK local context registry does not match the registered tool adapter")
-        try:
-            if invoke_async:
-                envelope = await runtime_context.capability_registry.invoke_async(
-                    tool_name,
-                    request,
-                    runtime_context.scope,
-                    trace_context=trace_context,
-                )
-            else:
-                def _invoke_sync() -> ToolEnvelope:
-                    abort_event = runtime_context.abort_event
-                    is_set = getattr(abort_event, "is_set", None)
-                    if callable(is_set) and bool(is_set()):
-                        raise asyncio.CancelledError()
-                    return runtime_context.capability_registry.invoke(
-                        tool_name,
-                        request,
-                        runtime_context.scope,
-                        trace_context=trace_context,
-                    )
-
-                envelope = await asyncio.to_thread(_invoke_sync)
-        except Exception:
-            runtime_context.tool_calls.append(
-                RuntimeToolCall(
-                    tool_name,
-                    "failed",
-                    tool_call_id=tool_call_id,
-                    round=runtime_context.current_tool_round,
-                )
-            )
-            raise
-    return _append_runtime_tool_result(
-        runtime_context, tool_name, tool_call_id, envelope, budget_call, detail=detail
-    )
-
-
-class SearchMessagesSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry, *, tool_name: str = "search_messages") -> None:
+class _SDKToolAdapter:
+    def __init__(self, registry: CapabilityRegistry) -> None:
         self.registry = registry
+
+
+def _opt_tuple(values: list[str] | None) -> tuple[str, ...] | None:
+    return None if values is None else tuple(values)
+
+
+class SearchMessagesSDKToolAdapter(_SDKToolAdapter):
+    def __init__(self, registry: CapabilityRegistry, *, tool_name: str = "search_messages") -> None:
+        super().__init__(registry)
         self.tool_name = tool_name
 
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         effective_maximum, default_limit = _bounded_limit(
-            trusted_max_results,
-            default_limit=DEFAULT_LEXICAL_RESULT_LIMIT,
-            max_limit=MAX_LEXICAL_RESULT_LIMIT,
+            trusted_max_results, default_limit=DEFAULT_LEXICAL_RESULT_LIMIT, max_limit=MAX_LEXICAL_RESULT_LIMIT,
         )
         default_discussion = self.tool_name == "lexical_search"
-        if self.tool_name == "lexical_search":
-            description = (
-                "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
-                "Includes discussion context, linked replies, and name/version expansion by default (discussion=true); "
-                "omit context_before/context_after for compact discussion neighbors, pass 0 for hits only, "
-                "or pass explicit counts for raw neighbors. Set discussion=false for pure literal hits. "
-                "Use calendar for named days. For bounded topics omit limit for broad recall. Limit counts hits only."
-            )
-        else:
-            description = "Legacy exact lexical search; prefer lexical_search."
+        description = (
+            "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
+            "Includes discussion context, linked replies, and name/version expansion by default (discussion=true); "
+            "omit context_before/context_after for compact discussion neighbors, pass 0 for hits only, "
+            "or pass explicit counts for raw neighbors. Set discussion=false for pure literal hits. "
+            "Use calendar for named days. For bounded topics omit limit for broad recall. Limit counts hits only."
+            if default_discussion
+            else "Legacy exact lexical search; prefer lexical_search."
+        )
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
 
-        @function_tool(
-            name_override=self.tool_name,
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override=self.tool_name, description_override=description, failure_error_function=None, strict_mode=False)
         async def search_messages(
             context: RunContextWrapper[RuntimeContext],
             keyword: str,
@@ -501,20 +97,14 @@ class SearchMessagesSDKToolAdapter:
         ) -> dict[str, object]:
             """只接受 typed 字段；scope、registry 和 call identity 都来自 local context。"""
 
-            def _build(runtime_context: RuntimeContext) -> SearchMessagesInput:
-                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
-                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after, discussion)
+            def _build(rc: RuntimeContext) -> SearchMessagesInput:
+                start, end = rc.time_bounds(calendar, start_timestamp, end_timestamp)
+                before, after = _clamp_context_window(rc, context_before, context_after, discussion)
                 return SearchMessagesInput(
-                    discussion=runtime_context.discussion_options(getattr(context, "tool_call_id", None), context_before, context_after) if discussion else None,
-                    keyword=keyword,
-                    session_ids=None if session_ids is None else tuple(session_ids),
-                    start_timestamp=start, end_timestamp=end,
-                    time_range=time_range,
-                    sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
-                    message_types=None if message_types is None else tuple(message_types),
-                    limit=limit,
-                    context_before=clamped_before,
-                    context_after=clamped_after,
+                    discussion=rc.discussion_options(getattr(context, "tool_call_id", None), context_before, context_after) if discussion else None,
+                    keyword=keyword, session_ids=_opt_tuple(session_ids), start_timestamp=start, end_timestamp=end,
+                    time_range=time_range, sender_user_ids=_opt_tuple(sender_user_ids),
+                    message_types=_opt_tuple(message_types), limit=limit, context_before=before, context_after=after,
                 )
 
             return await _execute_sdk_tool(
@@ -522,9 +112,7 @@ class SearchMessagesSDKToolAdapter:
             )
 
         if trusted_max_results is not None:
-            _patch_schema_bound(
-                search_messages, self.tool_name, "limit", maximum=effective_maximum, default=default_limit
-            )
+            _patch_schema_bound(search_messages, self.tool_name, "limit", maximum=effective_maximum, default=default_limit)
         return search_messages
 
 
@@ -533,15 +121,10 @@ class LexicalSearchSDKToolAdapter(SearchMessagesSDKToolAdapter):
         super().__init__(registry, tool_name="lexical_search")
 
 
-class SemanticSearchSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class SemanticSearchSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         effective_maximum, default_limit = _bounded_limit(
-            trusted_max_results,
-            default_limit=DEFAULT_SEMANTIC_RESULT_LIMIT,
-            max_limit=MAX_SEMANTIC_RESULT_LIMIT,
+            trusted_max_results, default_limit=DEFAULT_SEMANTIC_RESULT_LIMIT, max_limit=MAX_SEMANTIC_RESULT_LIMIT,
         )
         description = (
             "Semantic embedding search over conversation chunks with canonical message recovery. "
@@ -551,17 +134,10 @@ class SemanticSearchSDKToolAdapter:
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
 
-        @function_tool(
-            name_override="semantic_search",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override="semantic_search", description_override=description, failure_error_function=None, strict_mode=False)
         async def semantic_search(
             context: RunContextWrapper[RuntimeContext],
-            query: Annotated[str, Field(
-                strict=True, min_length=1, description="One non-empty semantic query string."
-            )],
+            query: Annotated[str, Field(strict=True, min_length=1, description="One non-empty semantic query string.")],
             session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
             start_timestamp: int | None = None,
             end_timestamp: int | None = None,
@@ -574,29 +150,20 @@ class SemanticSearchSDKToolAdapter:
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
             context_before: Annotated[int, Field(strict=True, ge=0)] = 0,
             context_after: Annotated[int, Field(strict=True, ge=0)] = 0,
-            dense_top_k: Annotated[int, Field(
-                strict=True, ge=1, description="Positive integer count of dense candidates before reranking."
-            )] = 40,
+            dense_top_k: Annotated[int, Field(strict=True, ge=1, description="Positive integer count of dense candidates before reranking.")] = 40,
             detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
             """将模型字段投影为 SemanticSearchInput，scope 仍由 RuntimeContext 注入。"""
 
-            def _build(runtime_context: RuntimeContext) -> SemanticSearchInput:
-                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
-                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after)
+            def _build(rc: RuntimeContext) -> SemanticSearchInput:
+                start, end = rc.time_bounds(calendar, start_timestamp, end_timestamp)
+                before, after = _clamp_context_window(rc, context_before, context_after)
                 return SemanticSearchInput(
-                    query=query,
-                    session_ids=None if session_ids is None else tuple(session_ids),
-                    start_timestamp=start, end_timestamp=end,
-                    time_range=time_range,
-                    sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
-                    message_types=None if message_types is None else tuple(message_types),
-                    source_message_id=source_message_id,
-                    reply_to_source_message_id=reply_to_source_message_id,
-                    limit=limit,
-                    context_before=clamped_before,
-                    context_after=clamped_after,
-                    dense_top_k=dense_top_k,
+                    query=query, session_ids=_opt_tuple(session_ids), start_timestamp=start, end_timestamp=end,
+                    time_range=time_range, sender_user_ids=_opt_tuple(sender_user_ids),
+                    message_types=_opt_tuple(message_types), source_message_id=source_message_id,
+                    reply_to_source_message_id=reply_to_source_message_id, limit=limit,
+                    context_before=before, context_after=after, dense_top_k=dense_top_k,
                 )
 
             return await _execute_sdk_tool(
@@ -604,21 +171,14 @@ class SemanticSearchSDKToolAdapter:
             )
 
         if trusted_max_results is not None:
-            _patch_schema_bound(
-                semantic_search, "semantic_search", "limit", maximum=effective_maximum, default=default_limit
-            )
+            _patch_schema_bound(semantic_search, "semantic_search", "limit", maximum=effective_maximum, default=default_limit)
         return semantic_search
 
 
-class HybridSearchSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class HybridSearchSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         effective_maximum, default_limit = _bounded_limit(
-            trusted_max_results,
-            default_limit=60,
-            max_limit=MAX_LEXICAL_RESULT_LIMIT,
+            trusted_max_results, default_limit=60, max_limit=MAX_LEXICAL_RESULT_LIMIT,
         )
         description = (
             "Combined FTS5 lexical + semantic embedding search fused with RRF in one call. "
@@ -630,12 +190,7 @@ class HybridSearchSDKToolAdapter:
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
 
-        @function_tool(
-            name_override="hybrid_search",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override="hybrid_search", description_override=description, failure_error_function=None, strict_mode=False)
         async def hybrid_search(
             context: RunContextWrapper[RuntimeContext],
             query: Annotated[str, Field(strict=True, min_length=1, description="Natural-language query for semantic matching.")],
@@ -654,22 +209,15 @@ class HybridSearchSDKToolAdapter:
             discussion: Annotated[bool, Field(strict=True)] = True,
             detail: Literal["index", "full"] = "index",
         ) -> dict[str, object]:
-            def _build(runtime_context: RuntimeContext) -> HybridSearchInput:
-                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
-                clamped_before, clamped_after = _clamp_context_window(runtime_context, context_before, context_after, discussion)
+            def _build(rc: RuntimeContext) -> HybridSearchInput:
+                start, end = rc.time_bounds(calendar, start_timestamp, end_timestamp)
+                before, after = _clamp_context_window(rc, context_before, context_after, discussion)
                 return HybridSearchInput(
-                    discussion=runtime_context.discussion_options(getattr(context, "tool_call_id", None), context_before, context_after) if discussion else None,
-                    query=query,
-                    keyword=keyword,
-                    session_ids=None if session_ids is None else tuple(session_ids),
-                    start_timestamp=start, end_timestamp=end,
-                    time_range=time_range,
-                    sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
-                    message_types=None if message_types is None else tuple(message_types),
-                    limit=limit,
-                    context_before=clamped_before,
-                    context_after=clamped_after,
-                    dense_top_k=dense_top_k,
+                    discussion=rc.discussion_options(getattr(context, "tool_call_id", None), context_before, context_after) if discussion else None,
+                    query=query, keyword=keyword, session_ids=_opt_tuple(session_ids), start_timestamp=start, end_timestamp=end,
+                    time_range=time_range, sender_user_ids=_opt_tuple(sender_user_ids),
+                    message_types=_opt_tuple(message_types), limit=limit,
+                    context_before=before, context_after=after, dense_top_k=dense_top_k,
                 )
 
             return await _execute_sdk_tool(
@@ -677,16 +225,11 @@ class HybridSearchSDKToolAdapter:
             )
 
         if trusted_max_results is not None:
-            _patch_schema_bound(
-                hybrid_search, "hybrid_search", "limit", maximum=effective_maximum, default=default_limit
-            )
+            _patch_schema_bound(hybrid_search, "hybrid_search", "limit", maximum=effective_maximum, default=default_limit)
         return hybrid_search
 
 
-class GetMessageContextSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class GetMessageContextSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self) -> Any:
         description = (
             "Read bounded same-conversation neighbors, direct replies (include_replies=true), "
@@ -694,12 +237,7 @@ class GetMessageContextSDKToolAdapter:
             "Pass exactly one of source_id (mN-K handle) or message_id (canonical ID or mN-K)."
         )
 
-        @function_tool(
-            name_override="get_message_context",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override="get_message_context", description_override=description, failure_error_function=None, strict_mode=False)
         async def get_message_context(
             context: RunContextWrapper[RuntimeContext],
             source_id: Annotated[str | None, Field(description=(
@@ -734,32 +272,24 @@ class GetMessageContextSDKToolAdapter:
         ) -> dict[str, object]:
             """恢复由 Search 结果公开的 source handle，兼容旧的 canonical message_id。"""
 
-            def _build(runtime_context: RuntimeContext) -> GetMessageContextInput:
-                return GetMessageContextInput(
-                    message_id=runtime_context.resolve_context_message_id(source_id=source_id, message_id=message_id),
-                    context_before=context_before,
-                    context_after=context_after,
-                    include_replies=include_replies,
-                    content_offset=content_offset,
-                    content_limit=content_limit,
-                )
-
             return await _execute_sdk_tool(
-                context, registry=self.registry, tool_name="get_message_context", build_request=_build
+                context,
+                registry=self.registry,
+                tool_name="get_message_context",
+                build_request=lambda rc: GetMessageContextInput(
+                    message_id=rc.resolve_context_message_id(source_id=source_id, message_id=message_id),
+                    context_before=context_before, context_after=context_after,
+                    include_replies=include_replies, content_offset=content_offset, content_limit=content_limit,
+                ),
             )
 
         return get_message_context
 
 
-class FindMembersSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class FindMembersSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         effective_maximum, default_limit = _bounded_limit(
-            trusted_max_results,
-            default_limit=DEFAULT_MEMBER_RESULT_LIMIT,
-            max_limit=MAX_MEMBER_RESULT_LIMIT,
+            trusted_max_results, default_limit=DEFAULT_MEMBER_RESULT_LIMIT, max_limit=MAX_MEMBER_RESULT_LIMIT,
         )
         description = (
             "Resolve candidate members by nickname, group card, remark, or UIN to obtain canonical user_id "
@@ -768,58 +298,32 @@ class FindMembersSDKToolAdapter:
         if trusted_max_results is not None:
             description += f" Max limit={effective_maximum}."
 
-        @function_tool(
-            name_override="find_members",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override="find_members", description_override=description, failure_error_function=None, strict_mode=False)
         async def find_members(
             context: RunContextWrapper[RuntimeContext],
-            query: Annotated[str, Field(
-                strict=True, min_length=1, description="One non-empty identity query string."
-            )],
-            session_ids: Annotated[list[str] | None, Field(
-                min_length=1, description="Optional non-empty session ID array; omit when unused."
-            )] = None,
+            query: Annotated[str, Field(strict=True, min_length=1, description="One non-empty identity query string.")],
+            session_ids: Annotated[list[str] | None, Field(min_length=1, description="Optional non-empty session ID array; omit when unused.")] = None,
             limit: Annotated[int, Field(strict=True, ge=1)] = default_limit,
         ) -> dict[str, object]:
             """只将模型身份查询字段转换成 FindMembersInput。"""
 
             return await _execute_sdk_tool(
-                context,
-                registry=self.registry,
-                tool_name="find_members",
-                build_request=lambda _: FindMembersInput(
-                    query=query,
-                    session_ids=None if session_ids is None else tuple(session_ids),
-                    limit=limit,
-                ),
+                context, registry=self.registry, tool_name="find_members",
+                build_request=lambda _: FindMembersInput(query=query, session_ids=_opt_tuple(session_ids), limit=limit),
             )
 
         if trusted_max_results is not None:
-            _patch_schema_bound(
-                find_members, "find_members", "limit", maximum=effective_maximum, default=default_limit
-            )
+            _patch_schema_bound(find_members, "find_members", "limit", maximum=effective_maximum, default=default_limit)
         return find_members
 
 
-class GetSchemaSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class GetSchemaSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self) -> Any:
         description = "Inspect exposed read-only canonical SQLite tables and columns before writing SQL. Accepts no arguments."
 
-        @function_tool(
-            name_override="get_schema",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=True,
-        )
+        @function_tool(name_override="get_schema", description_override=description, failure_error_function=None, strict_mode=True)
         async def get_schema(context: RunContextWrapper[RuntimeContext]) -> dict[str, object]:
             """读取 schema；模型不能通过参数选择未公开的表或列。"""
-
             return await _execute_sdk_tool(
                 context, registry=self.registry, tool_name="get_schema", build_request=lambda _: GetSchemaInput()
             )
@@ -839,10 +343,7 @@ class GetSchemaSDKToolAdapter:
         return get_schema
 
 
-class ExecuteSQLSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class ExecuteSQLSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         validated = _validate_trusted_max_results(trusted_max_results)
         description = (
@@ -853,43 +354,27 @@ class ExecuteSQLSDKToolAdapter:
             description += f" Max rows={min(validated, MAX_SQL_RESULT_ROWS)}."
         description += f" Timeout={SQL_QUERY_TIMEOUT_SECONDS:g}s."
 
-        @function_tool(
-            name_override="execute_sql",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override="execute_sql", description_override=description, failure_error_function=None, strict_mode=False)
         async def execute_sql(
             context: RunContextWrapper[RuntimeContext],
             sql: str,
             max_rows: Annotated[int | None, Field(strict=True, ge=1)] = None,
         ) -> dict[str, object]:
             """执行一条模型 SQL；scope 不从 SQL 文本或模型参数读取。"""
-
             return await _execute_sdk_tool(
-                context,
-                registry=self.registry,
-                tool_name="execute_sql",
-                build_request=lambda _: ExecuteSQLInput(sql=sql, max_rows=max_rows),
-                invoke_async=True,
+                context, registry=self.registry, tool_name="execute_sql",
+                build_request=lambda _: ExecuteSQLInput(sql=sql, max_rows=max_rows), invoke_async=True,
             )
 
         if validated is not None:
-            _patch_schema_bound(
-                execute_sql, "execute_sql", "max_rows", maximum=min(validated, MAX_SQL_RESULT_ROWS)
-            )
+            _patch_schema_bound(execute_sql, "execute_sql", "max_rows", maximum=min(validated, MAX_SQL_RESULT_ROWS))
         return execute_sql
 
 
-class GetRecentMessagesSDKToolAdapter:
-    def __init__(self, registry: CapabilityRegistry) -> None:
-        self.registry = registry
-
+class GetRecentMessagesSDKToolAdapter(_SDKToolAdapter):
     def as_sdk_tool(self, *, trusted_max_results: int | None = None) -> Any:
         effective_maximum, default_limit = _bounded_limit(
-            trusted_max_results,
-            default_limit=DEFAULT_RECENT_MESSAGES_LIMIT,
-            max_limit=MAX_RECENT_MESSAGES_LIMIT,
+            trusted_max_results, default_limit=DEFAULT_RECENT_MESSAGES_LIMIT, max_limit=MAX_RECENT_MESSAGES_LIMIT,
         )
         description = (
             "Read chronological messages in a time window for time-determined overviews or topic discovery. "
@@ -899,18 +384,11 @@ class GetRecentMessagesSDKToolAdapter:
             "Pass canonical user_id in sender_user_ids when filtering by a person."
         )
 
-        @function_tool(
-            name_override="get_recent_messages",
-            description_override=description,
-            failure_error_function=None,
-            strict_mode=False,
-        )
+        @function_tool(name_override="get_recent_messages", description_override=description, failure_error_function=None, strict_mode=False)
         async def get_recent_messages(
             context: RunContextWrapper[RuntimeContext],
             calendar: CalendarPeriod | None = None,
-            time_range: Annotated[
-                dict[str, object], WithJsonSchema(TypeAdapter(RelativeTimeRange).json_schema())
-            ] | None = None,
+            time_range: Annotated[dict[str, object], WithJsonSchema(TypeAdapter(RelativeTimeRange).json_schema())] | None = None,
             start_timestamp: int | None = None,
             end_timestamp: int | None = None,
             session_ids: Annotated[list[str] | None, Field(min_length=1)] = None,
@@ -938,18 +416,14 @@ class GetRecentMessagesSDKToolAdapter:
                 limit: Positive message count no greater than the trusted result bound.
             """
 
-            def _build(runtime_context: RuntimeContext) -> GetRecentMessagesInput:
+            def _build(rc: RuntimeContext) -> GetRecentMessagesInput:
                 if calendar is not None and cursor is not None:
                     raise CapabilityContractError("calendar cannot be combined with cursor")
-                start, end = runtime_context.time_bounds(calendar, start_timestamp, end_timestamp)
+                start, end = rc.time_bounds(calendar, start_timestamp, end_timestamp)
                 return GetRecentMessagesInput(
-                    time_range=time_range,
-                    start_timestamp=start, end_timestamp=end,
-                    session_ids=None if session_ids is None else tuple(session_ids),
-                    sender_user_ids=None if sender_user_ids is None else tuple(sender_user_ids),
-                    cursor=cursor,
-                    min_chars=min_chars,
-                    limit=limit,
+                    time_range=time_range, start_timestamp=start, end_timestamp=end,
+                    session_ids=_opt_tuple(session_ids), sender_user_ids=_opt_tuple(sender_user_ids),
+                    cursor=cursor, min_chars=min_chars, limit=limit,
                 )
 
             return await _execute_sdk_tool(
@@ -959,3 +433,37 @@ class GetRecentMessagesSDKToolAdapter:
         if trusted_max_results is not None:
             _patch_schema_bound(get_recent_messages, "get_recent_messages", "limit", maximum=effective_maximum, default=default_limit)
         return get_recent_messages
+
+
+def core_tool_specs() -> tuple[tuple[str, type[Any], bool], ...]:
+    return (
+        ("search_messages", SearchMessagesSDKToolAdapter, True),
+        ("lexical_search", LexicalSearchSDKToolAdapter, True),
+        ("semantic_search", SemanticSearchSDKToolAdapter, True),
+        ("hybrid_search", HybridSearchSDKToolAdapter, True),
+        ("get_recent_messages", GetRecentMessagesSDKToolAdapter, True),
+        ("get_message_context", GetMessageContextSDKToolAdapter, False),
+        ("find_members", FindMembersSDKToolAdapter, True),
+        ("get_schema", GetSchemaSDKToolAdapter, False),
+        ("execute_sql", ExecuteSQLSDKToolAdapter, True),
+    )
+
+
+__all__ = [
+    "ExecuteSQLSDKToolAdapter",
+    "FindMembersSDKToolAdapter",
+    "GetMessageContextSDKToolAdapter",
+    "GetRecentMessagesSDKToolAdapter",
+    "GetSchemaSDKToolAdapter",
+    "HybridSearchSDKToolAdapter",
+    "LexicalSearchSDKToolAdapter",
+    "SearchMessagesSDKToolAdapter",
+    "SemanticSearchSDKToolAdapter",
+    "_bounded_limit",
+    "_execute_sdk_tool",
+    "_patch_schema_bound",
+    "core_tool_specs",
+    "minimum_budget_stop_tokens",
+    "protect_tool_result_budget",
+    "reserve_budget_stop_results",
+]

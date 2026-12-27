@@ -9,8 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection, read_snapshot
-from trivae.data.storage.sqlite_read_helpers import _readonly_uri
+from trivae.data.storage.sqlite_pragmas import _readonly_uri, configure_sqlite_connection, read_snapshot
 from trivae.retrieval.structured import ScopeFilters
 
 _BEIJING_TZ = timezone(timedelta(hours=8))

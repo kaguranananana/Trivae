@@ -11,10 +11,7 @@ from trivae.query.evidence.inline_citations import (
     merge_inline_claim_sources,
     strip_injected_inline_citations,
 )
-from trivae.query.evidence.markdown_answer import (
-    compile_markdown_answer,
-    decode_answer_output,
-)
+from trivae.query.evidence.markdown_answer import compile_markdown_answer, decode_answer_output
 from trivae.query.evidence.models import (
     EMPTY_ANSWER_KINDS,
     INSUFFICIENT_EVIDENCE_KIND,
@@ -42,13 +39,11 @@ from trivae.query.evidence.tool_records import (
 )
 from trivae.query.evidence.types import (
     _MISSING_STRUCTURED_VALUE,
-    MAX_SAFE_EXCERPT_CHARS,
     AnswerContractError,
     AnswerFinalizationError,
     SourceRelation,
     _model_error,
     _text,
-    extract_urls,
     scope_snapshot,
 )
 from trivae.query.evidence.web_evidence import has_web_tool_results, validate_answer_web_urls
@@ -154,16 +149,16 @@ def _parse_candidate(payload: Mapping[str, Any]) -> AnswerArtifact:
         path = f"evidence_items[{idx}]"
         if not isinstance(raw_item, Mapping):
             raise _model_error("INVALID_EVIDENCE", "evidence item must be an object", path)
-        sources: list[EvidenceSource] = []
-        for s_idx, raw_src in enumerate(_payload_list(raw_item, "sources", code="INVALID_EVIDENCE", path=f"{path}.sources")):
-            spath = f"{path}.sources[{s_idx}]"
-            sources.append(_parse_evidence_source(raw_src, spath))
+        sources = tuple(
+            _parse_evidence_source(raw_src, f"{path}.sources[{s_idx}]")
+            for s_idx, raw_src in enumerate(_payload_list(raw_item, "sources", code="INVALID_EVIDENCE", path=f"{path}.sources"))
+        )
         raw_lims = _payload_list(raw_item, "limitations", code="INVALID_EVIDENCE", path=path)
         try:
             evidence.append(EvidenceItem(
                 evidence_id=raw_item["evidence_id"], finding=raw_item["finding"],
                 criterion=raw_item["criterion"], sufficiency=raw_item["sufficiency"],
-                sources=tuple(sources), limitations=tuple(raw_lims),
+                sources=sources, limitations=tuple(raw_lims),
             ))
         except KeyError as exc:
             raise _model_error("INVALID_EVIDENCE", "evidence item is missing a required field", path) from exc
@@ -185,9 +180,8 @@ def _parse_candidate(payload: Mapping[str, Any]) -> AnswerArtifact:
         except (AnswerContractError, TypeError) as exc:
             raise _model_error("INVALID_CITATION_BINDING", str(exc), path) from exc
 
-    raw_lims = _payload_list(payload, "limitations")
     try:
-        return AnswerArtifact(tuple(blocks), tuple(bindings), tuple(evidence), tuple(raw_lims))
+        return AnswerArtifact(tuple(blocks), tuple(bindings), tuple(evidence), tuple(_payload_list(payload, "limitations")))
     except (AnswerContractError, TypeError) as exc:
         raise _model_error("INVALID_ANSWER_ARTIFACT", str(exc)) from exc
 
@@ -226,14 +220,11 @@ def _parse_claims(decoded: Mapping[str, Any]) -> ModelAnswerCandidate:
             text_val = raw_claim["text"]
             merged_sources = merge_inline_claim_sources(sources, text_val) if isinstance(text_val, str) else sources
             kwargs: dict[str, Any] = {"text": text_val, "sources": merged_sources, "limitations": tuple(raw_lims)}
-            if "finding" in raw_claim:
-                if raw_claim["finding"] is None:
-                    raise AnswerContractError("claim finding must be a non-empty string")
-                kwargs["finding"] = raw_claim["finding"]
-            if "criterion" in raw_claim:
-                if raw_claim["criterion"] is None:
-                    raise AnswerContractError("claim criterion must be a non-empty string")
-                kwargs["criterion"] = raw_claim["criterion"]
+            for opt_field in ("finding", "criterion"):
+                if opt_field in raw_claim:
+                    if raw_claim[opt_field] is None:
+                        raise AnswerContractError(f"claim {opt_field} must be a non-empty string")
+                    kwargs[opt_field] = raw_claim[opt_field]
             if "sufficiency" in raw_claim:
                 kwargs["sufficiency"] = raw_claim["sufficiency"]
             claims.append(ModelAnswerClaim(**kwargs))
@@ -309,61 +300,14 @@ def _scope_allows_message(message: MessageProjection, scope: ExecutionScope) -> 
     return scope.end_timestamp is None or message.timestamp < scope.end_timestamp
 
 
-def _fallback_empty_excerpt(message: MessageProjection) -> str:
-    if message.unexpanded_forward_paths:
-        return "[未展开合并转发]"
-    if message.recalled:
-        return "[已撤回消息]"
-    if message.message_type and message.message_type != "text":
-        return f"[{message.message_type}]"
-    return "[空消息]"
-
-
-def _hydrate_snapshot(
-    message: MessageProjection,
-    *,
-    content_truncated: bool = False,
-    source_urls: tuple[str, ...] = (),
-    content_offset: int = 0,
-    content_total_chars: int | None = None,
-) -> MessageDisplaySnapshot:
-    if not message.session_display:
-        raise _model_error("TRUSTED_METADATA_UNAVAILABLE", "canonical session display is unavailable")
-    content = message.normalized_content
-    truncated = content_truncated or len(content) > MAX_SAFE_EXCERPT_CHARS
-    excerpt = content[: MAX_SAFE_EXCERPT_CHARS - 1] + "…" if truncated else content
-    if not excerpt.strip():
-        excerpt = _fallback_empty_excerpt(message)
-        truncated = False
-    return MessageDisplaySnapshot(
-        session_display=message.session_display,
-        author_display=message.sender_name or message.sender_user_id,
-        timestamp_ms=message.timestamp,
-        timezone="UTC",
-        excerpt=excerpt,
-        excerpt_truncated=truncated or content_offset > 0,
-        excerpt_offset=content_offset,
-        content_total_chars=content_total_chars,
-        source_message_id=message.source_message_id,
-        urls=source_urls or extract_urls(content),
-        forward=message.forward,
-        unexpanded_forward_paths=message.unexpanded_forward_paths,
-        sender_platform_id=message.sender_platform_id if message.forward is not None else None,
-        sender_uin=message.sender_uin if message.forward is not None else None,
-    )
-
-
 def _resolve_source_handle(
     source_id: str, records: Mapping[tuple[str, str], ToolResultRecord], source_path: str
 ) -> tuple[ToolResultRecord, Literal["message", "structured"], ToolMessageItem | ToolStructuredItem]:
-    matches: list[tuple[ToolResultRecord, Literal["message", "structured"], ToolMessageItem | ToolStructuredItem]] = []
-    seen_records: set[int] = set()
-    for record in records.values():
-        if id(record) in seen_records:
-            continue
-        seen_records.add(id(record))
-        if (resolved := record.resolve_source_handle(source_id)) is not None:
-            matches.append((record, resolved[0], resolved[1]))
+    matches = [
+        (record, resolved[0], resolved[1])
+        for record in {id(r): r for r in records.values()}.values()
+        if (resolved := record.resolve_source_handle(source_id)) is not None
+    ]
     if not matches:
         raise _model_error("UNRESOLVED_SOURCE_HANDLE", "source handle does not exist in the current run", source_path)
     if len(matches) > 1:
@@ -418,7 +362,7 @@ def _finalize_source(
         if not _scope_allows_message(message, scope):
             raise _model_error("SCOPE_VIOLATION", "message source is outside the trusted execution scope", source_path)
         _assert_message_matches_recent_window(matched, message, source_path)
-        snapshot = _hydrate_snapshot(
+        snapshot = MessageDisplaySnapshot.from_projection(
             message, content_truncated=msg_item.content_truncated, source_urls=msg_item.urls,
             content_offset=msg_item.content_offset, content_total_chars=msg_item.content_total_chars,
         )
@@ -443,24 +387,16 @@ def _finalize_source(
     )
 
 
-def finalize_artifact_surface(
-    artifact: AnswerArtifact,
-    tool_results: tuple[ToolResultRecord, ...],
-) -> AnswerArtifact:
+def finalize_artifact_surface(artifact: AnswerArtifact, tool_results: tuple[ToolResultRecord, ...]) -> AnswerArtifact:
     try:
         attached = _attach_execution_facts(artifact, tool_results)
         if tool_results:
             return compile_artifact_inline_citations(attached, tool_results=tool_results)
-        new_blocks: list[AnswerContentBlock] = []
-        changed = False
-        for block in attached.content_blocks:
-            cleaned = strip_injected_inline_citations(block.text)
-            if cleaned != block.text:
-                changed = True
-                new_blocks.append(AnswerContentBlock(block.block_id, cleaned))
-            else:
-                new_blocks.append(block)
-        return replace(attached, content_blocks=tuple(new_blocks)) if changed else attached
+        new_blocks = tuple(
+            AnswerContentBlock(b.block_id, cleaned) if (cleaned := strip_injected_inline_citations(b.text)) != b.text else b
+            for b in attached.content_blocks
+        )
+        return replace(attached, content_blocks=new_blocks) if new_blocks != attached.content_blocks else attached
     except AnswerFinalizationError:
         raise
     except AnswerContractError as exc:
@@ -468,12 +404,8 @@ def finalize_artifact_surface(
 
 
 def validate_answer_artifact(
-    artifact: AnswerArtifact,
-    *,
-    run_id: str | None,
-    tool_results: tuple[ToolResultRecord, ...],
-    scope: ExecutionScope,
-    accepted_run_ids: tuple[str, ...] = (),
+    artifact: AnswerArtifact, *, run_id: str | None, tool_results: tuple[ToolResultRecord, ...],
+    scope: ExecutionScope, accepted_run_ids: tuple[str, ...] = (),
 ) -> AnswerArtifact:
     if tool_results:
         if not artifact.evidence_items:
@@ -489,16 +421,10 @@ def validate_answer_artifact(
         raise _model_error("INVALID_PROVENANCE", "current run identity is unavailable")
     records = _record_index(tool_results, run_id, accepted_run_ids)
     finalized_items = tuple(
-        replace(
-            item,
-            sources=tuple(
-                _finalize_source(
-                    src, run_id=run_id, accepted_run_ids=accepted_run_ids, records=records,
-                    scope=scope, source_path=f"evidence_items[{i}].sources[{si}].source",
-                )
-                for si, src in enumerate(item.sources)
-            ),
-        )
+        replace(item, sources=tuple(
+            _finalize_source(src, run_id=run_id, accepted_run_ids=accepted_run_ids, records=records, scope=scope, source_path=f"evidence_items[{i}].sources[{si}].source")
+            for si, src in enumerate(item.sources)
+        ))
         for i, item in enumerate(artifact.evidence_items)
     )
     try:

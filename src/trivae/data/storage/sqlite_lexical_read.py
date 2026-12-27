@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import replace
 from itertools import zip_longest
 
@@ -10,11 +10,11 @@ from trivae.data.ingestion.qq_forward import FORWARD_PROJECTION_VERSION, split_f
 from trivae.data.storage.sqlite_lexical_text import (
     FTS_TOKENIZER_STRATEGY_ID,
     is_single_han_term,
+    normalize_lexical_query_term,
 )
 from trivae.data.storage.sqlite_pragmas import read_snapshot as _read_snapshot
-from trivae.data.storage.sqlite_read_helpers import (
+from trivae.data.storage.sqlite_projection import (
     PROJECTION_COLUMNS,
-    _fts_match_expression,
     _row_to_forward_tree,
     _where_clause,
 )
@@ -24,8 +24,14 @@ from trivae.retrieval.structured import (
     MessageHit,
     MessageProjection,
     RetrievalError,
-    ScopeFilters,
 )
+
+
+def _fts_match_expression(query: LexicalQuery, *, terms: tuple[str, ...] | None = None) -> str:
+    return " AND ".join(
+        f'"{normalize_lexical_query_term(term).replace(chr(34), chr(34) * 2)}"'
+        for term in (query.terms if terms is None else terms)
+    )
 
 LexicalReadyCacheEntry = tuple[int, int, tuple[object, ...]]
 
@@ -413,42 +419,3 @@ def read_lexical_hits(
                 )
             )
         return tuple(hits)
-
-
-def count_direct_replies_for_messages(
-    connection: sqlite3.Connection,
-    messages: Sequence[MessageProjection],
-    scope: ScopeFilters,
-) -> dict[str, int]:
-    by_session: dict[str, dict[str, list[str]]] = {}
-    for message in messages:
-        if message.forward is not None or not message.source_message_id:
-            continue
-        by_session.setdefault(message.session_id, {}).setdefault(message.source_message_id, []).append(
-            message.internal_message_id
-        )
-    if not by_session:
-        return {}
-    where_sql, base_params = _where_clause(scope)
-    counts: dict[str, int] = {}
-    for session_id, source_map in by_session.items():
-        source_ids = list(source_map.keys())
-        for start in range(0, len(source_ids), 200):
-            batch = source_ids[start : start + 200]
-            placeholders = ", ".join("?" for _ in batch)
-            rows = connection.execute(
-                f"""
-                SELECT m.reply_to_source_message_id AS target_id, COUNT(*) AS total
-                FROM messages AS m
-                WHERE m.session_id = ? AND m.reply_to_source_message_id IN ({placeholders}) AND {where_sql}
-                GROUP BY m.reply_to_source_message_id
-                """,
-                [session_id, *batch, *base_params],
-            ).fetchall()
-            for row in rows:
-                total = int(row["total"])
-                if total <= 0:
-                    continue
-                for internal_id in source_map.get(str(row["target_id"]), ()):
-                    counts[internal_id] = total
-    return counts

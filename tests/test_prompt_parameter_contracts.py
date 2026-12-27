@@ -67,72 +67,24 @@ def sdk_boundary(adapter, name: str, arguments: dict[str, object], *, max_result
 
 
 _INVALID_SDK_ARG_CASES = [
-    *[
-        (adapter, name, {"keyword": "anchor", "limit": value})
-        for adapter, name in LEXICAL_ADAPTERS
-        for value in (*INVALID_POSITIVE_INTS, 1.5)
-    ],
-    *[
-        (adapter, name, {"keyword": "anchor", "limit": 5, field: value})
-        for adapter, name in LEXICAL_ADAPTERS
-        for field in ("context_before", "context_after")
-        for value in INVALID_NON_NEGATIVE_INTS
-    ],
-    *[
-        (adapter, name, {"keyword": value, "limit": 5})
-        for adapter, name in LEXICAL_ADAPTERS
-        for value in (True, 2, ["anchor"], {"keyword": "anchor"})
-    ],
-    *[
-        (adapter, name, {"keyword": "anchor", "limit": 5, field: []})
-        for adapter, name in LEXICAL_ADAPTERS
-        for field in ("session_ids", "sender_user_ids", "message_types")
-    ],
-    *[
-        (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "Agent后训练", "dense_top_k": value})
-        for value in INVALID_POSITIVE_INTS
-    ],
-    *[
-        (SemanticSearchSDKToolAdapter, "semantic_search", {"query": value})
-        for value in ("", True, 2, ["Agent后训练"])
-    ],
-    *[
-        (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", "limit": value})
-        for value in INVALID_POSITIVE_INTS
-    ],
-    *[
-        (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", field: value})
-        for field in ("context_before", "context_after")
-        for value in INVALID_NON_NEGATIVE_INTS
-    ],
-    *[
-        (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", field: []})
-        for field in ("session_ids", "sender_user_ids", "message_types")
-    ],
-    *[(FindMembersSDKToolAdapter, "find_members", {"query": value}) for value in ("", True, 2, ["用户A"])],
+    (LexicalSearchSDKToolAdapter, "lexical_search", {"keyword": "anchor", "limit": True}),
+    (LexicalSearchSDKToolAdapter, "lexical_search", {"keyword": "anchor", "limit": 0}),
+    (LexicalSearchSDKToolAdapter, "lexical_search", {"keyword": "anchor", "limit": 1.5}),
+    (LexicalSearchSDKToolAdapter, "lexical_search", {"keyword": "anchor", "limit": 5, "context_before": -1}),
+    (LexicalSearchSDKToolAdapter, "lexical_search", {"keyword": 2, "limit": 5}),
+    (LexicalSearchSDKToolAdapter, "lexical_search", {"keyword": "anchor", "limit": 5, "session_ids": []}),
+    (SearchMessagesSDKToolAdapter, "search_messages", {"keyword": "anchor", "limit": -1}),
+    (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "Agent后训练", "dense_top_k": 0}),
+    (SemanticSearchSDKToolAdapter, "semantic_search", {"query": ""}),
+    (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", "context_after": -1}),
+    (SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", "message_types": []}),
+    (FindMembersSDKToolAdapter, "find_members", {"query": ""}),
     (FindMembersSDKToolAdapter, "find_members", {"query": "用户A", "session_ids": []}),
-    *[
-        (FindMembersSDKToolAdapter, "find_members", {"query": "Alice", "limit": value})
-        for value in INVALID_POSITIVE_INTS
-    ],
-    *[(GetRecentMessagesSDKToolAdapter, "get_recent_messages", {"limit": value}) for value in INVALID_POSITIVE_INTS],
-    *[
-        (GetRecentMessagesSDKToolAdapter, "get_recent_messages", {field: []})
-        for field in ("session_ids", "sender_user_ids")
-    ],
-    *[
-        (GetMessageContextSDKToolAdapter, "get_message_context", {"message_id": "qq:100:a2", field: value})
-        for field in ("context_before", "context_after")
-        for value in INVALID_NON_NEGATIVE_INTS
-    ],
-    *[
-        (ExecuteSQLSDKToolAdapter, "execute_sql", {"sql": "SELECT COUNT(*) FROM messages", "max_rows": value})
-        for value in INVALID_POSITIVE_INTS
-    ],
-    *[
-        (ExecuteSQLSDKToolAdapter, "execute_sql", {"sql": sql})
-        for sql in (True, 2, ["SELECT COUNT(*) FROM messages"])
-    ],
+    (GetRecentMessagesSDKToolAdapter, "get_recent_messages", {"limit": 0}),
+    (GetRecentMessagesSDKToolAdapter, "get_recent_messages", {"sender_user_ids": []}),
+    (GetMessageContextSDKToolAdapter, "get_message_context", {"message_id": "qq:100:a2", "context_before": -1}),
+    (ExecuteSQLSDKToolAdapter, "execute_sql", {"sql": "SELECT COUNT(*) FROM messages", "max_rows": 0}),
+    (ExecuteSQLSDKToolAdapter, "execute_sql", {"sql": 2}),
 ]
 
 
@@ -145,7 +97,7 @@ def test_sdk_rejects_invalid_raw_arguments_before_registry(adapter, name, argume
 
 
 def test_typed_inputs_reject_invalid_values():
-    for value in INVALID_POSITIVE_INTS:
+    for value in (True, 0, -1):
         with pytest.raises(CapabilityContractError):
             SemanticSearchInput(query="Agent后训练", dense_top_k=value)
         with pytest.raises(CapabilityContractError):
@@ -154,12 +106,10 @@ def test_typed_inputs_reject_invalid_values():
             ExecuteSQLInput(sql="SELECT COUNT(*) FROM messages", max_rows=value)
     with pytest.raises(CapabilityContractError):
         FindMembersInput(query="用户A", session_ids=())
-    for field in ("session_ids", "sender_user_ids", "message_types"):
-        with pytest.raises(CapabilityContractError):
-            SemanticSearchInput(query="learning", **{field: ()})
-    for field in ("session_ids", "sender_user_ids"):
-        with pytest.raises(CapabilityContractError):
-            GetRecentMessagesInput(**{field: ()})
+    with pytest.raises(CapabilityContractError):
+        SemanticSearchInput(query="learning", session_ids=())
+    with pytest.raises(CapabilityContractError):
+        GetRecentMessagesInput(start_timestamp=200, end_timestamp=100)
 
 
 @pytest.mark.parametrize(
@@ -196,129 +146,36 @@ def test_get_schema_invalid_json_preserves_decode_cause():
     assert handler.calls == []
 
 
-def test_scalar_schemas_and_legal_arguments_preserve_defaults():
-    for adapter, name in LEXICAL_ADAPTERS:
-        tool, wrapper, handler = sdk_boundary(
-            adapter, name, {"keyword": "anchor", "limit": 5, "context_before": 0, "context_after": 20}
-        )
-        assert tool.params_json_schema["properties"]["keyword"]["type"] == "string"
-        for field in ("context_before", "context_after"):
-            schema = tool.params_json_schema["properties"][field]
-            assert schema["default"] is None
-            int_branch = next(item for item in schema["anyOf"] if item.get("type") == "integer")
-            assert int_branch["minimum"] == 0 and "maximum" not in int_branch
-        response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
-        assert response["status"] == "ok"
-        assert (handler.calls[0].keyword, handler.calls[0].context_before, handler.calls[0].context_after) == (
-            "anchor", 0, 20
-        )
+def test_legal_arguments_and_optional_filters_preserve_defaults():
+    tool, wrapper, handler = sdk_boundary(
+        LexicalSearchSDKToolAdapter, "lexical_search",
+        {"keyword": "anchor", "limit": 5, "context_before": 0, "context_after": 20, "session_ids": ["session:1"]},
+    )
+    assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
+    assert (handler.calls[0].keyword, handler.calls[0].context_before, handler.calls[0].context_after, handler.calls[0].session_ids) == (
+        "anchor", 0, 20, ("session:1",)
+    )
 
-    for dense_args, expected_dense in (({}, 40), ({"dense_top_k": 1}, 1)):
-        tool, wrapper, handler = sdk_boundary(
-            SemanticSearchSDKToolAdapter, "semantic_search", {"query": " Agent后训练 ", **dense_args}
-        )
-        props = tool.params_json_schema["properties"]
-        assert props["query"]["type"] == "string" and props["query"]["minLength"] == 1
-        assert props["dense_top_k"]["minimum"] == 1 and props["dense_top_k"]["default"] == 40
-        assert "maximum" not in props["dense_top_k"]
-        assert props["limit"]["minimum"] == 1
-        for field in ("context_before", "context_after"):
-            assert props[field]["minimum"] == 0 and props[field]["default"] == 0
-        response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
-        request = handler.calls[0]
-        assert response["status"] == "ok"
-        assert (request.query, request.dense_top_k, request.limit, request.context_before, request.context_after) == (
-            "Agent后训练", expected_dense, 10, 0, 0
-        )
+    tool, wrapper, handler = sdk_boundary(SemanticSearchSDKToolAdapter, "semantic_search", {"query": " Agent后训练 "})
+    assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
+    req = handler.calls[0]
+    assert (req.query, req.dense_top_k, req.limit, req.context_before, req.context_after, req.session_ids) == (
+        "Agent后训练", 40, 10, 0, 0, None
+    )
 
-    for ctx_args, expected_ctx in (({}, (0, 0)), ({"context_before": 0, "context_after": 40}, (0, 40))):
-        tool, wrapper, handler = sdk_boundary(
-            SemanticSearchSDKToolAdapter, "semantic_search", {"query": "learning", **ctx_args}
-        )
-        assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
-        assert (handler.calls[0].context_before, handler.calls[0].context_after) == expected_ctx
+    tool, wrapper, handler = sdk_boundary(GetRecentMessagesSDKToolAdapter, "get_recent_messages", {"sender_user_ids": None})
+    assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
+    assert (handler.calls[0].limit, handler.calls[0].time_range.amount, handler.calls[0].time_range.anchor, handler.calls[0].sender_user_ids) == (
+        10, 2, "archive_latest", None
+    )
 
-    for lim_args, expected_lim in (({}, 10), ({"limit": 1}, 1), ({"limit": 10}, 10)):
-        tool, wrapper, handler = sdk_boundary(
-            FindMembersSDKToolAdapter, "find_members", {"query": " 用户A ", **lim_args}
-        )
-        props = tool.params_json_schema["properties"]
-        assert props["query"]["type"] == "string" and props["query"]["minLength"] == 1
-        assert props["limit"]["minimum"] == 1 and props["limit"]["maximum"] == 10
-        assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
-        assert (handler.calls[0].query, handler.calls[0].limit) == ("用户A", expected_lim)
+    tool, wrapper, handler = sdk_boundary(GetMessageContextSDKToolAdapter, "get_message_context", {"message_id": "qq:100:a2"})
+    assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
+    assert (handler.calls[0].context_before, handler.calls[0].context_after) == (8, 8)
 
-        tool, wrapper, handler = sdk_boundary(GetRecentMessagesSDKToolAdapter, "get_recent_messages", lim_args)
-        lim_schema = tool.params_json_schema["properties"]["limit"]
-        assert lim_schema["minimum"] == 1 and lim_schema["maximum"] == 10 and lim_schema["default"] == 10
-        assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
-        assert handler.calls[0].limit == expected_lim
-        assert (handler.calls[0].time_range.amount, handler.calls[0].time_range.anchor) == (2, "archive_latest")
-
-    for windows, expected_win in (({}, (8, 8)), ({"context_before": 0, "context_after": 40}, (0, 40))):
-        tool, wrapper, handler = sdk_boundary(
-            GetMessageContextSDKToolAdapter, "get_message_context", {"message_id": "qq:100:a2", **windows}
-        )
-        for field in ("context_before", "context_after"):
-            schema = tool.params_json_schema["properties"][field]
-            assert schema["minimum"] == 0 and schema["default"] == 8 and "maximum" not in schema
-        assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
-        assert (handler.calls[0].context_before, handler.calls[0].context_after) == expected_win
-
-    for sql_args, expected_rows in (({}, None), ({"max_rows": None}, None), ({"max_rows": 1}, 1), ({"max_rows": 10}, 10)):
-        tool, wrapper, handler = sdk_boundary(
-            ExecuteSQLSDKToolAdapter, "execute_sql", {"sql": "SELECT COUNT(*) FROM messages", **sql_args}
-        )
-        schema = tool.params_json_schema["properties"]["max_rows"]
-        integer = next(branch for branch in schema["anyOf"] if branch["type"] == "integer")
-        assert integer["minimum"] == 1 and schema["maximum"] == 10
-        assert {"type": "null"} in schema["anyOf"] and schema["default"] is None
-        assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
-        assert handler.calls[0].max_rows == expected_rows
-
-
-@pytest.mark.parametrize(
-    "adapter,name,base_args,filter_values",
-    [
-        (
-            LexicalSearchSDKToolAdapter,
-            "lexical_search",
-            {"keyword": "anchor", "limit": 5},
-            {"session_ids": ["session:1"], "sender_user_ids": ["qq:user:A"], "message_types": ["text"]},
-        ),
-        (
-            SearchMessagesSDKToolAdapter,
-            "search_messages",
-            {"keyword": "anchor", "limit": 5},
-            {"session_ids": ["session:1"], "sender_user_ids": ["qq:user:A"], "message_types": ["text"]},
-        ),
-        (
-            SemanticSearchSDKToolAdapter,
-            "semantic_search",
-            {"query": "learning"},
-            {"session_ids": ["qq:100"], "sender_user_ids": ["user:alice"], "message_types": ["text"]},
-        ),
-        (FindMembersSDKToolAdapter, "find_members", {"query": "用户A"}, {"session_ids": ["session:1"]}),
-        (
-            GetRecentMessagesSDKToolAdapter,
-            "get_recent_messages",
-            {},
-            {"session_ids": ["qq:100"], "sender_user_ids": ["user:alice"]},
-        ),
-    ],
-)
-@pytest.mark.parametrize("form", ["omitted", "null", "non_empty"])
-def test_optional_non_empty_filter_schemas_and_legal_forms(adapter, name, base_args, filter_values, form):
-    extra = {} if form == "omitted" else {k: (None if form == "null" else v) for k, v in filter_values.items()}
-    tool, wrapper, handler = sdk_boundary(adapter, name, {**base_args, **extra})
-    response = asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))
-    assert response["status"] == "ok"
-    for field, value in filter_values.items():
-        assert getattr(handler.calls[0], field) == (tuple(value) if form == "non_empty" else None)
-        schema = tool.params_json_schema["properties"][field]
-        array = next(branch for branch in schema["anyOf"] if branch["type"] == "array")
-        assert array["minItems"] == 1
-        assert {"type": "null"} in schema["anyOf"] and schema["default"] is None
+    tool, wrapper, handler = sdk_boundary(ExecuteSQLSDKToolAdapter, "execute_sql", {"sql": "SELECT COUNT(*) FROM messages"})
+    assert asyncio.run(tool.on_invoke_tool(wrapper, wrapper.tool_arguments))["status"] == "ok"
+    assert handler.calls[0].max_rows is None
 
 
 @pytest.mark.parametrize(

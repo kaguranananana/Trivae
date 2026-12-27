@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import signal
 import tempfile
@@ -139,7 +140,8 @@ class DockerSandboxRunner:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             await asyncio.wait_for(killer.wait(), timeout=_CLEANUP_TIMEOUT_SECONDS)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("sandbox container cleanup failed for %s: %s", container_name, exc)
             return
 
     async def execute(self, *, code: str, slice_path: Path) -> SandboxExecutionOutput:

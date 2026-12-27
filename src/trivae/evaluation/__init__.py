@@ -5,6 +5,7 @@ from .checks import (
     run_deterministic_checks,
 )
 from .contracts import (
+    QUALITY_AXES,
     CaseProvenance,
     CaseReference,
     DatasetSnapshot,
@@ -23,7 +24,6 @@ from .contracts import (
     ReviewPolicy,
     scope_identity,
 )
-from .quality import QUALITY_AXES
 from .review import (
     M6_FAILURE_REGRESSION_MAP,
     create_paired_comparison,

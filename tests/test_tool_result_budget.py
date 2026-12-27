@@ -464,109 +464,6 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         self.registry.register(_TinySearchTool())
         self.scope = ExecutionScope(max_results=5)
 
-    def test_trace_records_verified_registry_context_source(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(
-                    output=[
-                        function_call(
-                            "search_messages",
-                            {"keyword": "alpha", "limit": 5},
-                            call_id="budget-call-verified",
-                        )
-                    ]
-                ),
-                ModelStep(output=[assistant_message("answer")]),
-            ]
-        )
-        settings = ModelSettings(
-            api_key="",
-            base_url="https://example.test/v1",
-            provider="deepseek",
-            model_name="deepseek-flash",
-            max_turns=6,
-            tool_result_budget_mode="dynamic",
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=model, settings=settings)
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteTraceStore(Path(directory) / "trace-verified.sqlite3")
-            collector = TraceCollector(
-                store,
-                trace_id="trace-budget-verified",
-                request_id="request-budget-verified",
-                profile="debug",
-            )
-            traced = TraceableAgentRuntime(runtime, collector)
-            asyncio.run(
-                traced.run(
-                    AgentRunRequest(
-                        "find alpha",
-                        self.scope,
-                        available_capabilities=("search_messages",),
-                    )
-                )
-            )
-            projection = project_trace(store.read_trace("trace-budget-verified"))
-            terminal = next(
-                item
-                for item in projection.timeline
-                if item.operation == "runtime.run" and item.phase == "completed"
-            )
-            self.assertEqual(terminal.payload["context_window_tokens"], 1_000_000)
-            self.assertEqual(terminal.payload["context_window_source"], "verified_model_registry")
-            self.assertEqual(terminal.payload["run_tool_evidence_budget"], 250_000)
-            store.close()
-
-    def test_trace_records_unknown_context_fallback_source(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(
-                    output=[
-                        function_call(
-                            "search_messages",
-                            {"keyword": "alpha", "limit": 5},
-                            call_id="budget-call-fallback",
-                        )
-                    ]
-                ),
-                ModelStep(output=[assistant_message("answer")]),
-            ]
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(
-            self.registry,
-            model=model,
-            provider_name="unknown-provider",
-            model_name="unknown-model",
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteTraceStore(Path(directory) / "trace-fallback.sqlite3")
-            collector = TraceCollector(
-                store,
-                trace_id="trace-budget-fallback",
-                request_id="request-budget-fallback",
-                profile="debug",
-            )
-            traced = TraceableAgentRuntime(runtime, collector)
-            asyncio.run(
-                traced.run(
-                    AgentRunRequest(
-                        "find alpha",
-                        self.scope,
-                        available_capabilities=("search_messages",),
-                    )
-                )
-            )
-            projection = project_trace(store.read_trace("trace-budget-fallback"))
-            terminal = next(
-                item
-                for item in projection.timeline
-                if item.operation == "runtime.run" and item.phase == "completed"
-            )
-            self.assertIsNone(terminal.payload["context_window_tokens"])
-            self.assertEqual(terminal.payload["context_window_source"], "fallback")
-            self.assertEqual(terminal.payload["run_tool_evidence_budget"], 16_000)
-            store.close()
-
     def test_runtime_multiple_tool_calls_share_one_run_pool(self) -> None:
         model = ScriptedModel(
             [
@@ -653,61 +550,50 @@ class ToolResultBudgetRuntimeTests(unittest.TestCase):
         self.assertNotIn("quality", budget_facts[0])
 
     def test_trace_persists_per_call_and_terminal_budget_facts(self) -> None:
-        model = ScriptedModel(
-            [
-                ModelStep(
-                    output=[
-                        function_call(
-                            "search_messages",
-                            {"keyword": "alpha", "limit": 5},
-                            call_id="budget-call-trace",
-                        )
-                    ]
-                ),
-                ModelStep(output=[assistant_message("answer")]),
-            ]
-        )
-        runtime = OpenAIAgentsRuntimeAdapter(
-            self.registry,
-            model=model,
-            settings=_dynamic_settings(128_000),
+        cases = (
+            (
+                "verified",
+                {
+                    "settings": ModelSettings(
+                        api_key="", base_url="https://example.test/v1", provider="deepseek",
+                        model_name="deepseek-flash", max_turns=6, tool_result_budget_mode="dynamic",
+                    )
+                },
+                1_000_000,
+                "verified_model_registry",
+                250_000,
+            ),
+            ("fallback", {"provider_name": "unknown-provider", "model_name": "unknown-model"}, None, "fallback", 16_000),
+            ("explicit", {"settings": _dynamic_settings(128_000)}, 128_000, "explicit_config", 32_000),
         )
         with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteTraceStore(Path(directory) / "trace.sqlite3")
-            collector = TraceCollector(
-                store,
-                trace_id="trace-budget",
-                request_id="request-budget",
-                profile="debug",
-            )
-            traced = TraceableAgentRuntime(runtime, collector)
-            result = asyncio.run(
-                traced.run(
-                    AgentRunRequest(
-                        "find alpha",
-                        self.scope,
-                        available_capabilities=("search_messages",),
-                    )
-                )
-            )
-            self.assertEqual(result.termination, "completed")
-            projection = project_trace(store.read_trace("trace-budget"))
-            completed_tool = next(
-                item for item in projection.timeline if item.operation == "runtime.tool.completed"
-            )
-            budget = completed_tool.payload["tool_result_budget"]
-            self.assertEqual(budget["budget_mode"], "dynamic")
-            self.assertEqual(budget["context_window_tokens"], 128_000)
-            self.assertEqual(budget["run_tool_evidence_budget"], 32_000)
-            terminal = next(
-                item
-                for item in projection.timeline
-                if item.operation == "runtime.run" and item.phase == "completed"
-            )
-            self.assertEqual(terminal.payload["budget_mode"], "dynamic")
-            self.assertEqual(terminal.payload["context_window_source"], "explicit_config")
-            self.assertEqual(terminal.payload["tool_result_budget_call_count"], 1)
-            store.close()
+            for name, runtime_kwargs, expected_ctx, expected_src, expected_budget in cases:
+                with self.subTest(case=name):
+                    model = ScriptedModel([
+                        ModelStep(output=[function_call("search_messages", {"keyword": "alpha", "limit": 5}, call_id=f"c-{name}")]),
+                        ModelStep(output=[assistant_message("answer")]),
+                    ])
+                    runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=model, **runtime_kwargs)  # type: ignore[arg-type]
+                    store = SQLiteTraceStore(Path(directory) / f"trace-{name}.sqlite3")
+                    try:
+                        collector = TraceCollector(store, trace_id=f"t-{name}", request_id=f"r-{name}", profile="debug")
+                        result = asyncio.run(
+                            TraceableAgentRuntime(runtime, collector).run(
+                                AgentRunRequest("find alpha", self.scope, available_capabilities=("search_messages",))
+                            )
+                        )
+                        self.assertEqual(result.termination, "completed")
+                        projection = project_trace(store.read_trace(f"t-{name}"))
+                        terminal = next(i for i in projection.timeline if i.operation == "runtime.run" and i.phase == "completed")
+                        self.assertEqual(terminal.payload["context_window_tokens"], expected_ctx)
+                        self.assertEqual(terminal.payload["context_window_source"], expected_src)
+                        self.assertEqual(terminal.payload["run_tool_evidence_budget"], expected_budget)
+                        if name == "explicit":
+                            completed_tool = next(i for i in projection.timeline if i.operation == "runtime.tool.completed")
+                            self.assertEqual(completed_tool.payload["tool_result_budget"]["budget_mode"], "dynamic")
+                            self.assertEqual(terminal.payload["tool_result_budget_call_count"], 1)
+                    finally:
+                        store.close()
 
 
     def test_non_final_round_search_reserves_budget_for_followup_context_read(self) -> None:

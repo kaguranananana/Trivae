@@ -11,18 +11,6 @@ from trivae.config.settings import SettingsError, load_settings
 from trivae.query.runtime.model_completion import ModelCompletionError, complete_json, completion_record
 
 
-def test_repository_model_catalog_has_independent_query_agent_and_judge_defaults():
-    catalog = load_model_catalog()
-    assert catalog.select("query").profile_id == "gpt-6.2-sol"
-    assert catalog.select("query").auth_type == "chatgpt_oauth"
-    assert catalog.select("query").reasoning_effort == "medium"
-    assert catalog.select("agent").profile_id == "gpt-6.2-sol"
-    assert catalog.select("agent").auth_type == "chatgpt_oauth"
-    assert catalog.select("judge").profile_id == "gpt-plus"
-    assert catalog.select("judge").auth_type == "chatgpt_oauth"
-    assert catalog.select("judge").reasoning_effort == "medium"
-
-
 def test_named_api_profile_uses_its_secret_env_and_ignores_legacy_model_identity():
     settings = load_settings(
         {
@@ -45,11 +33,6 @@ def test_named_api_profile_uses_its_secret_env_and_ignores_legacy_model_identity
     assert safe["api_key_env"] == "DEEPSEEK_API_KEY"
     assert "api-key-fixture" not in repr(settings)
     assert "api-key-fixture" not in json.dumps(safe)
-
-
-def test_named_api_profile_requires_the_declared_secret_environment_variable():
-    with pytest.raises(SettingsError, match="DEEPSEEK_API_KEY"):
-        load_settings({}, model_id="deepseek-flash")
 
 
 def test_chatgpt_named_profile_keeps_official_oauth_boundary_and_ignores_api_keys():

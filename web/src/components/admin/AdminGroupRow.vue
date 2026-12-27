@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
+import { useTimeoutFn } from '@vueuse/core'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
+import { formatMonthDayTime, parseIdList } from '@/utils/format'
 import type {
   AdminGroupItemDTO,
   EffectiveModelDTO,
@@ -13,6 +16,7 @@ import type {
 
 type DetailFieldKey = 'reply_mode' | 'reply_allowlist_user_ids' | 'model_id' | 'cooldown_seconds' | 'daily_limit' | 'user_daily_limit'
 type QuickFieldKey = 'ingest_enabled' | 'digest_enabled' | 'digest_priority' | 'reply_mode'
+type QuickPatch = Partial<Pick<AdminGroupItemDTO['rule'], QuickFieldKey>>
 
 const props = defineProps<{
   item: AdminGroupItemDTO
@@ -45,16 +49,23 @@ const quickErrors = ref<Partial<Record<QuickFieldKey, string>>>({})
 const detailError = ref('')
 const statusText = ref('')
 const detailNotice = ref('')
-const optimisticQuick = ref<Partial<Pick<AdminGroupItemDTO['rule'], QuickFieldKey>>>({})
+const optimisticQuick = ref<QuickPatch>({})
 const detailChanges = ref<Partial<Pick<AdminGroupItemDTO['rule'], DetailFieldKey>>>({})
 const whitelistInput = ref<string | null>(null)
 const allowlistEl = ref<HTMLInputElement | null>(null)
 
-let pendingQuickPatch: Partial<Pick<AdminGroupItemDTO['rule'], QuickFieldKey>> = {}
+let pendingQuickPatch: QuickPatch = {}
 let writeChain: Promise<void> = Promise.resolve()
 let quickQueued = false
 let latestCommittedRule: AdminGroupItemDTO['rule'] | null = null
-let statusTimer: ReturnType<typeof setTimeout> | null = null
+
+const { start: scheduleClearStatus, stop: stopClearStatus } = useTimeoutFn(
+  () => {
+    statusText.value = ''
+  },
+  2400,
+  { immediate: false },
+)
 
 watch(
   () => props.item.rule,
@@ -129,30 +140,16 @@ const detailPlaceholders = computed(() => ({
     : '继承全局（不限制）',
 }))
 
-const latest = computed(() => {
-  const ms = props.stats?.latest_timestamp_ms
-  return ms
-    ? new Date(ms).toLocaleString('zh-CN', {
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      })
-    : '—'
-})
+const latest = computed(() => formatMonthDayTime(props.stats?.latest_timestamp_ms))
 
 function setBusy() {
   emit('busy', quickSaving.value || detailSaving.value)
 }
 
 function flashStatus(text: string) {
-  if (statusTimer) clearTimeout(statusTimer)
+  stopClearStatus()
   statusText.value = text
-  statusTimer = setTimeout(() => {
-    statusText.value = ''
-    statusTimer = null
-  }, 2400)
+  scheduleClearStatus()
 }
 
 function mergeSavedRule(saved: GroupControlRuleDTO, fallback: AdminGroupItemDTO['rule']): AdminGroupItemDTO {
@@ -173,8 +170,23 @@ function mergeSavedRule(saved: GroupControlRuleDTO, fallback: AdminGroupItemDTO[
 
 function enqueueSerializedWrite(task: () => Promise<void>): Promise<void> {
   const next = writeChain.then(task, task)
-  writeChain = next.catch(() => {})
+  writeChain = next.then(() => undefined, () => undefined)
   return next
+}
+
+function settleOptimisticBatch(batch: QuickPatch, keys: QuickFieldKey[], errorText?: string): Record<string, string | undefined> {
+  const nextOptimistic = { ...optimisticQuick.value }
+  const nextErrors = { ...quickErrors.value }
+  for (const key of keys) {
+    if (!(key in pendingQuickPatch) && nextOptimistic[key] === batch[key]) {
+      delete nextOptimistic[key]
+    }
+    if (errorText !== undefined) nextErrors[key] = errorText
+    else delete nextErrors[key]
+  }
+  optimisticQuick.value = nextOptimistic
+  quickErrors.value = nextErrors
+  return nextErrors
 }
 
 function scheduleQuickFlush() {
@@ -192,30 +204,11 @@ function scheduleQuickFlush() {
         const baseRule = latestCommittedRule ?? props.item.rule
         try {
           const { rule: saved } = await adminApi.patchGroup(props.item.group_id, batch)
-          const nextOptimistic = { ...optimisticQuick.value }
-          const nextErrors = { ...quickErrors.value }
-          for (const key of keys) {
-            if (!(key in pendingQuickPatch) && nextOptimistic[key] === batch[key]) {
-              delete nextOptimistic[key]
-            }
-            delete nextErrors[key]
-          }
-          optimisticQuick.value = nextOptimistic
-          quickErrors.value = nextErrors
+          const nextErrors = settleOptimisticBatch(batch, keys)
           emit('saved', mergeSavedRule(saved, { ...baseRule, ...batch }))
           if (Object.keys(nextErrors).length === 0) flashStatus('已热更新')
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          const nextOptimistic = { ...optimisticQuick.value }
-          const nextErrors = { ...quickErrors.value }
-          for (const key of keys) {
-            if (!(key in pendingQuickPatch) && nextOptimistic[key] === batch[key]) {
-              delete nextOptimistic[key]
-            }
-            nextErrors[key] = message
-          }
-          optimisticQuick.value = nextOptimistic
-          quickErrors.value = nextErrors
+          settleOptimisticBatch(batch, keys, errorMessage(err))
         }
       }
     } finally {
@@ -275,7 +268,7 @@ function changeDetail<K extends DetailFieldKey>(key: K, value: AdminGroupItemDTO
 
 function updateWhitelist(value: string) {
   whitelistInput.value = value
-  changeDetail('reply_allowlist_user_ids', value.split(/[\s,，]+/).filter(Boolean))
+  changeDetail('reply_allowlist_user_ids', parseIdList(value))
 }
 
 function resetDetail() {
@@ -300,16 +293,12 @@ async function saveDetail() {
     resetDetail()
     detailNotice.value = '详情设置已热更新'
   } catch (err) {
-    detailError.value = err instanceof Error ? err.message : String(err)
+    detailError.value = errorMessage(err)
   } finally {
     detailSaving.value = false
     setBusy()
   }
 }
-
-onBeforeUnmount(() => {
-  if (statusTimer) clearTimeout(statusTimer)
-})
 </script>
 
 <template>
@@ -331,11 +320,7 @@ onBeforeUnmount(() => {
           <span class="admin-mono">{{ item.group_id }}</span>
           <span v-if="stats" class="admin-num">今日 +{{ stats.today_message_count.toLocaleString('zh-CN') }}</span>
           <span class="admin-num">已用 {{ item.today_reply_count }}</span>
-          <span
-            v-if="replyWarning"
-            class="admin-group-inline-tag"
-            :class="replyWarning.danger ? 'is-danger' : 'is-warn'"
-          >
+          <span v-if="replyWarning" class="admin-group-inline-tag" :class="replyWarning.danger ? 'is-danger' : 'is-warn'">
             {{ replyWarning.text }}
           </span>
           <span v-if="statusText" class="admin-group-inline-tag is-accent" role="status">{{ statusText }}</span>
@@ -373,10 +358,7 @@ onBeforeUnmount(() => {
             :data-testid="`admin-digest-${item.group_id}`"
             @change="applyQuickChange('digest_enabled', ($event.target as HTMLInputElement).checked)"
           />
-          <span
-            class="admin-switch-state"
-            :class="digestState === 'active' || digestState === 'import_only' ? 'is-accent' : 'is-muted'"
-          >
+          <span class="admin-switch-state" :class="digestState === 'active' || digestState === 'import_only' ? 'is-accent' : 'is-muted'">
             {{ digestCaption }}
           </span>
         </label>
@@ -504,12 +486,7 @@ onBeforeUnmount(() => {
           >
             {{ detailSaving ? '保存中…' : '保存设置' }}
           </button>
-          <button
-            type="button"
-            class="admin-btn ghost small"
-            :disabled="!detailDirty || detailSaving"
-            @click="resetDetail"
-          >
+          <button type="button" class="admin-btn ghost small" :disabled="!detailDirty || detailSaving" @click="resetDetail">
             撤销
           </button>
           <span v-if="detailNotice" class="admin-hint is-accent" role="status">{{ detailNotice }}</span>

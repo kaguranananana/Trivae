@@ -99,8 +99,9 @@ def _install_baseline_patches() -> None:
 
 def _verify_arm_wiring(arm: str) -> None:
     import trivae.bootstrap.application as app_mod
+    import trivae.bootstrap.factory as factory_mod
     import trivae.query.evidence as evidence_mod
-    import trivae.query.runtime.openai_tools as tools_mod
+    import trivae.query.runtime.tool_execution as tool_exec_mod
     from trivae.query.evidence import finalize_answer_gracefully
 
     raw_quote_bad = (
@@ -110,15 +111,15 @@ def _verify_arm_wiring(arm: str) -> None:
     res = finalize_answer_gracefully(raw_quote_bad, run_id="r", tool_results=(), scope=app_mod.ExecutionScope())
 
     if arm == "baseline":
-        assert app_mod.SemanticRetrieval.__module__ == "trivae.retrieval.semantic._ab_baseline_retrieval", (
-            f"baseline SemanticRetrieval not wired into application: {app_mod.SemanticRetrieval.__module__}"
+        assert factory_mod.SemanticRetrieval.__module__ == "trivae.retrieval.semantic._ab_baseline_retrieval", (
+            f"baseline SemanticRetrieval not wired into application: {factory_mod.SemanticRetrieval.__module__}"
         )
-        assert tools_mod.project_tool_result_for_model is evidence_mod.project_tool_result_for_model
-        assert tools_mod.project_tool_result_for_model.__name__ == "_baseline_project_tool_result_for_model"
+        assert tool_exec_mod._evidence_mod.project_tool_result_for_model is evidence_mod.project_tool_result_for_model
+        assert tool_exec_mod._evidence_mod.project_tool_result_for_model.__name__ == "_baseline_project_tool_result_for_model"
         assert res.error is not None and res.error.code == "INVALID_ANSWER_ARTIFACT"
     else:
-        assert app_mod.SemanticRetrieval.__module__ == "trivae.retrieval.semantic.retrieval"
-        assert tools_mod.project_tool_result_for_model.__name__ == "project_tool_result_for_model"
+        assert factory_mod.SemanticRetrieval.__module__ == "trivae.retrieval.semantic.retrieval"
+        assert tool_exec_mod._evidence_mod.project_tool_result_for_model.__name__ == "project_tool_result_for_model"
         assert res.error is None and res.diagnostics.degradation_codes == ("repaired_unescaped_json_quotes",)
     print(f"[{arm}] wiring self-check PASSED", flush=True)
 

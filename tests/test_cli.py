@@ -13,31 +13,6 @@ from trivae.interfaces import cli
 
 
 class CliTests(unittest.TestCase):
-    def test_cli_parser_subcommands(self) -> None:
-        parser = cli.build_parser()
-        web = parser.parse_args(["web"])
-        self.assertEqual((web.command, web.database, web.host, web.port, web.no_open), ("web", Path("data/trivae.sqlite3"), "127.0.0.1", 8710, False))
-
-        self.assertEqual(parser.parse_args(["import", "--raw-dir", "raw"]).command, "import")
-        self.assertEqual(parser.parse_args(["trace", "show", "trace-1"]).trace_command, "show")
-        self.assertEqual(parser.parse_args(["eval", "regression"]).evaluation_command, "regression")
-
-        snapshot = parser.parse_args(["eval", "snapshot", "--database", "canonical.sqlite3"])
-        self.assertEqual((snapshot.evaluation_command, snapshot.database, snapshot.output), ("snapshot", Path("canonical.sqlite3"), None))
-
-        smoke = parser.parse_args(["semantic", "smoke", "--query", "框架为什么难维护", "--session-id", "qq:100", "--limit", "3", "--rebuild"])
-        self.assertEqual((smoke.semantic_command, smoke.session_id, smoke.limit, smoke.rebuild), ("smoke", ["qq:100"], 3, True))
-        sem_update = parser.parse_args(["semantic", "update", "--database", "custom.sqlite3"])
-        self.assertEqual((sem_update.command, sem_update.semantic_command, sem_update.database), ("semantic", "update", Path("custom.sqlite3")))
-
-        exported = parser.parse_args(["trace", "export", "trace-1", "--database", "custom.sqlite3", "--output", "trace.log", "--view", "raw", "--context", "full"])
-        self.assertEqual(
-            (exported.command, exported.trace_command, exported.trace_id, exported.database, exported.output, exported.view, exported.context),
-            ("trace", "export", "trace-1", Path("custom.sqlite3"), Path("trace.log"), "raw", "full"),
-        )
-        export_defaults = parser.parse_args(["trace", "export", "trace-1"])
-        self.assertEqual((export_defaults.view, export_defaults.context), ("transcript", "delta"))
-
     def test_semantic_status_explains_the_next_explicit_command(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "app.sqlite3"

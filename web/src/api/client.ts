@@ -1,4 +1,4 @@
-
+import { jsonRequest, parseApiError } from '@/api/http'
 import type {
   ChatModelsResponseDTO,
   ConversationDTO,
@@ -25,39 +25,21 @@ export interface ConversationListSelector {
   sessionId?: string
 }
 
-async function parseError(response: Response): Promise<string> {
-  try {
-    const detail = (await response.json())?.detail
-    if (typeof detail === 'string') return detail
-    if (detail?.message) return String(detail.message)
-    if (detail?.error_code) return String(detail.error_code)
-  } catch {
-    return `${response.status} ${response.statusText}`
-  }
-  return `${response.status} ${response.statusText}`
-}
-
-async function request<T>(input: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(input, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  })
-  if (!response.ok) throw new Error(await parseError(response))
-  return (await response.json()) as T
-}
+const resolvedOrdinals = new Map<string, number>()
+const ordinalRequests = new Map<string, Promise<number>>()
 
 export const api = {
-  readiness: () => request<ReadinessDTO>('/api/readiness'),
+  readiness: () => jsonRequest<ReadinessDTO>('/api/readiness'),
 
-  models: () => request<ChatModelsResponseDTO>('/api/models'),
+  models: () => jsonRequest<ChatModelsResponseDTO>('/api/models'),
 
-  systemStatus: () => request<SystemStatusDTO>('/api/system/status'),
+  systemStatus: () => jsonRequest<SystemStatusDTO>('/api/system/status'),
 
-  sessions: () => request<SessionDTO[]>('/api/source-sessions'),
+  sessions: () => jsonRequest<SessionDTO[]>('/api/source-sessions'),
 
-  digests: () => request<{ items: DigestSummaryDTO[] }>('/api/digests'),
+  digests: () => jsonRequest<{ items: DigestSummaryDTO[] }>('/api/digests'),
 
-  digestDetail: (runId: string) => request<DigestDetailDTO>(`/api/digests/${encodeURIComponent(runId)}`),
+  digestDetail: (runId: string) => jsonRequest<DigestDetailDTO>(`/api/digests/${encodeURIComponent(runId)}`),
 
   /** scope 过滤后的 conversation 列表：后端先过滤再排序、limit。 */
   conversations: (
@@ -74,22 +56,22 @@ export const api = {
     if (query.trim()) params.set('query', query.trim())
     if (offset > 0) params.set('offset', String(offset))
     if (archived) params.set('archived', 'true')
-    return request<ConversationSummaryDTO[]>(`/api/conversations?${params.toString()}`)
+    return jsonRequest<ConversationSummaryDTO[]>(`/api/conversations?${params.toString()}`)
   },
 
   createConversation: (scope: ScopeRequest) =>
-    request<ConversationDTO>('/api/conversations', { method: 'POST', body: JSON.stringify({ scope }) }),
+    jsonRequest<ConversationDTO>('/api/conversations', { method: 'POST', body: JSON.stringify({ scope }) }),
 
-  conversation: (id: string) => request<ConversationDTO>(`/api/conversations/${id}`),
+  conversation: (id: string) => jsonRequest<ConversationDTO>(`/api/conversations/${id}`),
 
   renameConversation: (id: string, title: string) =>
-    request<ConversationDTO>(`/api/conversations/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+    jsonRequest<ConversationDTO>(`/api/conversations/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
 
   archiveConversation: (id: string, archived: boolean) =>
-    request<ConversationDTO>(`/api/conversations/${id}`, { method: 'PATCH', body: JSON.stringify({ archived }) }),
+    jsonRequest<ConversationDTO>(`/api/conversations/${id}`, { method: 'PATCH', body: JSON.stringify({ archived }) }),
 
   deleteConversation: (id: string) =>
-    request<{ status: string }>(`/api/conversations/${id}`, { method: 'DELETE' }),
+    jsonRequest<{ status: string }>(`/api/conversations/${id}`, { method: 'DELETE' }),
 
   sourceContext: (
     conversationId: string,
@@ -98,19 +80,25 @@ export const api = {
     before = 3,
     after = 3,
   ) =>
-    request<SourceContextResponseDTO>(
+    jsonRequest<SourceContextResponseDTO>(
       `/api/conversations/${conversationId}/messages/${ordinal}/sources/${sourceIndex}/context?before=${before}&after=${after}`,
     ),
 
   sourceMessages: (conversationId: string, ordinal: number) =>
-    request<SourceMessagesResponseDTO>(
+    jsonRequest<SourceMessagesResponseDTO>(
       `/api/conversations/${conversationId}/messages/${ordinal}/sources/messages`,
     ),
 
-  tracePath: (traceId: string) => request<{ path: string }>(`/api/traces/${traceId}/path`),
+  tracePath: (traceId: string) => jsonRequest<{ path: string }>(`/api/traces/${traceId}/path`),
 
   revealTrace: (traceId: string) =>
-    request<{ status: string; path: string }>(`/api/traces/${traceId}/reveal`, { method: 'POST' }),
+    jsonRequest<{ status: string; path: string }>(`/api/traces/${traceId}/reveal`, { method: 'POST' }),
+
+  stopQuery: (requestId: string) =>
+    jsonRequest<{ status: string }>('/api/query/stop', {
+      method: 'POST',
+      body: JSON.stringify({ request_id: requestId }),
+    }),
 
   /**
    * 发送流式 Query（POST + NDJSON）。
@@ -136,7 +124,7 @@ export const api = {
       body: JSON.stringify(payload),
       signal,
     })
-    if (!response.ok) throw new Error(await parseError(response))
+    if (!response.ok) throw new Error(await parseApiError(response))
     if (!response.body) throw new Error('streaming response has no body')
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
@@ -156,4 +144,31 @@ export const api = {
     const rest = buffered.trim()
     if (rest) handlers.onEvent(JSON.parse(rest))
   },
+}
+
+export async function resolveAssistantOrdinal(
+  conversationId: string,
+  traceId: string,
+  knownOrdinal?: number,
+): Promise<number> {
+  if (knownOrdinal !== undefined) return knownOrdinal
+  const key = `${conversationId}:${traceId}`
+  const cached = resolvedOrdinals.get(key)
+  if (cached !== undefined) return cached
+  let inflight = ordinalRequests.get(key)
+  if (!inflight) {
+    inflight = (async () => {
+      const conversation = await api.conversation(conversationId)
+      const message = conversation.messages.find((msg) => msg.role === 'assistant' && msg.trace_id === traceId)
+      if (!message) throw new Error('这一轮回答尚未保存，无法定位原消息。')
+      resolvedOrdinals.set(key, message.ordinal)
+      return message.ordinal
+    })()
+    ordinalRequests.set(key, inflight)
+  }
+  try {
+    return await inflight
+  } finally {
+    ordinalRequests.delete(key)
+  }
 }

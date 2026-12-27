@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -138,81 +140,51 @@ class WebFetchCapability:
                 site_name=fetched.site_name,
                 text=fetched.text,
             )
-        except Exception:
-            pass
+        except (OSError, sqlite3.Error) as exc:
+            logging.getLogger(__name__).warning("web link cache write failed: %s", exc)
         if len(fetched.text) > request.max_chars:
             return replace(fetched, text=fetched.text[: request.max_chars], truncated=True)
         return fetched
 
 
-class WebSearchTool:
+class _AsyncWebTool:
+    name: str
+
+    def __init__(self, capability: Any) -> None:
+        self.capability = capability
+
+    def _result_meta(self, result: Any) -> dict[str, object]:
+        raise NotImplementedError
+
+    def invoke(self, request: Any, scope: ExecutionScope) -> ToolEnvelope:
+        return asyncio.run(self.invoke_async(request, scope))
+
+    async def invoke_async(self, request: Any, scope: ExecutionScope, *, trace_context: object | None = None) -> ToolEnvelope:
+        _ = trace_context
+        try:
+            result = await self.capability.execute_async(request, scope)
+        except (CapabilityContractError, WebSearchError) as exc:
+            return ToolEnvelope(
+                status="error",
+                data=None,
+                meta={"truncated": False},
+                error=ToolError(code=exc.error_code, message=str(exc)),
+            )
+        return ToolEnvelope(status="ok", data=result, meta=self._result_meta(result), error=None)
+
+
+class WebSearchTool(_AsyncWebTool):
     name = "web_search"
 
-    def __init__(self, capability: WebSearchCapability) -> None:
-        self.capability = capability
-
-    def invoke(self, request: Any, scope: ExecutionScope) -> ToolEnvelope:
-        return asyncio.run(self.invoke_async(request, scope))
-
-    async def invoke_async(self, request: Any, scope: ExecutionScope, *, trace_context: object | None = None) -> ToolEnvelope:
-        _ = trace_context
-        try:
-            result = await self.capability.execute_async(request, scope)
-        except CapabilityContractError as exc:
-            return ToolEnvelope(
-                status="error",
-                data=None,
-                meta={"truncated": False},
-                error=ToolError(code=exc.error_code, message=str(exc)),
-            )
-        except WebSearchError as exc:
-            return ToolEnvelope(
-                status="error",
-                data=None,
-                meta={"truncated": False},
-                error=ToolError(code=exc.error_code, message=str(exc)),
-            )
-        return ToolEnvelope(
-            status="ok",
-            data=result,
-            meta={"truncated": False, "provider": result.provider},
-            error=None,
-        )
+    def _result_meta(self, result: WebSearchResult) -> dict[str, object]:
+        return {"truncated": False, "provider": result.provider}
 
 
-class WebFetchTool:
+class WebFetchTool(_AsyncWebTool):
     name = "web_fetch"
 
-    def __init__(self, capability: WebFetchCapability) -> None:
-        self.capability = capability
-
-    def invoke(self, request: Any, scope: ExecutionScope) -> ToolEnvelope:
-        return asyncio.run(self.invoke_async(request, scope))
-
-    async def invoke_async(self, request: Any, scope: ExecutionScope, *, trace_context: object | None = None) -> ToolEnvelope:
-        _ = trace_context
-        try:
-            result = await self.capability.execute_async(request, scope)
-        except CapabilityContractError as exc:
-            return ToolEnvelope(
-                status="error",
-                data=None,
-                meta={"truncated": False},
-                error=ToolError(code=exc.error_code, message=str(exc)),
-            )
-        except WebSearchError as exc:
-            return ToolEnvelope(
-                status="error",
-                data=None,
-                meta={"truncated": False},
-                error=ToolError(code=exc.error_code, message=str(exc)),
-            )
-        return ToolEnvelope(
-            status="ok",
-            data=result,
-            meta={"truncated": result.truncated, "from_cache": result.from_cache, "source_kind": result.source_kind},
-            error=None,
-        )
+    def _result_meta(self, result: WebFetchResult) -> dict[str, object]:
+        return {"truncated": result.truncated, "from_cache": result.from_cache, "source_kind": result.source_kind}
 
 
 def register_web_tools(

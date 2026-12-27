@@ -10,9 +10,82 @@ import sys
 import uuid
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from .contracts import DatasetSnapshot, EvaluationContractError, utc_now
+from .contracts import (
+    DatasetSnapshot,
+    EvaluationContractError,
+    EvaluationSnapshotError,
+    SnapshotStatus,
+    utc_now,
+)
+
+
+def inspect_database_snapshot(
+    database_path: Path, *, status: SnapshotStatus = "available", created_at: str | None = None
+) -> dict[str, Any]:
+    if status != "available":
+        raise EvaluationSnapshotError("database snapshot inspection requires status=available")
+    resolved = database_path.resolve()
+    if not resolved.exists():
+        raise EvaluationSnapshotError(f"canonical database is unavailable: {database_path}")
+    try:
+        connection = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+    except sqlite3.Error as exc:
+        raise EvaluationSnapshotError("canonical database cannot be opened read-only") from exc
+    try:
+        tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        missing = sorted({"sources", "messages", "import_batches"} - tables)
+        if missing:
+            raise EvaluationSnapshotError(f"canonical schema is incomplete: missing {missing!r}")
+        cols = ("source_id", "file_name", "adapter", "format_version", "platform", "external_chat_id")
+        source_rows = connection.execute(f"SELECT {', '.join(cols)} FROM sources ORDER BY source_id").fetchall()
+        sources = [{col: row[col] for col in cols} for row in source_rows]
+        count_row = connection.execute(
+            "SELECT COUNT(*) AS message_count, MIN(timestamp) AS first_timestamp, MAX(timestamp) AS last_timestamp FROM messages"
+        ).fetchone()
+        if count_row is None:
+            raise EvaluationSnapshotError("canonical message aggregate returned no row")
+        lexical_present = "messages_fts" in tables
+        lexical_count = None
+        if lexical_present:
+            lexical_row = connection.execute("SELECT COUNT(*) AS count FROM messages_fts").fetchone()
+            if lexical_row is None:
+                raise EvaluationSnapshotError("lexical index count returned no row")
+            lexical_count = int(lexical_row["count"])
+        manifest: dict[str, object] = {
+            "schema_version": "canonical-m1-v1",
+            "sources": sources,
+            "message_count": int(count_row["message_count"]),
+            "first_timestamp": count_row["first_timestamp"],
+            "last_timestamp": count_row["last_timestamp"],
+            "lexical_index": {"present": lexical_present, "message_count": lexical_count},
+        }
+    except sqlite3.Error as exc:
+        raise EvaluationSnapshotError("canonical snapshot query failed") from exc
+    finally:
+        connection.close()
+
+    source_identity = json.dumps(sources, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    deterministic_fingerprint = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    first_ts = cast(int | None, manifest["first_timestamp"])
+    last_ts = cast(int | None, manifest["last_timestamp"])
+    return {
+        "snapshot_id": (
+            f"snapshot-v1:messages={manifest['message_count']}:first={first_ts}:last={last_ts}:"
+            f"sources={len(sources)}:lexical={manifest['lexical_index']}"
+        ),
+        "canonical_database_identity": f"sqlite-canonical-v1:sources={source_identity}",
+        "schema_version": "canonical-m1-v1",
+        "source_identity": source_identity,
+        "message_count": cast(int, manifest["message_count"]),
+        "relevant_time_range": (None if first_ts is None else int(first_ts), None if last_ts is None else int(last_ts)),
+        "deterministic_fingerprint": deterministic_fingerprint,
+        "created_at": created_at or utc_now(),
+        "status": "available",
+        "manifest": manifest,
+    }
 
 
 def _backup(source: Path, destination: Path) -> None:

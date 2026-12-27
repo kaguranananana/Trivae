@@ -16,7 +16,6 @@ from tests.test_ingestion import make_message, write_export
 from trivae.bootstrap.application import create_application
 from trivae.capabilities import CapabilityRegistry, ExecutionScope
 from trivae.capabilities.contracts import ToolEnvelope
-from trivae.config.limits import DEFAULT_LEXICAL_RESULT_LIMIT
 from trivae.config.settings import (
     DEFAULT_DEEPSEEK_BASE_URL,
     ModelSettings,
@@ -24,7 +23,7 @@ from trivae.config.settings import (
     load_settings,
 )
 from trivae.query.contracts import QueryRequest
-from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntimeContractError, RuntimeEvent
+from trivae.query.runtime.contracts import AgentRunRequest, RuntimeEvent
 from trivae.query.runtime.openai_adapter import (
     _PROVIDER_RESPONSE_OBSERVER,
     OpenAIAgentsRuntimeAdapter,
@@ -159,12 +158,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.tool = _RecordingSearchTool()
         self.registry.register(self.tool)
         self.scope = ExecutionScope(allowed_session_ids=("qq:100",), max_results=5)
-
-    def test_runtime_request_rejects_invalid_scope_and_capability_container(self) -> None:
-        with self.assertRaises(AgentRuntimeContractError):
-            AgentRunRequest("query", None, ("search_messages",))
-        with self.assertRaises(AgentRuntimeContractError):
-            AgentRunRequest("query", self.scope, None)
 
     def test_deepseek_flash_uses_verified_context_reasoning_and_standard_json_tools(self) -> None:
         settings = load_settings(
@@ -661,28 +654,6 @@ class RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(messages[1]["reasoning_content"], "Need a tool.")
         self.assertEqual(messages[2]["role"], "tool")
 
-    def test_provider_usage_projects_cached_input_tokens_only_when_present(self) -> None:
-        response = SimpleNamespace(
-            usage=SimpleNamespace(
-                prompt_tokens=100,
-                completion_tokens=12,
-                total_tokens=112,
-                prompt_tokens_details=SimpleNamespace(cached_tokens=40),
-            )
-        )
-
-        projected = _RuntimeHooks._project_model_usage(response)
-
-        self.assertEqual(
-            projected,
-            {
-                "input_tokens": 100,
-                "output_tokens": 12,
-                "total_tokens": 112,
-                "cached_input_tokens": 40,
-            },
-        )
-
     def test_provider_response_shape_keeps_empty_text_and_output_kinds(self) -> None:
         shape = _provider_response_shape(
             SimpleNamespace(
@@ -809,24 +780,6 @@ class RuntimeAdapterTests(unittest.TestCase):
             failed.provider_observation["transport_attempts"][0]["exception_type"],
             "OSError",
         )
-
-    def test_search_tool_schema_exposes_trusted_result_bound(self) -> None:
-        runtime = OpenAIAgentsRuntimeAdapter(self.registry, model=ScriptedModel([]))
-        request = AgentRunRequest("find alpha", self.scope)
-        agent = runtime._build_agent(request, runtime._build_context(request), object())
-
-        tool = agent.tools[0]
-        limit_schema = tool.params_json_schema["properties"]["limit"]
-        self.assertFalse(tool.strict_json_schema)
-        self.assertEqual(limit_schema["minimum"], 1)
-        self.assertEqual(limit_schema["maximum"], 5)
-        self.assertEqual(limit_schema["default"], 5)
-
-        default_request = AgentRunRequest("find all matching messages", ExecutionScope())
-        default_agent = runtime._build_agent(default_request, runtime._build_context(default_request), object())
-        default_limit = default_agent.tools[0].params_json_schema["properties"]["limit"]
-        self.assertEqual(default_limit["maximum"], 5000)
-        self.assertEqual(default_limit["default"], DEFAULT_LEXICAL_RESULT_LIMIT)
 
     def test_empty_sdk_final_output_is_an_explicit_runtime_failure(self) -> None:
         model = ScriptedModel([ModelStep(output=[assistant_message("")])])

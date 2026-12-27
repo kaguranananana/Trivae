@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import TypeVar
@@ -15,6 +16,7 @@ from trivae.query.completion import (
 from trivae.query.evidence import (
     NO_RESULT_KIND,
     ToolMessageItem,
+    ToolResultProjectionError,
     ToolResultRecord,
     ToolStructuredItem,
 )
@@ -22,6 +24,7 @@ from trivae.query.evidence.tool_records import ReplyKey, reply_key
 from trivae.query.evidence.transcript import project_resolved_time_range_for_model
 from trivae.query.evidence.web_evidence import structured_handle_prefix
 from trivae.query.evidence.zero_result import classify_empty_result
+from trivae.query.runtime.budget import ToolResultBudgetError, ToolResultBudgetExhausted
 from trivae.query.runtime.usage import aggregate_usage
 from trivae.retrieval.structured import message_sort_key
 
@@ -84,6 +87,29 @@ def extract_provider_error_details(exc: BaseException) -> tuple[str | None, Mapp
             elif isinstance(status_code, int) and not isinstance(status_code, bool):
                 code = f"PROVIDER_HTTP_{status_code}"
     return (code if isinstance(code, str) and code else None), safe_transport
+
+
+def classify_stream_exception(exc: Exception) -> tuple[str, str, str, str]:
+    safe_provider_error = exc if isinstance(exc, CompletionProviderError) else None
+    provider_error_code = extract_provider_error_details(safe_provider_error)[0] if safe_provider_error is not None else None
+    budget_cause: BaseException | None = exc
+    while budget_cause is not None and not isinstance(budget_cause, (ToolResultBudgetError, ToolResultProjectionError)):
+        budget_cause = budget_cause.__cause__ or budget_cause.__context__
+    budget_code = (
+        "TOOL_RESULT_BUDGET_EXHAUSTED" if isinstance(budget_cause, ToolResultBudgetExhausted)
+        else "TOOL_RESULT_PROJECTION_ERROR" if isinstance(budget_cause, ToolResultProjectionError)
+        else "TOOL_RESULT_BUDGET_ERROR" if budget_cause is not None else None
+    )
+    if isinstance(exc, ToolResultBudgetExhausted):
+        message = "dynamic Tool Result run budget exhausted"
+    elif isinstance(exc, ToolResultBudgetError):
+        message = "Tool Result budget contract failed"
+    else:
+        message = str(exc) if safe_provider_error is not None else "agent runtime execution failed"
+    code = budget_code or provider_error_code or "RUNTIME_ERROR"
+    category = "budget" if budget_cause is not None else "terminal"
+    diagnostic_type = type(budget_cause).__name__ if budget_cause is not None else type(exc).__name__
+    return code, message, category, diagnostic_type
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -297,7 +323,8 @@ async def recover_empty_final_output(
         if transport is not None and transport_observer is not None:
             transport_observer(transport)
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("empty output recovery failed: %s", exc)
         return None, usage
     if recovered.observation is not None:
         if recovered.observation.transport is not None and transport_observer is not None:

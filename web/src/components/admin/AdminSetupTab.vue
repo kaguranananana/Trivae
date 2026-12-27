@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
 import type { AdminConfigResponseDTO, AdminTabId, ImportBatchDiagnosticDTO, ImportResultDTO } from '@/types/admin'
 import AdminModelsTab from './AdminModelsTab.vue'
 
@@ -32,7 +33,7 @@ async function run(label: string, action: () => Promise<void>) {
   try {
     await action()
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e)
+    error.value = errorMessage(e)
   } finally {
     busy.value = ''
   }
@@ -106,7 +107,7 @@ async function loadDiagnostics() {
     diagnosticsTotal.value = res.total
     diagnosticsBatches.value = res.batches
   } catch (err) {
-    diagnosticsError.value = err instanceof Error ? err.message : String(err)
+    diagnosticsError.value = errorMessage(err)
   } finally {
     diagnosticsLoading.value = false
   }

@@ -430,7 +430,13 @@ class WebEvidenceAndPromptTests(unittest.TestCase):
                 (directory / "report.json").write_text(json.dumps(report), encoding="utf-8")
                 return report
 
-            def _fake_deliver(state: SQLiteDigestState, run_id: str, _settings: MailSettings) -> dict[str, object]:
+            def _fake_deliver(
+                state: SQLiteDigestState,
+                run_id: str,
+                _settings: MailSettings,
+                *,
+                on_progress: object = None,
+            ) -> dict[str, object]:
                 run = state.get(run_id)
                 sent_days.append(str(run["day"]))
                 state.update(run_id, "sent", revision=1, sent_at=evening.isoformat())

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
+import { formatMonthDayTimeSeconds } from '@/utils/format'
 import type { AdminEventDTO, AdminUsageResponseDTO } from '@/types/admin'
 
 const days = ref(7)
@@ -14,10 +16,6 @@ const channelLabels: Record<string, string> = {
   web: 'Web 网页',
   qq_group: 'QQ 群聊',
   qq_private: 'QQ 私聊',
-}
-
-function formatTime(ms: number): string {
-  return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 }
 
 let generation = 0
@@ -36,7 +34,7 @@ async function load(): Promise<void> {
     events.value = e.items
   } catch (err) {
     if (request !== generation) return
-    error.value = err instanceof Error ? err.message : String(err)
+    error.value = errorMessage(err)
   } finally {
     if (request === generation) loading.value = false
   }
@@ -173,7 +171,7 @@ onMounted(() => {
           <span class="admin-event-dot" :class="ev.level" />
           <span class="admin-pill">{{ ev.category }}</span>
           <span class="admin-event-msg">{{ ev.message }}</span>
-          <span class="admin-mono admin-event-time">{{ formatTime(ev.created_at_ms) }}</span>
+          <span class="admin-mono admin-event-time">{{ formatMonthDayTimeSeconds(ev.created_at_ms) }}</span>
         </li>
       </ul>
       <p v-else class="admin-muted">暂无系统事件记录。</p>

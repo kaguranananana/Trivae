@@ -11,7 +11,7 @@ from trivae.observability.sqlite import TraceStoreError
 
 from . import conversation as conversation_routes
 from .admin_models import project_chat_models
-from .admin_routes import create_admin_router
+from .admin_routes import create_admin_router, serve_onebot_qrcode_response
 from .contracts import (
     ConversationCreateRequest,
     ConversationRenameRequest,
@@ -22,12 +22,9 @@ from .digest_routes import mount_digest_routes
 from .projection import project_readiness, project_sessions
 from .streaming import QueryStopRegistry, stream_query
 from .system_status import (
-    OneBotQRCodeError,
     SystemStatusConfig,
     collect_system_status,
     probe_onebot_health,
-    read_onebot_qrcode,
-    refresh_onebot_qrcode,
 )
 from .trace_actions import TraceRevealError, reveal_trace_in_finder, trace_log_path_payload
 
@@ -74,8 +71,7 @@ def create_api_router(
             allow_qr=allow_reveal,
         )
 
-    @router.get("/system/onebot-qrcode")
-    async def onebot_qrcode() -> Response:
+    def _require_local_qr() -> None:
         if not allow_reveal:
             raise HTTPException(
                 status_code=403,
@@ -84,63 +80,20 @@ def create_api_router(
                     "message": "QR code endpoint is only available when the server is bound to localhost",
                 },
             )
-        if not resolved_status_config.qr_configured:
-            raise HTTPException(
-                status_code=404,
-                detail={"error_code": "QR_NOT_CONFIGURED", "message": "未配置 OneBot 二维码读取来源"},
-            )
-        if resolved_status_config.onebot_health_url is not None:
-            health = await asyncio.to_thread(probe_onebot_health, resolved_status_config.onebot_health_url)
-            if health.get("status") == "online":
-                raise HTTPException(
-                    status_code=409,
-                    detail={"error_code": "ONEBOT_ALREADY_ONLINE", "message": "NapCat 已在线，无需扫码"},
-                )
-        try:
-            png_bytes, updated_at_ms = await asyncio.to_thread(read_onebot_qrcode, resolved_status_config)
-        except OneBotQRCodeError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"error_code": exc.error_code, "message": exc.message},
-            ) from exc
-        headers = {"Cache-Control": "no-store"}
-        if updated_at_ms is not None:
-            headers["X-QR-Updated-At"] = str(updated_at_ms)
-        return Response(content=png_bytes, media_type="image/png", headers=headers)
+
+    @router.get("/system/onebot-qrcode")
+    async def onebot_qrcode() -> Response:
+        _require_local_qr()
+        return await serve_onebot_qrcode_response(
+            resolved_status_config, refresh=False, probe_fn=probe_onebot_health,
+        )
 
     @router.post("/system/onebot-qrcode/refresh")
     async def refresh_system_onebot_qrcode() -> Response:
-        if not allow_reveal:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error_code": "QR_LOCAL_ONLY",
-                    "message": "QR code endpoint is only available when the server is bound to localhost",
-                },
-            )
-        if not resolved_status_config.qr_configured:
-            raise HTTPException(
-                status_code=404,
-                detail={"error_code": "QR_NOT_CONFIGURED", "message": "未配置 OneBot 二维码读取来源"},
-            )
-        if resolved_status_config.onebot_health_url is not None:
-            health = await asyncio.to_thread(probe_onebot_health, resolved_status_config.onebot_health_url)
-            if health.get("status") == "online":
-                raise HTTPException(
-                    status_code=409,
-                    detail={"error_code": "ONEBOT_ALREADY_ONLINE", "message": "NapCat 已在线，无需扫码"},
-                )
-        try:
-            png_bytes, updated_at_ms = await asyncio.to_thread(refresh_onebot_qrcode, resolved_status_config)
-        except OneBotQRCodeError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"error_code": exc.error_code, "message": exc.message},
-            ) from exc
-        headers = {"Cache-Control": "no-store"}
-        if updated_at_ms is not None:
-            headers["X-QR-Updated-At"] = str(updated_at_ms)
-        return Response(content=png_bytes, media_type="image/png", headers=headers)
+        _require_local_qr()
+        return await serve_onebot_qrcode_response(
+            resolved_status_config, refresh=True, probe_fn=probe_onebot_health,
+        )
 
     @router.get("/source-sessions")
     def source_sessions() -> list[dict[str, object]]:

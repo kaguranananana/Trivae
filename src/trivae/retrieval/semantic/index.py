@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-import importlib
-import json
-import math
 import sqlite3
-import struct
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import quote
 
-from trivae.data.storage.sqlite_pragmas import ThreadLocalReadConnectionPool, configure_sqlite_connection
+from trivae.data.storage.sqlite_pragmas import (
+    ThreadLocalReadConnectionPool,
+    _readonly_uri,
+    configure_sqlite_connection,
+)
 from trivae.retrieval.semantic.contracts import (
     SemanticBuildStats,
     SemanticChunk,
@@ -27,7 +26,22 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexUnavailable,
 )
 from trivae.retrieval.semantic.dense import ranked_vector_rows
-from trivae.retrieval.semantic.validation import ScheduledValidation, VectorChanges
+from trivae.retrieval.semantic.validation import (
+    ScheduledValidation,
+    VectorChanges,
+    build_dense_candidates,
+    build_integrity_report,
+    ensure_semantic_schema,
+    find_reusable_chunk_ids,
+    load_sqlite_vec,
+    pack_vector,
+    read_semantic_state,
+    sample_chunk_ranges,
+    unpack_vector,
+    validate_vector,
+    vector_row_counts,
+    vector_table_name,
+)
 
 _CHUNK_FIELDS = (
     "chunk_id", "parent_id", "session_id", "parent_start_message_id", "parent_end_message_id",
@@ -63,8 +77,7 @@ class SQLiteSemanticIndex:
             raise
 
     def _open_readonly_connection(self) -> sqlite3.Connection:
-        encoded = quote(self.database_path.resolve().as_posix(), safe="/:")
-        conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, check_same_thread=False)
+        conn = sqlite3.connect(_readonly_uri(self.database_path), uri=True, check_same_thread=False)
         configure_sqlite_connection(conn, readonly=True)
         self._load_sqlite_vec(conn)
         return conn
@@ -75,23 +88,7 @@ class SQLiteSemanticIndex:
         return self._read_pool.get()
 
     def _load_sqlite_vec(self, connection: sqlite3.Connection | None = None) -> None:
-        target = self._connection if connection is None else connection
-        try:
-            module = importlib.import_module("sqlite_vec")
-            loader = getattr(module, "load", None)
-            if not callable(loader):
-                raise RuntimeError("sqlite_vec.load is unavailable")
-            target.enable_load_extension(True)
-            loader(target)
-        except Exception as exc:
-            raise SemanticIndexStorageError(
-                f"sqlite-vec is required for semantic index: {type(exc).__name__}"
-            ) from exc
-        finally:
-            try:
-                target.enable_load_extension(False)
-            except sqlite3.Error:
-                pass
+        load_sqlite_vec(self._connection if connection is None else connection)
 
     @contextmanager
     def _storage_errors(self, action: str, *, include_detail: bool = True) -> Iterator[None]:
@@ -103,56 +100,7 @@ class SQLiteSemanticIndex:
 
     def _create_schema(self) -> None:
         with self._storage_errors("failed to create semantic index schema"):
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS semantic_index_state (
-                    state_id INTEGER PRIMARY KEY CHECK (state_id = 1),
-                    identity_json TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('building', 'completed', 'partial', 'failed')),
-                    canonical_message_count INTEGER NOT NULL,
-                    indexed_message_count INTEGER NOT NULL,
-                    canonical_revision INTEGER NOT NULL DEFAULT 0,
-                    forwarded_message_count INTEGER NOT NULL DEFAULT 0,
-                    indexed_forwarded_message_count INTEGER NOT NULL DEFAULT 0,
-                    embedding_input_format INTEGER NOT NULL DEFAULT 0,
-                    chunk_count INTEGER NOT NULL,
-                    last_error TEXT,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS semantic_chunks (
-                    vector_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    chunk_id TEXT NOT NULL UNIQUE,
-                    parent_id TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    parent_start_message_id TEXT NOT NULL,
-                    parent_end_message_id TEXT NOT NULL,
-                    start_message_id TEXT NOT NULL,
-                    end_message_id TEXT NOT NULL,
-                    start_timestamp INTEGER NOT NULL,
-                    end_timestamp INTEGER NOT NULL,
-                    message_count INTEGER NOT NULL,
-                    effective_chars INTEGER NOT NULL,
-                    embedding_input TEXT
-                );
-                CREATE INDEX IF NOT EXISTS semantic_chunks_session_time
-                    ON semantic_chunks(session_id, start_timestamp, end_timestamp);
-                """
-            )
-            migrations = (
-                ("semantic_index_state", "canonical_revision", "INTEGER NOT NULL DEFAULT 0"),
-                ("semantic_index_state", "forwarded_message_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("semantic_index_state", "indexed_forwarded_message_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("semantic_index_state", "embedding_input_format", "INTEGER NOT NULL DEFAULT 0"),
-                ("semantic_chunks", "embedding_input", "TEXT"),
-            )
-            table_columns = {
-                table: {str(row["name"]) for row in self._connection.execute(f"PRAGMA table_info({table})")}
-                for table in ("semantic_index_state", "semantic_chunks")
-            }
-            for table, column, column_def in migrations:
-                if column not in table_columns[table]:
-                    self._connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_def}")
-            self._connection.commit()
+            ensure_semantic_schema(self._connection)
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
@@ -164,14 +112,18 @@ class SQLiteSemanticIndex:
 
     def supports_incremental(self) -> bool:
         state = self.state()
-        if (
-            state is None
-            or state.status != "completed"
-            or state.indexed_message_count != state.canonical_message_count
-            or state.indexed_forwarded_message_count != state.forwarded_message_count
-        ):
+        if not self._state_is_complete(state):
             return False
         return self._has_input_format() and (self._scheduled is not None or self._inputs_complete())
+
+    @staticmethod
+    def _state_is_complete(state: SemanticIndexState | None) -> bool:
+        return (
+            state is not None
+            and state.status == "completed"
+            and state.indexed_message_count == state.canonical_message_count
+            and state.indexed_forwarded_message_count == state.forwarded_message_count
+        )
 
     def has_replay_inputs(self) -> bool:
         return self._has_input_format() and self._inputs_complete()
@@ -250,10 +202,10 @@ class SQLiteSemanticIndex:
             yield
             completed = self.state()
             if (
-                completed is None
-                or completed.status != "completed"
-                or completed.indexed_message_count != canonical_message_count
-                or completed.indexed_forwarded_message_count != forwarded_message_count
+                not self._state_is_complete(completed)
+                or completed is None
+                or completed.canonical_message_count != canonical_message_count
+                or completed.forwarded_message_count != forwarded_message_count
             ):
                 raise SemanticIndexStorageError("semantic incremental transaction did not complete its source coverage")
             table = self._vector_table(identity.embedding.dimension)
@@ -307,12 +259,8 @@ class SQLiteSemanticIndex:
         return reusable
 
     def start_rebuild(
-        self,
-        identity: SemanticIndexIdentity,
-        canonical_message_count: int,
-        *,
-        canonical_revision: int = 0,
-        forwarded_message_count: int = 0,
+        self, identity: SemanticIndexIdentity, canonical_message_count: int,
+        *, canonical_revision: int = 0, forwarded_message_count: int = 0,
     ) -> None:
         if canonical_message_count < 0:
             raise ValueError("canonical_message_count must be non-negative")
@@ -321,24 +269,12 @@ class SQLiteSemanticIndex:
             self._connection.execute("DELETE FROM semantic_chunks")
             self._connection.execute(
                 """
-                INSERT INTO semantic_index_state(
+                INSERT OR REPLACE INTO semantic_index_state(
                     state_id, identity_json, status, canonical_message_count,
                     indexed_message_count, chunk_count, last_error, updated_at,
                     canonical_revision, forwarded_message_count, indexed_forwarded_message_count,
                     embedding_input_format
                 ) VALUES (1, ?, 'building', ?, 0, 0, NULL, ?, ?, ?, 0, 1)
-                ON CONFLICT(state_id) DO UPDATE SET
-                    identity_json = excluded.identity_json,
-                    status = excluded.status,
-                    canonical_message_count = excluded.canonical_message_count,
-                    indexed_message_count = excluded.indexed_message_count,
-                    chunk_count = excluded.chunk_count,
-                    last_error = excluded.last_error,
-                    updated_at = excluded.updated_at,
-                    canonical_revision = excluded.canonical_revision,
-                    forwarded_message_count = excluded.forwarded_message_count,
-                    indexed_forwarded_message_count = excluded.indexed_forwarded_message_count,
-                    embedding_input_format = excluded.embedding_input_format
                 """,
                 (identity.serialized, canonical_message_count, _now_ms(), canonical_revision, forwarded_message_count),
             )
@@ -369,12 +305,8 @@ class SQLiteSemanticIndex:
                     self._changes.inserted.append(vector_id)
 
     def begin_resume(
-        self,
-        identity: SemanticIndexIdentity,
-        canonical_message_count: int,
-        *,
-        canonical_revision: int = 0,
-        forwarded_message_count: int = 0,
+        self, identity: SemanticIndexIdentity, canonical_message_count: int,
+        *, canonical_revision: int = 0, forwarded_message_count: int = 0,
     ) -> int:
         state = self.state()
         if state is None:
@@ -393,21 +325,16 @@ class SQLiteSemanticIndex:
             metadata_count, vector_count, missing, orphan = self._vector_row_counts(identity.embedding.dimension)
             if metadata_count != vector_count or missing or orphan:
                 raise SemanticIndexStorageError(
-                    "semantic resume metadata/vector mismatch: "
-                    f"metadata={metadata_count}, vectors={vector_count}, missing={missing}, orphan={orphan}"
+                    f"semantic resume metadata/vector mismatch: metadata={metadata_count}, "
+                    f"vectors={vector_count}, missing={missing}, orphan={orphan}"
                 )
             if metadata_count < state.chunk_count:
                 raise SemanticIndexStorageError(
-                    "semantic resume chunk count is below saved progress: "
-                    f"state={state.chunk_count}, metadata={metadata_count}"
+                    f"semantic resume chunk count is below saved progress: state={state.chunk_count}, metadata={metadata_count}"
                 )
             with self._write_transaction():
                 self._connection.execute(
-                    """
-                    UPDATE semantic_index_state
-                    SET status = 'building', chunk_count = ?, last_error = NULL, updated_at = ?
-                    WHERE state_id = 1
-                    """,
+                    "UPDATE semantic_index_state SET status = 'building', chunk_count = ?, last_error = NULL, updated_at = ? WHERE state_id = 1",
                     (metadata_count, _now_ms()),
                 )
             return metadata_count
@@ -418,42 +345,8 @@ class SQLiteSemanticIndex:
         state = self.state()
         if state is None or state.status != "building":
             raise SemanticIndexStorageError("semantic chunks can only be reused during a build")
-        placeholders = ", ".join("?" for _ in chunks)
         with self._storage_errors("semantic chunk lookup failed"):
-            rows = self._connection.execute(
-                f"SELECT vector_id, {', '.join(_CHUNK_FIELDS)} FROM semantic_chunks WHERE chunk_id IN ({placeholders})",
-                tuple(chunk.chunk_id for chunk in chunks),
-            ).fetchall()
-            vector_ids = set()
-            if rows and self._changes is None:
-                table = self._vector_table(state.identity.embedding.dimension)
-                vector_ids = {
-                    int(row[0]) for row in self._connection.execute(
-                        f"SELECT vector_id FROM {table} WHERE vector_id IN ({', '.join('?' for _ in rows)})",
-                        tuple(int(row["vector_id"]) for row in rows),
-                    )
-                }
-
-        replayed = {chunk.chunk_id: chunk for chunk in chunks}
-        retained = set()
-        for row in rows:
-            chunk = replayed[row["chunk_id"]]
-            key = int(row["vector_id"])
-            mismatch = next((f for f in _CHUNK_FIELDS if row[f] != getattr(chunk, f)), None)
-            if self._changes is not None:
-                if self._changes.pending.get(chunk.chunk_id) != key:
-                    raise SemanticIndexStorageError(f"unexpected semantic incremental chunk: {chunk.chunk_id}")
-                if mismatch is not None:
-                    continue
-                self._changes.retained.append(self._changes.pending.pop(chunk.chunk_id))
-            elif mismatch is not None:
-                raise SemanticIndexStorageError(
-                    f"semantic resume chunk metadata mismatch: {chunk.chunk_id}, field={mismatch}"
-                )
-            elif key not in vector_ids:
-                raise SemanticIndexStorageError(f"semantic resume chunk is missing its vector: {chunk.chunk_id}")
-            retained.add(chunk.chunk_id)
-        return frozenset(retained)
+            return find_reusable_chunk_ids(self._connection, state, chunks, _CHUNK_FIELDS, self._changes)
 
     def _chunk_count(self) -> int:
         if self._changes is not None:
@@ -503,39 +396,7 @@ class SQLiteSemanticIndex:
                 self._scheduled.check_before_commit(state, self.has_replay_inputs)
 
     def state(self) -> SemanticIndexState | None:
-        row = self._read_connection().execute(
-            """
-            SELECT identity_json, status, canonical_message_count, indexed_message_count,
-                   chunk_count, last_error, updated_at, canonical_revision,
-                   forwarded_message_count, indexed_forwarded_message_count
-            FROM semantic_index_state
-            WHERE state_id = 1
-            """
-        ).fetchone()
-        if row is None:
-            return None
-        try:
-            identity_value = json.loads(str(row["identity_json"]))
-            identity = SemanticIndexIdentity.from_dict(identity_value)
-            status = str(row["status"])
-            if status not in ("building", "completed", "partial", "failed"):
-                raise ValueError(f"unknown semantic index status {status}")
-            return SemanticIndexState(
-                identity=identity,
-                status=status,  # type: ignore[arg-type]
-                canonical_message_count=int(row["canonical_message_count"]),
-                indexed_message_count=int(row["indexed_message_count"]),
-                chunk_count=int(row["chunk_count"]),
-                last_error=None if row["last_error"] is None else str(row["last_error"]),
-                updated_at=int(row["updated_at"]),
-                canonical_revision=int(row["canonical_revision"]),
-                forwarded_message_count=int(row["forwarded_message_count"]),
-                indexed_forwarded_message_count=int(row["indexed_forwarded_message_count"]),
-            )
-        except Exception as exc:
-            if isinstance(exc, SemanticIndexStorageError):
-                raise
-            raise SemanticIndexStorageError(f"semantic index state metadata is invalid: {type(exc).__name__}: {exc}") from exc
+        return read_semantic_state(self._read_connection())
 
     def size_bytes(self) -> int:
         try:
@@ -544,112 +405,26 @@ class SQLiteSemanticIndex:
             raise SemanticIndexStorageError("semantic index file size cannot be read") from exc
 
     def integrity_report(
-        self,
-        identity: SemanticIndexIdentity,
-        *,
-        sample_size: int = 16,
+        self, identity: SemanticIndexIdentity, *, sample_size: int = 16,
     ) -> SemanticIndexIntegrityReport:
         if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size <= 0:
             raise ValueError("semantic integrity sample_size must be positive")
         state = self._readable_state(identity)
-        dimension = identity.embedding.dimension
-        table = self._vector_table(dimension)
         with self._storage_errors("semantic index integrity query failed", include_detail=False):
-            metadata_count, vector_count, missing_vector_count, orphan_vector_count = self._vector_row_counts(dimension)
-            parent_count = int(
-                self._connection.execute(
-                    "SELECT COUNT(DISTINCT parent_id) FROM semantic_chunks"
-                ).fetchone()[0]
-            )
-            vector_rows = [] if vector_count == 0 else self._connection.execute(
-                f"SELECT embedding FROM {table} ORDER BY vector_id ASC LIMIT ?",
-                (sample_size,),
-            ).fetchall()
-
-        max_norm_deviation = 0.0
-        for row in vector_rows:
-            vector = self._unpack_vector(row["embedding"], dimension)
-            norm = math.hypot(*vector)
-            if not math.isfinite(norm) or not norm:
-                raise SemanticIndexStorageError("semantic sample contains an invalid cosine vector")
-            max_norm_deviation = max(max_norm_deviation, abs(norm - 1.0))
-        normalized_invalid = identity.embedding.normalized and max_norm_deviation > 1e-4
-        invalid = any(
-            (
-                state.chunk_count != metadata_count,
-                metadata_count != vector_count,
-                missing_vector_count != 0,
-                orphan_vector_count != 0,
-                normalized_invalid,
-            )
-        )
-        return SemanticIndexIntegrityReport(
-            status="invalid" if invalid else "valid",
-            identity=identity,
-            dimension=dimension,
-            parent_count=parent_count,
-            metadata_chunk_count=metadata_count,
-            vector_count=vector_count,
-            missing_vector_count=missing_vector_count,
-            orphan_vector_count=orphan_vector_count,
-            sampled_vector_count=len(vector_rows),
-            max_sample_norm_deviation=max_norm_deviation,
-        )
+            return build_integrity_report(self._connection, state, identity, sample_size=sample_size)
 
     def sample_ranges(
-        self,
-        identity: SemanticIndexIdentity,
-        *,
-        sample_size: int = 16,
+        self, identity: SemanticIndexIdentity, *, sample_size: int = 16,
     ) -> tuple[SemanticChunkRange, ...]:
         if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size <= 0:
             raise ValueError("semantic range sample_size must be positive")
         self._readable_state(identity)
-        first_count = (sample_size + 1) // 2
-        last_count = sample_size // 2
-        columns = "chunk_id, session_id, start_message_id, end_message_id, message_count"
         with self._storage_errors("semantic range sample failed", include_detail=False):
-            rows = list(
-                self._connection.execute(
-                    f"SELECT {columns} FROM semantic_chunks ORDER BY vector_id ASC LIMIT ?",
-                    (first_count,),
-                ).fetchall()
-            )
-            if last_count:
-                rows.extend(
-                    self._connection.execute(
-                        f"SELECT {columns} FROM semantic_chunks ORDER BY vector_id DESC LIMIT ?",
-                        (last_count,),
-                    ).fetchall()
-                )
-
-        ranges: list[SemanticChunkRange] = []
-        seen: set[str] = set()
-        for row in rows:
-            chunk_id = str(row["chunk_id"])
-            if chunk_id in seen:
-                continue
-            seen.add(chunk_id)
-            ranges.append(
-                SemanticChunkRange(
-                    chunk_id=chunk_id,
-                    session_id=str(row["session_id"]),
-                    start_message_id=str(row["start_message_id"]),
-                    end_message_id=str(row["end_message_id"]),
-                    message_count=int(row["message_count"]),
-                )
-            )
-        return tuple(ranges)
+            return sample_chunk_ranges(self._connection, sample_size=sample_size)
 
     def dense_search(
-        self,
-        identity: SemanticIndexIdentity,
-        query_vector: Sequence[float],
-        limit: int,
-        *,
-        session_ids: Sequence[str] | None = None,
-        start_timestamp: int | None = None,
-        end_timestamp: int | None = None,
+        self, identity: SemanticIndexIdentity, query_vector: Sequence[float], limit: int,
+        *, session_ids: Sequence[str] | None = None, start_timestamp: int | None = None, end_timestamp: int | None = None,
     ) -> tuple[SemanticIndexCandidate, ...]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("semantic dense search limit must be positive")
@@ -657,34 +432,12 @@ class SQLiteSemanticIndex:
             raise SemanticIndexUnavailable("semantic index has no vector chunks")
         dimension = identity.embedding.dimension
         vector = self._validate_vector(query_vector, dimension)
-        table = self._vector_table(dimension)
         with self._storage_errors("semantic dense search failed"):
             rows = ranked_vector_rows(
-                self._read_connection(), table, self._pack_vector(vector), limit,
+                self._read_connection(), self._vector_table(dimension), self._pack_vector(vector), limit,
                 session_ids=session_ids, start_timestamp=start_timestamp, end_timestamp=end_timestamp,
             )
-        candidates = []
-        for rank, row in enumerate(rows, start=1):
-            if row["distance"] is None or not math.isfinite(row["distance"]):
-                raise SemanticIndexStorageError("semantic candidate has an undefined cosine distance")
-            candidates.append(
-                SemanticIndexCandidate(
-                    chunk_id=str(row["chunk_id"]),
-                    parent_id=str(row["parent_id"]),
-                    session_id=str(row["session_id"]),
-                    parent_start_message_id=str(row["parent_start_message_id"]),
-                    parent_end_message_id=str(row["parent_end_message_id"]),
-                    start_message_id=str(row["start_message_id"]),
-                    end_message_id=str(row["end_message_id"]),
-                    start_timestamp=int(row["start_timestamp"]),
-                    end_timestamp=int(row["end_timestamp"]),
-                    message_count=int(row["message_count"]),
-                    effective_chars=int(row["effective_chars"]),
-                    distance=float(row["distance"]),
-                    dense_rank=rank,
-                )
-            )
-        return tuple(candidates)
+        return build_dense_candidates(rows)
 
     def close(self) -> None:
         if self._read_pool is not None:
@@ -700,72 +453,33 @@ class SQLiteSemanticIndex:
         if state.status == "building":
             raise SemanticIndexUnavailable("semantic index is building")
         if state.status == "failed":
-            message = state.last_error or "semantic index build failed"
-            raise SemanticIndexUnavailable(message)
+            raise SemanticIndexUnavailable(state.last_error or "semantic index build failed")
         return state
 
     def _vector_row_counts(self, dimension: int) -> tuple[int, int, int, int]:
-        table = self._vector_table(dimension)
-        exists = self._connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-        ).fetchone()
-        if exists is None and self._connection.execute("SELECT 1 FROM semantic_chunks LIMIT 1").fetchone() is None:
-            return 0, 0, 0, 0
-        metadata_count, vector_count, paired = self._connection.execute(
-            f"""
-            WITH vectors AS MATERIALIZED (SELECT vector_id FROM {table})
-            SELECT (SELECT COUNT(*) FROM semantic_chunks), (SELECT COUNT(*) FROM vectors), COUNT(*) FROM (
-                SELECT vector_id FROM semantic_chunks INDEXED BY semantic_chunks_session_time
-                INTERSECT SELECT vector_id FROM vectors
-            )
-            """
-        ).fetchone()
-        return metadata_count, vector_count, metadata_count - paired, vector_count - paired
+        return vector_row_counts(self._connection, dimension)
 
     def _create_vector_table(self, dimension: int) -> None:
-        table = self._vector_table(dimension)
+        table = vector_table_name(dimension)
         with self._storage_errors("failed to create semantic vector table", include_detail=False):
             self._connection.execute(
-                f"""
-                CREATE VIRTUAL TABLE IF NOT EXISTS {table}
-                USING vec0(vector_id integer primary key, embedding float[{dimension}] distance_metric=cosine)
-                """
+                f"CREATE VIRTUAL TABLE IF NOT EXISTS {table} "
+                f"USING vec0(vector_id integer primary key, embedding float[{dimension}] distance_metric=cosine)"
             )
 
     def _drop_vector_tables(self) -> None:
         rows = self._connection.execute(
-            """
-            SELECT name FROM sqlite_master
-            WHERE type = 'table' AND name LIKE 'semantic_vectors_%'
-            """
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'semantic_vectors_%'"
         ).fetchall()
         for row in rows:
             name = str(row["name"])
-            suffix = name.removeprefix("semantic_vectors_")
-            if suffix.isdigit():
+            if name.removeprefix("semantic_vectors_").isdigit():
                 self._connection.execute(f"DROP TABLE {name}")
 
-    @staticmethod
-    def _vector_table(dimension: int) -> str:
-        if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0:
-            raise ValueError("embedding dimension must be positive")
-        return f"semantic_vectors_{dimension}"
-
-    @staticmethod
-    def _validate_vector(values: Sequence[float], dimension: int) -> tuple[float, ...]:
-        try:
-            vector = tuple(float(item) for item in values)
-        except (TypeError, ValueError) as exc:
-            raise SemanticIndexStorageError("semantic vector contains a non-numeric value") from exc
-        if len(vector) != dimension:
-            raise SemanticIndexStorageError(
-                f"semantic vector dimension mismatch: expected {dimension}, got {len(vector)}"
-            )
-        if any(not math.isfinite(item) for item in vector):
-            raise SemanticIndexStorageError("semantic vector contains a non-finite value")
-        if not any(vector):
-            raise SemanticIndexStorageError("semantic cosine distance requires a non-zero vector")
-        return vector
+    _vector_table = staticmethod(vector_table_name)
+    _validate_vector = staticmethod(validate_vector)
+    _pack_vector = staticmethod(pack_vector)
+    _unpack_vector = staticmethod(unpack_vector)
 
     def session_max_end_timestamps(self, session_ids: Sequence[str]) -> dict[str, int]:
         if not session_ids:
@@ -775,22 +489,6 @@ class SQLiteSemanticIndex:
         with self._storage_errors("failed to read semantic chunk session max end_timestamp"):
             rows = self._read_connection().execute(sql, tuple(session_ids)).fetchall()
         return {str(row[0]): int(row[1]) for row in rows if row[1] is not None}
-
-    @staticmethod
-    def _pack_vector(vector: Sequence[float]) -> bytes:
-        return struct.pack(f"<{len(vector)}f", *vector)
-
-    @staticmethod
-    def _unpack_vector(value: object, dimension: int) -> tuple[float, ...]:
-        if not isinstance(value, (bytes, bytearray, memoryview)):
-            raise SemanticIndexStorageError("semantic vector sample is not a float32 blob")
-        payload = bytes(value)
-        expected_bytes = dimension * 4
-        if len(payload) != expected_bytes:
-            raise SemanticIndexStorageError(
-                f"semantic vector sample size mismatch: expected {expected_bytes}, got {len(payload)}"
-            )
-        return tuple(struct.unpack(f"<{dimension}f", payload))
 
 
 def _now_ms() -> int:

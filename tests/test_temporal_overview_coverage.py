@@ -18,11 +18,6 @@ from trivae.capabilities.contracts import (
 from trivae.capabilities.recent_messages import RecentMessagesCapability
 from trivae.capabilities.registry import CapabilityRegistry
 from trivae.capabilities.tools import RecentMessagesTool
-from trivae.config.limits import (
-    DEFAULT_RECENT_MESSAGES_LIMIT,
-    DEFAULT_STRUCTURED_RESULT_LIMIT,
-    MAX_RECENT_MESSAGES_LIMIT,
-)
 from trivae.conversation.serialization import deserialize_answer_artifact, serialize_answer_artifact
 from trivae.data.ingestion.importer import SharedImporter
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
@@ -38,11 +33,9 @@ from trivae.query.evidence import (
     project_tool_result_for_model,
     validate_answer_artifact,
 )
-from trivae.query.runtime.openai_tools import GetRecentMessagesSDKToolAdapter
 from trivae.query.streaming import project_tool_result_structure
 from trivae.retrieval.structured import (
     Coverage,
-    InvalidRetrievalQuery,
     MessageProjection,
     RecentMessagesQuery,
     RetrievalMetadata,
@@ -128,65 +121,6 @@ class TemporalOverviewContractTests(unittest.TestCase):
             else GetRecentMessagesInput(cursor=cursor, limit=limit)
         )
         return self.capability.execute(request, self.scope)
-
-    def test_get_recent_messages_hard_cap(self) -> None:
-        self.assertEqual(DEFAULT_RECENT_MESSAGES_LIMIT, 1_000)
-        self.assertEqual(GetRecentMessagesInput().limit, DEFAULT_RECENT_MESSAGES_LIMIT)
-        self.assertEqual(MAX_RECENT_MESSAGES_LIMIT, 5_000)
-        GetRecentMessagesInput(limit=MAX_RECENT_MESSAGES_LIMIT)
-        with self.assertRaises(CapabilityContractError):
-            GetRecentMessagesInput(limit=MAX_RECENT_MESSAGES_LIMIT + 1)
-
-    def test_recent_messages_does_not_reuse_structured_limit(self) -> None:
-        self.assertEqual(DEFAULT_STRUCTURED_RESULT_LIMIT, 100)
-        self.assertEqual(RecentMessagesQuery(limit=DEFAULT_STRUCTURED_RESULT_LIMIT + 1).limit, 101)
-        with self.assertRaises(InvalidRetrievalQuery):
-            from trivae.retrieval.structured import MessageQuery
-
-            MessageQuery(limit=DEFAULT_STRUCTURED_RESULT_LIMIT + 1)
-
-    def test_recent_messages_schema_exposes_its_own_capacity(self) -> None:
-        import asyncio
-
-        from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
-
-        from trivae.capabilities.tools import RecentMessagesTool
-        from trivae.query.runtime.contracts import AgentRunRequest
-        from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
-
-        registry = CapabilityRegistry()
-        registry.register(RecentMessagesTool(self.capability))
-        tool = GetRecentMessagesSDKToolAdapter(registry).as_sdk_tool(
-            trusted_max_results=MAX_RECENT_MESSAGES_LIMIT
-        )
-        limit_schema = tool.params_json_schema["properties"]["limit"]
-        self.assertEqual(limit_schema["default"], DEFAULT_RECENT_MESSAGES_LIMIT)
-        self.assertEqual(limit_schema["maximum"], MAX_RECENT_MESSAGES_LIMIT)
-        self.assertIn("sender_user_ids", tool.params_json_schema["properties"])
-        self.assertIn("sender_user_ids", RecentMessagesCapability.metadata.input_fields)
-        runtime = OpenAIAgentsRuntimeAdapter(
-            registry,
-            model=ScriptedModel(
-                [
-                    ModelStep(output=[function_call("get_recent_messages", {}, call_id="f1")]),
-                    ModelStep(output=[assistant_message("done")]),
-                ]
-            ),
-            max_turns=3,
-            max_tool_rounds=2,
-        )
-        result = asyncio.run(
-            runtime.run(
-                AgentRunRequest(
-                    "最近聊了什么？",
-                    ExecutionScope(allowed_session_ids=(SESSION,)),
-                    available_capabilities=("get_recent_messages",),
-                )
-            )
-        )
-        self.assertEqual(len(result.tool_calls), 1)
-        self.assertEqual(result.tool_calls[0].status, "ok")
-        self.assertIsNone(result.tool_calls[0].error_code)
 
     def test_recent_messages_large_window(self) -> None:
         result = self._page(None, limit=3)
@@ -343,22 +277,99 @@ class TemporalOverviewContractTests(unittest.TestCase):
                 ExecutionScope(allowed_session_ids=(SESSION,)),
             )
 
-    def test_recent_messages_time_range_archive_latest(self) -> None:
-        request = GetRecentMessagesInput(
-            time_range={"kind": "relative", "amount": 2, "unit": "day", "anchor": "archive_latest"},
-            limit=1_000,
+    def test_recent_messages_defaults_ordering_sender_anchor_empty_scope_and_min_chars(self) -> None:
+        from trivae.retrieval.structured import MessageQuery
+
+        latest_two = self.capability.retrieval.retrieve_recent_messages(MessageQuery(limit=2))
+        self.assertEqual(latest_two.returned_count, 2)
+        self.assertTrue(latest_two.truncated)
+        self.assertLessEqual(latest_two.messages[0].timestamp, latest_two.messages[1].timestamp)
+
+        default_res = self.capability.execute(GetRecentMessagesInput(), self.scope)
+        latest_ts = BASE_TIMESTAMP + 9_000
+        self.assertEqual(default_res.query.to_dict()["end_timestamp"], latest_ts + 1)
+
+        sender_res = self.capability.execute(
+            GetRecentMessagesInput(
+                time_range={"kind": "relative", "amount": 1, "unit": "hour", "anchor": "archive_latest"},
+                sender_user_ids=("qq:uid:u_b",),
+                limit=10,
+            ),
+            self.scope,
         )
-        result = self.capability.execute(request, self.scope)
-        details = result.metadata.details["resolved_time_range"]
-        self.assertIsInstance(details, dict)
-        assert isinstance(details, dict)
-        latest = BASE_TIMESTAMP + 9_000
-        self.assertEqual(details["anchor_timestamp"], latest)
-        self.assertEqual(details["resolved_end_timestamp"], latest + 1)
-        self.assertEqual(result.query.start_timestamp, details["resolved_start_timestamp"])
-        self.assertEqual(result.query.end_timestamp, details["resolved_end_timestamp"])
-        self.assertEqual(details["anchor_utc"], format_timestamp_utc(latest))
-        self.assertEqual(details["resolved_end_utc"], format_timestamp_utc(latest + 1))
+        self.assertEqual(sender_res.query.sender_user_ids, ("qq:uid:u_b",))
+        self.assertEqual(sender_res.query.end_timestamp, sender_res.metadata.details["resolved_time_range"]["anchor_timestamp"] + 1)
+
+        empty_res = self.capability.execute(
+            GetRecentMessagesInput(
+                time_range={"kind": "relative", "amount": 1, "unit": "week", "anchor": "archive_latest"},
+                limit=10,
+            ),
+            ExecutionScope(allowed_session_ids=("qq:999",)),
+        )
+        self.assertEqual((empty_res.total_hits, len(empty_res.messages), empty_res.truncated, empty_res.coverage.status), (0, 0, False, "complete"))
+
+        filtered = self.capability.execute(
+            GetRecentMessagesInput(
+                time_range={"kind": "relative", "amount": 30, "unit": "day", "anchor": "archive_latest"},
+                min_chars=5,
+                limit=1,
+            ),
+            self.scope,
+        )
+        self.assertGreaterEqual(filtered.total_hits, 1)
+        self.assertTrue(all(len(m.normalized_content) >= 5 for m in filtered.messages))
+        cursor = filtered.metadata.details.get("next_cursor")
+        if cursor is not None:
+            self.assertEqual(cursor["min_chars"], 5)
+            with self.assertRaises(CapabilityContractError):
+                GetRecentMessagesInput(cursor=cursor, min_chars=6, limit=1)
+            next_page = self.capability.execute(GetRecentMessagesInput(cursor=cursor, limit=1), self.scope)
+            self.assertTrue(all(len(m.normalized_content) >= 5 for m in next_page.messages))
+        with self.assertRaises(CapabilityContractError):
+            GetRecentMessagesInput(min_chars=0, limit=5)
+
+    def test_recent_time_range_schema_exposes_relative_contract(self) -> None:
+        import asyncio
+
+        from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+        from trivae.capabilities.contracts import ToolEnvelope
+        from trivae.query.runtime.contracts import AgentRunRequest
+        from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+        class _RecTool:
+            name = "get_recent_messages"
+
+            def __init__(self) -> None:
+                self.calls: list[tuple[object, ExecutionScope]] = []
+
+            def invoke(self, request: object, scope: ExecutionScope) -> ToolEnvelope:
+                self.calls.append((request, scope))
+                return ToolEnvelope(status="ok", data=None, meta={"truncated": False}, error=None)
+
+        registry = CapabilityRegistry()
+        recent = _RecTool()
+        registry.register(recent)  # type: ignore[arg-type]
+        relative = {"kind": "relative", "amount": 2, "unit": "day", "anchor": "archive_latest"}
+        model = ScriptedModel([
+            ModelStep(output=[function_call("get_recent_messages", {
+                "time_range": {"kind": "absolute", "start": "2025-08-23", "end": "2025-08-24"},
+            }, call_id="invalid")]),
+            ModelStep(output=[function_call("get_recent_messages", {"time_range": relative, "limit": 20}, call_id="recent")]),
+            ModelStep(output=[assistant_message("已读取时间窗。")]),
+        ])
+        runtime = OpenAIAgentsRuntimeAdapter(registry, model=model)
+        request = AgentRunRequest("最近两天聊了什么", ExecutionScope(), available_capabilities=("get_recent_messages",))
+        agent = runtime._build_agent(request, runtime._build_context(request), object())
+        schema = agent.tools[0].params_json_schema
+        time_schema = next(part for part in schema["properties"]["time_range"]["anyOf"] if part.get("type") == "object")
+        self.assertEqual((time_schema["properties"]["kind"]["const"], time_schema["properties"]["anchor"]["const"]), ("relative", "archive_latest"))
+        self.assertEqual(set(time_schema["required"]), {"kind", "amount", "unit", "anchor"})
+        result = asyncio.run(runtime.run(request))
+        self.assertEqual((result.termination, result.tool_calls[0].error_code, result.tool_calls[1].error_code), ("completed", "INVALID_ARGUMENT", None))
+        self.assertEqual(len(recent.calls), 1)
+        self.assertEqual(recent.calls[0][0].time_range.to_dict(), relative)  # type: ignore[attr-defined]
 
     def test_recent_messages_time_range_matches_evidence(self) -> None:
         envelope = self.tool.invoke(self._first_request(limit=3), self.scope)

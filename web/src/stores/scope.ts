@@ -1,10 +1,10 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '@/api/client'
+import { errorMessage } from '@/api/http'
 import type { ScopeRequest, SessionDTO } from '@/types/contracts'
 import {
   compileNavigationScope,
-  describeScope,
   restoreNavigationScope,
   type SelectedSourceScope,
 } from '@/utils/scope'
@@ -18,8 +18,6 @@ export const useScopeStore = defineStore('scope', () => {
 
   const scope = computed<ScopeRequest | null>(() => compileNavigationScope(selectedSourceScope.value))
 
-  const scopeDisplay = computed(() => describeScope(scope.value, sessions.value))
-
   async function load(): Promise<void> {
     catalogLoading.value = true
     catalogError.value = null
@@ -27,7 +25,7 @@ export const useScopeStore = defineStore('scope', () => {
       sessions.value = await api.sessions()
       catalogLoaded.value = true
     } catch (error) {
-      catalogError.value = error instanceof Error ? error.message : String(error)
+      catalogError.value = errorMessage(error)
     } finally {
       catalogLoading.value = false
     }
@@ -50,7 +48,6 @@ export const useScopeStore = defineStore('scope', () => {
     catalogLoaded,
     catalogError,
     scope,
-    scopeDisplay,
     load,
     select,
     restoreFromConversationScope,

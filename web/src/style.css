@@ -4,17 +4,12 @@
 @theme {
   --color-default: #1e1d1a;
   --color-elevated: #f2efe9;
-  --color-muted: #68635b;
   --color-dimmed: #68635b;
-  --color-highlighted: #1e1d1a;
-  --color-inverted: #ffffff;
   --color-error: #b83a2d;
   --color-success: #245d4e;
   --color-warning: #9a631b;
   --color-primary: #245d4e;
   --border-color-default: #e6e1d8;
-  --border-color-muted: #ece7df;
-  --background-color-muted: #f2efe9;
   --background-color-elevated: #f2efe9;
 }
 
@@ -45,21 +40,6 @@
 
   --shadow-card: 0 1px 2px rgba(30, 29, 26, 0.04), 0 6px 20px rgba(30, 29, 26, 0.04);
   --shadow-popover: 0 4px 12px rgba(30, 29, 26, 0.08), 0 14px 36px rgba(30, 29, 26, 0.08);
-
-  --ui-bg: var(--paper-canvas);
-  --ui-bg-elevated: var(--paper-sidebar);
-  --ui-bg-muted: var(--paper-sidebar);
-  --ui-border: var(--border-subtle);
-  --ui-border-muted: var(--border-subtle);
-  --ui-text: var(--ink-primary);
-  --ui-text-dimmed: var(--ink-secondary);
-  --ui-text-muted: var(--ink-secondary);
-  --ui-text-highlighted: var(--ink-primary);
-  --ui-text-inverted: #ffffff;
-  --ui-error: var(--danger);
-  --ui-success: var(--accent);
-  --ui-warning: var(--warning);
-  --ui-primary: var(--accent);
 }
 
 html, body, #app { height: 100%; }
@@ -626,20 +606,32 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   color: var(--ink-muted);
 }
 
-.system-qr-section {
+.onebot-qr-card.is-system {
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
 }
-.system-qr-head {
+.onebot-qr-card.is-admin {
+  margin-top: 4px;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--paper-canvas);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.onebot-qr-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 10px;
   font-size: 13px;
   font-weight: 600;
 }
-.system-qr-refresh {
+.onebot-qr-card.is-system .onebot-qr-head {
+  margin-bottom: 10px;
+}
+.onebot-qr-refresh {
   padding: 4px 10px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
@@ -647,34 +639,41 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   color: var(--ink-primary);
   font-size: 12px;
 }
-.system-qr-refresh:hover { background: var(--paper-hover); }
+.onebot-qr-refresh:hover { background: var(--paper-hover); }
 
-.system-qr-frame {
+.onebot-qr-frame {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 212px;
-  height: 212px;
-  margin: 0 auto;
   padding: 8px;
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   background: #ffffff;
   overflow: hidden;
 }
-.system-qr-image {
+.onebot-qr-card.is-system .onebot-qr-frame {
+  width: 212px;
+  height: 212px;
+  margin: 0 auto;
+}
+.onebot-qr-card.is-admin .onebot-qr-frame {
+  min-height: 216px;
+  padding: 10px;
+}
+.onebot-qr-image {
   width: 196px;
   height: 196px;
   display: block;
+  object-fit: contain;
   image-rendering: pixelated;
   transition: opacity 0.2s ease, filter 0.2s ease;
 }
-.system-qr-frame.is-expired .system-qr-image {
+.onebot-qr-frame.is-expired .onebot-qr-image {
   opacity: 0.22;
   filter: blur(1.5px);
 }
-.system-qr-expired-overlay {
+.onebot-qr-expired-overlay {
   position: absolute;
   inset: 0;
   display: flex;
@@ -689,37 +688,48 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   font-weight: 600;
   cursor: pointer;
 }
-.system-qr-expired-cta {
-  padding: 4px 10px;
+.onebot-qr-expired-cta {
+  padding: 4px 12px;
   border-radius: 999px;
   background: var(--accent);
   color: #ffffff;
   font-size: 12px;
   font-weight: 500;
 }
-.system-qr-error {
+.onebot-qr-error {
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--danger);
   text-align: center;
   line-height: 1.4;
 }
-.system-qr-placeholder {
+.onebot-qr-card.is-admin .onebot-qr-error {
+  margin: 0;
+  text-align: left;
+}
+.onebot-qr-placeholder {
   font-size: 12.5px;
   color: var(--ink-muted);
   text-align: center;
   padding: 0 12px;
 }
-.system-qr-placeholder.text-danger { color: var(--danger); }
+.onebot-qr-placeholder.text-danger { color: var(--danger); }
 
-.system-qr-hint {
+.onebot-qr-hint {
   margin: 8px 0 0;
   font-size: 11.5px;
   color: var(--ink-muted);
   text-align: center;
   line-height: 1.5;
 }
-.system-qr-hint.text-danger { color: var(--danger); }
+.onebot-qr-card.is-admin .onebot-qr-hint {
+  margin: 0;
+  text-align: left;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.onebot-qr-hint.text-danger,
+.onebot-qr-hint.is-danger { color: var(--danger); }
 
 .chat-main {
   position: relative;

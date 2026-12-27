@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +16,6 @@ from trivae.capabilities.contracts import ToolEnvelope
 from trivae.config.settings import load_settings
 from trivae.query.completion import CompletionResult
 from trivae.query.contracts import QueryRequest
-from trivae.query.orchestrator import QueryOrchestrator
 from trivae.query.runtime.contracts import AgentRunRequest, RuntimeResult
 from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 
@@ -46,46 +44,6 @@ class _RecordingRuntime:
             termination="completed",
             tool_calls=(),
         )
-
-
-class OrchestratorTests(unittest.TestCase):
-    def test_answer_candidate_observation_keeps_only_shape_metrics(self) -> None:
-        output = json.dumps(
-            {
-                "claims": [
-                    {"text": "主题一的完整说明"},
-                    {"text": "主题二的完整说明与链接"},
-                ]
-            },
-            ensure_ascii=False,
-        )
-
-        self.assertEqual(
-            QueryOrchestrator._answer_candidate_observation(output),
-            {
-                "candidate_claim_count": 2,
-                "candidate_claim_text_lengths": (8, 11),
-            },
-        )
-        self.assertEqual(QueryOrchestrator._answer_candidate_observation("not-json"), {})
-
-    def test_orchestrator_runs_runtime_and_preserves_scope(self) -> None:
-        runtime = _RecordingRuntime()
-        scope = ExecutionScope(allowed_session_ids=("qq:100",))
-        orchestrator = QueryOrchestrator(
-            runtime,
-            capability_names=("search_messages",),
-        )
-
-        result = asyncio.run(
-            orchestrator.run(
-                QueryRequest("分析谁发言最多", scope, available_capabilities=("search_messages",))
-            )
-        )
-
-        self.assertEqual(result.runtime_result.final_answer, "recorded")
-        self.assertEqual(len(runtime.requests), 1)
-        self.assertIs(runtime.requests[0].scope, scope)
 
 
 class RuntimeExecutionTests(unittest.TestCase):

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
+import { parseIdList } from '@/utils/format'
 import type {
   AdminGroupItemDTO,
   AdminGroupsResponseDTO,
@@ -249,10 +251,6 @@ function saved(item: AdminGroupItemDTO) {
   if (index >= 0) groups.value[index] = item
 }
 
-function parseIds(text: string) {
-  return text.split(/[\s,，]+/).filter(Boolean)
-}
-
 async function savePolicy() {
   if (!directory.value || savingGlobal.value || syncing.value) return
   const draft = policy.value
@@ -261,9 +259,9 @@ async function savePolicy() {
   try {
     const candidate = {
       reply_paused: draft.reply_paused,
-      admin_user_ids: parseIds(draft.adminIds),
+      admin_user_ids: parseIdList(draft.adminIds),
       private_reply_enabled: draft.private_reply_enabled,
-      private_reply_user_ids: draft.customIds ? parseIds(draft.privateIds) : null,
+      private_reply_user_ids: draft.customIds ? parseIdList(draft.privateIds) : null,
       default_group_cooldown_seconds: draft.cooldown,
       default_group_daily_limit: draft.groupLimit === '' ? null : draft.groupLimit,
       default_user_daily_limit: draft.userLimit === '' ? null : draft.userLimit,
@@ -280,7 +278,7 @@ async function savePolicy() {
     globalDirty.value = false
     notice.value = '全局权限已保存'
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    error.value = errorMessage(err)
   } finally {
     savingGlobal.value = false
   }

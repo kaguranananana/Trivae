@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from trivae.bootstrap.application import TrivaeApplication, create_application
 from trivae.config.runtime_control import GroupControlRule
 from trivae.config.runtime_control_store import RuntimeControlStore
 from trivae.data.ingestion.onebot import ONEBOT_PLATFORM
@@ -23,6 +22,7 @@ from trivae.interfaces.onebot_reply import (
     DEFAULT_BOT_NICKNAME,
     DEFAULT_REPLY_TIMEOUT_SECONDS,
     MAX_FORWARD_CHARS,
+    _OneBotReplyBase,
     build_forward_nodes,
     coerce_positive_id,
     format_qq_plain_text,
@@ -66,7 +66,7 @@ class GroupMentionRequest:
     question: str
 
 
-class OneBotGroupReplyHandler:
+class OneBotGroupReplyHandler(_OneBotReplyBase):
     def __init__(
         self,
         *,
@@ -91,47 +91,16 @@ class OneBotGroupReplyHandler:
             self.allowed_group_ids: frozenset[str] = frozenset()
         else:
             self.allowed_group_ids = parse_positive_id_set(allowed_group_ids, label="QQ group ID in group reply allowlist")
-        self._database_path = database_path
+        super().__init__(
+            database_path=database_path,
+            timeout_seconds=timeout_seconds,
+            bot_nickname=bot_nickname,
+            control_store=control_store,
+        )
         self._query_runner = query_runner
-        self._timeout_seconds = timeout_seconds
         self._cooldown_seconds = cooldown_seconds
-        self._bot_nickname = bot_nickname.strip() or DEFAULT_BOT_NICKNAME
-        self._control_store = control_store
-        self._application: TrivaeApplication | None = None
-        self._in_flight_groups: dict[str, object] = {}
+        self._in_flight_groups = self._in_flight
         self._last_reply_monotonic: dict[str, float] = {}
-        self._tasks: dict[asyncio.Task[None], tuple[OneBotWsActionClient, str, object]] = {}
-
-    def _ensure_application(self) -> TrivaeApplication:
-        if self._application is None:
-            assert self._database_path is not None
-            self._application = create_application(
-                self._database_path,
-                control_store=self._control_store,
-                runtime_channel="onebot",
-            )
-        return self._application
-
-    def cancel_for_client(self, action_client: OneBotWsActionClient) -> int:
-        cancelled = 0
-        for task, (client, group_id, token) in list(self._tasks.items()):
-            if client is not action_client:
-                continue
-            if self._in_flight_groups.get(group_id) is token:
-                self._in_flight_groups.pop(group_id, None)
-            if not task.done():
-                task.cancel()
-                cancelled += 1
-        return cancelled
-
-    def close(self) -> None:
-        for task in list(self._tasks):
-            task.cancel()
-        self._tasks.clear()
-        self._in_flight_groups.clear()
-        if self._application is not None:
-            self._application.close()
-            self._application = None
 
     def _is_group_user_authorized(self, group_id: str, user_id: str) -> bool:
         if self._control_store is None:
@@ -188,7 +157,8 @@ class OneBotGroupReplyHandler:
 
         try:
             _, question, _ = normalize_segments(remaining, None)
-        except Exception:
+        except Exception as exc:
+            logger.warning("ONEBOT_GROUP_EXTRACT_FAILED group_id=%s user_id=%s error=%s", group_id, user_id, exc)
             return None
         question = question.strip()
         if not question:
@@ -264,23 +234,19 @@ class OneBotGroupReplyHandler:
                 return False
 
         token = object()
-        self._in_flight_groups[matched.group_id] = token
-        try:
-            task = asyncio.create_task(
-                self._handle_group_query(
-                    request=matched,
-                    action_client=action_client,
-                    lock_token=token,
-                    on_replied=on_replied,
-                    on_error=on_error,
-                )
-            )
-        except Exception:
-            if self._in_flight_groups.get(matched.group_id) is token:
-                self._in_flight_groups.pop(matched.group_id, None)
-            raise
-        self._tasks[task] = (action_client, matched.group_id, token)
-        task.add_done_callback(lambda done: self._tasks.pop(done, None))
+        self._in_flight[matched.group_id] = token
+        self._spawn_task(
+            self._handle_group_query(
+                request=matched,
+                action_client=action_client,
+                lock_token=token,
+                on_replied=on_replied,
+                on_error=on_error,
+            ),
+            action_client,
+            lock_key=matched.group_id,
+            lock_token=token,
+        )
         return True
 
     async def _run_query(self, group_id: str, question: str, *, user_id: str | None = None) -> str:
@@ -307,47 +273,17 @@ class OneBotGroupReplyHandler:
         on_replied: Callable[[], None] | None,
         on_error: Callable[[], None] | None,
     ) -> None:
-        query_failed = False
         sent_ok = False
         try:
-            try:
-                reply_text = await asyncio.wait_for(
-                    self._run_query(request.group_id, request.question, user_id=request.user_id),
-                    timeout=self._timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                query_failed = True
-                if on_error is not None:
-                    on_error()
-                logger.warning("ONEBOT_GROUP_REPLY_TIMEOUT group_id=%s user_id=%s", request.group_id, request.user_id)
-                if self._control_store is not None:
-                    self._control_store.record_event(
-                        level="warning",
-                        category="onebot_reply",
-                        message=f"群 {request.group_id} 查询超时",
-                        detail={"group_id": request.group_id, "user_id": request.user_id},
-                    )
-                reply_text = "这次查询超时了，可以缩小时间范围或关键词再试一次。"
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                query_failed = True
-                if on_error is not None:
-                    on_error()
-                logger.warning(
-                    "ONEBOT_GROUP_REPLY_FAILED group_id=%s user_id=%s error=%s",
-                    request.group_id,
-                    request.user_id,
-                    type(exc).__name__,
-                )
-                if self._control_store is not None:
-                    self._control_store.record_event(
-                        level="error",
-                        category="onebot_reply",
-                        message=f"群 {request.group_id} 查询失败：{type(exc).__name__}",
-                        detail={"group_id": request.group_id, "user_id": request.user_id, "error": type(exc).__name__},
-                    )
-                reply_text = "查询暂时出错，请稍后再试。"
+            reply_text, query_failed = await self._execute_query_with_timeout(
+                self._run_query(request.group_id, request.question, user_id=request.user_id),
+                log_prefix="ONEBOT_GROUP_REPLY",
+                log_target=f"group_id={request.group_id} user_id={request.user_id}",
+                event_subject=f"群 {request.group_id} ",
+                detail={"group_id": request.group_id, "user_id": request.user_id},
+                error_reply=lambda _exc: "查询暂时出错，请稍后再试。",
+                on_error=on_error,
+            )
 
             plain_text = format_qq_plain_text(reply_text)
             use_plain_msg = is_short_plain_reply(plain_text)
@@ -402,5 +338,4 @@ class OneBotGroupReplyHandler:
         finally:
             if sent_ok:
                 self._last_reply_monotonic[request.group_id] = time.monotonic()
-            if self._in_flight_groups.get(request.group_id) is lock_token:
-                self._in_flight_groups.pop(request.group_id, None)
+            self._release_lock(request.group_id, lock_token)

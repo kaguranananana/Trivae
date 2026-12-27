@@ -13,34 +13,7 @@ TESTS_ROOT = REPO_ROOT / "tests"
 NEW_MODULE_LINE_LIMIT = 500
 WEB_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".vue", ".js", ".jsx")
 
-LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
-    "src/trivae/query/runtime/openai_adapter.py": 821,
-    "src/trivae/bootstrap/application.py": 1074,
-    "src/trivae/query/runtime/openai_tools.py": 961,
-    "src/trivae/data/storage/sqlite_read.py": 872,
-    "src/trivae/evaluation/contracts.py": 868,
-    "src/trivae/retrieval/semantic/index.py": 797,
-    "src/trivae/evaluation/capability_judge.py": 831,
-    "src/trivae/data/storage/sqlite.py": 765,
-    "src/trivae/retrieval/structured.py": 712,
-    "src/trivae/auth/chatgpt.py": 658,
-    "src/trivae/retrieval/semantic/contracts.py": 571,
-    "src/trivae/capabilities/tools.py": 626,
-    "src/trivae/evaluation/checks.py": 576,
-    "src/trivae/query/runtime/chatgpt_responses.py": 514,
-    "src/trivae/observability/collector.py": 557,
-    "src/trivae/capabilities/contracts.py": 573,
-    "src/trivae/data/storage/sqlite_read_helpers.py": 514,
-    "src/trivae/retrieval/semantic/builder.py": 506,
-    "src/trivae/query/evidence/finalization.py": 565,
-    "web/src/App.vue": 769,
-    "web/src/components/admin/AdminGroupRow.vue": 520,
-    "web/src/components/admin/AdminModelsTab.vue": 1028,
-    "web/src/components/admin/AdminOverviewTab.vue": 686,
-    "web/src/components/chat/AssistantTurn.vue": 549,
-    "web/src/components/digest/DigestView.vue": 1032,
-    "web/src/stores/chat.ts": 773,
-}
+LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {}
 
 # 面向 Agent 的高频入口文档与技能体量预算（防补丁式膨胀，加新条款前先删旧或下沉为代码检查）
 AGENT_CONTEXT_BUDGETS: dict[str, tuple[int, int]] = {
@@ -61,12 +34,8 @@ FORBIDDEN_IMPORTS: tuple[tuple[str, str, str], ...] = (
     ("src/trivae/capabilities/", "trivae.interfaces", "能力工具层禁止反向依赖接口层"),
 )
 
-# 存量明确允许的尽力而为静默异常数量棘轮（只许降不许涨；预热/可选缓存/可选控制事件记录，新增须架构评审）
-SILENT_EXCEPT_LIMITS: dict[str, int] = {
-    "src/trivae/bootstrap/application.py": 2,
-    "src/trivae/capabilities/web_search.py": 1,
-    "src/trivae/interfaces/onebot_cli.py": 1,
-}
+# 存量明确允许的尽力而为静默异常数量棘轮（已清零；新增须架构评审）
+SILENT_EXCEPT_LIMITS: dict[str, int] = {}
 
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 

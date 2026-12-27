@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { formatDateTimeSecond } from '@/utils/format'
 import { toolLabel } from '@/utils/presentation'
 import type { ProcessBlock } from '@/stores/chat'
 import type { ToolResultItem, ToolResultProjection } from '@/types/contracts'
@@ -68,11 +69,6 @@ const retrievalRows = computed(() => {
     .filter(([key]) => labels[key] !== undefined)
     .map(([key, value]) => ({ label: labels[key], key, value: String(value) }))
 })
-
-function formatTimestamp(timestamp?: number): string {
-  if (!timestamp) return ''
-  return new Date(timestamp).toLocaleString('zh-CN', { hour12: false })
-}
 </script>
 
 <template>
@@ -120,7 +116,7 @@ function formatTimestamp(timestamp?: number): string {
               <span class="font-mono text-dimmed">{{ index + 1 }}.</span>
               <template v-if="item.kind === 'message'">
                 <span class="font-semibold text-default">{{ item.sender }}</span>
-                <span v-if="item.timestamp" class="text-dimmed">{{ formatTimestamp(item.timestamp) }}</span>
+                <span v-if="item.timestamp" class="text-dimmed">{{ formatDateTimeSecond(item.timestamp, '') }}</span>
                 <span class="text-dimmed">{{ item.session }}</span>
                 <span v-if="item.hit === false" class="rounded bg-elevated px-1 text-[10px]">context</span>
               </template>

@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
+from trivae.data.storage.sqlite_pragmas import _readonly_uri, configure_sqlite_connection
 from trivae.digest.contracts import TIMEZONE
 from trivae.observability.contracts import NormalizedQueryEvent, StoredTrace
-from trivae.observability.projection import project_trace
+from trivae.observability.projection import project_trace, trace_duration_ms
 from trivae.observability.sqlite import default_trace_database_path
 
 _SUMMARY_OPS = (
@@ -44,13 +44,9 @@ def _open_readonly_trace_db(canonical_database_path: Path) -> sqlite3.Connection
     for candidate in (default_trace_database_path(canonical_database_path), canonical_database_path):
         if not candidate.is_file():
             continue
-        uri = f"file:{quote(str(candidate.resolve()), safe='/')}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = sqlite3.connect(_readonly_uri(candidate), uri=True)
         configure_sqlite_connection(conn, readonly=True, cache_kb=4_096, mmap_bytes=0)
-        has_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'"
-        ).fetchone()
-        if has_table is not None:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traces'").fetchone() is not None:
             return conn
         conn.close()
     return None
@@ -64,16 +60,6 @@ def _safe_json(raw: object) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
         return {}
-
-
-def _duration_ms(started_at: str | None, terminal_at: str | None) -> float | None:
-    if not started_at or not terminal_at:
-        return None
-    try:
-        ms = (datetime.fromisoformat(terminal_at) - datetime.fromisoformat(started_at)).total_seconds() * 1000
-        return round(ms, 1) if ms >= 0 else None
-    except ValueError:
-        return None
 
 
 def _extract_usage_numbers(usage: Mapping[str, Any]) -> dict[str, int | float | None]:
@@ -157,7 +143,7 @@ def _summarize_trace_rows(conn: sqlite3.Connection, trace_rows: list[sqlite3.Row
             "started_at": started_at,
             "terminal_at": terminal_at,
             "terminal_outcome": row["terminal_outcome"] or "incomplete",
-            "duration_ms": _duration_ms(started_at, terminal_at),
+            "duration_ms": trace_duration_ms(started_at, terminal_at, ndigits=1),
             "provider": provider,
             "model": model,
             "tool_count": tool_count,

@@ -7,7 +7,6 @@ from trivae.capabilities.contracts import (
     CapabilityScopeError,
     ExecutionScope,
     FindMembersInput,
-    GetRecentMessagesInput,
     HybridSearchInput,
     RelativeTimeRange,
     ResolvedTimeRange,
@@ -21,8 +20,6 @@ if TYPE_CHECKING:
     from trivae.retrieval.hybrid import HybridRetrieval
     from trivae.retrieval.lexical import LexicalRetrieval
     from trivae.retrieval.semantic.retrieval import SemanticRetrieval
-
-CapabilitySearchInput = SearchMessagesInput | SemanticSearchInput | HybridSearchInput | GetRecentMessagesInput
 
 
 def scope_filters(scope: ExecutionScope) -> ScopeFilters:

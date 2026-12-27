@@ -10,8 +10,13 @@ from agents import RunHooks
 from agents.exceptions import ModelBehaviorError
 
 from trivae.query.evidence import ToolResultRecord
-from trivae.query.runtime.contracts import RuntimeContext, RuntimeToolCall
-from trivae.query.runtime.openai_tools import minimum_budget_stop_tokens
+from trivae.query.runtime.contracts import (
+    RuntimeContext,
+    RuntimeErrorInfo,
+    RuntimeEvent,
+    RuntimeResult,
+    RuntimeToolCall,
+)
 from trivae.query.runtime.provider_models import (
     _provider_response_observation,
 )
@@ -23,6 +28,7 @@ from trivae.query.runtime.runtime_projection import (
     _project_usage_mapping,
     _public_value,
 )
+from trivae.query.runtime.tool_execution import minimum_budget_stop_tokens
 from trivae.retrieval.discussion import discussion_keywords
 
 
@@ -111,6 +117,105 @@ class _RunState:
     settled: bool = False
     thinking_active: bool = False
     provider_transport_observations: list[dict[str, object]] = field(default_factory=list)
+
+    def make_event(
+        self,
+        event_type: RuntimeEventType,
+        *,
+        text: str | None = None,
+        thinking_visibility: Literal["public_summary", "provider_reasoning"] = "public_summary",
+        tool_call: RuntimeToolCall | None = None,
+        tool_name: str | None = None,
+        tool_call_id: str | None = None,
+        tool_result: ToolResultRecord | None = None,
+        result: RuntimeResult | None = None,
+        tool_round: int | None = None,
+        usage: dict[str, int | float] | None = None,
+        model_visible_context: tuple[dict[str, object], ...] | None = None,
+        observable_output: tuple[dict[str, object], ...] | None = None,
+        provider_observation: Mapping[str, object] | None = None,
+        budget_kind: Literal["tool_rounds", "tool_result_tokens"] | None = None,
+    ) -> RuntimeEvent:
+        if (
+            provider_observation is None
+            and self.provider_transport_observations
+            and event_type in {"failed", "aborted", "completed"}
+        ):
+            provider_observation = {"transport_attempts": [dict(item) for item in self.provider_transport_observations]}
+            self.provider_transport_observations.clear()
+        self.sequence += 1
+        return RuntimeEvent(
+            type=event_type, provider=self.provider, model=self.model, sequence=self.sequence,
+            text=text, thinking_visibility=thinking_visibility, tool_call=tool_call, tool_name=tool_name,
+            tool_call_id=tool_call_id, tool_result=tool_result, result=result, tool_round=tool_round,
+            usage=usage, run_id=self.run_id, model_visible_context=model_visible_context,
+            observable_output=observable_output, provider_observation=provider_observation, budget_kind=budget_kind,
+        )
+
+    def flush_pending(self, *, skip_aborted_terminal: bool = False) -> list[RuntimeEvent]:
+        pending, self.pending = self.pending, []
+        events: list[RuntimeEvent] = []
+        for item in pending:
+            if skip_aborted_terminal and self.aborted and item.type in {"finalizing", "turn_completed"}:
+                continue
+            if self.thinking_active and item.type != "usage_update":
+                events.append(self.make_event("thinking_completed"))
+                self.thinking_active = False
+            events.append(self.make_event(
+                item.type, text=item.text, tool_call=item.tool_call, tool_name=item.tool_name,
+                tool_call_id=item.tool_call_id, tool_result=item.tool_result, tool_round=item.tool_round,
+                usage=item.usage, budget_kind=item.budget_kind, model_visible_context=item.model_visible_context,
+                observable_output=item.observable_output, provider_observation=item.provider_observation,
+            ))
+        return events
+
+    def terminal_result(
+        self,
+        context: RuntimeContext | None,
+        *,
+        code: str,
+        message: str,
+        termination: Literal["failed", "max_turns_exceeded", "aborted"] = "failed",
+        category: str | None = None,
+        diagnostic_type: str | None = None,
+        exception_type: str | None = None,
+        usage: dict[str, int | float] | None = None,
+    ) -> RuntimeResult:
+        if termination != "aborted":
+            self.settled = True
+        return RuntimeResult(
+            final_answer=None, provider=self.provider, model=self.model, termination=termination,
+            tool_calls=tuple(context.tool_calls) if context is not None else (),
+            error=RuntimeErrorInfo(
+                code=code, message=message, category=category,
+                diagnostic_type=diagnostic_type, exception_type=exception_type,
+            ),
+            usage=usage, tool_rounds=self.tool_rounds,
+            run_id=self.run_id if termination == "aborted" else (context.run_id if context is not None else None),
+            tool_results=tuple(context.tool_results) if context is not None else (),
+        )
+
+    def aborted_result(self, context: RuntimeContext | None) -> RuntimeResult:
+        return self.terminal_result(
+            context, code="RUN_ABORTED", message="agent run was cancelled",
+            termination="aborted", category="cancellation", diagnostic_type="abort_event",
+        )
+
+
+def extract_stream_delta(event: Any) -> tuple[Literal["thinking_summary", "reasoning_text", "content"], str] | None:
+    data = getattr(event, "data", None)
+    delta_map: dict[str, Literal["thinking_summary", "reasoning_text", "content"]] = {
+        "response.output_text.delta": "content",
+        "response.reasoning_summary_text.delta": "thinking_summary",
+        "response.reasoning_text.delta": "reasoning_text",
+    }
+    delta_type = delta_map.get(getattr(data, "type", ""))
+    delta = getattr(data, "delta", None)
+    return (delta_type, delta) if delta_type is not None and isinstance(delta, str) and delta else None
+
+
+def is_thinking_done(event: Any) -> bool:
+    return getattr(getattr(event, "data", None), "type", None) == "response.reasoning_summary_text.done"
 
 
 class _RuntimeHooks(RunHooks[RuntimeContext]):

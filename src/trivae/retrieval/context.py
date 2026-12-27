@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Protocol, Sequence
+from typing import Sequence
 
 from trivae.config.limits import (
     MAX_AUTOMATIC_CONTEXT_SOURCE_HITS,
@@ -9,6 +9,7 @@ from trivae.config.limits import (
     MAX_TOOL_RESULT_MESSAGE_ITEMS,
 )
 from trivae.retrieval.structured import (
+    CanonicalReadRepository,
     Coverage,
     MessageHit,
     MessageProjection,
@@ -25,62 +26,6 @@ def context_scope(query: ScopeFilters) -> ScopeFilters:
     return ScopeFilters(
         session_ids=query.session_ids, start_timestamp=query.start_timestamp, end_timestamp=query.end_timestamp
     )
-
-
-class ContextReadRepository(Protocol):
-    def read_message_by_id(self, internal_message_id: str) -> MessageProjection | None:
-        ...
-
-    def read_message_context(
-        self,
-        session_id: str,
-        internal_message_id: str,
-        before: int,
-        after: int,
-    ) -> tuple[MessageProjection, ...]:
-        ...
-
-    def read_message_context_scoped(
-        self,
-        session_id: str,
-        internal_message_id: str,
-        before: int,
-        after: int,
-        scope: ScopeFilters,
-    ) -> tuple[MessageProjection, ...]:
-        ...
-
-    def read_message_replies_scoped(
-        self,
-        anchor: MessageProjection,
-        scope: ScopeFilters,
-        limit: int,
-    ) -> tuple[MessageProjection, ...]:
-        ...
-
-    def read_message_reply_targets_for_anchors(
-        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
-    ) -> tuple[MessageProjection, ...]:
-        ...
-
-    def read_search_neighbors(
-        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, before: int, after: int, limit: int,
-    ) -> tuple[MessageProjection, ...]:
-        ...
-
-    def read_message_replies_for_anchors(
-        self, anchors: tuple[MessageProjection, ...], scope: ScopeFilters, limit: int,
-    ) -> tuple[MessageProjection, ...]:
-        ...
-
-    def read_message_range(
-        self,
-        session_id: str,
-        start_message_id: str,
-        end_message_id: str,
-        limit: int,
-    ) -> tuple[MessageProjection, ...]:
-        ...
 
 
 @dataclass(frozen=True)
@@ -160,7 +105,7 @@ class MessageContextResult:
 
 
 class ContextExpander:
-    def __init__(self, repository: ContextReadRepository) -> None:
+    def __init__(self, repository: CanonicalReadRepository) -> None:
         self.repository = repository
 
     def _read_relations(

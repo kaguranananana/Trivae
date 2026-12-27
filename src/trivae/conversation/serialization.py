@@ -63,28 +63,7 @@ def _json_value(name: str, value: object) -> object:
 
 
 def _snapshot_to_dict(snapshot: MessageDisplaySnapshot | None) -> dict[str, object] | None:
-    if snapshot is None:
-        return None
-    payload: dict[str, object] = {
-        "session_display": snapshot.session_display,
-        "author_display": snapshot.author_display,
-        "timestamp_ms": snapshot.timestamp_ms,
-        "timezone": snapshot.timezone,
-        "excerpt": snapshot.excerpt,
-        "excerpt_truncated": snapshot.excerpt_truncated,
-        "excerpt_offset": snapshot.excerpt_offset,
-        "content_total_chars": snapshot.content_total_chars,
-        "source_message_id": snapshot.source_message_id,
-        "urls": list(snapshot.urls),
-    }
-    if snapshot.forward is not None:
-        payload["forward"] = snapshot.forward.to_dict()
-    if snapshot.sender_platform_id is not None or snapshot.sender_uin is not None:
-        payload["sender_platform_id"] = snapshot.sender_platform_id
-        payload["sender_uin"] = snapshot.sender_uin
-    if snapshot.unexpanded_forward_paths:
-        payload["unexpanded_forward_paths"] = list(snapshot.unexpanded_forward_paths)
-    return payload
+    return None if snapshot is None else snapshot.to_dict()
 
 
 def _reference_to_dict(reference: SourceReference) -> dict[str, object]:

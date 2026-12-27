@@ -15,168 +15,8 @@ from trivae.data.model import (
     IngestionError,
     SourceDescriptor,
 )
-from trivae.data.storage.sqlite_forward import ensure_canonical_revision
 from trivae.data.storage.sqlite_pragmas import configure_sqlite_connection
-
-SCHEMA_SQL = """
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS sources (
-    source_id TEXT PRIMARY KEY,
-    file_name TEXT NOT NULL UNIQUE,
-    adapter TEXT NOT NULL,
-    format_version TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    external_chat_id TEXT NOT NULL,
-    chat_name TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chat_sessions (
-    session_id TEXT PRIMARY KEY,
-    platform TEXT NOT NULL,
-    external_chat_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    chat_type TEXT NOT NULL,
-    self_uid TEXT,
-    self_uin TEXT,
-    first_message_timestamp INTEGER,
-    last_message_timestamp INTEGER,
-    UNIQUE(platform, external_chat_id)
-);
-
-CREATE TABLE IF NOT EXISTS users (
-    user_id TEXT PRIMARY KEY,
-    platform TEXT NOT NULL,
-    platform_user_id TEXT NOT NULL,
-    platform_uin TEXT,
-    display_name TEXT,
-    nickname TEXT,
-    remark TEXT,
-    last_seen_timestamp INTEGER,
-    UNIQUE(platform, platform_user_id)
-);
-
-CREATE TABLE IF NOT EXISTS memberships (
-    session_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    display_name TEXT,
-    nickname TEXT,
-    group_card TEXT,
-    remark TEXT,
-    first_seen_timestamp INTEGER,
-    last_seen_timestamp INTEGER,
-    PRIMARY KEY(session_id, user_id),
-    FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id),
-    FOREIGN KEY(user_id) REFERENCES users(user_id)
-);
-
-CREATE TABLE IF NOT EXISTS import_batches (
-    batch_id TEXT PRIMARY KEY,
-    source_id TEXT,
-    session_id TEXT,
-    source_file TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    received_count INTEGER NOT NULL DEFAULT 0,
-    inserted_count INTEGER NOT NULL DEFAULT 0,
-    enriched_count INTEGER NOT NULL DEFAULT 0,
-    duplicate_count INTEGER NOT NULL DEFAULT 0,
-    conflict_count INTEGER NOT NULL DEFAULT 0,
-    error_count INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL,
-    error_message TEXT,
-    FOREIGN KEY(source_id) REFERENCES sources(source_id),
-    FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id)
-);
-
-CREATE TABLE IF NOT EXISTS messages (
-    internal_message_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    source_message_id TEXT,
-    fallback_identity_key TEXT,
-    seq INTEGER,
-    timestamp INTEGER NOT NULL,
-    message_type TEXT NOT NULL,
-    content_text TEXT NOT NULL,
-    content_json TEXT NOT NULL,
-    raw_payload_json TEXT NOT NULL,
-    canonical_projection_json TEXT NOT NULL,
-    sender_user_id TEXT,
-    sender_platform_id TEXT,
-    sender_uin TEXT,
-    sender_name TEXT,
-    sender_nickname TEXT,
-    sender_group_card TEXT,
-    sender_remark TEXT,
-    reply_to_source_message_id TEXT,
-    recalled INTEGER NOT NULL,
-    system INTEGER NOT NULL,
-    canonical_source_id TEXT NOT NULL,
-    canonical_source_record_index INTEGER NOT NULL,
-    UNIQUE(session_id, source_message_id),
-    FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id),
-    FOREIGN KEY(sender_user_id) REFERENCES users(user_id),
-    FOREIGN KEY(canonical_source_id) REFERENCES sources(source_id)
-);
-
-CREATE TABLE IF NOT EXISTS message_sources (
-    occurrence_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    internal_message_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    source_record_index INTEGER NOT NULL,
-    is_canonical INTEGER NOT NULL,
-    FOREIGN KEY(internal_message_id) REFERENCES messages(internal_message_id),
-    FOREIGN KEY(source_id) REFERENCES sources(source_id),
-    UNIQUE(internal_message_id, source_id, source_record_index)
-);
-
-CREATE TABLE IF NOT EXISTS message_variants (
-    variant_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    internal_message_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    source_record_index INTEGER NOT NULL,
-    variant_kind TEXT NOT NULL,
-    canonical_projection_json TEXT NOT NULL,
-    raw_payload_json TEXT,
-    FOREIGN KEY(internal_message_id) REFERENCES messages(internal_message_id),
-    FOREIGN KEY(source_id) REFERENCES sources(source_id),
-    UNIQUE(internal_message_id, source_id, source_record_index)
-);
-
-CREATE TABLE IF NOT EXISTS import_errors (
-    error_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id TEXT NOT NULL,
-    source_id TEXT,
-    source_record_index INTEGER,
-    error_code TEXT NOT NULL,
-    error_message TEXT NOT NULL,
-    raw_locator TEXT,
-    FOREIGN KEY(batch_id) REFERENCES import_batches(batch_id),
-    FOREIGN KEY(source_id) REFERENCES sources(source_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_session_time
-    ON messages(session_id, timestamp, seq, internal_message_id);
--- 全局时间窗与最新时间戳查询走独立时间索引，避免扫全库。
-CREATE INDEX IF NOT EXISTS idx_messages_time
-    ON messages(timestamp, seq, internal_message_id);
--- 合并转发根消息部分索引，避免每次冷检索扫描全量 content_json。
-CREATE INDEX IF NOT EXISTS idx_messages_forward_roots
-    ON messages(session_id, timestamp, seq, internal_message_id)
-    WHERE instr(content_json, '"type":"forward"') > 0;
--- 回复关系补查按会话和回复目标定位，避免每个候选都扫描整段群聊。
-CREATE INDEX IF NOT EXISTS idx_messages_session_reply
-    ON messages(session_id, reply_to_source_message_id, timestamp, seq, internal_message_id);
-CREATE INDEX IF NOT EXISTS idx_message_sources_message
-    ON message_sources(internal_message_id);
--- OneBot 实时入库按 source_id 查最大 record_index 必须走覆盖索引 O(log N)，避免在写事务内全扫百万行。
-CREATE INDEX IF NOT EXISTS idx_message_sources_source_record
-    ON message_sources(source_id, source_record_index);
-CREATE INDEX IF NOT EXISTS idx_import_batches_source
-    ON import_batches(source_file, started_at);
-"""
+from trivae.data.storage.sqlite_schema import SCHEMA_SQL, ensure_canonical_revision
 
 
 @dataclass(frozen=True)
@@ -256,65 +96,36 @@ class SQLiteCanonicalStore:
         error_message: str | None = None,
         enriched_count: int = 0,
     ) -> ImportBatchSummary:
-        self.connection.execute(
+        row = self.connection.execute(
             """
             UPDATE import_batches
             SET finished_at = ?, received_count = ?, inserted_count = ?, duplicate_count = ?,
                 conflict_count = ?, error_count = ?, status = ?, error_message = ?, enriched_count = ?
             WHERE batch_id = ?
+            RETURNING source_file, session_id
             """,
             (
-                utc_now(),
-                received_count,
-                inserted_count,
-                duplicate_count,
-                conflict_count,
-                error_count,
-                status,
-                error_message,
-                enriched_count,
-                batch_id,
+                utc_now(), received_count, inserted_count, duplicate_count,
+                conflict_count, error_count, status, error_message, enriched_count, batch_id,
             ),
-        )
-        row = self.connection.execute(
-            """
-            SELECT batch_id, source_file, session_id, received_count, inserted_count,
-                   duplicate_count, conflict_count, error_count, status, error_message, enriched_count
-            FROM import_batches
-            WHERE batch_id = ?
-            """,
-            (batch_id,),
         ).fetchone()
         if row is None:
             raise IngestionError(f"ImportBatch disappeared before completion: {batch_id}")
         return ImportBatchSummary(
-            batch_id=row["batch_id"],
-            source_file=row["source_file"],
-            session_id=row["session_id"],
-            received_count=row["received_count"],
-            inserted_count=row["inserted_count"],
-            duplicate_count=row["duplicate_count"],
-            conflict_count=row["conflict_count"],
-            error_count=row["error_count"],
-            status=row["status"],
-            error_message=row["error_message"],
-            enriched_count=row["enriched_count"],
+            batch_id=batch_id, source_file=row["source_file"], session_id=row["session_id"],
+            received_count=received_count, inserted_count=inserted_count, duplicate_count=duplicate_count,
+            conflict_count=conflict_count, error_count=error_count, status=status,
+            error_message=error_message, enriched_count=enriched_count,
         )
 
     def record_file_failure(
-        self,
-        source_file: str,
-        error_code: str,
-        error_message: str,
+        self, source_file: str, error_code: str, error_message: str,
     ) -> ImportBatchSummary:
         self.begin()
         try:
             batch_id = self.create_batch(
-                source_file=source_file,
-                session_id=None,
-                source_id=None,
-                status="failed",
-                error_message=error_message,
+                source_file=source_file, session_id=None, source_id=None,
+                status="failed", error_message=error_message,
             )
             self.connection.execute(
                 """
@@ -325,14 +136,8 @@ class SQLiteCanonicalStore:
                 (batch_id, None, None, error_code, error_message, source_file),
             )
             summary = self.finish_batch(
-                batch_id=batch_id,
-                received_count=0,
-                inserted_count=0,
-                duplicate_count=0,
-                conflict_count=0,
-                error_count=1,
-                status="failed",
-                error_message=error_message,
+                batch_id=batch_id, received_count=0, inserted_count=0, duplicate_count=0,
+                conflict_count=0, error_count=1, status="failed", error_message=error_message,
             )
             self.commit()
             return summary
@@ -342,24 +147,16 @@ class SQLiteCanonicalStore:
 
     def upsert_source(self, source: SourceDescriptor) -> None:
         existing = self.connection.execute(
-            "SELECT * FROM sources WHERE file_name = ?",
-            (source.file_name,),
+            "SELECT * FROM sources WHERE file_name = ?", (source.file_name,),
         ).fetchone()
         if existing is not None:
-            immutable_fields = (
-                ("source_id", source.source_id, existing["source_id"]),
-                ("platform", source.platform, existing["platform"]),
-                ("external_chat_id", source.external_chat_id, existing["external_chat_id"]),
-                ("format_version", source.format_version, existing["format_version"]),
-            )
-            for field_name, incoming, stored in immutable_fields:
+            for field_name in ("source_id", "platform", "external_chat_id", "format_version"):
+                incoming, stored = getattr(source, field_name), existing[field_name]
                 if incoming != stored:
                     raise IngestionError(
-                        f"Source file identity changed for {source.file_name}: "
-                        f"{field_name}={stored!r} -> {incoming!r}"
+                        f"Source file identity changed for {source.file_name}: {field_name}={stored!r} -> {incoming!r}"
                     )
             return
-
         self.connection.execute(
             """
             INSERT INTO sources(
@@ -368,20 +165,15 @@ class SQLiteCanonicalStore:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                source.source_id,
-                source.file_name,
-                source.adapter,
-                source.format_version,
-                source.platform,
-                source.external_chat_id,
-                source.chat_name,
-                utc_now(),
+                source.source_id, source.file_name, source.adapter, source.format_version,
+                source.platform, source.external_chat_id, source.chat_name, utc_now(),
             ),
         )
 
     def upsert_session(self, source: SourceDescriptor, session: ChatSession) -> None:
+        _ = source
         existing = self.connection.execute(
-            "SELECT * FROM chat_sessions WHERE session_id = ?",
+            "SELECT platform, external_chat_id FROM chat_sessions WHERE session_id = ?",
             (session.session_id,),
         ).fetchone()
         if existing is None:
@@ -392,158 +184,84 @@ class SQLiteCanonicalStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    session.session_id,
-                    session.platform,
-                    session.external_chat_id,
-                    session.name,
-                    session.chat_type,
-                    session.self_uid,
-                    session.self_uin,
+                    session.session_id, session.platform, session.external_chat_id,
+                    session.name, session.chat_type, session.self_uid, session.self_uin,
                 ),
             )
             return
-
-        if (
-            existing["platform"] != session.platform
-            or existing["external_chat_id"] != session.external_chat_id
-        ):
+        if existing["platform"] != session.platform or existing["external_chat_id"] != session.external_chat_id:
             raise IngestionError(f"Session identity conflict: {session.session_id}")
 
     def observe_message_metadata(self, message: CanonicalMessage, chat_name: str | None = None) -> None:
-        session_row = self.connection.execute(
-            "SELECT * FROM chat_sessions WHERE session_id = ?",
-            (message.session_id,),
-        ).fetchone()
-        if session_row is None:
-            raise IngestionError(f"Message references missing session: {message.session_id}")
-
-        first_timestamp = session_row["first_message_timestamp"]
-        last_timestamp = session_row["last_message_timestamp"]
-        is_newest_observation = last_timestamp is None or message.timestamp >= last_timestamp
-        next_first = message.timestamp if first_timestamp is None else min(first_timestamp, message.timestamp)
-        next_last = message.timestamp if last_timestamp is None else max(last_timestamp, message.timestamp)
-        self.connection.execute(
+        ts = message.timestamp
+        cursor = self.connection.execute(
             """
             UPDATE chat_sessions
-            SET name = CASE WHEN ? THEN COALESCE(?, name) ELSE name END,
-                first_message_timestamp = ?, last_message_timestamp = ?
+            SET name = CASE WHEN last_message_timestamp IS NULL OR ? >= last_message_timestamp
+                            THEN COALESCE(?, name) ELSE name END,
+                first_message_timestamp = CASE WHEN first_message_timestamp IS NULL OR ? < first_message_timestamp
+                                               THEN ? ELSE first_message_timestamp END,
+                last_message_timestamp = CASE WHEN last_message_timestamp IS NULL OR ? > last_message_timestamp
+                                              THEN ? ELSE last_message_timestamp END
             WHERE session_id = ?
             """,
-            (int(is_newest_observation), chat_name, next_first, next_last, message.session_id),
+            (ts, chat_name, ts, ts, ts, ts, message.session_id),
         )
-
+        if cursor.rowcount == 0:
+            raise IngestionError(f"Message references missing session: {message.session_id}")
         if message.sender_user_id is None:
             return
 
         platform_user_id = message.sender_platform_id or f"uin:{message.sender_uin}"
-        user_row = self.connection.execute(
-            "SELECT * FROM users WHERE user_id = ?",
-            (message.sender_user_id,),
-        ).fetchone()
-        if user_row is None:
-            self.connection.execute(
-                """
-                INSERT INTO users(
-                    user_id, platform, platform_user_id, platform_uin,
-                    display_name, nickname, remark, last_seen_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message.sender_user_id,
-                    message.platform,
-                    platform_user_id,
-                    message.sender_uin,
-                    message.sender_name,
-                    message.sender_nickname,
-                    message.sender_remark,
-                    message.timestamp,
-                ),
-            )
-        elif user_row["last_seen_timestamp"] is None or message.timestamp >= user_row["last_seen_timestamp"]:
-            self.connection.execute(
-                """
-                UPDATE users
-                SET platform_user_id = ?, platform_uin = ?, display_name = ?,
-                    nickname = ?, remark = ?, last_seen_timestamp = ?
-                WHERE user_id = ?
-                """,
-                (
-                    platform_user_id,
-                    message.sender_uin,
-                    message.sender_name,
-                    message.sender_nickname,
-                    message.sender_remark,
-                    message.timestamp,
-                    message.sender_user_id,
-                ),
-            )
-
-        membership = self.connection.execute(
+        self.connection.execute(
             """
-            SELECT * FROM memberships
-            WHERE session_id = ? AND user_id = ?
+            INSERT INTO users(
+                user_id, platform, platform_user_id, platform_uin,
+                display_name, nickname, remark, last_seen_timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                platform_user_id = excluded.platform_user_id,
+                platform_uin = excluded.platform_uin,
+                display_name = excluded.display_name,
+                nickname = excluded.nickname,
+                remark = excluded.remark,
+                last_seen_timestamp = excluded.last_seen_timestamp
+            WHERE users.last_seen_timestamp IS NULL OR excluded.last_seen_timestamp >= users.last_seen_timestamp
             """,
-            (message.session_id, message.sender_user_id),
-        ).fetchone()
-        if membership is None:
-            self.connection.execute(
-                """
-                INSERT INTO memberships(
-                    session_id, user_id, display_name, nickname, group_card, remark,
-                    first_seen_timestamp, last_seen_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message.session_id,
-                    message.sender_user_id,
-                    message.sender_name,
-                    message.sender_nickname,
-                    message.sender_group_card,
-                    message.sender_remark,
-                    message.timestamp,
-                    message.timestamp,
-                ),
-            )
-        else:
-            first_seen = membership["first_seen_timestamp"]
-            last_seen = membership["last_seen_timestamp"]
-            next_first_seen = message.timestamp if first_seen is None else min(first_seen, message.timestamp)
-            next_last_seen = message.timestamp if last_seen is None else max(last_seen, message.timestamp)
-            if last_seen is None or message.timestamp >= last_seen:
-                self.connection.execute(
-                    """
-                    UPDATE memberships
-                    SET display_name = ?, nickname = ?, group_card = ?, remark = ?,
-                        first_seen_timestamp = ?, last_seen_timestamp = ?
-                    WHERE session_id = ? AND user_id = ?
-                    """,
-                    (
-                        message.sender_name,
-                        message.sender_nickname,
-                        message.sender_group_card,
-                        message.sender_remark,
-                        next_first_seen,
-                        next_last_seen,
-                        message.session_id,
-                        message.sender_user_id,
-                    ),
-                )
-            else:
-                self.connection.execute(
-                    """
-                    UPDATE memberships
-                    SET first_seen_timestamp = ?
-                    WHERE session_id = ? AND user_id = ?
-                    """,
-                    (next_first_seen, message.session_id, message.sender_user_id),
-                )
+            (
+                message.sender_user_id, message.platform, platform_user_id, message.sender_uin,
+                message.sender_name, message.sender_nickname, message.sender_remark, ts,
+            ),
+        )
+        self.connection.execute(
+            """
+            INSERT INTO memberships(
+                session_id, user_id, display_name, nickname, group_card, remark,
+                first_seen_timestamp, last_seen_timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id, user_id) DO UPDATE SET
+                display_name = CASE WHEN memberships.last_seen_timestamp IS NULL OR excluded.last_seen_timestamp >= memberships.last_seen_timestamp
+                                    THEN excluded.display_name ELSE memberships.display_name END,
+                nickname = CASE WHEN memberships.last_seen_timestamp IS NULL OR excluded.last_seen_timestamp >= memberships.last_seen_timestamp
+                                THEN excluded.nickname ELSE memberships.nickname END,
+                group_card = CASE WHEN memberships.last_seen_timestamp IS NULL OR excluded.last_seen_timestamp >= memberships.last_seen_timestamp
+                                  THEN excluded.group_card ELSE memberships.group_card END,
+                remark = CASE WHEN memberships.last_seen_timestamp IS NULL OR excluded.last_seen_timestamp >= memberships.last_seen_timestamp
+                              THEN excluded.remark ELSE memberships.remark END,
+                first_seen_timestamp = CASE WHEN memberships.first_seen_timestamp IS NULL OR excluded.first_seen_timestamp < memberships.first_seen_timestamp
+                                            THEN excluded.first_seen_timestamp ELSE memberships.first_seen_timestamp END,
+                last_seen_timestamp = CASE WHEN memberships.last_seen_timestamp IS NULL OR excluded.last_seen_timestamp > memberships.last_seen_timestamp
+                                           THEN excluded.last_seen_timestamp ELSE memberships.last_seen_timestamp END
+            """,
+            (
+                message.session_id, message.sender_user_id, message.sender_name, message.sender_nickname,
+                message.sender_group_card, message.sender_remark, ts, ts,
+            ),
+        )
 
     def write_message(self, message: CanonicalMessage) -> MessageWriteResult:
         projection_json = json.dumps(
-            message.canonical_projection(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
+            message.canonical_projection(), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         )
         existing = self._find_existing_message(message)
         if existing is None:
@@ -560,46 +278,25 @@ class SQLiteCanonicalStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    message.internal_message_id,
-                    message.session_id,
-                    message.platform,
-                    message.source_message_id,
-                    message.fallback_identity_key,
-                    message.seq,
-                    message.timestamp,
-                    message.message_type,
-                    message.content_text,
-                    message.content_json,
-                    message.raw_payload_json,
-                    projection_json,
-                    message.sender_user_id,
-                    message.sender_platform_id,
-                    message.sender_uin,
-                    message.sender_name,
-                    message.sender_nickname,
-                    message.sender_group_card,
-                    message.sender_remark,
-                    message.reply_to_source_message_id,
-                    int(message.recalled),
-                    int(message.system),
-                    message.canonical_source_id,
-                    message.canonical_source_record_index,
+                    message.internal_message_id, message.session_id, message.platform,
+                    message.source_message_id, message.fallback_identity_key, message.seq,
+                    message.timestamp, message.message_type, message.content_text,
+                    message.content_json, message.raw_payload_json, projection_json,
+                    message.sender_user_id, message.sender_platform_id, message.sender_uin,
+                    message.sender_name, message.sender_nickname, message.sender_group_card,
+                    message.sender_remark, message.reply_to_source_message_id,
+                    int(message.recalled), int(message.system),
+                    message.canonical_source_id, message.canonical_source_record_index,
                 ),
             )
             self._record_message_source(
-                message_internal_id=message.internal_message_id,
-                source_id=message.canonical_source_id,
-                source_record_index=message.canonical_source_record_index,
-                is_canonical=True,
+                message.internal_message_id, message.canonical_source_id, message.canonical_source_record_index, True,
             )
             return MessageWriteResult(inserted=True, conflict=False)
 
         existing_message_id = existing["internal_message_id"]
         self._record_message_source(
-            message_internal_id=existing_message_id,
-            source_id=message.canonical_source_id,
-            source_record_index=message.canonical_source_record_index,
-            is_canonical=False,
+            existing_message_id, message.canonical_source_id, message.canonical_source_record_index, False,
         )
         conflict = existing["canonical_projection_json"] != projection_json
         forward_change = "equal"
@@ -622,11 +319,14 @@ class SQLiteCanonicalStore:
                 """UPDATE messages SET content_text=?, content_json=?, raw_payload_json=?,
                    canonical_projection_json=?, canonical_source_id=?, canonical_source_record_index=?
                    WHERE internal_message_id=?""",
-                (message.content_text, message.content_json, message.raw_payload_json, projection_json,
-                 message.canonical_source_id, message.canonical_source_record_index, existing_message_id),
+                (
+                    message.content_text, message.content_json, message.raw_payload_json, projection_json,
+                    message.canonical_source_id, message.canonical_source_record_index, existing_message_id,
+                ),
             )
-            self.connection.execute("UPDATE message_sources SET is_canonical=0 WHERE internal_message_id=?",
-                                    (existing_message_id,))
+            self.connection.execute(
+                "UPDATE message_sources SET is_canonical=0 WHERE internal_message_id=?", (existing_message_id,),
+            )
             self.connection.execute(
                 "UPDATE message_sources SET is_canonical=1 WHERE internal_message_id=? AND source_id=? "
                 "AND source_record_index=?",
@@ -639,24 +339,14 @@ class SQLiteCanonicalStore:
             and existing["canonical_source_record_index"] == message.canonical_source_record_index
         )
         if not is_same_canonical_occurrence or forward_change == "conflict":
-            if conflict:
-                self._record_message_variant(
-                    message_internal_id=existing_message_id,
-                    source_id=message.canonical_source_id,
-                    source_record_index=message.canonical_source_record_index,
-                    variant_kind="conflict",
-                    canonical_projection_json=projection_json,
-                    raw_payload_json=message.raw_payload_json,
-                )
-            else:
-                self._record_message_variant(
-                    message_internal_id=existing_message_id,
-                    source_id=message.canonical_source_id,
-                    source_record_index=message.canonical_source_record_index,
-                    variant_kind="duplicate_equal",
-                    canonical_projection_json=projection_json,
-                    raw_payload_json=None,
-                )
+            self._record_message_variant(
+                message_internal_id=existing_message_id,
+                source_id=message.canonical_source_id,
+                source_record_index=message.canonical_source_record_index,
+                variant_kind="conflict" if conflict else "duplicate_equal",
+                canonical_projection_json=projection_json,
+                raw_payload_json=message.raw_payload_json if conflict else None,
+            )
         return MessageWriteResult(inserted=False, conflict=conflict)
 
     def record_error(
@@ -679,50 +369,28 @@ class SQLiteCanonicalStore:
 
     def count(self, table_name: str) -> int:
         allowed_tables = {
-            "sources",
-            "chat_sessions",
-            "users",
-            "memberships",
-            "messages",
-            "message_sources",
-            "message_variants",
-            "import_batches",
-            "import_errors",
+            "sources", "chat_sessions", "users", "memberships", "messages",
+            "message_sources", "message_variants", "import_batches", "import_errors",
         }
         if table_name not in allowed_tables:
             raise ValueError(f"Unsupported count table: {table_name}")
         row = self.connection.execute(f"SELECT COUNT(*) AS count FROM {table_name}").fetchone()
         return int(row["count"])
 
-    def batch_rows(self) -> list[sqlite3.Row]:
-        return list(
-            self.connection.execute(
-                "SELECT * FROM import_batches ORDER BY started_at, source_file, batch_id"
-            ).fetchall()
-        )
-
     def _find_existing_message(self, message: CanonicalMessage) -> sqlite3.Row | None:
         if message.source_message_id is not None:
             row = self.connection.execute(
-                """
-                SELECT * FROM messages
-                WHERE session_id = ? AND source_message_id = ?
-                """,
+                "SELECT * FROM messages WHERE session_id = ? AND source_message_id = ?",
                 (message.session_id, message.source_message_id),
             ).fetchone()
             if row is not None:
                 return row
         return self.connection.execute(
-            "SELECT * FROM messages WHERE internal_message_id = ?",
-            (message.internal_message_id,),
+            "SELECT * FROM messages WHERE internal_message_id = ?", (message.internal_message_id,),
         ).fetchone()
 
     def _record_message_source(
-        self,
-        message_internal_id: str,
-        source_id: str,
-        source_record_index: int,
-        is_canonical: bool,
+        self, message_internal_id: str, source_id: str, source_record_index: int, is_canonical: bool,
     ) -> None:
         self.connection.execute(
             """
@@ -755,11 +423,10 @@ class SQLiteCanonicalStore:
             WHERE message_variants.raw_payload_json IS NULL AND excluded.raw_payload_json IS NOT NULL
             """,
             (
-                message_internal_id,
-                source_id,
-                source_record_index,
-                variant_kind,
-                canonical_projection_json,
-                raw_payload_json,
+                message_internal_id, source_id, source_record_index,
+                variant_kind, canonical_projection_json, raw_payload_json,
             ),
         )
+
+
+__all__ = ["SCHEMA_SQL", "MessageWriteResult", "SQLiteCanonicalStore", "utc_now"]

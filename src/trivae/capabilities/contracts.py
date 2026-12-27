@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Mapping, Sequence, TypeGuard
+from typing import Any, Literal, Mapping, Sequence, TypeGuard
 
 from trivae.config.limits import (
     DEFAULT_CONTEXT_WINDOW,
@@ -34,18 +34,10 @@ from trivae.sandbox.contracts import PythonAnalysisResult
 from trivae.web_search.client import WebFetchResult, WebSearchResult
 
 ToolData = (
-    RetrievalResult
-    | SemanticRetrievalResult
-    | HybridRetrievalResult
-    | StructuredMessageResult
-    | StructuredAggregateResult
-    | MessageContextResult
-    | FindMembersResult
-    | SchemaResult
-    | SQLQueryResult
-    | WebSearchResult
-    | WebFetchResult
-    | PythonAnalysisResult
+    RetrievalResult | SemanticRetrievalResult | HybridRetrievalResult
+    | StructuredMessageResult | StructuredAggregateResult | MessageContextResult
+    | FindMembersResult | SchemaResult | SQLQueryResult
+    | WebSearchResult | WebFetchResult | PythonAnalysisResult
 )
 
 
@@ -92,11 +84,6 @@ def _normalize_non_empty_strings(name: str, values: Sequence[str] | None) -> tup
     return normalized
 
 
-def _validate_optional_timestamp(name: str, value: int | None) -> None:
-    if value is not None and not _is_strict_int(value):
-        raise CapabilityContractError(f"{name} must be an integer timestamp or None")
-
-
 def _validate_time_bounds(
     start_timestamp: int | None,
     end_timestamp: int | None,
@@ -104,23 +91,21 @@ def _validate_time_bounds(
     *,
     reversed_message: str = "query time scope is reversed",
 ) -> None:
+    for name, value in (("start_timestamp", start_timestamp), ("end_timestamp", end_timestamp)):
+        if value is not None and not _is_strict_int(value):
+            raise CapabilityContractError(f"{name} must be an integer timestamp or None")
     if time_range is not None and (start_timestamp is not None or end_timestamp is not None):
         raise CapabilityContractError("time_range cannot be combined with absolute timestamps")
     if start_timestamp is not None and end_timestamp is not None and start_timestamp > end_timestamp:
         raise CapabilityContractError(reversed_message)
 
 
-def _normalize_required_identifier(name: str, value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise CapabilityContractError(f"{name} must be a non-empty string")
-    return value.strip()
-
-
-def _normalize_optional_identifier(name: str, value: str | None) -> str | None:
-    if value is None:
+def _normalize_identifier(name: str, value: object, *, optional: bool = False) -> Any:
+    if value is None and optional:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise CapabilityContractError(f"{name} must be a non-empty string or None")
+        suffix = " or None" if optional else ""
+        raise CapabilityContractError(f"{name} must be a non-empty string{suffix}")
     return value.strip()
 
 
@@ -192,26 +177,15 @@ class RelativeTimeRange:
         return {"kind": self.kind, "amount": self.amount, "unit": self.unit, "anchor": self.anchor}
 
     def resolve(
-        self,
-        *,
-        anchor_timestamp: int,
-        scope_start: int | None,
-        scope_end: int | None,
+        self, *, anchor_timestamp: int, scope_start: int | None, scope_end: int | None,
     ) -> ResolvedTimeRange:
-        start_timestamp = anchor_timestamp - self.amount * _RELATIVE_UNIT_MS[self.unit]
+        start_ts = anchor_timestamp - self.amount * _RELATIVE_UNIT_MS[self.unit]
         if scope_start is not None:
-            start_timestamp = max(start_timestamp, scope_start)
-        end_timestamp = anchor_timestamp + 1
-        if scope_end is not None:
-            end_timestamp = min(end_timestamp, scope_end)
-        if start_timestamp > end_timestamp:
+            start_ts = max(start_ts, scope_start)
+        end_ts = min(anchor_timestamp + 1, scope_end) if scope_end is not None else anchor_timestamp + 1
+        if start_ts > end_ts:
             raise CapabilityContractError("resolved relative time range is empty")
-        return ResolvedTimeRange(
-            requested=self,
-            anchor_timestamp=anchor_timestamp,
-            start_timestamp=start_timestamp,
-            end_timestamp=end_timestamp,
-        )
+        return ResolvedTimeRange(self, anchor_timestamp, start_ts, end_ts)
 
 
 @dataclass(frozen=True)
@@ -247,14 +221,30 @@ class ExecutionScope:
         object.__setattr__(
             self, "allowed_session_ids", _normalize_non_empty_strings("session scope", self.allowed_session_ids)
         )
-        _validate_optional_timestamp("start_timestamp", self.start_timestamp)
-        _validate_optional_timestamp("end_timestamp", self.end_timestamp)
         _validate_time_bounds(
             self.start_timestamp, self.end_timestamp, None, reversed_message="trusted time scope is reversed"
         )
         _require_positive_int(self.max_results, "trusted max_results must be positive")
         if self.max_results > MAX_TRUSTED_RESULT_LIMIT:
             raise CapabilityContractError(f"trusted max_results must not exceed {MAX_TRUSTED_RESULT_LIMIT}")
+
+
+def _normalize_search_input(obj: object, *, has_dense_top_k: bool = False) -> None:
+    for attr, label in (("session_ids", "session scope"), ("sender_user_ids", "sender_user_ids"), ("message_types", "message_types")):
+        object.__setattr__(obj, attr, _normalize_non_empty_strings(label, getattr(obj, attr)))
+    normalized_time_range = RelativeTimeRange.from_value(getattr(obj, "time_range"))
+    object.__setattr__(obj, "time_range", normalized_time_range)
+    _validate_time_bounds(getattr(obj, "start_timestamp"), getattr(obj, "end_timestamp"), normalized_time_range)
+    _require_positive_int(getattr(obj, "limit"), "limit must be positive")
+    pairs: list[tuple[str, object]] = [
+        ("context_before", getattr(obj, "context_before")),
+        ("context_after", getattr(obj, "context_after")),
+    ]
+    if has_dense_top_k:
+        pairs.append(("dense_top_k", getattr(obj, "dense_top_k")))
+    _require_non_negative_ints(*pairs)
+    if has_dense_top_k and getattr(obj, "dense_top_k") == 0:
+        raise CapabilityContractError("dense_top_k must be positive")
 
 
 @dataclass(frozen=True)
@@ -274,16 +264,7 @@ class SearchMessagesInput:
     def __post_init__(self) -> None:
         if not isinstance(self.keyword, str):
             raise CapabilityContractError("keyword must be a string")
-        object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
-        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
-        object.__setattr__(self, "message_types", _normalize_non_empty_strings("message_types", self.message_types))
-        _validate_optional_timestamp("start_timestamp", self.start_timestamp)
-        _validate_optional_timestamp("end_timestamp", self.end_timestamp)
-        normalized_time_range = RelativeTimeRange.from_value(self.time_range)
-        object.__setattr__(self, "time_range", normalized_time_range)
-        _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
-        _require_positive_int(self.limit, "limit must be positive")
-        _require_non_negative_ints(("context_before", self.context_before), ("context_after", self.context_after))
+        _normalize_search_input(self)
 
 
 @dataclass(frozen=True)
@@ -300,8 +281,6 @@ class GetRecentMessagesInput:
     def __post_init__(self) -> None:
         object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
         object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
-        _validate_optional_timestamp("start_timestamp", self.start_timestamp)
-        _validate_optional_timestamp("end_timestamp", self.end_timestamp)
         normalized_time_range = RelativeTimeRange.from_value(self.time_range)
         try:
             normalized_cursor = None if self.cursor is None else RecentMessagesCursor.from_value(self.cursor)
@@ -310,28 +289,17 @@ class GetRecentMessagesInput:
         if normalized_cursor is not None:
             if normalized_time_range is not None:
                 raise CapabilityContractError("cursor cannot be combined with time_range")
-            for name in ("start_timestamp", "end_timestamp"):
+            for name in ("start_timestamp", "end_timestamp", "session_ids", "sender_user_ids", "min_chars"):
                 requested_value = getattr(self, name)
                 cursor_value = getattr(normalized_cursor, name)
                 if requested_value is not None and requested_value != cursor_value:
-                    raise CapabilityContractError(f"cursor {name} does not match the request")
+                    verb = "do" if name in ("session_ids", "sender_user_ids") else "does"
+                    raise CapabilityContractError(f"cursor {name} {verb} not match the request")
                 object.__setattr__(self, name, cursor_value)
-            if self.session_ids is not None and self.session_ids != normalized_cursor.session_ids:
-                raise CapabilityContractError("cursor session_ids do not match the request")
-            if self.sender_user_ids is not None and self.sender_user_ids != normalized_cursor.sender_user_ids:
-                raise CapabilityContractError("cursor sender_user_ids do not match the request")
-            if self.min_chars is not None and self.min_chars != normalized_cursor.min_chars:
-                raise CapabilityContractError("cursor min_chars does not match the request")
-            object.__setattr__(self, "session_ids", normalized_cursor.session_ids)
-            object.__setattr__(self, "sender_user_ids", normalized_cursor.sender_user_ids)
-            object.__setattr__(self, "min_chars", normalized_cursor.min_chars)
             normalized_time_range = None
         elif normalized_time_range is None and self.start_timestamp is None and self.end_timestamp is None:
             normalized_time_range = RelativeTimeRange(
-                kind="relative",
-                amount=RECENT_MESSAGES_DEFAULT_AMOUNT,
-                unit="day",
-                anchor="archive_latest",
+                kind="relative", amount=RECENT_MESSAGES_DEFAULT_AMOUNT, unit="day", anchor="archive_latest",
             )
         object.__setattr__(self, "time_range", normalized_time_range)
         object.__setattr__(self, "cursor", normalized_cursor)
@@ -360,29 +328,12 @@ class SemanticSearchInput:
     time_range: RelativeTimeRange | Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
-        object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
-        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
-        object.__setattr__(self, "message_types", _normalize_non_empty_strings("message_types", self.message_types))
-        _validate_optional_timestamp("start_timestamp", self.start_timestamp)
-        _validate_optional_timestamp("end_timestamp", self.end_timestamp)
-        normalized_time_range = RelativeTimeRange.from_value(self.time_range)
-        object.__setattr__(self, "time_range", normalized_time_range)
-        _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
+        object.__setattr__(self, "query", _normalize_identifier("query", self.query))
+        _normalize_search_input(self, has_dense_top_k=True)
+        object.__setattr__(self, "source_message_id", _normalize_identifier("source_message_id", self.source_message_id, optional=True))
         object.__setattr__(
-            self, "source_message_id", _normalize_optional_identifier("source_message_id", self.source_message_id)
+            self, "reply_to_source_message_id", _normalize_identifier("reply_to_source_message_id", self.reply_to_source_message_id, optional=True)
         )
-        object.__setattr__(
-            self,
-            "reply_to_source_message_id",
-            _normalize_optional_identifier("reply_to_source_message_id", self.reply_to_source_message_id),
-        )
-        _require_positive_int(self.limit, "limit must be positive")
-        _require_non_negative_ints(
-            ("context_before", self.context_before), ("context_after", self.context_after), ("dense_top_k", self.dense_top_k),
-        )
-        if self.dense_top_k == 0:
-            raise CapabilityContractError("dense_top_k must be positive")
 
 
 @dataclass(frozen=True)
@@ -402,23 +353,10 @@ class HybridSearchInput:
     discussion: DiscussionSearch | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
+        object.__setattr__(self, "query", _normalize_identifier("query", self.query))
         if self.keyword is not None:
-            object.__setattr__(self, "keyword", _normalize_required_identifier("keyword", self.keyword))
-        object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
-        object.__setattr__(self, "sender_user_ids", _normalize_non_empty_strings("sender_user_ids", self.sender_user_ids))
-        object.__setattr__(self, "message_types", _normalize_non_empty_strings("message_types", self.message_types))
-        _validate_optional_timestamp("start_timestamp", self.start_timestamp)
-        _validate_optional_timestamp("end_timestamp", self.end_timestamp)
-        normalized_time_range = RelativeTimeRange.from_value(self.time_range)
-        object.__setattr__(self, "time_range", normalized_time_range)
-        _validate_time_bounds(self.start_timestamp, self.end_timestamp, normalized_time_range)
-        _require_positive_int(self.limit, "limit must be positive")
-        _require_non_negative_ints(
-            ("context_before", self.context_before), ("context_after", self.context_after), ("dense_top_k", self.dense_top_k),
-        )
-        if self.dense_top_k == 0:
-            raise CapabilityContractError("dense_top_k must be positive")
+            object.__setattr__(self, "keyword", _normalize_identifier("keyword", self.keyword))
+        _normalize_search_input(self, has_dense_top_k=True)
 
 
 @dataclass(frozen=True)
@@ -431,7 +369,7 @@ class GetMessageContextInput:
     content_limit: int = MAX_MESSAGE_CONTENT_PAGE_CHARS
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "message_id", _normalize_required_identifier("message_id", self.message_id))
+        object.__setattr__(self, "message_id", _normalize_identifier("message_id", self.message_id))
         if not isinstance(self.include_replies, bool):
             raise CapabilityContractError("include_replies must be a boolean")
         _require_non_negative_ints(
@@ -456,7 +394,7 @@ class FindMembersInput:
     limit: int = DEFAULT_MEMBER_RESULT_LIMIT
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query", _normalize_required_identifier("query", self.query))
+        object.__setattr__(self, "query", _normalize_identifier("query", self.query))
         object.__setattr__(self, "session_ids", _normalize_non_empty_strings("session scope", self.session_ids))
         _require_positive_int(self.limit, "limit must be positive")
 
@@ -472,7 +410,7 @@ class ExecuteSQLInput:
     max_rows: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "sql", _normalize_required_identifier("sql", self.sql))
+        object.__setattr__(self, "sql", _normalize_identifier("sql", self.sql))
         if self.max_rows is not None:
             _require_positive_int(self.max_rows, "max_rows must be a positive integer or None")
 
@@ -499,72 +437,53 @@ class ToolEnvelope:
     error: ToolError | None
 
     def to_dict(self) -> dict[str, object]:
+        d = self.data
         data: object | None
-        if self.data is None:
+        if d is None:
             data = None
-        elif isinstance(self.data, (RetrievalResult, SemanticRetrievalResult, HybridRetrievalResult)):
-            hits = (
-                [
-                    {
-                        "message": asdict(hit.message),
-                        "matched_terms": hit.matched_terms,
-                        "score": hit.score,
-                        "score_type": hit.score_type,
-                    }
-                    for hit in self.data.hits
-                ]
-                if isinstance(self.data, (RetrievalResult, HybridRetrievalResult))
-                else [asdict(hit) for hit in self.data.hits]
-            )
-            data = {
-                "strategy": self.data.strategy,
-                "query": self.data.query.to_dict(),
-                "filters": dict(self.data.filters),
-                "hits": hits,
-                "expanded_messages": [asdict(message) for message in self.data.expanded_messages],
-                "total_hits": self.data.total_hits,
-                "returned_messages": self.data.returned_messages,
-                "coverage": self.data.coverage.to_dict(),
-                "partial": self.data.partial,
-                "truncated": self.data.truncated,
-                "metadata": _metadata_dict(self.data.metadata),
-            }
-        elif isinstance(self.data, StructuredMessageResult):
-            data = {
-                "strategy": self.data.strategy,
-                "query": self.data.query.to_dict(),
-                "messages": [asdict(message) for message in self.data.messages],
-                "total_hits": self.data.total_hits,
-                "returned_count": self.data.returned_count,
-                "coverage": self.data.coverage.to_dict(),
-                "partial": self.data.partial,
-                "truncated": self.data.truncated,
-                "metadata": _metadata_dict(self.data.metadata),
-            }
         elif isinstance(
-            self.data,
+            d,
             (
-                MessageContextResult,
-                FindMembersResult,
-                SchemaResult,
-                SQLQueryResult,
-                WebSearchResult,
-                WebFetchResult,
-                PythonAnalysisResult,
+                MessageContextResult, FindMembersResult, SchemaResult, SQLQueryResult,
+                WebSearchResult, WebFetchResult, PythonAnalysisResult,
             ),
         ):
-            data = self.data.to_dict()
+            data = d.to_dict()
         else:
-            data = {
-                "strategy": self.data.strategy,
-                "query": self.data.query.to_dict(),
-                "total_count": self.data.total_count,
-                "buckets": [asdict(bucket) for bucket in self.data.buckets],
-                "coverage": self.data.coverage.to_dict(),
-                "partial": self.data.partial,
-                "truncated": self.data.truncated,
-                "metadata": _metadata_dict(self.data.metadata),
+            common: dict[str, object] = {
+                "strategy": d.strategy,
+                "query": d.query.to_dict(),
+                "coverage": d.coverage.to_dict(),
+                "partial": d.partial,
+                "truncated": d.truncated,
+                "metadata": _metadata_dict(d.metadata),
             }
+            if isinstance(d, (RetrievalResult, SemanticRetrievalResult, HybridRetrievalResult)):
+                hits = (
+                    [
+                        {"message": asdict(h.message), "matched_terms": h.matched_terms, "score": h.score, "score_type": h.score_type}
+                        for h in d.hits
+                    ]
+                    if isinstance(d, (RetrievalResult, HybridRetrievalResult))
+                    else [asdict(h) for h in d.hits]
+                )
+                data = {
+                    **common,
+                    "filters": dict(d.filters),
+                    "hits": hits,
+                    "expanded_messages": [asdict(m) for m in d.expanded_messages],
+                    "total_hits": d.total_hits,
+                    "returned_messages": d.returned_messages,
+                }
+            elif isinstance(d, StructuredMessageResult):
+                data = {
+                    **common,
+                    "messages": [asdict(m) for m in d.messages],
+                    "total_hits": d.total_hits,
+                    "returned_count": d.returned_count,
+                }
+            else:
+                data = {**common, "total_count": d.total_count, "buckets": [asdict(b) for b in d.buckets]}
         return {
             "status": self.status,
             "data": data,

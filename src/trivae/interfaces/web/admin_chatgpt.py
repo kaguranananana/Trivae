@@ -5,7 +5,7 @@ import inspect
 from collections.abc import Mapping
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException
 
 from trivae.auth import (
     ChatGPTAuthError,
@@ -18,8 +18,6 @@ from trivae.auth import (
     chatgpt_bridge_url,
 )
 from trivae.bootstrap.application import TrivaeApplication
-
-from .admin_auth import AdminAuthGate
 
 
 async def _invalidate_chatgpt_runtimes(application: TrivaeApplication) -> None:
@@ -96,7 +94,6 @@ def _format_payload(
 def mount_admin_chatgpt_routes(
     router: APIRouter,
     application: TrivaeApplication,
-    auth: AdminAuthGate,
 ) -> None:
     local_lock = asyncio.Lock()
     local_login_tasks: set[asyncio.Task[None]] = set()
@@ -112,7 +109,7 @@ def mount_admin_chatgpt_routes(
             await _invalidate_chatgpt_runtimes(application)
         last_observed_auth_key = key
 
-    def _local_status() -> dict[str, object]:
+    def _local_status(*, warning: str | None = None) -> dict[str, object]:
         raw = ChatGPTAuthStore().status()
         return _format_payload(
             {
@@ -124,6 +121,7 @@ def mount_admin_chatgpt_routes(
             },
             mode="local",
             bridge_online=None,
+            warning=warning,
         )
 
     def _resolve_bridge() -> str | None:
@@ -149,8 +147,7 @@ def mount_admin_chatgpt_routes(
         ) from exc
 
     @router.get("/chatgpt/accounts")
-    async def admin_chatgpt_accounts(request: Request) -> dict[str, object]:
-        auth.require(request)
+    async def admin_chatgpt_accounts() -> dict[str, object]:
         try:
             bridge = chatgpt_bridge_url()
         except ChatGPTAuthError as exc:
@@ -190,12 +187,8 @@ def mount_admin_chatgpt_routes(
             )
 
     @router.post("/chatgpt/accounts/select")
-    async def admin_chatgpt_select(
-        request: Request,
-        payload: dict[str, Any] = Body(...),
-    ) -> dict[str, object]:
+    async def admin_chatgpt_select(payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         nonlocal local_last_login_error, last_observed_auth_key
-        auth.require(request)
         raw_id = payload.get("account_id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             raise HTTPException(400, detail={"error_code": "INVALID_REQUEST", "message": "请选择要切换的 ChatGPT 账号"})
@@ -235,12 +228,8 @@ def mount_admin_chatgpt_routes(
         return result
 
     @router.post("/chatgpt/accounts/login", status_code=202)
-    async def admin_chatgpt_login(
-        request: Request,
-        payload: dict[str, Any] = Body(default_factory=dict),
-    ) -> dict[str, object]:
+    async def admin_chatgpt_login(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         nonlocal local_login_in_progress, local_last_login_error, local_last_login_account_id
-        auth.require(request)
         new_account = payload.get("new_account", False)
         raw_id = payload.get("account_id")
         if not isinstance(new_account, bool):
@@ -316,12 +305,8 @@ def mount_admin_chatgpt_routes(
             return _local_status()
 
     @router.post("/chatgpt/accounts/logout")
-    async def admin_chatgpt_logout(
-        request: Request,
-        payload: dict[str, Any] = Body(default_factory=dict),
-    ) -> dict[str, object]:
+    async def admin_chatgpt_logout(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         nonlocal local_last_login_error, last_observed_auth_key
-        auth.require(request)
         raw_id = payload.get("account_id")
         if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
             raise HTTPException(400, detail={"error_code": "INVALID_REQUEST", "message": "account_id 必须是非空文本"})
@@ -357,19 +342,7 @@ def mount_admin_chatgpt_routes(
                 finally:
                     await manager.aclose()
                 local_last_login_error = None
-                raw_local = ChatGPTAuthStore().status()
-                result = _format_payload(
-                    {
-                        **raw_local,
-                        "active_account": raw_local.get("selected_account"),
-                        "login_in_progress": local_login_in_progress,
-                        "last_login_error": local_last_login_error,
-                        "last_login_account_id": local_last_login_account_id,
-                    },
-                    mode="local",
-                    bridge_online=None,
-                    warning=warning,
-                )
+                result = _local_status(warning=warning)
 
         await _invalidate_chatgpt_runtimes(application)
         last_observed_auth_key = (result.get("active_account"), result.get("auth_generation"))

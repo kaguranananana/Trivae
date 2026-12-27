@@ -14,12 +14,11 @@ from trivae.bootstrap.application import TrivaeApplication
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.conversation.contracts import ConversationNotFoundError
 from trivae.query.contracts import QueryRequest, QueryResult
-from trivae.query.evidence import answer_source_summaries
 from trivae.query.streaming import QueryStreamEvent
 
 from .contracts import QueryStreamRequest, WebScopeError
 from .conversation import build_follow_up_exploration_hint
-from .projection import project_answer_blocks, project_conversation_summary, project_source_summary
+from .projection import project_answer_artifact, project_conversation_summary
 
 NDJSON_MEDIA_TYPE = "application/x-ndjson"
 _DISCONNECT_POLL_SECONDS = 0.2
@@ -306,16 +305,7 @@ async def _finish_stream(
         if result.assistant_message_ordinal is not None:
             end["message_ordinal"] = result.assistant_message_ordinal
         if result.answer_artifact is not None:
-            summaries = answer_source_summaries(result.answer_artifact)
-            end["sources"] = [project_source_summary(summary) for summary in summaries]
-            end["limitations"] = list(result.answer_artifact.limitations)
-            end["answer_blocks"] = project_answer_blocks(result.answer_artifact, summaries=summaries)
-            if result.answer_artifact.resolved_time_range is not None:
-                end["resolved_time_range"] = dict(result.answer_artifact.resolved_time_range)
-            if result.answer_artifact.retrieval_coverage is not None:
-                end["retrieval_coverage"] = dict(result.answer_artifact.retrieval_coverage)
-            if result.answer_artifact.retrieval_windows:
-                end["retrieval_windows"] = [window.to_dict() for window in result.answer_artifact.retrieval_windows]
+            end.update(project_answer_artifact(result.answer_artifact))
         if conversation_id is not None and status == "completed":
             get_summary = getattr(application.conversation_store, "get_summary", None)
             if callable(get_summary):

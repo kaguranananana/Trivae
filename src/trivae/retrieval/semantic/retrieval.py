@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from trivae.retrieval.context import (
     ContextExpander,
@@ -20,7 +21,6 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexCandidate,
     SemanticIndexIdentity,
     SemanticIndexStale,
-    SemanticIndexStore,
     SemanticIndexUnavailable,
     SemanticQuery,
     SemanticRetrievalResult,
@@ -36,6 +36,9 @@ from trivae.retrieval.structured import (
 )
 from trivae.retrieval.timing import RetrievalTimer
 
+if TYPE_CHECKING:
+    from trivae.retrieval.semantic.index import SQLiteSemanticIndex
+
 
 @dataclass(frozen=True)
 class _RecoveredCandidate:
@@ -49,7 +52,7 @@ class SemanticRetrieval:
     def __init__(
         self,
         repository: CanonicalReadRepository,
-        store: SemanticIndexStore,
+        store: SQLiteSemanticIndex,
         provider: EmbeddingProvider,
         *,
         database_identity: str,

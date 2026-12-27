@@ -14,17 +14,6 @@ ContextWindowSource = Literal[
 ReasoningEffort = str
 
 _REASONING_EFFORT_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}")
-_EFFORT_ORDER: dict[str, int] = {
-    "none": 0,
-    "minimal": 1,
-    "low": 2,
-    "medium": 3,
-    "high": 4,
-    "xhigh": 5,
-    "max": 6,
-    "ultra": 7,
-    "persistent": 8,
-}
 
 
 def is_valid_reasoning_effort(value: object) -> bool:

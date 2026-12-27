@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -107,6 +108,21 @@ def remember_discovered_capabilities(
     _cache_put(key, dict(capabilities_by_model))
 
 
+def parse_openai_model_items(page: object) -> dict[str, CapabilityStatus] | None:
+    raw_items = getattr(page, "data", page)
+    if not isinstance(raw_items, (list, tuple)):
+        return None
+    found: dict[str, CapabilityStatus] = {}
+    for item in raw_items:
+        raw_id = item.get("id") if isinstance(item, Mapping) else getattr(item, "id", None)
+        if isinstance(raw_id, str):
+            cleaned = raw_id.strip()
+            if cleaned and len(cleaned) <= 200 and cleaned not in found:
+                declared, supported, default = extract_model_reasoning_capabilities_status(item)
+                found[cleaned] = (declared, supported, default, extract_model_context_window(item))
+    return found
+
+
 async def _fetch_api_capabilities_map(
     *,
     provider: str,
@@ -125,19 +141,14 @@ async def _fetch_api_capabilities_map(
         async with client_cls(api_key=api_key, base_url=base_url, max_retries=0) as client:
             async with asyncio.timeout(timeout):
                 page = await client.models.list()
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "ADMIN_MODEL_CAPABILITIES_FETCH_FAILED provider=%s base_url=%s error=%s", provider, base_url, exc
+        )
         return None
-    raw_items = getattr(page, "data", page)
-    if not isinstance(raw_items, (list, tuple)):
+    found = parse_openai_model_items(page)
+    if found is None:
         return None
-    found: dict[str, CapabilityStatus] = {}
-    for item in raw_items:
-        raw_id = item.get("id") if isinstance(item, Mapping) else getattr(item, "id", None)
-        if isinstance(raw_id, str):
-            cleaned = raw_id.strip()
-            if cleaned and len(cleaned) <= 200 and cleaned not in found:
-                declared, supported, default = extract_model_reasoning_capabilities_status(item)
-                found[cleaned] = (declared, supported, default, extract_model_context_window(item))
     _cache_put(key, found)
     return found
 

@@ -95,7 +95,7 @@ Runtime 基于 OpenAI Agents SDK 承载单 Agent 工具循环。Trivae 持有上
 
 `same_as` 仅指向此前可见的原文编号。复用要求消息身份、作者、转发和回复信息一致，同一分页起点的已展示正文覆盖当前预览，且引用表示更短。索引不能替代完整格式，显式回读锚点始终展示正文。新编号仍可引用。预算与可见性回归见[投影测试](../../tests/test_tool_result_budget.py)和[运行时测试](../../tests/test_runtime_budget_reliability.py)。
 
-实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[empty_recovery.py](../../src/trivae/query/runtime/empty_recovery.py)、[sqlite_reply_read.py](../../src/trivae/data/storage/sqlite_reply_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
+实现与回归入口：[orchestrator.py](../../src/trivae/query/orchestrator.py)、[openai_adapter.py](../../src/trivae/query/runtime/openai_adapter.py)、[runtime_hooks.py](../../src/trivae/query/runtime/runtime_hooks.py)、[empty_recovery.py](../../src/trivae/query/runtime/empty_recovery.py)、[sqlite_window_read.py](../../src/trivae/data/storage/sqlite_window_read.py)、[查询编排与工具轮回归](../../tests/test_query_execution_core.py)。
 
 讨论模式的默认索引保留命中、直接回复、被回复的原消息、带网址的消息、命中前后两条及这些参与者在窗口内的其他发言。其余普通邻居仅从索引收起，计入 `filtered_neighbors` 和上下文省略数。显式指定窗口或 `detail="full"` 可跳过这一步，仍受预算限制。相邻不同人的发言不一定相关，隔开较远又没有回复关系的补充也可能漏掉。
 

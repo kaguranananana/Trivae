@@ -9,7 +9,7 @@ from datetime import time as dt_time
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException
 
 from trivae.bootstrap.application import TrivaeApplication
 from trivae.bootstrap.digest import (
@@ -34,7 +34,6 @@ from trivae.data.storage.sqlite_digest import (
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailSettings
 
-from .admin_auth import AdminAuthGate
 from .admin_models import project_config, require_selectable
 from .admin_ops import resolve_mail_settings
 from .digest_routes import _digest_output_dir as digest_output_dir
@@ -169,6 +168,41 @@ class DigestJobRunner:
         threading.Thread(target=_worker, name=f"trivae-admin-digest-{action}", daemon=True).start()
         return snapshot
 
+    def _run_preview_generation(
+        self,
+        directory: Path,
+        run_id: str,
+        meta: dict[str, Any],
+        *,
+        resume: bool,
+        model_id: str | None,
+    ) -> dict[str, object]:
+        write_preview_meta(directory, {**meta, "status": "generating", "last_error": None})
+        try:
+            report = asyncio.run(
+                generate_report(
+                    self._database_path,
+                    directory,
+                    run_id=run_id,
+                    start=int(meta["start_timestamp"]),
+                    end=int(meta["end_timestamp"]),
+                    resume=resume,
+                    model_id=model_id,
+                    on_progress=self._update_progress,
+                )
+            )
+        except Exception as exc:
+            write_preview_meta(directory, {**meta, "status": "generation_failed", "last_error": f"{type(exc).__name__}: {exc}"})
+            raise
+        write_preview_meta(directory, {**meta, "status": "preview", "last_error": None})
+        return {
+            "status": "preview",
+            "run_id": run_id,
+            "items": len(report["items"]),
+            "messages": report["root_message_count"],
+            "batches": report["batch_count"],
+        }
+
     def trigger_preview(self, *, target_date: date | None = None, model_id: str | None = None) -> dict[str, object]:
         current = datetime.now(TIMEZONE)
         if target_date is None:
@@ -185,27 +219,10 @@ class DigestJobRunner:
             "start_timestamp": int(start.timestamp() * 1000), "end_timestamp": int(end.timestamp() * 1000),
             "status": "generating", "last_error": None,
         }
-
-        def _exec() -> dict[str, object]:
-            write_preview_meta(directory, meta)
-            try:
-                report = asyncio.run(
-                    generate_report(
-                        self._database_path, directory, run_id=run_id,
-                        start=meta["start_timestamp"], end=meta["end_timestamp"], model_id=model_id,
-                        on_progress=self._update_progress,
-                    )
-                )
-            except Exception as exc:
-                write_preview_meta(directory, {**meta, "status": "generation_failed", "last_error": f"{type(exc).__name__}: {exc}"})
-                raise
-            write_preview_meta(directory, {**meta, "status": "preview", "last_error": None})
-            return {"status": "preview", "run_id": run_id, "items": len(report["items"]),
-                    "messages": report["root_message_count"], "batches": report["batch_count"]}
-
         return self._start_job(
             action="preview", initial_run_id=run_id, start_event=f"后台手动触发日报预览（{label}）",
-            fn=_exec, check_formal_lock=False,
+            fn=lambda: self._run_preview_generation(directory, run_id, meta, resume=False, model_id=model_id),
+            check_formal_lock=False,
         )
 
     def trigger_run(
@@ -237,27 +254,10 @@ class DigestJobRunner:
             raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": "该预览任务缺少有效快照，无法续跑；请重新生成"})
         if str(meta.get("status") or "") not in RESUMABLE_STATUSES:
             raise HTTPException(409, detail={"error_code": "DIGEST_NOT_RESUMABLE", "message": "该预览任务当前不可续跑"})
-
-        def _exec() -> dict[str, object]:
-            write_preview_meta(directory, {**meta, "status": "generating", "last_error": None})
-            try:
-                report = asyncio.run(
-                    generate_report(
-                        self._database_path, directory, run_id=run_id,
-                        start=int(meta["start_timestamp"]), end=int(meta["end_timestamp"]),
-                        resume=True, model_id=model_id, on_progress=self._update_progress,
-                    )
-                )
-            except Exception as exc:
-                write_preview_meta(directory, {**meta, "status": "generation_failed", "last_error": f"{type(exc).__name__}: {exc}"})
-                raise
-            write_preview_meta(directory, {**meta, "status": "preview", "last_error": None})
-            return {"status": "preview", "run_id": run_id, "items": len(report["items"]),
-                    "messages": report["root_message_count"], "batches": report["batch_count"]}
-
         return self._start_job(
             action="resume", initial_run_id=run_id, start_event=f"后台手动续跑日报预览（{run_id}）",
-            fn=_exec, check_formal_lock=False,
+            fn=lambda: self._run_preview_generation(directory, run_id, meta, resume=True, model_id=model_id),
+            check_formal_lock=False,
         )
 
     def dismiss_run(self, *, run_id: str) -> dict[str, object]:
@@ -355,12 +355,11 @@ def digest_overview_summary(application: TrivaeApplication, runner: DigestJobRun
     return {"schedule_paused": config.digest.schedule_paused, "job": job, "latest_run": runs[0] if runs else None}
 
 
-def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication, auth: AdminAuthGate) -> DigestJobRunner:
+def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication) -> DigestJobRunner:
     runner = DigestJobRunner(application.store.database_path, application.control_store)
 
     @router.get("/digests/status")
-    async def admin_digest_status(request: Request) -> dict[str, object]:
-        auth.require(request)
+    async def admin_digest_status() -> dict[str, object]:
         job = runner.status()
         busy = bool(job["running"] or job["external_running"])
         config = application.control_store.read_config()
@@ -394,8 +393,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         }
 
     @router.post("/digests/preview", status_code=202)
-    def admin_trigger_digest_preview(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
-        auth.require(request)
+    def admin_trigger_digest_preview(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         job = runner.trigger_preview(
             target_date=_parse_optional_iso_date(payload.get("date"), field_name="date"),
             model_id=_validate_optional_model_id(payload.get("model_id"), database_path=application.store.database_path),
@@ -403,8 +401,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         return {"started": True, "job": job}
 
     @router.post("/digests/run", status_code=202)
-    def admin_trigger_digest_run(request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
-        auth.require(request)
+    def admin_trigger_digest_run(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         job = runner.trigger_run(
             settings=_require_digest_mail_settings(),
             delivery_day=_parse_optional_iso_date(payload.get("delivery_day"), field_name="delivery_day"),
@@ -413,8 +410,7 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         return {"started": True, "job": job}
 
     @router.post("/digests/{run_id}/resume", status_code=202)
-    def admin_resume_digest_run(run_id: str, request: Request, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
-        auth.require(request)
+    def admin_resume_digest_run(run_id: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, object]:
         validated_id = _validate_run_id(run_id)
         model_id = _validate_optional_model_id(payload.get("model_id"), database_path=application.store.database_path)
         if validated_id.startswith("preview-"):
@@ -428,13 +424,11 @@ def mount_admin_digest_routes(router: APIRouter, application: TrivaeApplication,
         return {"started": True, "job": job}
 
     @router.post("/digests/{run_id}/dismiss")
-    def admin_dismiss_digest_run(run_id: str, request: Request) -> dict[str, object]:
-        auth.require(request)
+    def admin_dismiss_digest_run(run_id: str) -> dict[str, object]:
         return runner.dismiss_run(run_id=_validate_run_id(run_id))
 
     @router.post("/digests/{run_id}/send", status_code=202)
-    def admin_send_digest_run(run_id: str, request: Request) -> dict[str, object]:
-        auth.require(request)
+    def admin_send_digest_run(run_id: str) -> dict[str, object]:
         job = runner.trigger_send(run_id=_validate_run_id(run_id), settings=_require_digest_mail_settings())
         return {"started": True, "job": job}
 

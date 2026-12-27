@@ -217,9 +217,30 @@ class DigestGenerator:
         resume: bool = False, priority_session_ids: Collection[str] = (), preferences: str = "",
         on_progress: DigestProgressCallback | None = None,
     ) -> dict[str, Any]:
-        def _emit(payload: dict[str, object]) -> None:
-            if on_progress is not None:
-                on_progress(payload)
+        def _emit_step(
+            phase: str,
+            completed: int,
+            batch_index: int,
+            message: str,
+            *,
+            group: str | None = None,
+            extra: dict[str, object] | None = None,
+        ) -> None:
+            if on_progress is None:
+                return
+            payload: dict[str, object] = {
+                "phase": phase,
+                "completed": completed,
+                "total": total_steps,
+                "batch_index": batch_index,
+                "batch_count": len(batches),
+                "group": group,
+                "reused_batches": len(self.reused_stages),
+                "message": message,
+            }
+            if extra:
+                payload.update(extra)
+            on_progress(payload)
 
         if not resume and any((directory / name).exists() for name in ("inventory.json", "trace.jsonl", "report.json")):
             raise FileExistsError(f"日报目录已存在生成产物，不能直接覆盖：{directory}")
@@ -265,64 +286,48 @@ class DigestGenerator:
         total_steps = len(batches) + (1 if len(batches) > 1 else 0)
         window_end = local_time(snapshot.end_timestamp)
         if batches:
-            _emit({
-                "phase": "batch", "completed": 0, "total": total_steps,
-                "batch_index": 0, "batch_count": len(batches), "group": None,
-                "reused_batches": 0, "message": f"已完成分批（共 {len(batches)} 批），准备开始阅读…",
-            })
+            _emit_step("batch", 0, 0, f"已完成分批（共 {len(batches)} 批），准备开始阅读…")
         for index, batch in enumerate(batches):
             session_id = batch[0].message.session_id
             group_name = batch[0].message.session_display
             logger.info("日报阅读 %s/%s：%s，%s 个正文片段", index + 1, len(batches), group_name, len(batch))
-            _emit({
-                "phase": "batch", "completed": index, "total": total_steps,
-                "batch_index": index + 1, "batch_count": len(batches), "group": group_name,
-                "reused_batches": len(self.reused_stages),
-                "message": f"正在阅读第 {index + 1}/{len(batches)} 批：{group_name}",
-            })
+            _emit_step("batch", index, index + 1, f"正在阅读第 {index + 1}/{len(batches)} 批：{group_name}", group=group_name)
             prompt = build_batch_prompt(
                 group_name=group_name, batch_index=index, single_batch=single_batch,
                 window_end=window_end, batch_text=_render_batch_text(batch),
                 is_priority=session_id in priority_sessions,
                 preferences=cleaned_preferences,
             )
+
             def _on_batch_retry(
                 retry_idx: int, total_retries: int, delay: float, reason: str,
                 *, idx: int = index, grp: str = group_name,
             ) -> None:
-                _emit({
-                    "phase": "batch", "completed": idx, "total": total_steps,
-                    "batch_index": idx + 1, "batch_count": len(batches), "group": grp,
-                    "reused_batches": len(self.reused_stages),
-                    "message": f"第 {idx + 1}/{len(batches)} 批上游临时波动（{reason}），{int(round(delay))} 秒后重试（{retry_idx}/{total_retries}）…",
-                })
+                _emit_step(
+                    "batch", idx, idx + 1,
+                    f"第 {idx + 1}/{len(batches)} 批上游临时波动（{reason}），{int(round(delay))} 秒后重试（{retry_idx}/{total_retries}）…",
+                    group=grp,
+                )
 
             candidates.extend(await self._complete(prompt, {item.handle: item for item in batch},
                                                    directory, stage=f"batch-{index + 1}",
                                                    use_reasoning=single_batch, on_retry=_on_batch_retry))
-            _emit({
-                "phase": "batch", "completed": index + 1, "total": total_steps,
-                "batch_index": index + 1, "batch_count": len(batches), "group": group_name,
-                "reused_batches": len(self.reused_stages),
-                "message": f"已完成第 {index + 1}/{len(batches)} 批：{group_name}",
-            })
+            _emit_step("batch", index + 1, index + 1, f"已完成第 {index + 1}/{len(batches)} 批：{group_name}", group=group_name)
         items = candidates
         if len(batches) > 1 and candidates:
             logger.info("日报综合：合并 %s 批的 %s 个候选主题", len(batches), len(candidates))
-            _emit({
-                "phase": "synthesis", "completed": len(batches), "total": total_steps,
-                "batch_index": len(batches), "batch_count": len(batches), "group": None,
-                "reused_batches": len(self.reused_stages), "candidate_count": len(candidates),
-                "message": f"全部分批完成，正在综合整理 {len(candidates)} 个候选话题…",
-            })
+            _emit_step(
+                "synthesis", len(batches), len(batches),
+                f"全部分批完成，正在综合整理 {len(candidates)} 个候选话题…",
+                extra={"candidate_count": len(candidates)},
+            )
 
             def _on_synth_retry(retry_idx: int, total_retries: int, delay: float, reason: str) -> None:
-                _emit({
-                    "phase": "synthesis", "completed": len(batches), "total": total_steps,
-                    "batch_index": len(batches), "batch_count": len(batches), "group": None,
-                    "reused_batches": len(self.reused_stages), "candidate_count": len(candidates),
-                    "message": f"综合整理上游临时波动（{reason}），{int(round(delay))} 秒后重试（{retry_idx}/{total_retries}）…",
-                })
+                _emit_step(
+                    "synthesis", len(batches), len(batches),
+                    f"综合整理上游临时波动（{reason}），{int(round(delay))} 秒后重试（{retry_idx}/{total_retries}）…",
+                    extra={"candidate_count": len(candidates)},
+                )
 
             items = await self.synthesize_candidates(
                 candidates, source_map, directory,
@@ -330,12 +335,7 @@ class DigestGenerator:
                 on_retry=_on_synth_retry,
             )
         items = _sort_digest_items(items, source_map, priority_sessions)
-        _emit({
-            "phase": "finalizing", "completed": total_steps, "total": total_steps,
-            "batch_index": len(batches), "batch_count": len(batches), "group": None,
-            "reused_batches": len(self.reused_stages),
-            "message": "正文已生成，正在排版落盘…",
-        })
+        _emit_step("finalizing", total_steps, len(batches), "正文已生成，正在排版落盘…")
         referenced_handles = dict.fromkeys(source["id"] for item in items for source in item["sources"])
         referenced_sessions = {source_map[handle].message.session_id for handle in referenced_handles}
         report = {
@@ -395,6 +395,10 @@ class DigestGenerator:
                         use_reasoning: bool = False,
                         on_retry: Callable[[int, int, float, str], None] | None = None) -> list[dict[str, Any]]:
         trace = directory / "trace.jsonl"
+        def _append_trace(entry: dict[str, Any]) -> None:
+            with trace.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
         if stage in self.completed:
             previous_prompt, content = self.completed[stage]
             if previous_prompt != prompt:
@@ -405,16 +409,14 @@ class DigestGenerator:
                 pass
             else:
                 self.reused_stages.add(stage)
-                with trace.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps({"stage": stage, "event": "reused_completed_stage"}) + "\n")
+                _append_trace({"stage": stage, "event": "reused_completed_stage"})
                 return items
         current_prompt = prompt
         for attempt in (1, 2):
             request_entry: dict[str, Any] = {"stage": stage, "event": "request", "prompt": current_prompt}
             if attempt > 1:
                 request_entry["attempt"] = attempt
-            with trace.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(request_entry, ensure_ascii=False) + "\n")
+            _append_trace(request_entry)
             callback = self.synthesis_completion if (use_reasoning or attempt > 1) else self.completion
             result = None
             for transient_try in range(len(self.retry_delays) + 1):
@@ -432,8 +434,7 @@ class DigestGenerator:
                     if can_retry and delay is not None:
                         err_entry["retry"] = transient_try + 1
                         err_entry["retry_delay_seconds"] = delay
-                    with trace.open("a", encoding="utf-8") as stream:
-                        stream.write(json.dumps(err_entry, ensure_ascii=False) + "\n")
+                    _append_trace(err_entry)
                     if not can_retry or delay is None:
                         raise
                     logger.warning(
@@ -451,8 +452,7 @@ class DigestGenerator:
             }
             if attempt > 1:
                 response_entry["attempt"] = attempt
-            with trace.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(response_entry, ensure_ascii=False) + "\n")
+            _append_trace(response_entry)
             if result.observation is not None and result.observation.finish_reason == "length":
                 raise ValueError(f"日报模型输出达到长度上限：{stage}")
             try:
@@ -468,7 +468,6 @@ class DigestGenerator:
                     "普通条目不跨群混用（跨群同类清单须显式设置 merged=true）。"
                 )
             else:
-                with trace.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps({"stage": stage, "event": "stage_verified"}) + "\n")
+                _append_trace({"stage": stage, "event": "stage_verified"})
                 return parsed
         raise AssertionError("unreachable")

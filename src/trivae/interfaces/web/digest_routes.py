@@ -62,23 +62,12 @@ def _load_report_json(path: Path) -> dict[str, Any] | None:
 
 
 def _read_state_runs(state_path: Path) -> list[dict[str, Any]]:
-    if not state_path.is_file():
-        return []
-    try:
-        with closing(sqlite3.connect(state_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'digest_runs'"
-            ).fetchone()
-            if has_table is None:
-                return []
-            rows = conn.execute(
-                "SELECT run_id, day, status, report_directory, created_at, sent_at "
-                "FROM digest_runs ORDER BY day DESC, created_at DESC LIMIT 60"
-            ).fetchall()
-            return [dict(row) for row in rows]
-    except sqlite3.Error:
-        return []
+    return query_digest_state(
+        state_path,
+        "SELECT run_id, day, status, report_directory, created_at, sent_at "
+        "FROM digest_runs ORDER BY day DESC, created_at DESC LIMIT 60",
+        (),
+    )
 
 
 def _extract_item_groups(report: dict[str, Any]) -> list[str]:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, fields
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
@@ -488,84 +487,4 @@ class EmbeddingProvider(Protocol):
         ...
 
     def embed_query(self, text: str) -> tuple[float, ...]:
-        ...
-
-
-class SemanticIndexStore(Protocol):
-    def has_replay_inputs(self) -> bool:
-        ...
-
-    def supports_incremental(self) -> bool:
-        ...
-
-    def incremental_transaction(
-        self,
-        identity: SemanticIndexIdentity,
-        canonical_message_count: int,
-        *,
-        base_revision: int,
-        canonical_revision: int,
-        forwarded_message_count: int,
-    ) -> AbstractContextManager[None]:
-        ...
-
-    def prepare_incremental_ranges(
-        self, ranges: Sequence[tuple[str, int | None, int | None]],
-    ) -> int:
-        ...
-
-    def reusable_vectors(self, chunks: Sequence[SemanticChunk]) -> dict[str, tuple[float, ...]]:
-        ...
-
-    def start_rebuild(
-        self,
-        identity: SemanticIndexIdentity,
-        canonical_message_count: int,
-        *,
-        canonical_revision: int = 0,
-        forwarded_message_count: int = 0,
-    ) -> None:
-        ...
-
-    def insert_chunks(self, chunks: Sequence[tuple[SemanticChunk, Sequence[float]]]) -> None:
-        ...
-
-    def begin_resume(
-        self,
-        identity: SemanticIndexIdentity,
-        canonical_message_count: int,
-        *,
-        canonical_revision: int = 0,
-        forwarded_message_count: int = 0,
-    ) -> int:
-        ...
-
-    def reusable_chunk_ids(self, chunks: Sequence[SemanticChunk]) -> frozenset[str]:
-        ...
-
-    def update_progress(self, indexed_message_count: int, *, indexed_forwarded_message_count: int = 0) -> None:
-        ...
-
-    def finish(self, status: SemanticIndexStatus, error: str | None = None) -> None:
-        ...
-
-    def state(self) -> SemanticIndexState | None:
-        ...
-
-    def size_bytes(self) -> int:
-        ...
-
-    def dense_search(
-        self,
-        identity: SemanticIndexIdentity,
-        query_vector: Sequence[float],
-        limit: int,
-        *,
-        session_ids: Sequence[str] | None = None,
-        start_timestamp: int | None = None,
-        end_timestamp: int | None = None,
-    ) -> tuple[SemanticIndexCandidate, ...]:
-        ...
-
-    def session_max_end_timestamps(self, session_ids: Sequence[str]) -> dict[str, int]:
         ...

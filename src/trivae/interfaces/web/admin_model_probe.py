@@ -12,19 +12,15 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from openai import APIStatusError, AsyncOpenAI
 
-from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager, resolve_chatgpt_runtime_auth
+from trivae.auth import ChatGPTAuthError, ChatGPTAuthManager
 from trivae.bootstrap.application import TrivaeApplication
-from trivae.config.model_capabilities import (
-    extract_model_context_window,
-    extract_model_reasoning_capabilities_status,
-)
 from trivae.config.models import ModelConfigurationError, load_model_catalog, models_config_path
 from trivae.config.settings import CHATGPT_PLAN_BASE_URL, ModelSettings, SettingsError, load_settings
 from trivae.query.completion import CompletionProviderError
 
-from .admin_auth import AdminAuthGate
 from .admin_model_capabilities import (
-    CapabilityStatus,
+    fetch_chatgpt_catalog_map,
+    parse_openai_model_items,
     parse_optional_context_window_tokens,
     remember_discovered_capabilities,
     resolve_profile_capabilities_for_save,
@@ -198,26 +194,12 @@ async def discover_provider_models(
     provider = (payload.get("provider") or "openai-compatible").strip().lower()
     if provider == "chatgpt-plan":
         try:
-            manager, _ = resolve_chatgpt_runtime_auth(manager_factory=ChatGPTAuthManager)
-            try:
-                items = await asyncio.wait_for(manager.list_models(), timeout=_DISCOVERY_TIMEOUT_SECONDS)
-            finally:
-                await manager.aclose()
+            seen_slugs = await fetch_chatgpt_catalog_map(
+                timeout=_DISCOVERY_TIMEOUT_SECONDS, manager_factory=ChatGPTAuthManager,
+            )
         except (ChatGPTAuthError, TimeoutError, OSError) as exc:
             raise HTTPException(502, "无法获取 ChatGPT 订阅模型列表，请检查登录与连接。") from exc
-        slugs: list[str] = []
-        seen_slugs: dict[str, CapabilityStatus] = {}
-        for item in items:
-            if not isinstance(item, Mapping):
-                continue
-            raw_slug = item.get("slug")
-            if isinstance(raw_slug, str) and raw_slug.strip():
-                slug = raw_slug.strip()
-                if slug not in seen_slugs:
-                    slugs.append(slug)
-                    declared, supported, default = extract_model_reasoning_capabilities_status(item)
-                    seen_slugs[slug] = (declared, supported, default, extract_model_context_window(item))
-        remember_discovered_capabilities(provider="chatgpt-plan", capabilities_by_model=seen_slugs)
+        slugs = list(seen_slugs)
         limited = slugs[:_DISCOVERY_LIMIT]
         model_caps = {
             slug: caps
@@ -259,16 +241,7 @@ async def discover_provider_models(
     except Exception as exc:
         raise HTTPException(502, "无法连接该接口获取模型列表，请检查接口地址或手动输入模型 ID。") from exc
 
-    raw_items = getattr(page, "data", page)
-    seen: dict[str, CapabilityStatus] = {}
-    if isinstance(raw_items, (list, tuple)):
-        for item in raw_items:
-            raw_id = item.get("id") if isinstance(item, Mapping) else getattr(item, "id", None)
-            if isinstance(raw_id, str):
-                cleaned = raw_id.strip()
-                if cleaned and len(cleaned) <= 200 and cleaned not in seen:
-                    declared, supported, default = extract_model_reasoning_capabilities_status(item)
-                    seen[cleaned] = (declared, supported, default, extract_model_context_window(item))
+    seen = parse_openai_model_items(page) or {}
     remember_discovered_capabilities(
         provider=provider,
         base_url=base_url,
@@ -328,10 +301,22 @@ async def probe_model_connection(settings: ModelSettings, *, runtime_cls: type[A
     return {"model": settings.model_name}
 
 
+async def _read_json_request_body(request: Request) -> Any:
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, "需要 JSON 请求")
+    raw_body = await request.body()
+    if not raw_body.strip():
+        return None
+    try:
+        return json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(400, "请求体必须是合法 JSON") from exc
+
+
 def mount_admin_model_routes(
     router: APIRouter,
     application: TrivaeApplication,
-    auth: AdminAuthGate,
 ) -> None:
     from . import admin_models
     from .admin_models import check_web_model, delete_model_profile, project_config, save_models
@@ -340,31 +325,15 @@ def mount_admin_model_routes(
 
     @router.post("/models/discover")
     async def admin_discover_models(request: Request) -> dict[str, object]:
-        auth.require(request)
-        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if content_type != "application/json":
-            raise HTTPException(415, "需要 JSON 请求")
-        raw_body = await request.body()
-        try:
-            parsed = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(400, "请求体必须是合法 JSON") from exc
-        return await discover_provider_models(parsed, database_path=db_path)
+        parsed = await _read_json_request_body(request)
+        return await discover_provider_models({} if parsed is None else parsed, database_path=db_path)
 
     @router.post("/models/check")
     async def admin_check_model(request: Request) -> dict[str, str]:
-        auth.require(request)
-        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if content_type != "application/json":
-            raise HTTPException(415, "需要 JSON 请求")
-        raw_body = await request.body()
+        parsed = await _read_json_request_body(request)
         profile_id: str | None = None
         draft: dict[str, Any] | None = None
-        if raw_body.strip():
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPException(400, "请求体必须是合法 JSON") from exc
+        if parsed is not None:
             if not isinstance(parsed, dict):
                 raise HTTPException(400, "请求体必须是 JSON 对象")
             raw_pid = parsed.get("profile_id")
@@ -384,8 +353,7 @@ def mount_admin_model_routes(
         )
 
     @router.post("/models")
-    async def admin_save_model(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
-        auth.require(request)
+    async def admin_save_model(payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         try:
             current_catalog = load_model_catalog(models_config_path(database_path=db_path))
         except ModelConfigurationError as exc:
@@ -414,11 +382,7 @@ def mount_admin_model_routes(
         return {**project_config(application.control_store.read_config(), database_path=db_path), "saved_profile_id": saved_id}
 
     @router.post("/models/sync")
-    async def admin_sync_model_capabilities(
-        request: Request,
-        payload: dict[str, Any] = Body(...),
-    ) -> dict[str, object]:
-        auth.require(request)
+    async def admin_sync_model_capabilities(payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         revision = payload.get("revision")
         if not isinstance(revision, str) or not revision.strip():
             raise HTTPException(409, "模型文件已更新，请刷新后重试")
@@ -436,12 +400,7 @@ def mount_admin_model_routes(
         }
 
     @router.delete("/models/{profile_id}")
-    def admin_delete_model(
-        profile_id: str,
-        request: Request,
-        revision: str = Query(...),
-    ) -> dict[str, object]:
-        auth.require(request)
+    def admin_delete_model(profile_id: str, revision: str = Query(...)) -> dict[str, object]:
         delete_model_profile(application.control_store, profile_id=profile_id, revision=revision, database_path=db_path)
         application.control_store.record_event(level="info", category="config", message=f"删除模型配置（{profile_id}）")
         return project_config(application.control_store.read_config(), database_path=db_path)

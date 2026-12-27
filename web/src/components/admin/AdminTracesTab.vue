@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
+import { formatMonthDayTimeSeconds } from '@/utils/format'
 import type { AdminTraceDetailDTO, AdminTraceSummaryDTO } from '@/types/admin'
 
 const items = ref<AdminTraceSummaryDTO[]>([])
@@ -34,13 +36,6 @@ function outcomeLabel(outcome: string): string {
   if (outcome === 'aborted') return '已中止'
   if (outcome === 'error' || outcome === 'failed') return '失败'
   return outcome
-}
-
-function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 }
 
 function formatDuration(ms: number | null | undefined): string {
@@ -86,7 +81,7 @@ async function loadList(): Promise<void> {
     }
   } catch (err) {
     if (request !== listRequest) return
-    error.value = err instanceof Error ? err.message : String(err)
+    error.value = errorMessage(err)
   } finally {
     if (request === listRequest) loading.value = false
   }
@@ -103,7 +98,7 @@ async function selectTrace(traceId: string): Promise<void> {
   } catch (err) {
     if (request !== detailRequest) return
     detail.value = null
-    detailError.value = err instanceof Error ? err.message : String(err)
+    detailError.value = errorMessage(err)
   } finally {
     if (request === detailRequest) detailLoading.value = false
   }
@@ -127,7 +122,7 @@ async function exportTrace(traceId: string, view: 'transcript' | 'raw'): Promise
     link.remove()
     URL.revokeObjectURL(objectUrl)
   } catch (err) {
-    detailError.value = err instanceof Error ? err.message : String(err)
+    detailError.value = errorMessage(err)
   } finally {
     exportingView.value = null
   }
@@ -208,7 +203,7 @@ onMounted(() => {
             <span>工具 {{ item.tool_count }}</span>
             <span>{{ formatDuration(item.duration_ms) }}</span>
             <span v-if="item.cache_hit_rate !== null">缓存 {{ Math.round(item.cache_hit_rate * 100) }}%</span>
-            <span class="ml-auto">{{ formatDateTime(item.started_at) }}</span>
+            <span class="ml-auto">{{ formatMonthDayTimeSeconds(item.started_at) }}</span>
           </div>
         </button>
 

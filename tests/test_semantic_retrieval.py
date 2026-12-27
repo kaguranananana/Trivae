@@ -169,34 +169,24 @@ class SemanticRetrievalTests(unittest.TestCase):
             provider.embed_query("query")
             self.assertEqual(releases, ["released", "released"])
 
-    def test_sentence_transformer_provider_load_failure_preserves_original_exception_text(self) -> None:
-        def failing_loader(_: str) -> object:
-            raise ValueError("hub download failed: connection reset by peer")
-
-        provider = SentenceTransformerEmbeddingProvider(
-            model="fixture/model",
-            dimension=3,
-            model_loader=failing_loader,
-        )
-        with self.assertRaises(SemanticEmbeddingError) as caught:
-            provider.embed_query("question")
-        self.assertIn("ValueError", str(caught.exception))
-        self.assertIn("hub download failed: connection reset by peer", str(caught.exception))
-
-    def test_sentence_transformer_provider_encode_failure_preserves_original_exception_text(self) -> None:
-        class Model:
+    def test_sentence_transformer_provider_failures_preserve_original_exception_text(self) -> None:
+        class FailingModel:
             def encode(self, texts: list[str], **kwargs: object) -> list[list[float]]:
                 raise RuntimeError("CUDA error: device-side assert triggered")
 
-        provider = SentenceTransformerEmbeddingProvider(
-            model="fixture/model",
-            dimension=3,
-            model_loader=lambda _: Model(),
-        )
-        with self.assertRaises(SemanticEmbeddingError) as caught:
-            provider.embed_documents(("document",))
-        self.assertIn("RuntimeError", str(caught.exception))
-        self.assertIn("CUDA error: device-side assert triggered", str(caught.exception))
+        def failing_loader(_: str) -> object:
+            raise ValueError("hub download failed: connection reset by peer")
+
+        for loader, call, exc_name, detail in (
+            (failing_loader, lambda p: p.embed_query("question"), "ValueError", "hub download failed: connection reset by peer"),
+            (lambda _: FailingModel(), lambda p: p.embed_documents(("document",)), "RuntimeError", "CUDA error: device-side assert triggered"),
+        ):
+            with self.subTest(exc_name=exc_name):
+                provider = SentenceTransformerEmbeddingProvider(model="fixture/model", dimension=3, model_loader=loader)
+                with self.assertRaises(SemanticEmbeddingError) as caught:
+                    call(provider)
+                self.assertIn(exc_name, str(caught.exception))
+                self.assertIn(detail, str(caught.exception))
 
     def test_index_identity_rejects_secret_fields_without_hashing(self) -> None:
         with self.assertRaises(SemanticQueryError):
@@ -556,12 +546,11 @@ class SemanticRetrievalTests(unittest.TestCase):
                     version="5.5.64",
                 )
                 application.import_directory(raw)
-                self.assertIsNone(
-                    application.read_repository.append_only_session_min_timestamps(
-                        pre_mutate_rev,
-                        application.read_repository.canonical_revision(),
-                    )
+                change_mins = application.read_repository.session_change_min_timestamps(
+                    pre_mutate_rev,
+                    application.read_repository.canonical_revision(),
                 )
+                self.assertIsNotNone(change_mins)
                 mutated_then_append = application.invoke_tool("semantic_search", request, scope)
                 self.assertEqual(mutated_then_append.error.code, "SEMANTIC_INDEX_STALE")
 
@@ -953,6 +942,46 @@ class SemanticRetrievalTests(unittest.TestCase):
         ):
             with self.assertRaises(SemanticEmbeddingError):
                 create_embedding_provider(bad_env)
+
+    def test_trace_keeps_selected_tools_and_explicit_semantic_failure(self) -> None:
+        import asyncio
+
+        from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+        from trivae.observability.collector import TraceCollector
+        from trivae.observability.projection import project_trace
+        from trivae.query.runtime.contracts import AgentRunRequest
+        from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+        with tempfile.TemporaryDirectory() as directory:
+            with create_application(Path(directory) / "trace.sqlite3") as application:
+                application.rebuild_lexical_index()
+                collector = TraceCollector(application._trace_store, trace_id="trace-stage-a", request_id="request-stage-a")
+                model = ScriptedModel([
+                    ModelStep(output=[function_call("lexical_search", {"keyword": "sqlite-vec", "limit": 2}, call_id="lexical-call")]),
+                    ModelStep(output=[function_call("semantic_search", {"query": "讨论 Agent 框架过重", "limit": 2}, call_id="semantic-call")]),
+                    ModelStep(output=[assistant_message("没有可用的语义索引证据")]),
+                ])
+                runtime = OpenAIAgentsRuntimeAdapter(application.capability_registry, model=model, max_turns=4)
+                result = asyncio.run(
+                    runtime.run(
+                        AgentRunRequest(
+                            "先查术语，再调查语义讨论",
+                            ExecutionScope(max_results=2),
+                            available_capabilities=("lexical_search", "semantic_search"),
+                            trace_context=collector.operation_context("query"),
+                        )
+                    )
+                )
+                projection = project_trace(application._trace_store.read_trace("trace-stage-a"))
+
+        tool_events = [item for item in projection.timeline if item.stage == "tool"]
+        self.assertEqual(result.termination, "completed")
+        self.assertEqual([i.payload["tool_name"] for i in tool_events if i.operation == "tool.call.started"], ["lexical_search", "semantic_search"])
+        self.assertEqual([i.payload["tool_name"] for i in tool_events if i.operation == "tool.call.completed"], ["lexical_search"])
+        failed = [i for i in tool_events if i.operation == "tool.call.failed"]
+        self.assertEqual([i.payload["tool_name"] for i in failed], ["semantic_search"])
+        self.assertEqual(failed[0].payload["error_code"], "SEMANTIC_INDEX_NOT_READY")
 
 
 if __name__ == "__main__":

@@ -62,26 +62,7 @@ def project_conversation_summary(summary: ConversationSummary) -> dict[str, obje
 
 
 def project_source_snapshot(snapshot: MessageDisplaySnapshot) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "session_display": snapshot.session_display,
-        "author_display": snapshot.author_display,
-        "timestamp_ms": snapshot.timestamp_ms,
-        "timezone": snapshot.timezone,
-        "excerpt": snapshot.excerpt,
-        "excerpt_truncated": snapshot.excerpt_truncated,
-        "excerpt_offset": snapshot.excerpt_offset,
-        "content_total_chars": snapshot.content_total_chars,
-        "source_message_id": snapshot.source_message_id,
-        "urls": list(snapshot.urls),
-    }
-    if snapshot.forward is not None:
-        payload["forward"] = snapshot.forward.to_dict()
-    if snapshot.sender_platform_id is not None or snapshot.sender_uin is not None:
-        payload["sender_platform_id"] = snapshot.sender_platform_id
-        payload["sender_uin"] = snapshot.sender_uin
-    if snapshot.unexpanded_forward_paths:
-        payload["unexpanded_forward_paths"] = list(snapshot.unexpanded_forward_paths)
-    return payload
+    return snapshot.to_dict()
 
 
 def project_source_summary(summary: AnswerSourceSummary) -> dict[str, object]:
@@ -154,6 +135,22 @@ def project_answer_blocks(
     ]
 
 
+def project_answer_artifact(artifact: AnswerArtifact) -> dict[str, object]:
+    summaries = answer_source_summaries(artifact)
+    payload: dict[str, object] = {
+        "sources": [project_source_summary(summary) for summary in summaries],
+        "limitations": list(artifact.limitations),
+        "answer_blocks": project_answer_blocks(artifact, summaries=summaries),
+    }
+    if artifact.resolved_time_range is not None:
+        payload["resolved_time_range"] = dict(artifact.resolved_time_range)
+    if artifact.retrieval_coverage is not None:
+        payload["retrieval_coverage"] = dict(artifact.retrieval_coverage)
+    if artifact.retrieval_windows:
+        payload["retrieval_windows"] = [window.to_dict() for window in artifact.retrieval_windows]
+    return payload
+
+
 def project_message(message: ConversationMessage) -> dict[str, object]:
     payload: dict[str, object] = {
         "message_id": message.message_id,
@@ -165,16 +162,7 @@ def project_message(message: ConversationMessage) -> dict[str, object]:
         "process_projection": _json_safe(message.process_projection),
     }
     if message.answer_artifact is not None:
-        summaries = answer_source_summaries(message.answer_artifact)
-        payload["sources"] = [project_source_summary(summary) for summary in summaries]
-        payload["limitations"] = list(message.answer_artifact.limitations)
-        payload["answer_blocks"] = project_answer_blocks(message.answer_artifact, summaries=summaries)
-        if message.answer_artifact.resolved_time_range is not None:
-            payload["resolved_time_range"] = dict(message.answer_artifact.resolved_time_range)
-        if message.answer_artifact.retrieval_coverage is not None:
-            payload["retrieval_coverage"] = dict(message.answer_artifact.retrieval_coverage)
-        if message.answer_artifact.retrieval_windows:
-            payload["retrieval_windows"] = [window.to_dict() for window in message.answer_artifact.retrieval_windows]
+        payload.update(project_answer_artifact(message.answer_artifact))
     return payload
 
 

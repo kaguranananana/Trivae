@@ -1,9 +1,14 @@
-
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '@/api/client'
+import { errorMessage } from '@/api/http'
 import type { ConversationSummaryDTO, ScopeRequest } from '@/types/contracts'
-import { compileNavigationScope, normalizeSessionIds, type SelectedSourceScope, navigationSelectionsEqual } from '@/utils/scope'
+import {
+  compileNavigationScope,
+  navigationSelectionsEqual,
+  normalizeSessionIds,
+  type SelectedSourceScope,
+} from '@/utils/scope'
 
 export interface ConversationGroup {
   label: string
@@ -57,14 +62,14 @@ export const useConversationsStore = defineStore('conversations', () => {
     })
   })
 
-  /**
-   * 按当前 navigation selection 请求 scope 过滤后的列表。
-   * selection=null 时不发请求：列表立即清空，显示未选择状态。
-   */
-  async function refresh(selection: SelectedSourceScope, search?: string): Promise<void> {
+  async function performRefresh(
+    selection: SelectedSourceScope,
+    searchText: string | undefined,
+    rethrow: boolean,
+  ): Promise<void> {
     const sameScope = navigationSelectionsEqual(selection, activeSelection.value)
     // 范围切换清空旧搜索，同范围刷新保留搜索条件。
-    query.value = search ?? (sameScope ? query.value : '')
+    query.value = searchText ?? (sameScope ? query.value : '')
     error.value = ''
     hasMore.value = false
     generation += 1
@@ -98,14 +103,22 @@ export const useConversationsStore = defineStore('conversations', () => {
       hasMore.value = results.length === 100
     } catch (cause) {
       if (requestGeneration !== generation) return
-      error.value = cause instanceof Error ? cause.message : String(cause)
-      throw cause
+      error.value = errorMessage(cause)
+      if (rethrow) throw cause
     } finally {
       if (requestGeneration === generation) {
         loading.value = false
         activeFetchKind = 'none'
       }
     }
+  }
+
+  /**
+   * 按当前 navigation selection 请求 scope 过滤后的列表。
+   * selection=null 时不发请求：列表立即清空，显示未选择状态。
+   */
+  function refresh(selection: SelectedSourceScope, searchText?: string): Promise<void> {
+    return performRefresh(selection, searchText, true)
   }
 
   /** 收到 stream.end 摘要后原地置顶更新，0 额外请求、0 闪屏；若列表正在刷新则重拉新快照防回写覆盖。 */
@@ -121,7 +134,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       scopeRequest.session_ids?.[0] === summary.scope.session_ids[0]
     if (!matchesAll && !matchesSession) return
     if (activeFetchKind === 'refresh') {
-      void refresh(activeSelection.value).catch(() => { /* 错误状态由 refresh 维护 */ })
+      void performRefresh(activeSelection.value, undefined, false)
       return
     }
     if (activeFetchKind === 'loadMore') {
@@ -155,7 +168,7 @@ export const useConversationsStore = defineStore('conversations', () => {
       conversations.value.push(...results.filter((item) => !existingIds.has(item.conversation_id)))
       hasMore.value = results.length === 100
     } catch (cause) {
-      if (requestGeneration === generation) error.value = cause instanceof Error ? cause.message : String(cause)
+      if (requestGeneration === generation) error.value = errorMessage(cause)
     } finally {
       if (requestGeneration === generation) {
         loading.value = false
@@ -166,8 +179,7 @@ export const useConversationsStore = defineStore('conversations', () => {
 
   /** 搜索覆盖当前范围所有已保存标题和消息正文，由服务器过滤后分页。 */
   async function search(text: string): Promise<void> {
-    // refresh已保存具体错误，界面消费状态，不创建无人处理的Promise异常。
-    try { await refresh(activeSelection.value, text.trim()) } catch { /* 错误由error原样展示。 */ }
+    await performRefresh(activeSelection.value, text.trim(), false)
   }
 
   async function rename(conversationId: string, title: string): Promise<void> {
@@ -192,11 +204,7 @@ export const useConversationsStore = defineStore('conversations', () => {
     showArchived.value = archived
     conversations.value = []
     loaded.value = false
-    try {
-      await refresh(activeSelection.value, '')
-    } catch {
-      /* 错误由 error 原样展示。 */
-    }
+    await performRefresh(activeSelection.value, '', false)
   }
 
   async function setArchived(conversationId: string, archived: boolean): Promise<void> {

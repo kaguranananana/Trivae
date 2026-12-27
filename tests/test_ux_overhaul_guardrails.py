@@ -159,7 +159,6 @@ class UXOverhaulGuardrailsTests(unittest.TestCase):
 
         from agents.testing import ModelStep, ScriptedModel, function_call
 
-        from trivae.bootstrap.application import TrivaeApplication
         from trivae.capabilities import CapabilityRegistry, LexicalSearchCapability, LexicalSearchTool
         from trivae.observability.collector import TraceCollector
         from trivae.query.orchestrator import QueryOrchestrator
@@ -216,7 +215,9 @@ class UXOverhaulGuardrailsTests(unittest.TestCase):
                 tick_latency = time.perf_counter() - t0
                 abort.set()
                 result = await asyncio.wait_for(task, 2.0)
-                TrivaeApplication._emit_unsuccessful_terminal(trace, result)
+                from trivae.bootstrap.query_lifecycle import _emit_unsuccessful_terminal
+
+                _emit_unsuccessful_terminal(trace, result)
                 before_release = list(store.operations)
             finally:
                 release_worker.set()

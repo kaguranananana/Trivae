@@ -23,6 +23,7 @@ from trivae.query.evidence.types import (
     _diagnostic_texts,
     _is_int,
     _limitations,
+    _model_error,
     _normalize_retrieval_coverage,
     _normalize_time_range_snapshot,
     _optional_text,
@@ -31,8 +32,9 @@ from trivae.query.evidence.types import (
     _text,
     _text_tuple,
     _validate_content_range,
+    extract_urls,
 )
-from trivae.retrieval.structured import ForwardProvenance
+from trivae.retrieval.structured import ForwardProvenance, MessageProjection
 
 
 @dataclass(frozen=True)
@@ -133,6 +135,68 @@ class MessageDisplaySnapshot:
         for name in ("sender_platform_id", "sender_uin"):
             object.__setattr__(self, name, _optional_text(name, getattr(self, name), max_chars=512))
         _validate_content_range(self.excerpt_offset, self.content_total_chars)
+
+    @classmethod
+    def from_projection(
+        cls,
+        message: MessageProjection,
+        *,
+        content_truncated: bool = False,
+        source_urls: tuple[str, ...] = (),
+        content_offset: int = 0,
+        content_total_chars: int | None = None,
+    ) -> MessageDisplaySnapshot:
+        if not message.session_display:
+            raise _model_error("TRUSTED_METADATA_UNAVAILABLE", "canonical session display is unavailable")
+        content = message.normalized_content
+        truncated = content_truncated or len(content) > MAX_SAFE_EXCERPT_CHARS
+        excerpt = content[: MAX_SAFE_EXCERPT_CHARS - 1] + "…" if truncated else content
+        if not excerpt.strip():
+            excerpt = (
+                "[未展开合并转发]" if message.unexpanded_forward_paths
+                else "[已撤回消息]" if message.recalled
+                else f"[{message.message_type}]" if message.message_type and message.message_type != "text"
+                else "[空消息]"
+            )
+            truncated = False
+        return cls(
+            session_display=message.session_display,
+            author_display=message.sender_name or message.sender_user_id,
+            timestamp_ms=message.timestamp,
+            timezone="UTC",
+            excerpt=excerpt,
+            excerpt_truncated=truncated or content_offset > 0,
+            excerpt_offset=content_offset,
+            content_total_chars=content_total_chars,
+            source_message_id=message.source_message_id,
+            urls=source_urls or extract_urls(content),
+            forward=message.forward,
+            unexpanded_forward_paths=message.unexpanded_forward_paths,
+            sender_platform_id=message.sender_platform_id if message.forward is not None else None,
+            sender_uin=message.sender_uin if message.forward is not None else None,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "session_display": self.session_display,
+            "author_display": self.author_display,
+            "timestamp_ms": self.timestamp_ms,
+            "timezone": self.timezone,
+            "excerpt": self.excerpt,
+            "excerpt_truncated": self.excerpt_truncated,
+            "excerpt_offset": self.excerpt_offset,
+            "content_total_chars": self.content_total_chars,
+            "source_message_id": self.source_message_id,
+            "urls": list(self.urls),
+        }
+        if self.forward is not None:
+            payload["forward"] = self.forward.to_dict()
+        if self.sender_platform_id is not None or self.sender_uin is not None:
+            payload["sender_platform_id"] = self.sender_platform_id
+            payload["sender_uin"] = self.sender_uin
+        if self.unexpanded_forward_paths:
+            payload["unexpanded_forward_paths"] = list(self.unexpanded_forward_paths)
+        return payload
 
 
 @dataclass(frozen=True)

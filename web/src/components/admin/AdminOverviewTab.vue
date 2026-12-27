@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, type Ref } from 'vue'
+import { useIntervalFn } from '@vueuse/core'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
+import OneBotQrCard from '@/components/common/OneBotQrCard.vue'
+import { digestStatusLabel, formatMonthDayTime } from '@/utils/format'
 import type { AdminOverviewDTO, AdminTabId, SemanticJobMode } from '@/types/admin'
 
 const emit = defineEmits<{
@@ -21,30 +25,12 @@ const triggeringSemantic = ref(false)
 const confirmRebuildSemantic = ref(false)
 const testingMail = ref(false)
 
-const QR_VALID_MS = 115_000
-
-const qrObjectUrl = ref<string | null>(null)
-const qrUpdatedAtMs = ref<number | null>(null)
-const qrLoading = ref(false)
-const qrError = ref('')
-const qrNowMs = ref(Date.now())
-
-let pollTimer: ReturnType<typeof setInterval> | null = null
-let qrClockTimer: ReturnType<typeof setInterval> | null = null
-
 const isOneBotOffline = computed(() => {
   const s = overview.value?.system.onebot.status
   return s === 'offline' || s === 'unreachable'
 })
 
 const showQrCard = computed(() => Boolean(isOneBotOffline.value && overview.value?.system.onebot.qr_available))
-
-const qrRemainingSeconds = computed(() => {
-  if (!qrUpdatedAtMs.value) return null
-  return Math.max(0, Math.ceil((qrUpdatedAtMs.value + QR_VALID_MS - qrNowMs.value) / 1000))
-})
-
-const qrExpired = computed(() => qrRemainingSeconds.value !== null && qrRemainingSeconds.value <= 0)
 
 const cacheHitLabel = computed(() => {
   const rate = overview.value?.usage_7d.cache_hit_rate
@@ -80,7 +66,7 @@ const monitorSummary = computed(() => {
   if (!lastChecked && !lastStatus) return null
   const statusText = lastStatus === 'online' ? '在线' : lastStatus ? '离线/异常' : '未知'
   const alerted = state.alert_sent_at ? ' · 已发离线告警' : ''
-  return `${statusText}${alerted}${lastChecked ? `（${formatIsoShort(lastChecked)}）` : ''}`
+  return `${statusText}${alerted}${lastChecked ? `（${formatMonthDayTime(lastChecked)}）` : ''}`
 })
 
 const digestSummaryText = computed(() => {
@@ -89,114 +75,31 @@ const digestSummaryText = computed(() => {
   if (d.job.running || d.job.external_running) return '日报任务执行中…'
   const sched = d.schedule_paused ? '定时任务：已暂停拦截' : '定时任务：允许执行（需外部定时器启用）'
   if (!d.latest_run) return `${sched} · 暂无历史期数`
-  const labels: Record<string, string> = {
-    sent: '已发邮件',
-    preview: '样稿',
-    ready: '已生成待发',
-    generation_failed: '生成失败',
-    send_failed: '发送失败',
-    send_not_submitted: '待发送',
-    generating: '生成中断',
-  }
-  const st = labels[d.latest_run.status] ?? d.latest_run.status
-  return `${sched} · 最近 ${d.latest_run.day}（${st}）`
+  return `${sched} · 最近 ${d.latest_run.day}（${digestStatusLabel(d.latest_run.status, 'compact')}）`
 })
 
-function formatIsoShort(iso: string): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
-}
+const onebotStatusLabel = computed(() => {
+  const s = overview.value?.system.onebot.status
+  if (s === 'online') return '在线'
+  if (s === 'offline') return '已断开'
+  if (s === 'unreachable') return '无响应'
+  return '未配置监测'
+})
 
-function formatTime(ms: number | null | undefined): string {
-  if (!ms) return '—'
-  const d = new Date(ms)
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
-}
-
-function formatClockSeconds(ms: number): string {
-  return new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
-}
-
-function stopQrClock(): void {
-  if (qrClockTimer !== null) {
-    clearInterval(qrClockTimer)
-    qrClockTimer = null
+const semanticKpiValue = computed(() => {
+  if (overview.value?.semantic_job.running) return '更新中…'
+  const sem = overview.value?.system.semantic
+  if (sem?.status === 'building') return '构建中'
+  if (sem?.status === 'completed') return '已同步'
+  if (sem?.lag_messages) return `滞后 ${sem.lag_messages.toLocaleString('zh-CN')}`
+  const labels: Record<string, string> = {
+    missing: '未建立',
+    stale: '待同步',
+    failed: '异常',
+    partial: '部分完成',
   }
-}
-
-function startQrClock(): void {
-  qrNowMs.value = Date.now()
-  if (qrClockTimer === null) {
-    qrClockTimer = setInterval(() => {
-      qrNowMs.value = Date.now()
-    }, 1000)
-  }
-}
-
-function revokeQr(): void {
-  stopQrClock()
-  if (qrObjectUrl.value) {
-    URL.revokeObjectURL(qrObjectUrl.value)
-    qrObjectUrl.value = null
-  }
-  qrUpdatedAtMs.value = null
-}
-
-async function fetchQr(forceRefresh = false): Promise<void> {
-  if (qrLoading.value) return
-  qrLoading.value = true
-  qrError.value = ''
-  try {
-    const endpoint = forceRefresh
-      ? '/api/admin/onebot-qrcode/refresh'
-      : `/api/admin/onebot-qrcode?t=${Date.now()}`
-    const resp = await fetch(endpoint, {
-      method: forceRefresh ? 'POST' : 'GET',
-      credentials: 'same-origin',
-      cache: 'no-store',
-    })
-    if (!resp.ok) {
-      let msg = `读取二维码失败（${resp.status}）`
-      let errorCode = ''
-      try {
-        const body = await resp.json()
-        if (typeof body?.detail === 'string') msg = body.detail
-        else if (body?.detail) {
-          if (body.detail.message) msg = String(body.detail.message)
-          if (body.detail.error_code) errorCode = String(body.detail.error_code)
-        }
-      } catch {
-        // ignore
-      }
-      if (resp.status === 409 && errorCode !== 'QR_REFRESH_IN_PROGRESS') {
-        revokeQr()
-        await refresh()
-        return
-      }
-      qrError.value = msg
-      return
-    }
-    const updated = Number(resp.headers.get('X-QR-Updated-At'))
-    const blob = await resp.blob()
-    revokeQr()
-    qrUpdatedAtMs.value = Number.isFinite(updated) && updated > 0 ? updated : Date.now()
-    qrObjectUrl.value = URL.createObjectURL(blob)
-    startQrClock()
-  } catch {
-    qrError.value = '网络异常，无法拉取二维码'
-  } finally {
-    qrLoading.value = false
-  }
-}
-
-function loadQr(): void {
-  void fetchQr(false)
-}
-
-function refreshQr(): void {
-  void fetchQr(true)
-}
+  return (sem?.status && labels[sem.status]) || '未建立'
+})
 
 async function refresh(): Promise<void> {
   if (loading.value || togglingPause.value) return
@@ -204,120 +107,85 @@ async function refresh(): Promise<void> {
   error.value = ''
   try {
     overview.value = await adminApi.overview()
-    if (showQrCard.value && !qrObjectUrl.value && !qrLoading.value) {
-      void loadQr()
-    } else if (!showQrCard.value) {
-      revokeQr()
-    }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    error.value = errorMessage(err)
   } finally {
     loading.value = false
   }
 }
 
-async function toggleReplyPause(): Promise<void> {
-  if (!overview.value || togglingPause.value) return
-  togglingPause.value = true
+async function runAction(flag: Ref<boolean>, task: () => Promise<string>, reloadAfter = false): Promise<void> {
+  if (flag.value) return
+  flag.value = true
   actionNotice.value = ''
   actionError.value = ''
+  try {
+    actionNotice.value = await task()
+    if (reloadAfter) await refresh()
+  } catch (err) {
+    actionError.value = errorMessage(err)
+  } finally {
+    flag.value = false
+  }
+}
+
+function toggleReplyPause(): void {
+  if (!overview.value) return
   const nextPaused = !overview.value.config.onebot.reply_paused
-  try {
+  void runAction(togglingPause, async () => {
     const saved = await adminApi.patchConfig({ onebot: { reply_paused: nextPaused } })
-    overview.value.config = saved.config
-    actionNotice.value = nextPaused ? '已全局暂停 QQ 群聊与私聊回复（实时采集继续运行）' : '已解除暂停，机器人将按各群和私聊权限回复'
-  } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    togglingPause.value = false
-  }
+    if (overview.value) overview.value.config = saved.config
+    return nextPaused
+      ? '已全局暂停 QQ 群聊与私聊回复（实时采集继续运行）'
+      : '已解除暂停，机器人将按各群和私聊权限回复'
+  })
 }
 
-async function triggerBackfill(): Promise<void> {
-  if (backfilling.value) return
-  backfilling.value = true
-  actionNotice.value = ''
-  actionError.value = ''
-  try {
+function triggerBackfill(): void {
+  void runAction(backfilling, async () => {
     const res = await adminApi.triggerBackfill()
-    actionNotice.value = `补采完成：检查 ${res.groups_checked} 群，新增 ${res.inserted} 条，重复 ${res.duplicate} 条`
-    await refresh()
-  } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    backfilling.value = false
-  }
+    return `补采完成：检查 ${res.groups_checked} 群，新增 ${res.inserted} 条，重复 ${res.duplicate} 条`
+  }, true)
 }
 
-async function triggerSemanticUpdate(mode: SemanticJobMode = 'update'): Promise<void> {
-  if (triggeringSemantic.value) return
+function triggerSemanticUpdate(mode: SemanticJobMode = 'update'): void {
   confirmRebuildSemantic.value = false
-  triggeringSemantic.value = true
-  actionNotice.value = ''
-  actionError.value = ''
   const labels: Record<SemanticJobMode, string> = {
     update: '向量增量更新',
     rebuild: '向量全量重建',
     resume: '向量断点续建',
   }
-  try {
+  void runAction(triggeringSemantic, async () => {
     const res = await adminApi.triggerSemanticUpdate(mode)
-    actionNotice.value = res.started ? `已启动后台${labels[mode]}，完成后将自动同步状态` : '向量索引任务已在运行中'
-    await refresh()
-  } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    triggeringSemantic.value = false
-  }
+    return res.started ? `已启动后台${labels[mode]}，完成后将自动同步状态` : '向量索引任务已在运行中'
+  }, true)
 }
 
-async function toggleDigestSchedule(): Promise<void> {
-  if (!overview.value?.digest || togglingDigestSchedule.value) return
-  togglingDigestSchedule.value = true
-  actionNotice.value = ''
-  actionError.value = ''
+function toggleDigestSchedule(): void {
+  if (!overview.value?.digest) return
   const nextPaused = !overview.value.digest.schedule_paused
-  try {
+  void runAction(togglingDigestSchedule, async () => {
     await adminApi.patchConfig({ digest: { schedule_paused: nextPaused } })
-    overview.value.digest.schedule_paused = nextPaused
-    actionNotice.value = nextPaused
+    if (overview.value?.digest) overview.value.digest.schedule_paused = nextPaused
+    return nextPaused
       ? '已暂停放行定时日报（定时触发时将自动跳过，仍可随时手动生成）'
       : '已允许定时日报执行（若部署侧定时器已启用，到点将自动运行）'
-  } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    togglingDigestSchedule.value = false
-  }
+  })
 }
 
-async function sendTestMail(): Promise<void> {
-  if (testingMail.value) return
-  testingMail.value = true
-  actionNotice.value = ''
-  actionError.value = ''
-  try {
+function sendTestMail(): void {
+  void runAction(testingMail, async () => {
     const res = await adminApi.sendTestMail()
-    actionNotice.value = `测试邮件已提交至 ${res.recipient}`
-    await refresh()
-  } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    testingMail.value = false
-  }
+    return `测试邮件已提交至 ${res.recipient}`
+  }, true)
 }
+
+useIntervalFn(() => {
+  if (isOneBotOffline.value || isSemanticBusy.value) void refresh()
+}, 5000)
 
 onMounted(() => {
   void refresh()
-  pollTimer = setInterval(() => {
-    if (isOneBotOffline.value || isSemanticBusy.value) {
-      void refresh()
-    }
-  }, 5000)
-})
-
-onBeforeUnmount(() => {
-  if (pollTimer) clearInterval(pollTimer)
-  revokeQr()
 })
 </script>
 
@@ -345,15 +213,7 @@ onBeforeUnmount(() => {
       <article class="admin-kpi-card">
         <div class="admin-kpi-label">NapCat 实时采集</div>
         <div class="admin-kpi-value" :class="{ 'is-danger': isOneBotOffline, 'is-accent': overview.system.onebot.status === 'online' }">
-          {{
-            overview.system.onebot.status === 'online'
-              ? '在线'
-              : overview.system.onebot.status === 'offline'
-                ? '已断开'
-                : overview.system.onebot.status === 'unreachable'
-                  ? '无响应'
-                  : '未配置监测'
-          }}
+          {{ onebotStatusLabel }}
         </div>
         <div class="admin-kpi-meta">
           WS {{ overview.system.onebot.ws_connections }} · 累计入库 {{ (overview.system.onebot.inserted ?? 0).toLocaleString('zh-CN') }} 条
@@ -366,7 +226,7 @@ onBeforeUnmount(() => {
           +{{ (overview.system.database.today_message_count ?? 0).toLocaleString('zh-CN') }}
         </div>
         <div class="admin-kpi-meta">
-          最近入库 {{ formatTime(overview.system.database.latest_message_timestamp_ms) }} · 共 {{ (overview.system.database.message_count ?? 0).toLocaleString('zh-CN') }} 条 · {{ overview.system.database.session_count ?? 0 }} 群
+          最近入库 {{ formatMonthDayTime(overview.system.database.latest_message_timestamp_ms) }} · 共 {{ (overview.system.database.message_count ?? 0).toLocaleString('zh-CN') }} 条 · {{ overview.system.database.session_count ?? 0 }} 群
         </div>
       </article>
 
@@ -379,38 +239,20 @@ onBeforeUnmount(() => {
             'is-accent': !overview.semantic_job.running && overview.system.semantic?.status === 'completed' && !overview.system.semantic?.last_error,
           }"
         >
-          {{
-            overview.semantic_job.running
-              ? '更新中…'
-              : overview.system.semantic?.status === 'building'
-                ? '构建中'
-                : overview.system.semantic?.status === 'completed'
-                  ? '已同步'
-                  : overview.system.semantic?.lag_messages
-                    ? `滞后 ${overview.system.semantic.lag_messages.toLocaleString('zh-CN')}`
-                    : overview.system.semantic?.status === 'missing'
-                      ? '未建立'
-                      : overview.system.semantic?.status === 'stale'
-                        ? '待同步'
-                        : overview.system.semantic?.status === 'failed'
-                          ? '异常'
-                          : overview.system.semantic?.status === 'partial'
-                            ? '部分完成'
-                            : '未建立'
-          }}
+          {{ semanticKpiValue }}
         </div>
         <div class="admin-kpi-meta" :title="overview.system.semantic?.last_error || undefined">
           <template v-if="overview.system.semantic?.last_error">
-            上次更新失败 · {{ formatTime(overview.system.semantic.updated_at) }}
+            上次更新失败 · {{ formatMonthDayTime(overview.system.semantic.updated_at) }}
           </template>
           <template v-else-if="overview.system.semantic?.status === 'building'">
-            构建进度更新 {{ formatTime(overview.system.semantic.updated_at) }}
+            构建进度更新 {{ formatMonthDayTime(overview.system.semantic.updated_at) }}
           </template>
           <template v-else-if="overview.system.semantic?.status === 'failed'">
-            更新异常 · {{ formatTime(overview.system.semantic.updated_at) }}
+            更新异常 · {{ formatMonthDayTime(overview.system.semantic.updated_at) }}
           </template>
           <template v-else-if="overview.system.semantic?.updated_at && overview.system.semantic.status !== 'missing'">
-            索引更新 {{ formatTime(overview.system.semantic.updated_at) }}
+            索引更新 {{ formatMonthDayTime(overview.system.semantic.updated_at) }}
           </template>
           <template v-else>
             尚未建立向量索引
@@ -428,7 +270,6 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="overview" class="admin-two-col">
-      <!-- NapCat 运维与扫码 -->
       <article class="admin-card">
         <div class="admin-card-head">
           <h3>NapCat 采集与机器人开关</h3>
@@ -455,7 +296,7 @@ onBeforeUnmount(() => {
             <dd>
               {{
                 overview.system.onebot.last_backfill_at
-                  ? `${formatTime(overview.system.onebot.last_backfill_at)}（累计 +${overview.system.onebot.backfill_inserted ?? 0} 条）`
+                  ? `${formatMonthDayTime(overview.system.onebot.last_backfill_at)}（累计 +${overview.system.onebot.backfill_inserted ?? 0} 条）`
                   : '暂无记录'
               }}
             </dd>
@@ -491,50 +332,22 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="showQrCard" class="admin-qr-box" data-testid="admin-overview-qr">
-          <div class="admin-qr-head">
-            <strong>NapCat 断线扫码重连</strong>
-            <button
-              type="button"
-              class="admin-btn ghost small"
-              :disabled="qrLoading"
-              data-testid="admin-qr-refresh"
-              @click="refreshQr"
-            >
-              {{ qrLoading ? '生成中…' : '重新生成二维码' }}
-            </button>
-          </div>
-          <div class="admin-qr-body" :class="{ 'is-expired': qrExpired }">
-            <img v-if="qrObjectUrl" :src="qrObjectUrl" alt="NapCat 登录二维码" class="admin-qr-img" />
-            <div v-else class="admin-muted">{{ qrLoading ? '正在获取二维码…' : (qrError || '二维码暂不可用') }}</div>
-            <button
-              v-if="qrObjectUrl && qrExpired"
-              type="button"
-              class="admin-qr-expired-overlay"
-              :disabled="qrLoading"
-              data-testid="admin-qr-expired-overlay"
-              @click="refreshQr"
-            >
-              <span>二维码已过期</span>
-              <span class="admin-qr-expired-cta">{{ qrLoading ? '生成中…' : '点击重新生成' }}</span>
-            </button>
-          </div>
-          <p v-if="qrError && qrObjectUrl" class="admin-qr-error" role="alert">{{ qrError }}</p>
-          <p class="admin-hint" :class="{ 'is-danger': qrExpired }">
-            <template v-if="qrUpdatedAtMs && qrExpired">
-              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 已超过有效期，请点击「重新生成二维码」后再扫码。
-            </template>
-            <template v-else-if="qrUpdatedAtMs && qrRemainingSeconds !== null">
-              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 剩余约 {{ qrRemainingSeconds }} 秒 · 扫码确认后页面每 5 秒自动检测上线并补漏。
-            </template>
-            <template v-else>
-              手机 QQ 扫码确认后，页面每 5 秒自动检测上线并触发补漏。
-            </template>
-          </p>
-        </div>
+        <OneBotQrCard
+          v-if="showQrCard"
+          endpoint="/api/admin/onebot-qrcode"
+          refresh-endpoint="/api/admin/onebot-qrcode/refresh"
+          credentials="same-origin"
+          title="NapCat 断线扫码重连"
+          root-test-id="admin-overview-qr"
+          test-id-prefix="admin-qr"
+          variant="admin"
+          remaining-hint-suffix="扫码确认后页面每 5 秒自动检测上线并补漏。"
+          expired-hint-suffix="已超过有效期，请点击「重新生成二维码」后再扫码。"
+          idle-hint="手机 QQ 扫码确认后，页面每 5 秒自动检测上线并触发补漏。"
+          @reconnected="refresh()"
+        />
       </article>
 
-      <!-- 索引与邮件告警运维 -->
       <article class="admin-card">
         <div class="admin-card-head">
           <h3>索引同步与邮件通知</h3>
@@ -546,19 +359,19 @@ onBeforeUnmount(() => {
             <dd>
               <template v-if="overview.semantic_job.running">{{ semanticRunningLabel }}</template>
               <template v-else-if="overview.system.semantic?.status === 'building'">
-                外部构建执行中（最近进度 {{ formatTime(overview.system.semantic.updated_at) }}）
+                外部构建执行中（最近进度 {{ formatMonthDayTime(overview.system.semantic.updated_at) }}）
               </template>
               <template v-else-if="overview.semantic_job.last_error || overview.system.semantic?.last_error">
                 <span class="is-danger">{{ overview.semantic_job.last_error || overview.system.semantic?.last_error }}</span>
               </template>
               <template v-else-if="overview.system.semantic?.status === 'failed'">
-                <span class="is-danger">上次构建异常（{{ formatTime(overview.system.semantic.updated_at) }}）</span>
+                <span class="is-danger">上次构建异常（{{ formatMonthDayTime(overview.system.semantic.updated_at) }}）</span>
               </template>
               <template v-else-if="overview.semantic_job.last_finished_at_ms">
-                上次完成于 {{ formatTime(overview.semantic_job.last_finished_at_ms) }}
+                上次完成于 {{ formatMonthDayTime(overview.semantic_job.last_finished_at_ms) }}
               </template>
               <template v-else-if="overview.system.semantic?.updated_at && overview.system.semantic.status !== 'missing'">
-                最近同步于 {{ formatTime(overview.system.semantic.updated_at) }}
+                最近同步于 {{ formatMonthDayTime(overview.system.semantic.updated_at) }}
               </template>
               <template v-else>空闲（由定时任务或手动触发）</template>
             </dd>
@@ -626,13 +439,7 @@ onBeforeUnmount(() => {
             >
               确认全量重建
             </button>
-            <button
-              type="button"
-              class="admin-btn ghost"
-              @click="confirmRebuildSemantic = false"
-            >
-              取消
-            </button>
+            <button type="button" class="admin-btn ghost" @click="confirmRebuildSemantic = false">取消</button>
           </template>
           <button
             type="button"
@@ -675,7 +482,7 @@ onBeforeUnmount(() => {
             <li v-for="ev in overview.recent_events.slice(0, 5)" :key="ev.event_id">
               <span class="admin-event-dot" :class="ev.level" />
               <span class="admin-event-msg">{{ ev.message }}</span>
-              <span class="admin-event-time">{{ formatTime(ev.created_at_ms) }}</span>
+              <span class="admin-event-time">{{ formatMonthDayTime(ev.created_at_ms) }}</span>
             </li>
           </ul>
           <p v-else class="admin-muted">暂无系统事件记录。</p>

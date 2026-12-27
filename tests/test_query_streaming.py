@@ -12,7 +12,6 @@ from trivae.observability.collector import TraceCollector
 from trivae.observability.contracts import FailureInfo, NormalizedQueryEvent, TracePhase, TraceStage
 from trivae.query.contracts import QueryRequest
 from trivae.query.runtime.contracts import RuntimeEvent, RuntimeResult
-from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
 from trivae.query.streaming import (
     QueryStreamAdapter,
     QueryStreamEvent,
@@ -141,23 +140,25 @@ class ProviderDeltaNormalizationTests(unittest.TestCase):
         return SimpleNamespace(data=SimpleNamespace(type=event_type, delta=delta))
 
     def test_reasoning_and_answer_delta_use_provider_neutral_kinds(self) -> None:
-        summary = OpenAIAgentsRuntimeAdapter._stream_delta(
+        from trivae.query.runtime.runtime_hooks import extract_stream_delta, is_thinking_done
+
+        summary = extract_stream_delta(
             self._event("response.reasoning_summary_text.delta", "分析问题")
         )
-        reasoning = OpenAIAgentsRuntimeAdapter._stream_delta(self._event("response.reasoning_text.delta", "继续分析"))
-        answer = OpenAIAgentsRuntimeAdapter._stream_delta(
+        reasoning = extract_stream_delta(self._event("response.reasoning_text.delta", "继续分析"))
+        answer = extract_stream_delta(
             self._event("response.output_text.delta", '{"content_blocks"')
         )
 
         self.assertEqual(summary, ("thinking_summary", "分析问题"))
         self.assertEqual(reasoning, ("reasoning_text", "继续分析"))
         self.assertEqual(answer, ("content", '{"content_blocks"'))
-        self.assertIsNone(OpenAIAgentsRuntimeAdapter._stream_delta(self._event("response.created")))
+        self.assertIsNone(extract_stream_delta(self._event("response.created")))
         self.assertIsNone(
-            OpenAIAgentsRuntimeAdapter._stream_delta(self._event("response.reasoning_summary_text.delta", ""))
+            extract_stream_delta(self._event("response.reasoning_summary_text.delta", ""))
         )
         self.assertTrue(
-            OpenAIAgentsRuntimeAdapter._is_thinking_done(self._event("response.reasoning_summary_text.done"))
+            is_thinking_done(self._event("response.reasoning_summary_text.done"))
         )
 
 

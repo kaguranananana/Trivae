@@ -71,6 +71,14 @@ class ChatGPTAuth(Protocol):
     def redact(self, message: str) -> str: ...
 
 
+_TERMINAL_AUTH_AND_ELIGIBILITY_CODES = frozenset({
+    "not_eligible", "eligibility_error", "subscription_required", "MODEL_NOT_AUTHORIZED",
+    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_not_eligible", "chatpass_v2_scope_not_authorized",
+    "AUTH_RESPONSE", "AUTH_REQUIRED", "AUTH_SCOPE", "AUTH_OIDC", "AUTH_IDENTITY", "AUTH_STORAGE",
+})
+
+
 class ChatGPTResponsesError(CompletionProviderError):
     def __init__(self, code: str, message: str, observation: Mapping[str, object]) -> None:
         self.code = code
@@ -78,23 +86,7 @@ class ChatGPTResponsesError(CompletionProviderError):
         stops = (
             observation.get("status_code") in {401, 403, 429}
             or code in QUOTA_TERMINAL_ERROR_CODES
-            or code
-            in {
-                "not_eligible",
-                "eligibility_error",
-                "subscription_required",
-                "MODEL_NOT_AUTHORIZED",
-                "subscription_sharing_usage_limit_exceeded",
-                "subscription_sharing_usage_unavailable",
-                "subscription_sharing_user_not_eligible",
-                "chatpass_v2_scope_not_authorized",
-                "AUTH_RESPONSE",
-                "AUTH_REQUIRED",
-                "AUTH_SCOPE",
-                "AUTH_OIDC",
-                "AUTH_IDENTITY",
-                "AUTH_STORAGE",
-            }
+            or code in _TERMINAL_AUTH_AND_ELIGIBILITY_CODES
             or code in TERMINAL_REFRESH_ERRORS
             or observation.get("oauth_code") in TERMINAL_REFRESH_ERRORS
         )
@@ -232,6 +224,15 @@ class ChatGPTResponsesModel(Model):
             observation["body"] = self.auth.redact(body)[:4000]
         return ChatGPTResponsesError(code, self.auth.redact(message), observation)
 
+    def _notify_observers(
+        self, observation: Mapping[str, object], observer: Callable[[Mapping[str, object]], None] | None,
+    ) -> None:
+        snapshot = dict(observation)
+        if observer is not None:
+            observer(snapshot)
+        if self._observer is not None:
+            self._observer(snapshot)
+
     async def _stream(
         self,
         payload: dict[str, Any],
@@ -244,19 +245,12 @@ class ChatGPTResponsesModel(Model):
         format_cfg = text_cfg.get("format") if isinstance(text_cfg, Mapping) else None
         is_json_mode = isinstance(format_cfg, Mapping) and format_cfg.get("type") == "json_object"
         observation: dict[str, object] = {
-            "event_normalizations": normalizations,
-            "transport": "responses_stream",
-            "provider": "chatgpt-plan",
-            "model": self.model,
-            "status_code": None,
-            "request_id": None,
-            "response_id": None,
-            "terminal_event": None,
-            "stream_completed": False,
-            "chunk_count": 0,
+            "event_normalizations": normalizations, "transport": "responses_stream",
+            "provider": "chatgpt-plan", "model": self.model, "status_code": None,
+            "request_id": None, "response_id": None, "terminal_event": None,
+            "stream_completed": False, "chunk_count": 0,
             "request": self.request_projection(json_mode=is_json_mode),
-            "metadata_events": [],
-            "keepalive_events": 0,
+            "metadata_events": [], "keepalive_events": 0,
         }
         try:
             await self._validate_model()
@@ -316,18 +310,8 @@ class ChatGPTResponsesModel(Model):
                                 "keys": sorted(metadata.metadata),
                             })
                             continue
-                        observation["terminal_event"] = (
-                            event_type
-                            if event_type
-                            in {
-                                "response.completed",
-                                "response.failed",
-                                "response.incomplete",
-                                "error",
-                                "response.error",
-                            }
-                            else observation["terminal_event"]
-                        )
+                        if event_type in {"response.completed", "response.failed", "response.incomplete", "error", "response.error"}:
+                            observation["terminal_event"] = event_type
                         if event_type in {"response.failed", "response.incomplete", "error", "response.error"}:
                             terminal = raw.get("response", raw)
                             if event_type == "error" and "error" in raw:
@@ -387,19 +371,12 @@ class ChatGPTResponsesModel(Model):
                             raise self._error(
                                 "INVALID_TERMINAL", "completed event has a non-completed response", observation
                             )
-                        observation.update(
-                            {
-                                "stream_completed": True,
-                                "response_id": final.id,
-                                "actual_model": final.model,
-                                "finish_reason": "stop",
-                                "usage": project_response_usage(final),
-                            }
-                        )
-                        if observer is not None:
-                            observer(dict(observation))
-                        if self._observer is not None:
-                            self._observer(dict(observation))
+                        observation.update({
+                            "stream_completed": True, "response_id": final.id,
+                            "actual_model": final.model, "finish_reason": "stop",
+                            "usage": project_response_usage(final),
+                        })
+                        self._notify_observers(observation, observer)
                         yield event
                         return
                     if not str(event_type).startswith("response.reasoning_text."):
@@ -434,10 +411,7 @@ class ChatGPTResponsesModel(Model):
             raise self._error(code, f"{type(exc).__name__}: {exc}", observation) from None
         finally:
             if not observation["stream_completed"]:
-                if observer is not None:
-                    observer(dict(observation))
-                if self._observer is not None:
-                    self._observer(dict(observation))
+                self._notify_observers(observation, observer)
 
     async def stream_response(
         self,

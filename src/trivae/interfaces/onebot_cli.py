@@ -126,8 +126,8 @@ def create_onebot_app(
                     message=message,
                     detail=detail,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning("onebot control event write failed: %s", exc)
 
     app = FastAPI(title="Trivae OneBot 11 Receiver", docs_url=None, redoc_url=None)
 

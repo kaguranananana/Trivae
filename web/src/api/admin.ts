@@ -1,4 +1,4 @@
-
+import { jsonRequest } from '@/api/http'
 import type {
   AdminAuthStatusDTO,
   AdminConfigResponseDTO,
@@ -24,26 +24,11 @@ import type {
   SyncModelCapabilitiesResponseDTO,
 } from '@/types/admin'
 
-async function parseAdminError(response: Response): Promise<string> {
-  try {
-    const detail = (await response.json())?.detail
-    if (typeof detail === 'string') return detail
-    if (detail?.message) return String(detail.message)
-    if (detail?.error_code) return String(detail.error_code)
-  } catch {
-    return `${response.status} ${response.statusText}`
-  }
-  return `${response.status} ${response.statusText}`
-}
-
-async function adminRequest<T>(input: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(input, {
+function adminRequest<T>(input: string, init?: RequestInit): Promise<T> {
+  return jsonRequest<T>(input, {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
     ...init,
   })
-  if (!response.ok) throw new Error(await parseAdminError(response))
-  return (await response.json()) as T
 }
 
 export const adminApi = {

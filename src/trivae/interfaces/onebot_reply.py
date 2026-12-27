@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -168,33 +168,21 @@ async def run_trivae_query(
     return format_query_result(result, max_chars=max_chars)
 
 
-class OneBotPrivateReplyHandler:
+class _OneBotReplyBase:
     def __init__(
         self,
         *,
-        allowed_user_ids: Collection[str] | None = None,
-        database_path: Path | None = None,
-        query_runner: QueryRunnerFn | None = None,
-        timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
-        bot_nickname: str = DEFAULT_BOT_NICKNAME,
-        control_store: RuntimeControlStore | None = None,
+        database_path: Path | None,
+        timeout_seconds: float,
+        bot_nickname: str,
+        control_store: RuntimeControlStore | None,
     ) -> None:
-        if database_path is None and query_runner is None:
-            raise ValueError("Either database_path or query_runner must be provided")
-
-        if allowed_user_ids is None:
-            if control_store is None:
-                raise ValueError("QQ user ID in private reply allowlist cannot be empty")
-            self.allowed_user_ids: frozenset[str] = frozenset()
-        else:
-            self.allowed_user_ids = parse_positive_id_set(allowed_user_ids, label="QQ user ID in private reply allowlist")
         self._database_path = database_path
-        self._query_runner = query_runner
         self._timeout_seconds = timeout_seconds
         self._bot_nickname = bot_nickname.strip() or DEFAULT_BOT_NICKNAME
         self._control_store = control_store
         self._application: TrivaeApplication | None = None
-        self._in_flight_users: dict[str, object] = {}
+        self._in_flight: dict[str, object] = {}
         self._tasks: dict[asyncio.Task[None], tuple[OneBotWsActionClient, str | None, object | None]] = {}
 
     def _ensure_application(self) -> TrivaeApplication:
@@ -209,11 +197,11 @@ class OneBotPrivateReplyHandler:
 
     def cancel_for_client(self, action_client: OneBotWsActionClient) -> int:
         cancelled = 0
-        for task, (client, user_id, token) in list(self._tasks.items()):
+        for task, (client, key, token) in list(self._tasks.items()):
             if client is not action_client:
                 continue
-            if user_id is not None and token is not None and self._in_flight_users.get(user_id) is token:
-                self._in_flight_users.pop(user_id, None)
+            if key is not None and token is not None and self._in_flight.get(key) is token:
+                self._in_flight.pop(key, None)
             if not task.done():
                 task.cancel()
                 cancelled += 1
@@ -223,10 +211,97 @@ class OneBotPrivateReplyHandler:
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
-        self._in_flight_users.clear()
+        self._in_flight.clear()
         if self._application is not None:
             self._application.close()
             self._application = None
+
+    def _release_lock(self, key: str, token: object) -> None:
+        if self._in_flight.get(key) is token:
+            self._in_flight.pop(key, None)
+
+    def _spawn_task(
+        self,
+        coro: Coroutine[Any, Any, None],
+        action_client: OneBotWsActionClient,
+        *,
+        lock_key: str | None = None,
+        lock_token: object | None = None,
+    ) -> None:
+        try:
+            task: asyncio.Task[None] = asyncio.create_task(coro)
+        except Exception:
+            if lock_key is not None and lock_token is not None:
+                self._release_lock(lock_key, lock_token)
+            raise
+        self._tasks[task] = (action_client, lock_key, lock_token)
+        task.add_done_callback(lambda done: self._tasks.pop(done, None))
+
+    async def _execute_query_with_timeout(
+        self,
+        coro: Awaitable[str],
+        *,
+        log_prefix: str,
+        log_target: str,
+        event_subject: str,
+        detail: dict[str, Any],
+        error_reply: Callable[[Exception], str],
+        on_error: Callable[[], None] | None,
+    ) -> tuple[str, bool]:
+        try:
+            return await asyncio.wait_for(coro, timeout=self._timeout_seconds), False
+        except asyncio.TimeoutError:
+            if on_error is not None:
+                on_error()
+            logger.warning("%s_TIMEOUT %s", log_prefix, log_target)
+            if self._control_store is not None:
+                self._control_store.record_event(
+                    level="warning", category="onebot_reply", message=f"{event_subject}查询超时", detail=detail,
+                )
+            return "这次查询超时了，可以缩小时间范围或关键词再试一次。", True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if on_error is not None:
+                on_error()
+            logger.warning("%s_FAILED %s error=%s", log_prefix, log_target, type(exc).__name__)
+            if self._control_store is not None:
+                self._control_store.record_event(
+                    level="error",
+                    category="onebot_reply",
+                    message=f"{event_subject}查询失败：{type(exc).__name__}",
+                    detail={**detail, "error": type(exc).__name__},
+                )
+            return error_reply(exc), True
+
+
+class OneBotPrivateReplyHandler(_OneBotReplyBase):
+    def __init__(
+        self,
+        *,
+        allowed_user_ids: Collection[str] | None = None,
+        database_path: Path | None = None,
+        query_runner: QueryRunnerFn | None = None,
+        timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
+        bot_nickname: str = DEFAULT_BOT_NICKNAME,
+        control_store: RuntimeControlStore | None = None,
+    ) -> None:
+        if database_path is None and query_runner is None:
+            raise ValueError("Either database_path or query_runner must be provided")
+        if allowed_user_ids is None:
+            if control_store is None:
+                raise ValueError("QQ user ID in private reply allowlist cannot be empty")
+            self.allowed_user_ids: frozenset[str] = frozenset()
+        else:
+            self.allowed_user_ids = parse_positive_id_set(allowed_user_ids, label="QQ user ID in private reply allowlist")
+        super().__init__(
+            database_path=database_path,
+            timeout_seconds=timeout_seconds,
+            bot_nickname=bot_nickname,
+            control_store=control_store,
+        )
+        self._query_runner = query_runner
+        self._in_flight_users = self._in_flight
 
     def _effective_allowed_users(self) -> frozenset[str] | None:
         if self._control_store is None:
@@ -250,7 +325,8 @@ class OneBotPrivateReplyHandler:
             return None
         try:
             question = _extract_private_question(event)
-        except Exception:
+        except Exception as exc:
+            logger.warning("ONEBOT_PRIVATE_EXTRACT_FAILED user_id=%s error=%s", user_id, exc)
             return None
         if not question:
             return None
@@ -271,10 +347,8 @@ class OneBotPrivateReplyHandler:
         matched = self.matches_private_event(event)
         if matched is None:
             return False
-        if matched.user_id in self._in_flight_users:
-            busy_task = asyncio.create_task(self._send_busy_notice(action_client, matched.user_id))
-            self._tasks[busy_task] = (action_client, None, None)
-            busy_task.add_done_callback(lambda done: self._tasks.pop(done, None))
+        if matched.user_id in self._in_flight:
+            self._spawn_task(self._send_busy_notice(action_client, matched.user_id), action_client)
             return True
         if self._control_store is not None:
             cfg = self._control_store.read_config().onebot
@@ -295,23 +369,19 @@ class OneBotPrivateReplyHandler:
                 return False
 
         token = object()
-        self._in_flight_users[matched.user_id] = token
-        try:
-            task = asyncio.create_task(
-                self._handle_private_query(
-                    request=matched,
-                    action_client=action_client,
-                    lock_token=token,
-                    on_replied=on_replied,
-                    on_error=on_error,
-                )
-            )
-        except Exception:
-            if self._in_flight_users.get(matched.user_id) is token:
-                self._in_flight_users.pop(matched.user_id, None)
-            raise
-        self._tasks[task] = (action_client, matched.user_id, token)
-        task.add_done_callback(lambda done: self._tasks.pop(done, None))
+        self._in_flight[matched.user_id] = token
+        self._spawn_task(
+            self._handle_private_query(
+                request=matched,
+                action_client=action_client,
+                lock_token=token,
+                on_replied=on_replied,
+                on_error=on_error,
+            ),
+            action_client,
+            lock_key=matched.user_id,
+            lock_token=token,
+        )
         return True
 
     async def _run_query(self, request: PrivateQuestionRequest) -> str:
@@ -334,38 +404,16 @@ class OneBotPrivateReplyHandler:
         on_replied: Callable[[], None] | None,
         on_error: Callable[[], None] | None,
     ) -> None:
-        query_failed = False
         try:
-            try:
-                reply_text = await asyncio.wait_for(self._run_query(request), timeout=self._timeout_seconds)
-            except asyncio.TimeoutError:
-                query_failed = True
-                if on_error is not None:
-                    on_error()
-                logger.warning("ONEBOT_PRIVATE_REPLY_TIMEOUT user_id=%s", request.user_id)
-                if self._control_store is not None:
-                    self._control_store.record_event(
-                        level="warning",
-                        category="onebot_reply",
-                        message=f"私聊用户 {request.user_id} 查询超时",
-                        detail={"user_id": request.user_id},
-                    )
-                reply_text = "这次查询超时了，可以缩小时间范围或关键词再试一次。"
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                query_failed = True
-                if on_error is not None:
-                    on_error()
-                logger.warning("ONEBOT_PRIVATE_REPLY_FAILED user_id=%s error=%s", request.user_id, type(exc).__name__)
-                if self._control_store is not None:
-                    self._control_store.record_event(
-                        level="error",
-                        category="onebot_reply",
-                        message=f"私聊用户 {request.user_id} 查询失败：{type(exc).__name__}",
-                        detail={"user_id": request.user_id, "error": type(exc).__name__},
-                    )
-                reply_text = f"查询出错（{type(exc).__name__}），请稍后再试。"
+            reply_text, query_failed = await self._execute_query_with_timeout(
+                self._run_query(request),
+                log_prefix="ONEBOT_PRIVATE_REPLY",
+                log_target=f"user_id={request.user_id}",
+                event_subject=f"私聊用户 {request.user_id} ",
+                detail={"user_id": request.user_id},
+                error_reply=lambda exc: f"查询出错（{type(exc).__name__}），请稍后再试。",
+                on_error=on_error,
+            )
 
             nodes = build_forward_nodes(
                 answer=reply_text,
@@ -395,8 +443,7 @@ class OneBotPrivateReplyHandler:
                     len(reply_text),
                 )
         finally:
-            if self._in_flight_users.get(request.user_id) is lock_token:
-                self._in_flight_users.pop(request.user_id, None)
+            self._release_lock(request.user_id, lock_token)
 
     @staticmethod
     async def _send_busy_notice(action_client: OneBotWsActionClient, user_id: str) -> None:

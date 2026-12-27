@@ -253,35 +253,30 @@ class SQLiteConversationStore:
             )
             return self._load_conversation(conversation_id)
 
-    def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
+    def _update_column(self, conversation_id: str, column: str, value: str | None, error_message: str) -> Conversation:
         with self._lock:
             self._ensure_open()
             normalized_id = self._normalize_identity(conversation_id, "conversation_id")
-            if not isinstance(title, str) or not title.strip():
-                raise ConversationPersistenceError("conversation title must be a non-empty string")
-            normalized_title = title.strip()[:MAX_TITLE_OVERRIDE_CHARS]
-            with self._transaction("conversation rename failed"):
+            with self._transaction(error_message):
                 cursor = self.connection.execute(
-                    "UPDATE conversations SET title_override = ? WHERE conversation_id = ?",
-                    (normalized_title, normalized_id),
+                    f"UPDATE conversations SET {column} = ? WHERE conversation_id = ?",
+                    (value, normalized_id),
                 )
             if cursor.rowcount == 0:
                 raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
             return self._load_conversation(normalized_id)
 
+    def rename_conversation(self, conversation_id: str, title: str) -> Conversation:
+        if not isinstance(title, str) or not title.strip():
+            raise ConversationPersistenceError("conversation title must be a non-empty string")
+        return self._update_column(
+            conversation_id, "title_override", title.strip()[:MAX_TITLE_OVERRIDE_CHARS], "conversation rename failed"
+        )
+
     def set_archived(self, conversation_id: str, archived: bool) -> Conversation:
-        with self._lock:
-            self._ensure_open()
-            normalized_id = self._normalize_identity(conversation_id, "conversation_id")
-            archived_at = utc_now() if archived else None
-            with self._transaction("conversation archive update failed"):
-                cursor = self.connection.execute(
-                    "UPDATE conversations SET archived_at = ? WHERE conversation_id = ?",
-                    (archived_at, normalized_id),
-                )
-            if cursor.rowcount == 0:
-                raise ConversationNotFoundError(f"conversation not found: {normalized_id}")
-            return self._load_conversation(normalized_id)
+        return self._update_column(
+            conversation_id, "archived_at", utc_now() if archived else None, "conversation archive update failed"
+        )
 
     def delete_conversation(self, conversation_id: str) -> None:
         self._ensure_open()

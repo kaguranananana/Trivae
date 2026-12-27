@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useEventListener } from '@vueuse/core'
 import type { AssistantItem, ProcessBlock } from '@/stores/chat'
 import type { FollowUpQuote, SourceInspectionTarget } from '@/types/contracts'
 import {
@@ -14,7 +13,9 @@ import BlockThinking from '@/components/chat/BlockThinking.vue'
 import BlockTool from '@/components/chat/BlockTool.vue'
 import SourcesBlock from '@/components/chat/SourcesBlock.vue'
 import TraceFooter from '@/components/chat/TraceFooter.vue'
-import { api } from '@/api/client'
+import { api, resolveAssistantOrdinal } from '@/api/client'
+import { errorMessage } from '@/api/http'
+import { useSelectionQuote } from '@/composables/useSelectionQuote'
 import {
   extractInlineCitationIndices,
   renderMarkdown,
@@ -171,110 +172,12 @@ function handleAnswerClick(event: MouseEvent): void {
   }
 }
 
-// ---------- 划词引用追问浮层（静默可用，不渲染教程提示） ----------
-const selectionPopover = ref<{
-  top: number
-  left: number
-  quote: FollowUpQuote
-} | null>(null)
-
-function extractIndicesFromRange(range: Range): number[] {
-  const indices: number[] = []
-  const container = answerContainer.value
-  if (!container) return indices
-
-  const addIndex = (idx: number): void => {
-    if (Number.isInteger(idx) && idx > 0 && !indices.includes(idx)) indices.push(idx)
-  }
-
-  const collectBadgesIn = (root: HTMLElement): boolean => {
-    let found = false
-    for (const btn of root.querySelectorAll<HTMLButtonElement>('button[data-cite-index]')) {
-      try {
-        if (range.intersectsNode(btn)) {
-          addIndex(Number(btn.dataset.citeIndex))
-          found = true
-        }
-      } catch {
-        // 某些 DOM 节点不可相交测试时忽略。
-      }
-    }
-    return found
-  }
-
-  const blocks = props.item.answerBlocks
-  if (blocks?.length) {
-    const blockMap = new Map(blocks.map((b) => [b.block_id, b.source_indices]))
-    for (const blockEl of container.querySelectorAll<HTMLElement>('section.answer-block[data-block-id]')) {
-      try {
-        if (!range.intersectsNode(blockEl)) continue
-      } catch {
-        continue
-      }
-      if (!collectBadgesIn(blockEl)) {
-        const bound = blockEl.dataset.blockId ? blockMap.get(blockEl.dataset.blockId) : undefined
-        if (bound) bound.forEach(addIndex)
-      }
-    }
-    return indices
-  }
-
-  if (collectBadgesIn(container)) return indices
-  return props.item.sources.slice(0, 5).map((s) => s.index)
-}
-
-function updateSelectionPopover(): void {
-  if (!followUpEnabled.value || !answerContainer.value || !turnEl.value) {
-    selectionPopover.value = null
-    return
-  }
-  const selection = window.getSelection()
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
-    selectionPopover.value = null
-    return
-  }
-  const range = selection.getRangeAt(0)
-  if (!answerContainer.value.contains(range.commonAncestorContainer)) {
-    selectionPopover.value = null
-    return
-  }
-  const rawText = selection.toString().replace(/\s+/g, ' ').trim()
-  if (rawText.length < 2) {
-    selectionPopover.value = null
-    return
-  }
-  const turnRect = turnEl.value.getBoundingClientRect()
-  const rangeRect = range.getBoundingClientRect()
-  if (rangeRect.width === 0 && rangeRect.height === 0) {
-    selectionPopover.value = null
-    return
-  }
-  const top = Math.max(0, rangeRect.top - turnRect.top - 40)
-  const centerLeft = rangeRect.left - turnRect.left + rangeRect.width / 2
-  const left = Math.max(64, Math.min(turnRect.width - 64, centerLeft))
-  selectionPopover.value = {
-    top,
-    left,
-    quote: {
-      text: rawText.slice(0, 1200),
-      sourceMessageOrdinal: props.item.messageOrdinal,
-      sourceIndices: extractIndicesFromRange(range).slice(0, 10),
-    },
-  }
-}
-
-function triggerSelectionQuote(): void {
-  const payload = selectionPopover.value?.quote
-  if (!payload) return
-  selectionPopover.value = null
-  window.getSelection()?.removeAllRanges()
-  emit('quote-followup', payload)
-}
-
-useEventListener(document, 'selectionchange', () => {
-  if (!selectionPopover.value) return
-  const selection = window.getSelection()
-  if (!selection || selection.isCollapsed) selectionPopover.value = null
+const { selectionPopover, updateSelectionPopover, triggerSelectionQuote } = useSelectionQuote({
+  turnEl,
+  answerContainer,
+  enabled: followUpEnabled,
+  getItem: () => props.item,
+  onQuote: (payload) => emit('quote-followup', payload),
 })
 
 const limitations = computed(() =>
@@ -305,7 +208,7 @@ async function copyAnswer(): Promise<void> {
     await navigator.clipboard.writeText(stripInlineCitations(props.item.answer))
     copied.value = true
   } catch (error) {
-    copyError.value = `复制失败：${error instanceof Error ? error.message : String(error)}`
+    copyError.value = `复制失败：${errorMessage(error)}`
   }
 }
 
@@ -320,10 +223,7 @@ async function resolveFullSourceContents(): Promise<Map<number, CopyableSourceCo
   }
   let ordinal = props.item.messageOrdinal
   if (ordinal === undefined && props.item.traceId) {
-    const conversation = await api.conversation(props.conversationId)
-    ordinal = conversation.messages.find(
-      (msg) => msg.role === 'assistant' && msg.trace_id === props.item.traceId,
-    )?.ordinal
+    ordinal = await resolveAssistantOrdinal(props.conversationId, props.item.traceId, ordinal)
   }
   if (ordinal === undefined) return map
   const response = await api.sourceMessages(props.conversationId, ordinal)
@@ -356,7 +256,7 @@ async function copyAnswerWithSources(): Promise<void> {
     await navigator.clipboard.writeText(payload)
     copiedWithSources.value = true
   } catch (error) {
-    copyError.value = `复制失败：${error instanceof Error ? error.message : String(error)}`
+    copyError.value = `复制失败：${errorMessage(error)}`
   } finally {
     copyingWithSources.value = false
   }
@@ -492,10 +392,7 @@ const statusLabel = computed(() => {
     </div>
 
     <div v-if="statusLabel" class="turn-status-row">
-      <span>
-        {{ statusLabel }}
-        <span v-if="item.interrupted">（页面刷新导致执行中断）</span>
-      </span>
+      <span>{{ statusLabel }}</span>
       <button v-if="canRetry" type="button" class="retry-inline-btn" @click="emit('retry')">重试</button>
     </div>
 

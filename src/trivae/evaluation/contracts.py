@@ -1,25 +1,46 @@
 from __future__ import annotations
 
-import json
-import sqlite3
-from dataclasses import dataclass, field, fields
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence, cast
 
 from trivae.capabilities.contracts import ExecutionScope
-from trivae.query.evidence import scope_snapshot
 
-from .quality import QUALITY_AXES
+from .schema_utils import (
+    MAX_EVALUATION_ITEMS,
+    MAX_EVALUATION_TEXT_CHARS,
+    EvaluationContractError,
+    EvaluationSnapshotError,
+    _ContractBase,
+    _is_int,
+    _json_safe,
+    _JSONMapping,
+    _mapping,
+    _optional_text,
+    _pick,
+    _read_json_file,
+    _require,
+    _require_array,
+    _require_positive_int,
+    _serialize_dataclass,
+    _set_texts,
+    _text,
+    _texts,
+    _write_json_file,
+    scope_from_dict,
+    scope_identity,
+    utc_now,
+)
 
-
-class EvaluationContractError(ValueError):
-    pass
-
-
-class EvaluationSnapshotError(EvaluationContractError):
-    pass
-
+QUALITY_AXES = (
+    "retrieval_recall",
+    "evidence_coverage",
+    "citation_validity",
+    "claim_evidence_entailment",
+    "enumeration_completeness",
+    "overclaim_unsupported_inference",
+    "user_facing_readability",
+)
 
 AnnotationCompleteness = Literal["exhaustive", "partial", "unknown"]
 SnapshotStatus = Literal["available", "invalid", "restricted", "unavailable"]
@@ -31,177 +52,7 @@ CheckSeverity = Literal["hard", "diagnostic"]
 ReviewType = Literal["human", "model_assisted"]
 ComparisonStatus = Literal["pending_review", "reviewed", "inconclusive", "invalid"]
 
-MAX_EVALUATION_TEXT_CHARS = 4_000
-MAX_EVALUATION_ITEMS = 200
 ADJUDICATION_PRIORITIES = ("high", "medium", "low", "none")
-
-
-class _JSONMapping(dict[str, Any]):
-    def get(self, key: str, default: Any = None) -> Any:
-        return super().get(key, default)
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
-def _text(value: object, field_name: str, *, max_chars: int | None = MAX_EVALUATION_TEXT_CHARS) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise EvaluationContractError(f"{field_name} must be a non-empty string")
-    normalized = value.strip()
-    if max_chars is not None and len(normalized) > max_chars:
-        raise EvaluationContractError(f"{field_name} exceeds {max_chars} characters")
-    return normalized
-
-
-def _optional_text(value: object, field_name: str, *, max_chars: int | None = MAX_EVALUATION_TEXT_CHARS) -> str | None:
-    return None if value is None else _text(value, field_name, max_chars=max_chars)
-
-
-def _texts(values: Sequence[str], field_name: str) -> tuple[str, ...]:
-    if isinstance(values, str) or not isinstance(values, (tuple, list)):
-        raise EvaluationContractError(f"{field_name} must be an array of strings")
-    return tuple(dict.fromkeys(_text(value, field_name) for value in values))
-
-
-def _json_safe(value: object, field_name: str = "value", depth: int = 0) -> None:
-    if depth > 8:
-        raise EvaluationContractError(f"{field_name} exceeds JSON nesting bound")
-    if value is None or isinstance(value, (str, bool, int, float)):
-        if isinstance(value, str) and len(value) > MAX_EVALUATION_TEXT_CHARS:
-            raise EvaluationContractError(f"{field_name} exceeds {MAX_EVALUATION_TEXT_CHARS} characters")
-        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
-            raise EvaluationContractError(f"{field_name} must contain finite numbers")
-        return
-    if isinstance(value, Mapping):
-        if len(value) > MAX_EVALUATION_ITEMS:
-            raise EvaluationContractError(f"{field_name} contains too many object fields")
-        for key, nested in value.items():
-            if not isinstance(key, str) or not key:
-                raise EvaluationContractError(f"{field_name} contains an invalid object key")
-            _json_safe(nested, f"{field_name}.{key}", depth + 1)
-        return
-    if isinstance(value, (tuple, list)):
-        if len(value) > MAX_EVALUATION_ITEMS:
-            raise EvaluationContractError(f"{field_name} contains too many array items")
-        for index, nested in enumerate(value):
-            _json_safe(nested, f"{field_name}[{index}]", depth + 1)
-        return
-    raise EvaluationContractError(f"{field_name} contains unsupported value type {type(value).__name__}")
-
-
-def _mapping(value: object, field_name: str) -> _JSONMapping:
-    if not isinstance(value, Mapping):
-        raise EvaluationContractError(f"{field_name} must be an object")
-    _json_safe(value, field_name)
-    return _JSONMapping(value)
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise EvaluationContractError(message)
-
-
-def _is_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _require_positive_int(value: object, message: str) -> None:
-    _require(_is_int(value) and cast(int, value) > 0, message)
-
-
-def _require_array(value: object, message: str) -> Sequence[Any]:
-    if not isinstance(value, (list, tuple)):
-        raise EvaluationContractError(message)
-    return value
-
-
-def _set_texts(obj: object, names: Sequence[str], *, prefix: str = "") -> None:
-    for name in names:
-        object.__setattr__(obj, name, _text(getattr(obj, name), f"{prefix}{name}"))
-
-
-def _set_optional_texts(obj: object, names: Sequence[str], *, prefix: str = "") -> None:
-    for name in names:
-        object.__setattr__(obj, name, _optional_text(getattr(obj, name), f"{prefix}{name}"))
-
-
-def _set_mappings(obj: object, names: Sequence[str], *, prefix: str = "") -> None:
-    for name in names:
-        object.__setattr__(obj, name, _mapping(getattr(obj, name), f"{prefix}{name}"))
-
-
-def _pick(
-    payload: _JSONMapping,
-    keys: Sequence[str],
-    defaults: Mapping[str, Any] = {},
-    *,
-    tuples: Sequence[str] = (),
-) -> dict[str, Any]:
-    out = {k: payload.get(k, defaults[k]) if k in defaults else payload.get(k) for k in keys}
-    for k in tuples:
-        raw = out[k]
-        out[k] = tuple(raw) if isinstance(raw, list) else raw
-    return out
-
-
-def _read_json_file(path: Path, label: str) -> object:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise EvaluationContractError(f"{label} cannot be read: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise EvaluationContractError(f"{label} is not valid JSON: {path}") from exc
-
-
-def _write_json_file(path: Path, payload: Mapping[str, object], *, sort_keys: bool = True) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=sort_keys, indent=2) + "\n", encoding="utf-8")
-
-
-def _serialize_value(value: object) -> object:
-    if isinstance(value, ExecutionScope):
-        return scope_snapshot(value)
-    if hasattr(value, "to_dict") and callable(value.to_dict):
-        return value.to_dict()
-    if isinstance(value, Mapping):
-        return {k: _serialize_value(v) for k, v in value.items()}
-    if isinstance(value, tuple):
-        return [_serialize_value(item) for item in value]
-    return value
-
-
-def _serialize_dataclass(
-    obj: Any, *, renames: Mapping[str, str] = {}, omit_none: Sequence[str] = ()
-) -> dict[str, object]:
-    return {
-        renames.get(item.name, item.name): _serialize_value(val)
-        for item in fields(obj)
-        for val in (getattr(obj, item.name),)
-        if not (val is None and item.name in omit_none)
-    }
-
-
-class _ContractBase:
-    def to_dict(self) -> dict[str, object]:
-        return _serialize_dataclass(self)
-
-
-def scope_identity(scope: ExecutionScope) -> str:
-    _require(isinstance(scope, ExecutionScope), "scope must be an ExecutionScope")
-    return json.dumps(scope_snapshot(scope), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def scope_from_dict(value: object) -> ExecutionScope:
-    payload = _mapping(value, "data_access_scope")
-    sessions = payload.get("allowed_session_ids")
-    _require(sessions is None or isinstance(sessions, (list, tuple)), "data_access_scope.allowed_session_ids must be an array or null")
-    return ExecutionScope(
-        allowed_session_ids=None if sessions is None else tuple(sessions),
-        start_timestamp=payload.get("start_timestamp"),
-        end_timestamp=payload.get("end_timestamp"),
-        max_results=payload.get("max_results", 20),
-    )
 
 
 @dataclass(frozen=True)
@@ -341,68 +192,9 @@ class DatasetSnapshot(_ContractBase):
     def from_database(
         cls, database_path: Path, *, status: SnapshotStatus = "available", created_at: str | None = None
     ) -> DatasetSnapshot:
-        if status != "available":
-            raise EvaluationSnapshotError("database snapshot inspection requires status=available")
-        resolved = database_path.resolve()
-        if not resolved.exists():
-            raise EvaluationSnapshotError(f"canonical database is unavailable: {database_path}")
-        try:
-            connection = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
-            connection.row_factory = sqlite3.Row
-        except sqlite3.Error as exc:
-            raise EvaluationSnapshotError("canonical database cannot be opened read-only") from exc
-        try:
-            tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-            missing = sorted({"sources", "messages", "import_batches"} - tables)
-            if missing:
-                raise EvaluationSnapshotError(f"canonical schema is incomplete: missing {missing!r}")
-            cols = ("source_id", "file_name", "adapter", "format_version", "platform", "external_chat_id")
-            source_rows = connection.execute(f"SELECT {', '.join(cols)} FROM sources ORDER BY source_id").fetchall()
-            sources = [{col: row[col] for col in cols} for row in source_rows]
-            count_row = connection.execute(
-                "SELECT COUNT(*) AS message_count, MIN(timestamp) AS first_timestamp, MAX(timestamp) AS last_timestamp FROM messages"
-            ).fetchone()
-            if count_row is None:
-                raise EvaluationSnapshotError("canonical message aggregate returned no row")
-            lexical_present = "messages_fts" in tables
-            lexical_count = None
-            if lexical_present:
-                lexical_row = connection.execute("SELECT COUNT(*) AS count FROM messages_fts").fetchone()
-                if lexical_row is None:
-                    raise EvaluationSnapshotError("lexical index count returned no row")
-                lexical_count = int(lexical_row["count"])
-            manifest: dict[str, object] = {
-                "schema_version": "canonical-m1-v1",
-                "sources": sources,
-                "message_count": int(count_row["message_count"]),
-                "first_timestamp": count_row["first_timestamp"],
-                "last_timestamp": count_row["last_timestamp"],
-                "lexical_index": {"present": lexical_present, "message_count": lexical_count},
-            }
-        except sqlite3.Error as exc:
-            raise EvaluationSnapshotError("canonical snapshot query failed") from exc
-        finally:
-            connection.close()
+        from .frozen_data import inspect_database_snapshot
 
-        source_identity = json.dumps(sources, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        deterministic_fingerprint = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        first_ts = cast(int | None, manifest["first_timestamp"])
-        last_ts = cast(int | None, manifest["last_timestamp"])
-        return cls(
-            snapshot_id=(
-                f"snapshot-v1:messages={manifest['message_count']}:first={first_ts}:last={last_ts}:"
-                f"sources={len(sources)}:lexical={manifest['lexical_index']}"
-            ),
-            canonical_database_identity=f"sqlite-canonical-v1:sources={source_identity}",
-            schema_version="canonical-m1-v1",
-            source_identity=source_identity,
-            message_count=cast(int, manifest["message_count"]),
-            relevant_time_range=(None if first_ts is None else int(first_ts), None if last_ts is None else int(last_ts)),
-            deterministic_fingerprint=deterministic_fingerprint,
-            created_at=created_at or utc_now(),
-            status="available",
-            manifest=manifest,
-        )
+        return cls(**inspect_database_snapshot(database_path, status=status, created_at=created_at))
 
     @classmethod
     def from_dict(cls, value: object) -> DatasetSnapshot:
@@ -635,234 +427,46 @@ def select_suite_references(suite: EvaluationSuite, identities: Sequence[str] | 
     return tuple(reference for reference in suite.case_references if reference.identity in chosen)
 
 
-@dataclass(frozen=True)
-class DeterministicCheck(_ContractBase):
-    name: str
-    status: CheckStatus
-    severity: CheckSeverity
-    message: str
-    evidence_references: tuple[str, ...] = ()
+from .run_contracts import (  # noqa: E402
+    DeterministicCheck,
+    EvaluationResult,
+    EvaluationReview,
+    EvaluationRun,
+    PairedComparison,
+)
 
-    def __post_init__(self) -> None:
-        _set_texts(self, ("name", "message"), prefix="check ")
-        _require(self.status in ("passed", "failed", "degraded", "not_applicable", "unknown"), "check status is invalid")
-        _require(self.severity in ("hard", "diagnostic"), "check severity is invalid")
-        object.__setattr__(self, "evidence_references", _texts(self.evidence_references, "check evidence_references"))
-
-    @classmethod
-    def from_dict(cls, value: object) -> DeterministicCheck:
-        payload = _mapping(value, "deterministic_check")
-        return cls(
-            **_pick(
-                payload,
-                ("name", "status", "severity", "message", "evidence_references"),
-                {"evidence_references": ()},
-                tuples=("evidence_references",),
-            )
-        )
-
-
-@dataclass(frozen=True)
-class EvaluationRun(_ContractBase):
-    run_id: str
-    case_id: str
-    case_version: int
-    suite_id: str
-    suite_version: int
-    snapshot_id: str
-    scope_identity: str
-    variant_id: str
-    query_request_id: str
-    query_request: Mapping[str, object]
-    terminal_status: str
-    query_result: Mapping[str, object] | None
-    answer_artifact_reference: str | None
-    trace_id: str | None
-    deterministic_checks: tuple[DeterministicCheck, ...]
-    operational_measurements: Mapping[str, object]
-    started_at: str
-    completed_at: str
-    execution_override: Mapping[str, object]
-    exception_type: str | None = None
-    exception_message: str | None = None
-
-    def __post_init__(self) -> None:
-        _set_texts(
-            self,
-            ("run_id", "case_id", "suite_id", "snapshot_id", "scope_identity", "variant_id", "query_request_id", "terminal_status", "started_at", "completed_at"),
-        )
-        for name in ("case_version", "suite_version"):
-            _require_positive_int(getattr(self, name), f"{name} must be a positive integer")
-        _set_mappings(self, ("query_request", "operational_measurements", "execution_override"))
-        if self.query_result is not None:
-            object.__setattr__(self, "query_result", _mapping(self.query_result, "query_result"))
-        _set_optional_texts(self, ("answer_artifact_reference", "trace_id", "exception_type", "exception_message"))
-        _require(
-            isinstance(self.deterministic_checks, tuple) and all(isinstance(item, DeterministicCheck) for item in self.deterministic_checks),
-            "deterministic_checks contains an invalid item",
-        )
-
-    @property
-    def has_hard_failure(self) -> bool:
-        return any(item.severity == "hard" and item.status == "failed" for item in self.deterministic_checks)
-
-    @classmethod
-    def from_dict(cls, value: object) -> EvaluationRun:
-        payload = _mapping(value, "evaluation_run")
-        checks = _require_array(payload.get("deterministic_checks", ()), "evaluation_run.deterministic_checks must be an array")
-        return cls(
-            **_pick(
-                payload,
-                (
-                    "run_id", "case_id", "case_version", "suite_id", "suite_version", "snapshot_id",
-                    "scope_identity", "variant_id", "query_request_id", "query_request", "terminal_status",
-                    "query_result", "answer_artifact_reference", "trace_id", "operational_measurements",
-                    "started_at", "completed_at", "execution_override", "exception_type", "exception_message",
-                ),
-                {"operational_measurements": {}, "execution_override": {}},
-            ),
-            deterministic_checks=tuple(DeterministicCheck.from_dict(item) for item in checks),
-        )
-
-
-@dataclass(frozen=True)
-class EvaluationResult(_ContractBase):
-    result_id: str
-    run_id: str
-    status: Literal["passed", "failed", "blocked", "not_reviewed"]
-    quality_axes: Mapping[str, object]
-    diagnosability: Mapping[str, object]
-    operational_measurements: Mapping[str, object]
-    review_ids: tuple[str, ...] = ()
-    notes: str | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "result_id", _text(self.result_id, "result_id"))
-        object.__setattr__(self, "run_id", _text(self.run_id, "result run_id"))
-        _require(self.status in ("passed", "failed", "blocked", "not_reviewed"), "evaluation result status is invalid")
-        _set_mappings(self, ("quality_axes", "diagnosability"))
-        object.__setattr__(self, "operational_measurements", _mapping(self.operational_measurements, "result operational_measurements"))
-        object.__setattr__(self, "review_ids", _texts(self.review_ids, "result review_ids"))
-        object.__setattr__(self, "notes", _optional_text(self.notes, "result notes"))
-
-    @classmethod
-    def from_dict(cls, value: object) -> EvaluationResult:
-        payload = _mapping(value, "evaluation_result")
-        return cls(
-            **_pick(
-                payload,
-                ("result_id", "run_id", "status", "quality_axes", "diagnosability", "operational_measurements", "review_ids", "notes"),
-                {"quality_axes": {}, "diagnosability": {}, "operational_measurements": {}, "review_ids": ()},
-                tuples=("review_ids",),
-            )
-        )
-
-
-@dataclass(frozen=True)
-class EvaluationReview:
-    review_id: str
-    run_id: str
-    reviewer_type: ReviewType
-    rubric_version: str
-    quality_axes: Mapping[str, Mapping[str, object]]
-    confidence: float | None
-    notes: str | None
-    disagreement: str | None
-    needs_adjudication: bool
-    created_at: str
-    comparison_id: str | None = None
-    diagnostics: tuple[Mapping[str, object], ...] = ()
-    adjudication_priority: str | None = None
-
-    def __post_init__(self) -> None:
-        _set_texts(self, ("review_id", "run_id", "rubric_version", "created_at"))
-        _require(self.reviewer_type in ("human", "model_assisted"), "reviewer_type is invalid")
-        _require(isinstance(self.quality_axes, Mapping) and bool(self.quality_axes), "review quality_axes must not be empty")
-        for axis, assessment in self.quality_axes.items():
-            _text(axis, "quality axis")
-            _mapping(assessment, f"quality_axes.{axis}")
-        _require(
-            self.confidence is None or (not isinstance(self.confidence, bool) and isinstance(self.confidence, (int, float)) and 0 <= self.confidence <= 1),
-            "review confidence must be between 0 and 1",
-        )
-        _require(isinstance(self.needs_adjudication, bool), "needs_adjudication must be boolean")
-        _require(self.adjudication_priority is None or self.adjudication_priority in ADJUDICATION_PRIORITIES, "adjudication_priority is invalid")
-        _require(isinstance(self.diagnostics, tuple), "review diagnostics must be a tuple")
-        object.__setattr__(self, "diagnostics", tuple(_mapping(item, "review diagnostic") for item in self.diagnostics))
-        _set_optional_texts(self, ("notes", "disagreement", "comparison_id"), prefix="review ")
-
-    def to_dict(self) -> dict[str, object]:
-        return _serialize_dataclass(self, omit_none=("adjudication_priority",))
-
-    @classmethod
-    def from_dict(cls, value: object) -> EvaluationReview:
-        payload = _mapping(value, "evaluation_review")
-        axes = payload.get("quality_axes", {})
-        _require(isinstance(axes, Mapping), "review quality_axes must be an object")
-        return cls(
-            **_pick(
-                payload,
-                ("review_id", "run_id", "reviewer_type", "rubric_version", "confidence", "notes", "disagreement", "needs_adjudication", "created_at", "comparison_id", "adjudication_priority"),
-                {"needs_adjudication": False},
-            ),
-            quality_axes={str(key): _mapping(item, f"quality_axes.{key}") for key, item in axes.items()},
-            diagnostics=tuple(_mapping(item, "review diagnostic") for item in payload.get("diagnostics", ())),
-        )
-
-
-@dataclass(frozen=True)
-class PairedComparison(_ContractBase):
-    comparison_id: str
-    case_id: str
-    case_version: int
-    snapshot_id: str
-    scope_identity: str
-    baseline_variant_id: str
-    candidate_variant_id: str
-    baseline_run_ids: tuple[str, ...]
-    candidate_run_ids: tuple[str, ...]
-    variant_diff: Mapping[str, object]
-    randomization_seed: str
-    blind_order: tuple[Literal["A", "B"], ...]
-    blind_assignment: Mapping[str, str] = field(default_factory=dict)
-    status: ComparisonStatus = "pending_review"
-    operational_diff: Mapping[str, object] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        _set_texts(
-            self,
-            ("comparison_id", "case_id", "snapshot_id", "scope_identity", "baseline_variant_id", "candidate_variant_id", "randomization_seed"),
-        )
-        _require(self.baseline_variant_id != self.candidate_variant_id, "baseline and candidate variants must differ")
-        _require_positive_int(self.case_version, "comparison case_version must be a positive integer")
-        for name in ("baseline_run_ids", "candidate_run_ids"):
-            values = getattr(self, name)
-            _require(isinstance(values, tuple) and bool(values) and all(isinstance(item, str) and bool(item) for item in values), f"comparison {name} must contain run IDs")
-        _set_mappings(self, ("variant_diff", "operational_diff"), prefix="comparison ")
-        _require(len(self.blind_order) == 2 and set(self.blind_order) == {"A", "B"}, "blind_order must contain A and B exactly once")
-        assignment = _mapping(self.blind_assignment, "comparison blind_assignment")
-        valid_assignments = (
-            {"A": self.baseline_variant_id, "B": self.candidate_variant_id},
-            {"A": self.candidate_variant_id, "B": self.baseline_variant_id},
-        )
-        _require(not assignment or assignment in valid_assignments, "blind_assignment must map A/B to baseline and candidate variants")
-        object.__setattr__(self, "blind_assignment", assignment)
-        _require(self.status in ("pending_review", "reviewed", "inconclusive", "invalid"), "comparison status is invalid")
-
-    @classmethod
-    def from_dict(cls, value: object) -> PairedComparison:
-        payload = _mapping(value, "paired_comparison")
-        order = _require_array(payload.get("blind_order", ()), "paired_comparison.blind_order must be an array")
-        return cls(
-            **_pick(
-                payload,
-                (
-                    "comparison_id", "case_id", "case_version", "snapshot_id", "scope_identity",
-                    "baseline_variant_id", "candidate_variant_id", "baseline_run_ids", "candidate_run_ids",
-                    "variant_diff", "randomization_seed", "blind_assignment", "status", "operational_diff",
-                ),
-                {"baseline_run_ids": (), "candidate_run_ids": (), "variant_diff": {}, "blind_assignment": {}, "status": "pending_review", "operational_diff": {}},
-                tuples=("baseline_run_ids", "candidate_run_ids"),
-            ),
-            blind_order=tuple(order),
-        )
+__all__ = [
+    "ADJUDICATION_PRIORITIES",
+    "AnnotationCompleteness",
+    "CaseProvenance",
+    "CaseReference",
+    "CheckSeverity",
+    "CheckStatus",
+    "ComparisonStatus",
+    "DatasetSnapshot",
+    "DeterministicCheck",
+    "EvaluationCaseBundle",
+    "EvaluationContractError",
+    "EvaluationResult",
+    "EvaluationReview",
+    "EvaluationRun",
+    "EvaluationSnapshotError",
+    "EvaluationSuite",
+    "MAX_EVALUATION_ITEMS",
+    "MAX_EVALUATION_TEXT_CHARS",
+    "PairedComparison",
+    "QUALITY_AXES",
+    "ReferenceEvidence",
+    "ReferenceFinding",
+    "ReferenceProvenance",
+    "ReferenceRelation",
+    "ReferenceSourceType",
+    "ReviewPolicy",
+    "ReviewType",
+    "SnapshotStatus",
+    "SuiteKind",
+    "scope_from_dict",
+    "scope_identity",
+    "select_suite_references",
+    "utc_now",
+]

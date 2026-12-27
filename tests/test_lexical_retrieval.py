@@ -147,3 +147,48 @@ class LexicalRetrievalTests(_LexicalRetrievalFixture, unittest.TestCase):
             )
         self.assertEqual(result.total_hits, 2)
         self.assertEqual({message.normalized_content for message in result.expanded_messages}, set(texts[2:]))
+
+    def test_context_expander_direct_hits_fill_capacity_and_bound_source_hits(self) -> None:
+        from trivae.config.limits import MAX_AUTOMATIC_CONTEXT_SOURCE_HITS
+        from trivae.retrieval.context import ContextExpander
+        from trivae.retrieval.structured import MessageHit, MessageProjection
+
+        def _msg(index: int) -> MessageProjection:
+            return MessageProjection(
+                internal_message_id=f"qq:budget:m{index}",
+                session_id="qq:budget",
+                source_message_id=f"source-{index}",
+                sender_user_id="user-1",
+                sender_platform_id=None,
+                sender_uin=None,
+                sender_name="Alice",
+                timestamp=1_700_000_000_000 + index,
+                seq=index,
+                message_type="text",
+                normalized_content=f"resource {index}",
+                reply_to_source_message_id=None,
+                recalled=False,
+                system=False,
+                session_display="Budget Fixture",
+            )
+
+        class _ContextRepo:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def read_message_context(self, session_id, internal_message_id, before, after):
+                self.calls.append(internal_message_id)
+                return (_msg(int(internal_message_id.rsplit("m", 1)[1])),)
+
+        repo_full = _ContextRepo()
+        full_hits = tuple(MessageHit(_msg(i), ("inventory",), 1.0, "test") for i in range(100))
+        res_full = ContextExpander(repo_full).expand(full_hits, before=2, after=2, limit=100)  # type: ignore[arg-type]
+        self.assertEqual(repo_full.calls, [])
+        self.assertEqual(res_full.primary_message_ids, tuple(h.message.internal_message_id for h in full_hits))
+
+        repo_bounded = _ContextRepo()
+        bounded_hits = tuple(MessageHit(_msg(i), ("inventory",), 1.0, "test") for i in range(30))
+        res_bounded = ContextExpander(repo_bounded).expand(bounded_hits, before=1, after=1, limit=100)  # type: ignore[arg-type]
+        self.assertEqual(len(repo_bounded.calls), MAX_AUTOMATIC_CONTEXT_SOURCE_HITS)
+        self.assertEqual(res_bounded.context_source_hits, 20)
+        self.assertTrue(res_bounded.truncated)

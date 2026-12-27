@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from itertools import chain
 from time import perf_counter
+from typing import TYPE_CHECKING
 
 from trivae.retrieval.semantic.chunking import (
     DEFAULT_SEMANTIC_CHUNK_CONFIG,
@@ -20,11 +21,13 @@ from trivae.retrieval.semantic.contracts import (
     SemanticIndexStale,
     SemanticIndexStatus,
     SemanticIndexStorageError,
-    SemanticIndexStore,
     SemanticMessage,
 )
 from trivae.retrieval.semantic.lock import probe_semantic_lock_busy, semantic_write_lock
 from trivae.retrieval.structured import CanonicalReadRepository, MessageQuery, ScopeFilters
+
+if TYPE_CHECKING:
+    from trivae.retrieval.semantic.index import SQLiteSemanticIndex
 
 _LONG_INPUT_ISOLATION_CHARS = 2048
 
@@ -38,22 +41,29 @@ class _PendingParent:
     forwarded: bool
 
 
-@dataclass(frozen=True)
-class _PendingBuildStats:
-    processed_message_count: int
-    processed_forwarded_message_count: int
-    embedding_count: int
-    reused_chunk_count: int
-    embedding_batch_count: int
-    embedding_elapsed_ms: float
-    index_write_elapsed_ms: float
+@dataclass
+class _BuildAccumulator:
+    processed: int = 0
+    processed_forwarded: int = 0
+    eligible: int = 0
+    void: int = 0
+    eligible_forwarded: int = 0
+    void_forwarded: int = 0
+    parent_count: int = 0
+    chunk_count: int = 0
+    skipped_void_chunks: int = 0
+    embedding_count: int = 0
+    reused_chunk_count: int = 0
+    embedding_batch_count: int = 0
+    embedding_elapsed_ms: float = 0.0
+    index_write_elapsed_ms: float = 0.0
 
 
 class SemanticIndexBuilder:
     def __init__(
         self,
         repository: CanonicalReadRepository,
-        store: SemanticIndexStore,
+        store: SQLiteSemanticIndex,
         provider: EmbeddingProvider,
         *,
         database_identity: str,
@@ -113,9 +123,7 @@ class SemanticIndexBuilder:
                 forwarded_count = self.repository.count_forwarded_messages()
                 self._incremental_model_loaded = False
                 self._incremental_model_load_ms = 0.0
-                processed = processed_forwarded = eligible = void = eligible_forwarded = void_forwarded = 0
-                parent_count = affected_chunks = skipped = embeddings = batches = retained = 0
-                embedding_ms = write_ms = 0.0
+                acc = _BuildAccumulator()
                 pending_chunks: list[SemanticChunk] = []
                 pending_parents: deque[_PendingParent] = deque()
                 with self.store.incremental_transaction(
@@ -124,99 +132,47 @@ class SemanticIndexBuilder:
                 ):
                     write_started = perf_counter()
                     previous_chunks = self.store.prepare_incremental_ranges(ranges)
-                    write_ms += (perf_counter() - write_started) * 1000
+                    acc.index_write_elapsed_ms += (perf_counter() - write_started) * 1000
                     for session_id, first, last in ranges:
                         scope = ScopeFilters(
                             session_ids=(session_id,), start_timestamp=first,
                             end_timestamp=None if last is None else last + 1,
                         )
-                        parent: list[SemanticMessage] = []
-                        projections = chain(
-                            self.repository.iter_semantic_messages(self.read_batch_size, scope=scope),
-                            self.repository.iter_forwarded_messages(self.read_batch_size, scope=scope),
+                        self._stream_scope(
+                            acc, pending_chunks, pending_parents,
+                            scope=scope, resume=False, incremental=True, report_progress=False,
                         )
-                        for projection in projections:
-                            message = SemanticMessage.from_projection(projection)
-                            is_void = is_semantic_void(message)
-                            if message.forward is None:
-                                eligible += int(not is_void)
-                                void += int(is_void)
-                            else:
-                                eligible_forwarded += int(not is_void)
-                                void_forwarded += int(is_void)
-                            if parent and self.chunker.starts_new_parent(parent[-1], message, parent):
-                                result = self.chunker.chunk_parent(parent)
-                                parent_count += 1
-                                affected_chunks += len(result.chunks)
-                                skipped += result.skipped_void_chunks
-                                pending_chunks.extend(result.chunks)
-                                pending_parents.append(
-                                    _PendingParent(len(parent), len(result.chunks), parent[0].forward is not None)
-                                )
-                                flushed = self._flush_pending(
-                                    pending_chunks, pending_parents, flush_all=False, resume=False, incremental=True,
-                                )
-                                processed += flushed.processed_message_count
-                                processed_forwarded += flushed.processed_forwarded_message_count
-                                embeddings += flushed.embedding_count
-                                retained += flushed.reused_chunk_count
-                                batches += flushed.embedding_batch_count
-                                embedding_ms += flushed.embedding_elapsed_ms
-                                write_ms += flushed.index_write_elapsed_ms
-                                parent = []
-                            parent.append(message)
-                        if parent:
-                            result = self.chunker.chunk_parent(parent)
-                            parent_count += 1
-                            affected_chunks += len(result.chunks)
-                            skipped += result.skipped_void_chunks
-                            pending_chunks.extend(result.chunks)
-                            pending_parents.append(
-                                _PendingParent(len(parent), len(result.chunks), parent[0].forward is not None)
-                            )
-                        flushed = self._flush_pending(
-                            pending_chunks, pending_parents, flush_all=False, resume=False, incremental=True,
-                        )
-                        processed += flushed.processed_message_count
-                        processed_forwarded += flushed.processed_forwarded_message_count
-                        embeddings += flushed.embedding_count
-                        retained += flushed.reused_chunk_count
-                        batches += flushed.embedding_batch_count
-                        embedding_ms += flushed.embedding_elapsed_ms
-                        write_ms += flushed.index_write_elapsed_ms
-                    flushed = self._flush_pending(
-                        pending_chunks, pending_parents, flush_all=True, resume=False, incremental=True,
+                    self._flush_pending(
+                        acc, pending_chunks, pending_parents, flush_all=True, resume=False, incremental=True,
                     )
-                    processed += flushed.processed_message_count
-                    processed_forwarded += flushed.processed_forwarded_message_count
-                    embeddings += flushed.embedding_count
-                    retained += flushed.reused_chunk_count
-                    batches += flushed.embedding_batch_count
-                    embedding_ms += flushed.embedding_elapsed_ms
-                    write_ms += flushed.index_write_elapsed_ms
                     if self.repository.canonical_revision() != revision:
                         raise SemanticIndexStale("canonical messages changed during semantic incremental update")
                     publish_started = perf_counter()
                     self.store.update_progress(canonical_count, indexed_forwarded_message_count=forwarded_count)
                     self.store.finish("completed")
-                write_ms += (perf_counter() - publish_started) * 1000
+                acc.index_write_elapsed_ms += (perf_counter() - publish_started) * 1000
                 published = self.store.state()
                 assert published is not None
                 return SemanticBuildStats(
                     status="completed", canonical_message_count=canonical_count, indexed_message_count=canonical_count,
-                    eligible_message_count=eligible, semantic_void_message_count=void,
-                    parent_count=parent_count, chunk_count=published.chunk_count, skipped_void_chunks=skipped,
-                    embedding_count=embeddings, embedding_batch_size=self.provider.document_batch_size,
-                    embedding_batch_count=batches, model_load_elapsed_ms=self._incremental_model_load_ms,
-                    embedding_elapsed_ms=embedding_ms, index_write_elapsed_ms=write_ms,
+                    eligible_message_count=acc.eligible, semantic_void_message_count=acc.void,
+                    parent_count=acc.parent_count, chunk_count=published.chunk_count,
+                    skipped_void_chunks=acc.skipped_void_chunks, embedding_count=acc.embedding_count,
+                    embedding_batch_size=self.provider.document_batch_size,
+                    embedding_batch_count=acc.embedding_batch_count,
+                    model_load_elapsed_ms=self._incremental_model_load_ms,
+                    embedding_elapsed_ms=acc.embedding_elapsed_ms,
+                    index_write_elapsed_ms=acc.index_write_elapsed_ms,
                     elapsed_ms=(perf_counter() - started) * 1000, index_size_bytes=self.store.size_bytes(),
                     identity=identity, forwarded_message_count=forwarded_count,
                     indexed_forwarded_message_count=forwarded_count,
-                    eligible_forwarded_message_count=eligible_forwarded,
-                    semantic_void_forwarded_message_count=void_forwarded,
-                    reused_chunk_count=published.chunk_count - embeddings, build_mode="incremental",
-                    affected_message_count=processed + processed_forwarded, affected_chunk_count=affected_chunks,
-                    removed_chunk_count=previous_chunks - retained, retained_chunk_count=retained,
+                    eligible_forwarded_message_count=acc.eligible_forwarded,
+                    semantic_void_forwarded_message_count=acc.void_forwarded,
+                    reused_chunk_count=published.chunk_count - acc.embedding_count, build_mode="incremental",
+                    affected_message_count=acc.processed + acc.processed_forwarded,
+                    affected_chunk_count=acc.chunk_count,
+                    removed_chunk_count=previous_chunks - acc.reused_chunk_count,
+                    retained_chunk_count=acc.reused_chunk_count,
                 )
         assert fallback_resume is not None
         return self.rebuild(resume=fallback_resume)
@@ -249,128 +205,35 @@ class SemanticIndexBuilder:
         saved_chunk_count = 0
         if resume:
             saved_chunk_count = self.store.begin_resume(
-                identity,
-                canonical_count,
-                canonical_revision=canonical_revision,
-                forwarded_message_count=forwarded_count,
+                identity, canonical_count, canonical_revision=canonical_revision, forwarded_message_count=forwarded_count,
             )
         else:
             self.store.start_rebuild(
-                identity,
-                canonical_count,
-                canonical_revision=canonical_revision,
-                forwarded_message_count=forwarded_count,
+                identity, canonical_count, canonical_revision=canonical_revision, forwarded_message_count=forwarded_count,
             )
-        processed = 0
-        processed_forwarded = 0
-        eligible_messages = 0
-        semantic_void_messages = 0
-        eligible_forwarded_messages = 0
-        semantic_void_forwarded_messages = 0
-        parent_count = 0
-        chunk_count = 0
-        skipped_void_chunks = 0
-        embedding_batch_count = 0
-        embedding_count = 0
-        reused_chunk_count = 0
-        embedding_elapsed_ms = 0.0
-        index_write_elapsed_ms = 0.0
-        model_load_elapsed_ms = 0.0
-        parent: list[SemanticMessage] = []
+        acc = _BuildAccumulator()
         pending_chunks: list[SemanticChunk] = []
         pending_parents: deque[_PendingParent] = deque()
         try:
             model_load_started = perf_counter()
             self.provider.preload()
             model_load_elapsed_ms = (perf_counter() - model_load_started) * 1000
-            projections = chain(
-                self.repository.iter_semantic_messages(self.read_batch_size),
-                self.repository.iter_forwarded_messages(self.read_batch_size),
+            self._stream_scope(
+                acc, pending_chunks, pending_parents,
+                scope=None, resume=resume, incremental=False, report_progress=True,
             )
-            for projection in projections:
-                message = SemanticMessage.from_projection(projection)
-                if message.forward is not None:
-                    if is_semantic_void(message):
-                        semantic_void_forwarded_messages += 1
-                    else:
-                        eligible_forwarded_messages += 1
-                else:
-                    if is_semantic_void(message):
-                        semantic_void_messages += 1
-                    else:
-                        eligible_messages += 1
-                if parent and self.chunker.starts_new_parent(parent[-1], message, parent):
-                    parent_result = self.chunker.chunk_parent(parent)
-                    parent_count += 1
-                    chunk_count += len(parent_result.chunks)
-                    skipped_void_chunks += parent_result.skipped_void_chunks
-                    pending_chunks.extend(parent_result.chunks)
-                    pending_parents.append(
-                        _PendingParent(
-                            message_count=len(parent),
-                            remaining_chunk_count=len(parent_result.chunks),
-                            forwarded=parent[0].forward is not None,
-                        )
-                    )
-                    pending_stats = self._flush_pending(
-                        pending_chunks,
-                        pending_parents,
-                        flush_all=False,
-                        resume=resume,
-                    )
-                    processed += pending_stats.processed_message_count
-                    processed_forwarded += pending_stats.processed_forwarded_message_count
-                    embedding_batch_count += pending_stats.embedding_batch_count
-                    embedding_count += pending_stats.embedding_count
-                    reused_chunk_count += pending_stats.reused_chunk_count
-                    embedding_elapsed_ms += pending_stats.embedding_elapsed_ms
-                    index_write_elapsed_ms += pending_stats.index_write_elapsed_ms
-                    if pending_stats.processed_message_count or pending_stats.processed_forwarded_message_count:
-                        self.store.update_progress(
-                            processed,
-                            indexed_forwarded_message_count=processed_forwarded,
-                        )
-                    parent = []
-                parent.append(message)
-
-            if parent:
-                parent_result = self.chunker.chunk_parent(parent)
-                parent_count += 1
-                chunk_count += len(parent_result.chunks)
-                skipped_void_chunks += parent_result.skipped_void_chunks
-                pending_chunks.extend(parent_result.chunks)
-                pending_parents.append(
-                    _PendingParent(
-                        message_count=len(parent),
-                        remaining_chunk_count=len(parent_result.chunks),
-                        forwarded=parent[0].forward is not None,
-                    )
-                )
-
-            pending_stats = self._flush_pending(
-                pending_chunks,
-                pending_parents,
-                flush_all=True,
-                resume=resume,
-            )
-            processed += pending_stats.processed_message_count
-            processed_forwarded += pending_stats.processed_forwarded_message_count
-            embedding_batch_count += pending_stats.embedding_batch_count
-            embedding_count += pending_stats.embedding_count
-            reused_chunk_count += pending_stats.reused_chunk_count
-            embedding_elapsed_ms += pending_stats.embedding_elapsed_ms
-            index_write_elapsed_ms += pending_stats.index_write_elapsed_ms
-            if pending_stats.processed_message_count or pending_stats.processed_forwarded_message_count:
-                self.store.update_progress(processed, indexed_forwarded_message_count=processed_forwarded)
-
+            before_done = (acc.processed, acc.processed_forwarded)
+            self._flush_pending(acc, pending_chunks, pending_parents, flush_all=True, resume=resume)
+            if (acc.processed, acc.processed_forwarded) != before_done:
+                self.store.update_progress(acc.processed, indexed_forwarded_message_count=acc.processed_forwarded)
             if self.repository.canonical_revision() != canonical_revision:
                 raise SemanticIndexStale("canonical messages changed during semantic rebuild; rebuild it again")
-            if reused_chunk_count != saved_chunk_count:
+            if acc.reused_chunk_count != saved_chunk_count:
                 raise SemanticIndexStorageError(
                     "semantic resume replay did not cover saved chunks: "
-                    f"expected {saved_chunk_count}, got {reused_chunk_count}"
+                    f"expected {saved_chunk_count}, got {acc.reused_chunk_count}"
                 )
-            complete = processed == canonical_count and processed_forwarded == forwarded_count
+            complete = acc.processed == canonical_count and acc.processed_forwarded == forwarded_count
             status: SemanticIndexStatus = "completed" if complete else "partial"
             self.store.finish(status)
         except BaseException as exc:
@@ -378,71 +241,106 @@ class SemanticIndexBuilder:
             raise
 
         return SemanticBuildStats(
-            status=status,
-            canonical_message_count=canonical_count,
-            indexed_message_count=processed,
-            eligible_message_count=eligible_messages,
-            semantic_void_message_count=semantic_void_messages,
-            parent_count=parent_count,
-            chunk_count=chunk_count,
-            skipped_void_chunks=skipped_void_chunks,
-            embedding_count=embedding_count,
+            status=status, canonical_message_count=canonical_count, indexed_message_count=acc.processed,
+            eligible_message_count=acc.eligible, semantic_void_message_count=acc.void,
+            parent_count=acc.parent_count, chunk_count=acc.chunk_count,
+            skipped_void_chunks=acc.skipped_void_chunks, embedding_count=acc.embedding_count,
             embedding_batch_size=self.provider.document_batch_size,
-            embedding_batch_count=embedding_batch_count,
-            model_load_elapsed_ms=model_load_elapsed_ms,
-            embedding_elapsed_ms=embedding_elapsed_ms,
-            index_write_elapsed_ms=index_write_elapsed_ms,
-            elapsed_ms=(perf_counter() - started) * 1000,
-            index_size_bytes=self.store.size_bytes(),
-            identity=identity,
-            forwarded_message_count=forwarded_count,
-            indexed_forwarded_message_count=processed_forwarded,
-            eligible_forwarded_message_count=eligible_forwarded_messages,
-            semantic_void_forwarded_message_count=semantic_void_forwarded_messages,
-            reused_chunk_count=reused_chunk_count,
-            build_mode="resume" if resume else "full",
+            embedding_batch_count=acc.embedding_batch_count, model_load_elapsed_ms=model_load_elapsed_ms,
+            embedding_elapsed_ms=acc.embedding_elapsed_ms, index_write_elapsed_ms=acc.index_write_elapsed_ms,
+            elapsed_ms=(perf_counter() - started) * 1000, index_size_bytes=self.store.size_bytes(),
+            identity=identity, forwarded_message_count=forwarded_count,
+            indexed_forwarded_message_count=acc.processed_forwarded,
+            eligible_forwarded_message_count=acc.eligible_forwarded,
+            semantic_void_forwarded_message_count=acc.void_forwarded,
+            reused_chunk_count=acc.reused_chunk_count, build_mode="resume" if resume else "full",
         )
+
+    def _enqueue_parent(
+        self, acc: _BuildAccumulator, parent: list[SemanticMessage],
+        pending_chunks: list[SemanticChunk], pending_parents: deque[_PendingParent],
+    ) -> None:
+        result = self.chunker.chunk_parent(parent)
+        acc.parent_count += 1
+        acc.chunk_count += len(result.chunks)
+        acc.skipped_void_chunks += result.skipped_void_chunks
+        pending_chunks.extend(result.chunks)
+        pending_parents.append(_PendingParent(len(parent), len(result.chunks), parent[0].forward is not None))
+
+    def _stream_scope(
+        self,
+        acc: _BuildAccumulator,
+        pending_chunks: list[SemanticChunk],
+        pending_parents: deque[_PendingParent],
+        *,
+        scope: ScopeFilters | None,
+        resume: bool,
+        incremental: bool,
+        report_progress: bool,
+    ) -> None:
+        parent: list[SemanticMessage] = []
+        projections = (
+            chain(
+                self.repository.iter_semantic_messages(self.read_batch_size),
+                self.repository.iter_forwarded_messages(self.read_batch_size),
+            )
+            if scope is None
+            else chain(
+                self.repository.iter_semantic_messages(self.read_batch_size, scope=scope),
+                self.repository.iter_forwarded_messages(self.read_batch_size, scope=scope),
+            )
+        )
+        for projection in projections:
+            message = SemanticMessage.from_projection(projection)
+            is_void = is_semantic_void(message)
+            if message.forward is None:
+                acc.eligible += int(not is_void)
+                acc.void += int(is_void)
+            else:
+                acc.eligible_forwarded += int(not is_void)
+                acc.void_forwarded += int(is_void)
+            if parent and self.chunker.starts_new_parent(parent[-1], message, parent):
+                self._enqueue_parent(acc, parent, pending_chunks, pending_parents)
+                before_done = (acc.processed, acc.processed_forwarded)
+                self._flush_pending(acc, pending_chunks, pending_parents, flush_all=False, resume=resume, incremental=incremental)
+                if report_progress and (acc.processed, acc.processed_forwarded) != before_done:
+                    self.store.update_progress(acc.processed, indexed_forwarded_message_count=acc.processed_forwarded)
+                parent = []
+            parent.append(message)
+        if parent:
+            self._enqueue_parent(acc, parent, pending_chunks, pending_parents)
+        if incremental:
+            self._flush_pending(acc, pending_chunks, pending_parents, flush_all=False, resume=False, incremental=True)
 
     def _flush_pending(
         self,
+        acc: _BuildAccumulator,
         chunks: list[SemanticChunk],
         parents: deque[_PendingParent],
         *,
         flush_all: bool,
         resume: bool,
         incremental: bool = False,
-    ) -> _PendingBuildStats:
-        processed_message_count, processed_forwarded_message_count = self._consume_completed_parents(parents)
-        embedding_batch_count = 0
-        embedding_count = 0
-        reused_chunk_count = 0
-        embedding_elapsed_ms = 0.0
-        index_write_elapsed_ms = 0.0
+    ) -> None:
+        done, done_fwd = self._consume_completed_parents(parents)
+        acc.processed += done
+        acc.processed_forwarded += done_fwd
         batch_size = self.provider.document_batch_size
         while chunks:
             long_offset = next(
-                (
-                    index
-                    for index, chunk in enumerate(chunks)
-                    if len(chunk.embedding_input) > _LONG_INPUT_ISOLATION_CHARS
-                ),
+                (i for i, chunk in enumerate(chunks) if len(chunk.embedding_input) > _LONG_INPUT_ISOLATION_CHARS),
                 None,
             )
             if len(chunks) < batch_size and not flush_all and long_offset is None:
                 break
-            if long_offset == 0:
-                current_size = 1
-            elif long_offset is not None:
-                current_size = min(batch_size, long_offset)
-            else:
-                current_size = min(batch_size, len(chunks))
+            current_size = 1 if long_offset == 0 else min(batch_size, long_offset if long_offset is not None else len(chunks))
             batch = tuple(chunks[:current_size])
             lookup_started = perf_counter()
             reused_ids = self.store.reusable_chunk_ids(batch) if resume or incremental else frozenset()
             changed = tuple(chunk for chunk in batch if chunk.chunk_id not in reused_ids)
             reused_vectors = self.store.reusable_vectors(changed) if incremental and changed else {}
             if incremental:
-                index_write_elapsed_ms += (perf_counter() - lookup_started) * 1000
+                acc.index_write_elapsed_ms += (perf_counter() - lookup_started) * 1000
             missing = tuple(chunk for chunk in changed if chunk.chunk_id not in reused_vectors)
             vectors: tuple[tuple[float, ...], ...] = ()
             if missing:
@@ -453,9 +351,9 @@ class SemanticIndexBuilder:
                     self._incremental_model_loaded = True
                 embedding_started = perf_counter()
                 vectors = self.provider.embed_documents(tuple(chunk.embedding_input for chunk in missing))
-                embedding_elapsed_ms += (perf_counter() - embedding_started) * 1000
-                embedding_batch_count += 1
-                embedding_count += len(missing)
+                acc.embedding_elapsed_ms += (perf_counter() - embedding_started) * 1000
+                acc.embedding_batch_count += 1
+                acc.embedding_count += len(missing)
                 if len(vectors) != len(missing):
                     raise SemanticEmbeddingError(
                         f"embedding output count mismatch: expected {len(missing)}, got {len(vectors)}"
@@ -468,8 +366,8 @@ class SemanticIndexBuilder:
             if writable:
                 write_started = perf_counter()
                 self.store.insert_chunks(writable)
-                index_write_elapsed_ms += (perf_counter() - write_started) * 1000
-            reused_chunk_count += len(reused_ids)
+                acc.index_write_elapsed_ms += (perf_counter() - write_started) * 1000
+            acc.reused_chunk_count += len(reused_ids)
             del chunks[:current_size]
             remaining = current_size
             while remaining:
@@ -477,26 +375,16 @@ class SemanticIndexBuilder:
                 consumed = min(remaining, current_parent.remaining_chunk_count)
                 current_parent.remaining_chunk_count -= consumed
                 remaining -= consumed
-                completed_native, completed_forwarded = self._consume_completed_parents(parents)
-                processed_message_count += completed_native
-                processed_forwarded_message_count += completed_forwarded
+                done, done_fwd = self._consume_completed_parents(parents)
+                acc.processed += done
+                acc.processed_forwarded += done_fwd
 
         if flush_all and (chunks or parents):
             raise SemanticEmbeddingError("semantic pending batches did not drain completely")
-        return _PendingBuildStats(
-            processed_message_count=processed_message_count,
-            processed_forwarded_message_count=processed_forwarded_message_count,
-            embedding_count=embedding_count,
-            reused_chunk_count=reused_chunk_count,
-            embedding_batch_count=embedding_batch_count,
-            embedding_elapsed_ms=embedding_elapsed_ms,
-            index_write_elapsed_ms=index_write_elapsed_ms,
-        )
 
     @staticmethod
     def _consume_completed_parents(parents: deque[_PendingParent]) -> tuple[int, int]:
-        processed = 0
-        processed_forwarded = 0
+        processed = processed_forwarded = 0
         while parents and parents[0].remaining_chunk_count == 0:
             parent = parents.popleft()
             if parent.forwarded:

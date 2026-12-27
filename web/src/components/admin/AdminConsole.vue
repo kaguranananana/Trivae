@@ -2,6 +2,7 @@
 import { onMounted, ref, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import { adminApi } from '@/api/admin'
+import { errorMessage } from '@/api/http'
 import type { AdminAuthStatusDTO, AdminTabId } from '@/types/admin'
 import { readAdminTabFromUrl, writeAdminUrl } from '@/utils/url'
 import AdminGroupsTab from './AdminGroupsTab.vue'
@@ -52,7 +53,7 @@ async function checkAuth(): Promise<void> {
     authStatus.value = await adminApi.authStatus()
   } catch (err) {
     authStatus.value = null
-    loginError.value = err instanceof Error ? err.message : String(err)
+    loginError.value = errorMessage(err)
   } finally {
     authLoading.value = false
   }
@@ -71,7 +72,7 @@ async function submitLogin(): Promise<void> {
       local_only_blocked: false,
     }
   } catch (err) {
-    loginError.value = err instanceof Error ? err.message : String(err)
+    loginError.value = errorMessage(err)
   } finally {
     loginLoading.value = false
   }
@@ -82,7 +83,7 @@ async function handleLogout(): Promise<void> {
   try {
     await adminApi.logout()
   } catch (err) {
-    logoutError.value = err instanceof Error ? err.message : String(err)
+    logoutError.value = errorMessage(err)
     return
   }
   await checkAuth()

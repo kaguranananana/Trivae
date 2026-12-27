@@ -1,30 +1,28 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useEventListener } from '@vueuse/core'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useEventListener, useIntervalFn, useTimeoutFn } from '@vueuse/core'
 import { api } from '@/api/client'
+import { errorMessage } from '@/api/http'
+import OneBotQrCard from '@/components/common/OneBotQrCard.vue'
 import type { SystemStatusDTO } from '@/types/contracts'
 
 const emit = defineEmits<{
   'status-change': [status: SystemStatusDTO | null]
 }>()
 
-const QR_VALID_MS = 115_000
-
 const status = ref<SystemStatusDTO | null>(null)
 const loading = ref(false)
 const loadError = ref('')
 const open = ref(false)
-const qrObjectUrl = ref<string | null>(null)
-const qrUpdatedAtMs = ref<number | null>(null)
-const qrLoading = ref(false)
-const qrError = ref('')
-const qrNowMs = ref(Date.now())
 const justReconnected = ref(false)
 
-let normalPollTimer: ReturnType<typeof setInterval> | null = null
-let fastPollTimer: ReturnType<typeof setInterval> | null = null
-let qrClockTimer: ReturnType<typeof setInterval> | null = null
-let reconnectNoticeTimer: ReturnType<typeof setTimeout> | null = null
+const { start: scheduleClearReconnect, stop: stopReconnectNotice } = useTimeoutFn(
+  () => {
+    justReconnected.value = false
+  },
+  6000,
+  { immediate: false },
+)
 
 const isOfflineAlert = computed(() => {
   const state = status.value?.onebot.status
@@ -32,13 +30,6 @@ const isOfflineAlert = computed(() => {
 })
 
 const showQrSection = computed(() => Boolean(open.value && isOfflineAlert.value && status.value?.onebot.qr_available))
-
-const qrRemainingSeconds = computed(() => {
-  if (!qrUpdatedAtMs.value) return null
-  return Math.max(0, Math.ceil((qrUpdatedAtMs.value + QR_VALID_MS - qrNowMs.value) / 1000))
-})
-
-const qrExpired = computed(() => qrRemainingSeconds.value !== null && qrRemainingSeconds.value <= 0)
 
 const dotClass = computed(() => {
   if (!status.value) return 'muted'
@@ -111,13 +102,7 @@ const backfillDetailText = computed(() => {
 })
 
 function formatClock(timestampMs: number): string {
-  const date = new Date(timestampMs)
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-}
-
-function formatClockSeconds(timestampMs: number): string {
-  const date = new Date(timestampMs)
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  return new Date(timestampMs).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 function formatDateTime(timestampMs: number): string {
@@ -151,85 +136,6 @@ function formatRelativeTime(timestampMs: number, nowMs: number): string {
   return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
 }
 
-function stopQrClock(): void {
-  if (qrClockTimer !== null) {
-    clearInterval(qrClockTimer)
-    qrClockTimer = null
-  }
-}
-
-function startQrClock(): void {
-  qrNowMs.value = Date.now()
-  if (qrClockTimer === null) {
-    qrClockTimer = setInterval(() => {
-      qrNowMs.value = Date.now()
-    }, 1000)
-  }
-}
-
-function revokeQrUrl(): void {
-  stopQrClock()
-  if (qrObjectUrl.value) {
-    URL.revokeObjectURL(qrObjectUrl.value)
-    qrObjectUrl.value = null
-  }
-  qrUpdatedAtMs.value = null
-}
-
-async function fetchQrCode(forceRefresh = false): Promise<void> {
-  if (qrLoading.value) return
-  qrLoading.value = true
-  qrError.value = ''
-  try {
-    const endpoint = forceRefresh
-      ? '/api/system/onebot-qrcode/refresh'
-      : `/api/system/onebot-qrcode?t=${Date.now()}`
-    const response = await fetch(endpoint, {
-      method: forceRefresh ? 'POST' : 'GET',
-      cache: 'no-store',
-    })
-    if (!response.ok) {
-      let message = `二维码加载失败（${response.status}）`
-      let errorCode = ''
-      try {
-        const body = (await response.json()) as { detail?: { message?: string; error_code?: string } | string }
-        if (typeof body.detail === 'string') message = body.detail
-        else if (body.detail) {
-          if (body.detail.message) message = body.detail.message
-          if (body.detail.error_code) errorCode = body.detail.error_code
-        }
-      } catch {
-        // 保留状态码提示
-      }
-      if (response.status === 409 && errorCode !== 'QR_REFRESH_IN_PROGRESS') {
-        revokeQrUrl()
-        await refreshStatus()
-        return
-      }
-      qrError.value = message
-      return
-    }
-    const blob = await response.blob()
-    revokeQrUrl()
-    qrObjectUrl.value = URL.createObjectURL(blob)
-    const updatedHeader = response.headers.get('X-QR-Updated-At')
-    qrUpdatedAtMs.value = updatedHeader && /^\d+$/.test(updatedHeader) ? Number(updatedHeader) : Date.now()
-    startQrClock()
-  } catch (error) {
-    qrError.value = error instanceof Error ? error.message : '网络异常，无法读取二维码'
-  } finally {
-    qrLoading.value = false
-  }
-}
-
-function loadQrCode(): void {
-  void fetchQrCode(false)
-}
-
-function refreshQrCode(): void {
-  void fetchQrCode(true)
-}
-
 async function refreshStatus(options?: { silent?: boolean }): Promise<void> {
   if (typeof api.systemStatus !== 'function') return
   if (!options?.silent) loading.value = true
@@ -240,16 +146,12 @@ async function refreshStatus(options?: { silent?: boolean }): Promise<void> {
     status.value = next
     emit('status-change', next)
     if (previousOffline && next.onebot.status === 'online') {
-      revokeQrUrl()
       justReconnected.value = true
-      if (reconnectNoticeTimer !== null) clearTimeout(reconnectNoticeTimer)
-      reconnectNoticeTimer = setTimeout(() => {
-        justReconnected.value = false
-        reconnectNoticeTimer = null
-      }, 6000)
+      stopReconnectNotice()
+      scheduleClearReconnect()
     }
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : '无法获取运行状态'
+    loadError.value = errorMessage(error, '无法获取运行状态')
   } finally {
     if (!options?.silent) loading.value = false
   }
@@ -269,22 +171,22 @@ function closePanel(): void {
   open.value = false
 }
 
+const { pause: stopFastPoll, resume: startFastPoll } = useIntervalFn(
+  () => {
+    if (!document.hidden) void refreshStatus({ silent: true })
+  },
+  5000,
+  { immediate: false },
+)
+
 watch(showQrSection, (visible) => {
-  if (visible) {
-    void loadQrCode()
-    if (fastPollTimer === null) {
-      fastPollTimer = setInterval(() => {
-        if (!document.hidden) void refreshStatus({ silent: true })
-      }, 5000)
-    }
-  } else {
-    if (fastPollTimer !== null) {
-      clearInterval(fastPollTimer)
-      fastPollTimer = null
-    }
-    if (!isOfflineAlert.value) revokeQrUrl()
-  }
+  if (visible) startFastPoll()
+  else stopFastPoll()
 })
+
+useIntervalFn(() => {
+  if (!document.hidden) void refreshStatus({ silent: true })
+}, 60_000)
 
 useEventListener(window, 'keydown', (event: KeyboardEvent) => {
   if (event.key === 'Escape' && open.value) {
@@ -295,16 +197,6 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 
 onMounted(() => {
   void refreshStatus()
-  normalPollTimer = setInterval(() => {
-    if (!document.hidden) void refreshStatus({ silent: true })
-  }, 60_000)
-})
-
-onBeforeUnmount(() => {
-  if (normalPollTimer !== null) clearInterval(normalPollTimer)
-  if (fastPollTimer !== null) clearInterval(fastPollTimer)
-  if (reconnectNoticeTimer !== null) clearTimeout(reconnectNoticeTimer)
-  revokeQrUrl()
 })
 
 defineExpose({ openPanel, refreshStatus })
@@ -419,54 +311,16 @@ defineExpose({ openPanel, refreshStatus })
           </div>
         </dl>
 
-        <section v-if="showQrSection" class="system-qr-section" data-testid="onebot-qr-section">
-          <div class="system-qr-head">
-            <span>QQ 小号扫码重连</span>
-            <button
-              type="button"
-              class="system-qr-refresh"
-              :disabled="qrLoading"
-              data-testid="onebot-qr-refresh"
-              @click="refreshQrCode"
-            >
-              {{ qrLoading ? '生成中…' : '重新生成二维码' }}
-            </button>
-          </div>
-          <div class="system-qr-frame" :class="{ 'is-expired': qrExpired }">
-            <img
-              v-if="qrObjectUrl"
-              :src="qrObjectUrl"
-              alt="NapCat QQ 登录二维码"
-              class="system-qr-image"
-              data-testid="onebot-qr-image"
-            />
-            <div v-else-if="qrLoading" class="system-qr-placeholder">正在拉取最新二维码…</div>
-            <div v-else class="system-qr-placeholder text-danger">{{ qrError || '暂无可用二维码' }}</div>
-            <button
-              v-if="qrObjectUrl && qrExpired"
-              type="button"
-              class="system-qr-expired-overlay"
-              :disabled="qrLoading"
-              data-testid="onebot-qr-expired-overlay"
-              @click="refreshQrCode"
-            >
-              <span>二维码已过期</span>
-              <span class="system-qr-expired-cta">{{ qrLoading ? '生成中…' : '点击重新生成' }}</span>
-            </button>
-          </div>
-          <p v-if="qrError && qrObjectUrl" class="system-qr-error" role="alert">{{ qrError }}</p>
-          <p class="system-qr-hint" :class="{ 'text-danger': qrExpired }">
-            <template v-if="qrUpdatedAtMs && qrExpired">
-              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 已超过有效期，请重新生成后再扫码
-            </template>
-            <template v-else-if="qrUpdatedAtMs && qrRemainingSeconds !== null">
-              生成于 {{ formatClockSeconds(qrUpdatedAtMs) }} · 剩余约 {{ qrRemainingSeconds }} 秒 · 扫码确认后自动上线补漏
-            </template>
-            <template v-else>
-              扫码确认后将自动检测上线并补漏
-            </template>
-          </p>
-        </section>
+        <OneBotQrCard
+          v-if="showQrSection"
+          endpoint="/api/system/onebot-qrcode"
+          refresh-endpoint="/api/system/onebot-qrcode/refresh"
+          title="QQ 小号扫码重连"
+          root-test-id="onebot-qr-section"
+          test-id-prefix="onebot-qr"
+          variant="system"
+          @reconnected="refreshStatus()"
+        />
       </div>
     </Teleport>
   </div>

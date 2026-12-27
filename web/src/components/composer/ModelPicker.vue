@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '@/api/client'
+import { errorMessage } from '@/api/http'
 import type { ChatModelProfileDTO, ChatModelSelection, ChatModelsResponseDTO } from '@/types/contracts'
 
 const STORAGE_KEY = 'trivae:chat-model-selection'
@@ -20,6 +21,7 @@ const emit = defineEmits<{
 const root = ref<HTMLElement | null>(null)
 const open = ref(false)
 const loading = ref(false)
+const loadError = ref('')
 const catalog = ref<ChatModelsResponseDTO | null>(null)
 const chosenProfileId = ref<string | null>(null)
 const chosenEffort = ref<string | null>(null)
@@ -152,11 +154,12 @@ function reconcileWithCatalog(): void {
 async function refresh(): Promise<void> {
   if (loading.value) return
   loading.value = true
+  loadError.value = ''
   try {
     catalog.value = await api.models()
     reconcileWithCatalog()
-  } catch {
-    return
+  } catch (error) {
+    loadError.value = errorMessage(error)
   } finally {
     loading.value = false
   }
@@ -311,6 +314,7 @@ defineExpose({ refresh, close })
           </button>
         </div>
         <p v-else class="model-popover-empty">{{ loading ? '正在读取模型…' : '暂无可用模型，请前往后台添加。' }}</p>
+        <p v-if="loadError" class="model-option-error" role="alert">{{ loadError }}</p>
       </div>
 
       <div v-if="activeProfile && supportedEfforts.length" class="model-popover-section model-popover-efforts">

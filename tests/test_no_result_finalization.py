@@ -78,20 +78,6 @@ class NoResultFinalizationTests(unittest.TestCase):
             scope=self.scope,
         )
 
-    def test_honest_empty_window_finalize_is_valid_without_citations(self) -> None:
-        record = self._record(empty_window=True, tool_call_id="tc-v")
-        result = finalize_answer_gracefully(
-            HONEST_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope
-        )
-        self.assertIsNone(result.error)
-        self.assertIsNotNone(result.artifact)
-        if result.artifact is not None:
-            self.assertEqual(len(result.artifact.content_blocks), 1)
-            self.assertEqual(result.artifact.evidence_items, ())
-            self.assertEqual(result.artifact.citation_bindings, ())
-            self.assertIn("没有找到任何消息", result.artifact.answer_text or "")
-
-
     def _record_with_envelope(self, *, status: str, data: object, tool_call_id: str) -> ToolResultRecord:
         from trivae.capabilities.contracts import ToolEnvelope, ToolError
 
@@ -239,13 +225,6 @@ class NoResultFinalizationTests(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertFalse(has_verified_zero_result_evidence((recent, self._sql_record(sql, {"n": 1}))))
 
-    def test_graceful_recovery_rejects_claims_on_empty_outcomes(self) -> None:
-        for kind in ("no_result", "insufficient_evidence"):
-            raw = json.dumps({"kind": kind, "claims": [{"text": "无证据断言"}]})
-            result = finalize_answer_gracefully(raw, run_id="run-x", tool_results=(), scope=self.scope)
-            self.assertIsNone(result.artifact)
-            self.assertIsNotNone(result.error)
-
     def _sql_record(
         self, sql: str, row: dict[str, object], *, call_id: str = "tc-sql"
     ) -> ToolResultRecord:
@@ -259,16 +238,6 @@ class NoResultFinalizationTests(unittest.TestCase):
             query_scope_snapshot={"query": {"sql": sql}},
             structured_items=(ToolStructuredItem("row", "rows[0]", row),),
         )
-
-    def test_conflicting_real_results_stays_fatal(self) -> None:
-        record = self._record(empty_window=False, tool_call_id="tc-b2")
-        result = finalize_answer_gracefully(
-            BYPASS_NO_RESULT, run_id="run-x", tool_results=(record,), scope=self.scope
-        )
-        self.assertIsNone(result.artifact)
-        self.assertIsNotNone(result.error)
-        assert result.error is not None
-        self.assertEqual(result.error.code, "INVALID_FINAL_OUTPUT")
 
     def test_no_result_cannot_carry_claims(self) -> None:
         from trivae.query.evidence import AnswerFinalizationError
@@ -287,6 +256,11 @@ class NoResultFinalizationTests(unittest.TestCase):
                     finalize_answer(payload, run_id="run-x", tool_results=(record,), scope=self.scope)
                 self.assertEqual(raised.exception.code, "INVALID_MODEL_CANDIDATE")
                 self.assertEqual(raised.exception.path, "claims")
+        for kind in ("no_result", "insufficient_evidence"):
+            raw = json.dumps({"kind": kind, "claims": [{"text": "无证据断言"}]})
+            result = finalize_answer_gracefully(raw, run_id="run-x", tool_results=(), scope=self.scope)
+            self.assertIsNone(result.artifact)
+            self.assertIsNotNone(result.error)
 
 
 def test_next_model_input_receives_actual_finalizer_eligibility(tmp_path) -> None:
@@ -379,6 +353,93 @@ def test_next_model_input_receives_actual_finalizer_eligibility(tmp_path) -> Non
                     )
     finally:
         repository.close()
+
+
+def test_partial_empty_retrieval_has_a_valid_insufficient_evidence_outcome(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    from tests.test_forward_retrieval import make_forward_message
+    from trivae.capabilities import SearchMessagesInput
+    from trivae.capabilities.search_messages import SearchMessagesCapability
+    from trivae.capabilities.tools import LexicalSearchTool
+    from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
+    from trivae.retrieval.lexical import LexicalRetrieval
+
+    source = write_export(tmp_path, "partial(100).json", [make_forward_message("outer", 10_000, []),
+                          make_message("normal", 1, 11_000, "已知的正常讨论")],
+                          chat_name="测试群", peer_uid="100", version="0.1.0")
+    database = tmp_path / "messages.sqlite3"
+    scope = ExecutionScope(max_results=50)
+    with SQLiteCanonicalStore(database) as store, closing(SQLiteCanonicalReadRepository(database)) as reader:
+        SharedImporter(store).import_paths([source])
+        with closing(SQLiteLexicalIndex(database)) as index:
+            index.rebuild()
+        envelope = LexicalSearchTool(SearchMessagesCapability(LexicalRetrieval(reader))).invoke(
+            SearchMessagesInput(keyword="量子香蕉数据库", limit=50, context_before=0, context_after=0), scope,
+        )
+        assert envelope.data.total_hits == 0 and envelope.data.coverage.status == "partial"
+        record = build_tool_result_record(run_id="partial-empty", tool_call_id="partial-empty/tool-call/1",
+                                          tool_result_id="partial-empty/tool-call/1/result", tool_name="lexical_search",
+                                          envelope=envelope, scope=scope)
+        output = json.dumps({"kind": "insufficient_evidence", "summary": "可恢复文本中未命中；转发正文缺失，无法确定完整范围。",
+                             "limitations": []}, ensure_ascii=False)
+        result = finalize_answer_gracefully(output, run_id=record.run_id, tool_results=(record,), scope=scope)
+        assert result.diagnostics.status == "valid"
+        assert result.artifact.content_blocks[0].block_id == "insufficient-evidence"
+        assert "coverage:partial" in result.artifact.limitations
+        assert "unexpanded_forward_content" in result.artifact.limitations
+        assert result.artifact.evidence_items == ()
+        wrong = json.dumps({"kind": "no_result", "summary": "范围内没有任何消息", "limitations": []})
+        assert finalize_answer_gracefully(wrong, run_id=record.run_id, tool_results=(record,), scope=scope).diagnostics.status == "failed"
+        positive = LexicalSearchTool(SearchMessagesCapability(LexicalRetrieval(reader))).invoke(
+            SearchMessagesInput(keyword="正常", limit=50), scope,
+        )
+        positive_record = build_tool_result_record(run_id=record.run_id, tool_call_id="partial-empty/tool-call/2",
+                                                   tool_result_id="partial-empty/tool-call/2/result",
+                                                   tool_name="lexical_search", envelope=positive, scope=scope)
+        error_record = replace(record, status="error", limitations=("tool_error:EXECUTION_ERROR",))
+        for history in ((positive_record,), (error_record,), ()):
+            assert finalize_answer_gracefully(output, run_id=record.run_id, tool_results=history,
+                                              scope=scope).diagnostics.status == "failed"
+
+
+def test_sdk_incomplete_empty_outcome_is_saved_without_degradation(tmp_path):
+    import asyncio
+    from contextlib import closing
+
+    from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+
+    from tests.test_forward_retrieval import make_forward_message
+    from tests.test_tool_result_budget import _dynamic_settings
+    from trivae.bootstrap.application import create_application
+    from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
+    from trivae.query.contracts import QueryRequest
+    from trivae.query.runtime.openai_adapter import OpenAIAgentsRuntimeAdapter
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_export(raw, "partial(100).json", [make_forward_message("outer", 10_000, [])],
+                 chat_name="测试群", peer_uid="100", version="0.1.0")
+    final = json.dumps({"kind": "insufficient_evidence", "summary": "可恢复文本未命中，但转发缺失，不能判断全范围。",
+                        "limitations": []}, ensure_ascii=False)
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "量子香蕉数据库", "limit": 50,
+                                                           "context_before": 0, "context_after": 0}, call_id="search")]),
+        ModelStep(output=[assistant_message(final)]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(model=model, settings=_dynamic_settings())
+    with create_application(tmp_path / "messages.sqlite3", agent_runtime=runtime) as application:
+        runtime.capability_registry = application.capability_registry
+        application.import_directory(raw)
+        with closing(SQLiteLexicalIndex(tmp_path / "messages.sqlite3")) as index:
+            index.rebuild()
+        result = asyncio.run(application.query(QueryRequest("查找这个不存在词", ExecutionScope())))
+        assert result.is_successful and result.finalization_status == "valid"
+        assert "Host-verified insufficient_evidence eligibility: allowed." in model.calls[-1].input[-1]["content"]
+        saved = application.read_conversation(result.conversation_id).messages[-1].answer_artifact
+        assert saved == result.answer_artifact
+        assert saved.content_blocks[0].block_id == "insufficient-evidence"
 
 
 if __name__ == "__main__":  # pragma: no cover

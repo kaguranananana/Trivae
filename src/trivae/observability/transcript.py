@@ -359,10 +359,6 @@ def _failure_value(failure: object, key: str) -> object | None:
     return to_dict().get(key) if callable(to_dict) else None
 
 
-def _failure_field(event: NormalizedQueryEvent, key: str, default: object) -> object:
-    return default if (val := _failure_value(event.failure, key)) is None else val
-
-
 def _items(value: object) -> list[Mapping[str, object]]:
     return [i for i in value if isinstance(i, Mapping)] if isinstance(value, (list, tuple)) else []
 

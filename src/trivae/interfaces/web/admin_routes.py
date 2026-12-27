@@ -4,10 +4,11 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any, Literal, cast
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
 
 from trivae.bootstrap.application import TrivaeApplication
@@ -61,6 +62,38 @@ class AdminLoginRequest(BaseModel):
     password: str
 
 
+async def serve_onebot_qrcode_response(
+    config: SystemStatusConfig,
+    *,
+    refresh: bool,
+    probe_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> Response:
+    if not config.qr_configured:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "QR_NOT_CONFIGURED", "message": "未配置 OneBot 二维码读取来源"},
+        )
+    if config.onebot_health_url is not None:
+        health = await asyncio.to_thread(probe_fn or probe_onebot_health, config.onebot_health_url)
+        if health.get("status") == "online":
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "ONEBOT_ALREADY_ONLINE", "message": "NapCat 已在线，无需扫码"},
+            )
+    try:
+        reader = refresh_onebot_qrcode if refresh else read_onebot_qrcode
+        png_bytes, updated_at_ms = await asyncio.to_thread(reader, config)
+    except OneBotQRCodeError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error_code": exc.error_code, "message": exc.message},
+        ) from exc
+    headers = {"Cache-Control": "no-store"}
+    if updated_at_ms is not None:
+        headers["X-QR-Updated-At"] = str(updated_at_ms)
+    return Response(content=png_bytes, media_type="image/png", headers=headers)
+
+
 def create_admin_router(
     application: TrivaeApplication,
     *,
@@ -70,39 +103,9 @@ def create_admin_router(
 ) -> APIRouter:
     router = APIRouter(prefix="/admin")
     auth = AdminAuthGate(allow_local=allow_local, password=admin_password)
+    protected = APIRouter(dependencies=[Depends(auth.require)])
     semantic_runner = SemanticUpdateRunner(application.store.database_path, application.control_store)
-    digest_runner = mount_admin_digest_routes(router, application, auth)
-
-    @router.post("/imports/qce")
-    async def import_qce(request: Request) -> dict[str, object]:
-        auth.require(request)
-        return await upload_qce(request, application.store.database_path)
-
-    @router.post("/imports/lexical")
-    def build_lexical(request: Request) -> dict[str, int]:
-        auth.require(request)
-        if request.headers.get("content-type") != "application/json":
-            raise HTTPException(415, "需要 JSON 请求")
-        return rebuild_lexical(application.store.database_path)
-
-    @router.get("/imports/diagnostics")
-    async def admin_import_diagnostics(
-        request: Request,
-        limit: int = Query(default=30, ge=1, le=100),
-    ) -> dict[str, object]:
-        auth.require(request)
-        try:
-            projection = await asyncio.to_thread(application.read_import_diagnostics)
-        except ImportDiagnosticsError as exc:
-            raise HTTPException(503, detail={"error_code": "IMPORT_DIAGNOSTICS_FAILED", "message": str(exc)}) from exc
-        newest = list(reversed(projection.batches))[:limit]
-        return {
-            "total": len(projection.batches),
-            "batches": [
-                {**asdict(batch), "errors": [asdict(err) for err in batch.errors[:50]]}
-                for batch in newest
-            ],
-        }
+    digest_runner = mount_admin_digest_routes(protected, application)
 
     @router.get("/auth/status")
     def admin_auth_status(request: Request) -> dict[str, object]:
@@ -131,14 +134,35 @@ def create_admin_router(
         auth.clear_session_cookie(response)
         return {"status": "ok"}
 
-    @router.get("/overview")
-    async def admin_overview(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.post("/imports/qce")
+    async def import_qce(request: Request) -> dict[str, object]:
+        return await upload_qce(request, application.store.database_path)
+
+    @protected.post("/imports/lexical")
+    def build_lexical(request: Request) -> dict[str, int]:
+        if request.headers.get("content-type") != "application/json":
+            raise HTTPException(415, "需要 JSON 请求")
+        return rebuild_lexical(application.store.database_path)
+
+    @protected.get("/imports/diagnostics")
+    async def admin_import_diagnostics(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, object]:
+        try:
+            projection = await asyncio.to_thread(application.read_import_diagnostics)
+        except ImportDiagnosticsError as exc:
+            raise HTTPException(503, detail={"error_code": "IMPORT_DIAGNOSTICS_FAILED", "message": str(exc)}) from exc
+        newest = list(reversed(projection.batches))[:limit]
+        return {
+            "total": len(projection.batches),
+            "batches": [
+                {**asdict(batch), "errors": [asdict(err) for err in batch.errors[:50]]}
+                for batch in newest
+            ],
+        }
+
+    @protected.get("/overview")
+    async def admin_overview() -> dict[str, object]:
         status_payload = await asyncio.to_thread(
-            collect_system_status,
-            application,
-            system_status_config,
-            allow_qr=True,
+            collect_system_status, application, system_status_config, allow_qr=True,
         )
         config = application.control_store.read_config()
         usage = await asyncio.to_thread(summarize_trace_usage, application.store.database_path, days=7)
@@ -159,16 +183,14 @@ def create_admin_router(
             "recent_events": events,
         }
 
-    @router.get("/config")
-    def admin_get_config(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/config")
+    def admin_get_config() -> dict[str, object]:
         return project_config(application.control_store.read_config(), database_path=application.store.database_path)
 
-    mount_admin_model_routes(router, application, auth)
+    mount_admin_model_routes(protected, application)
 
-    @router.patch("/config")
-    def admin_patch_config(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
-        auth.require(request)
+    @protected.patch("/config")
+    def admin_patch_config(payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         if "models" in payload:
             save_models(
                 application.control_store.read_config(),
@@ -202,9 +224,8 @@ def create_admin_router(
         application.control_store.record_event(level="info", category="config", message=message)
         return project_config(application.control_store.read_config(), database_path=application.store.database_path)
 
-    @router.get("/groups")
-    async def admin_groups(request: Request, include_stats: bool = True) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/groups")
+    async def admin_groups(include_stats: bool = True) -> dict[str, object]:
         try:
             return await asyncio.to_thread(
                 collect_groups_dashboard, application, application.control_store, include_stats=include_stats,
@@ -212,29 +233,22 @@ def create_admin_router(
         except ValueError as exc:
             raise HTTPException(400, "请检查 QQ 群号和成员名单格式") from exc
 
-    @router.get("/groups/stats")
-    def admin_group_stats(request: Request) -> dict[str, dict[str, int | None]]:
-        auth.require(request)
+    @protected.get("/groups/stats")
+    def admin_group_stats() -> dict[str, dict[str, int | None]]:
         try:
             return collect_group_stats(application.store.database_path)
         except sqlite3.Error as exc:
             raise HTTPException(503, "无法读取消息统计") from exc
 
-    @router.get("/onebot/groups")
-    def admin_onebot_groups(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/onebot/groups")
+    def admin_onebot_groups() -> dict[str, object]:
         code, body = onebot_admin_action(system_status_config.onebot_health_url, "groups")
         if code >= 400:
             return {"error": body}
         return collect_groups_dashboard(application, application.control_store, include_stats=False, directory=body)
 
-    @router.patch("/groups/{group_id}")
-    def admin_patch_group(
-        group_id: str,
-        request: Request,
-        payload: dict[str, Any] = Body(...),
-    ) -> dict[str, object]:
-        auth.require(request)
+    @protected.patch("/groups/{group_id}")
+    def admin_patch_group(group_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, object]:
         gid = group_id.strip()
         if not _POSITIVE_INT_RE.fullmatch(gid):
             raise HTTPException(
@@ -268,76 +282,27 @@ def create_admin_router(
         )
         return {"group_id": gid, "version": saved.version, "rule": None if rule is None else rule.to_dict()}
 
-    @router.get("/onebot-qrcode")
-    async def admin_onebot_qrcode(request: Request) -> Response:
-        auth.require(request)
-        if not system_status_config.qr_configured:
-            raise HTTPException(
-                status_code=404,
-                detail={"error_code": "QR_NOT_CONFIGURED", "message": "未配置 OneBot 二维码读取来源"},
-            )
-        if system_status_config.onebot_health_url is not None:
-            health = await asyncio.to_thread(probe_onebot_health, system_status_config.onebot_health_url)
-            if health.get("status") == "online":
-                raise HTTPException(
-                    status_code=409,
-                    detail={"error_code": "ONEBOT_ALREADY_ONLINE", "message": "NapCat 已在线，无需扫码"},
-                )
-        try:
-            png_bytes, updated_at_ms = await asyncio.to_thread(read_onebot_qrcode, system_status_config)
-        except OneBotQRCodeError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"error_code": exc.error_code, "message": exc.message},
-            ) from exc
-        headers = {"Cache-Control": "no-store"}
-        if updated_at_ms is not None:
-            headers["X-QR-Updated-At"] = str(updated_at_ms)
-        return Response(content=png_bytes, media_type="image/png", headers=headers)
+    @protected.get("/onebot-qrcode")
+    async def admin_onebot_qrcode() -> Response:
+        return await serve_onebot_qrcode_response(system_status_config, refresh=False, probe_fn=probe_onebot_health)
 
-    @router.post("/onebot-qrcode/refresh")
-    async def admin_refresh_onebot_qrcode(request: Request) -> Response:
-        auth.require(request)
-        if not system_status_config.qr_configured:
-            raise HTTPException(
-                status_code=404,
-                detail={"error_code": "QR_NOT_CONFIGURED", "message": "未配置 OneBot 二维码读取来源"},
-            )
-        if system_status_config.onebot_health_url is not None:
-            health = await asyncio.to_thread(probe_onebot_health, system_status_config.onebot_health_url)
-            if health.get("status") == "online":
-                raise HTTPException(
-                    status_code=409,
-                    detail={"error_code": "ONEBOT_ALREADY_ONLINE", "message": "NapCat 已在线，无需扫码"},
-                )
-        try:
-            png_bytes, updated_at_ms = await asyncio.to_thread(refresh_onebot_qrcode, system_status_config)
-        except OneBotQRCodeError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"error_code": exc.error_code, "message": exc.message},
-            ) from exc
-        headers = {"Cache-Control": "no-store"}
-        if updated_at_ms is not None:
-            headers["X-QR-Updated-At"] = str(updated_at_ms)
-        return Response(content=png_bytes, media_type="image/png", headers=headers)
+    @protected.post("/onebot-qrcode/refresh")
+    async def admin_refresh_onebot_qrcode() -> Response:
+        return await serve_onebot_qrcode_response(system_status_config, refresh=True, probe_fn=probe_onebot_health)
 
-    @router.post("/onebot/backfill")
-    async def admin_trigger_backfill(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.post("/onebot/backfill")
+    async def admin_trigger_backfill() -> dict[str, object]:
         code, body = await asyncio.to_thread(onebot_admin_action, system_status_config.onebot_health_url, "backfill")
         if code >= 400:
             raise HTTPException(status_code=code, detail=body)
         return body
 
-    @router.get("/semantic/update")
-    def admin_semantic_status(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/semantic/update")
+    def admin_semantic_status() -> dict[str, object]:
         return semantic_runner.status()
 
-    @router.post("/semantic/update")
+    @protected.post("/semantic/update")
     async def admin_trigger_semantic_update(request: Request) -> dict[str, object]:
-        auth.require(request)
         raw_body = await request.body()
         mode: SemanticJobMode = "update"
         if raw_body.strip():
@@ -354,9 +319,8 @@ def create_admin_router(
         started, job_status = semantic_runner.trigger(mode=mode)
         return {"started": started, "job": job_status}
 
-    @router.get("/traces")
+    @protected.get("/traces")
     async def admin_list_traces(
-        request: Request,
         limit: int = Query(default=40, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
         channel: str | None = None,
@@ -364,7 +328,6 @@ def create_admin_router(
         group_id: str | None = None,
         query: str | None = None,
     ) -> dict[str, object]:
-        auth.require(request)
         return await asyncio.to_thread(
             list_traces_summary,
             application.store.database_path,
@@ -376,9 +339,8 @@ def create_admin_router(
             query_text=query,
         )
 
-    @router.get("/traces/{trace_id}")
-    async def admin_trace_detail(trace_id: str, request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/traces/{trace_id}")
+    async def admin_trace_detail(trace_id: str) -> dict[str, object]:
         try:
             stored = await asyncio.to_thread(application._trace_store.read_trace, trace_id)
         except TraceStoreError as exc:
@@ -392,14 +354,12 @@ def create_admin_router(
             canonical_database_path=application.store.database_path,
         )
 
-    @router.get("/traces/{trace_id}/export")
+    @protected.get("/traces/{trace_id}/export")
     async def admin_export_trace(
         trace_id: str,
-        request: Request,
         view: Literal["transcript", "raw"] = Query(default="transcript"),
         context: Literal["delta", "full"] = Query(default="delta"),
     ) -> Response:
-        auth.require(request)
         if view == "raw" and context != "delta":
             raise HTTPException(400, detail={"error_code": "INVALID_EXPORT_OPTIONS", "message": "raw 视图不支持 full 上下文"})
         try:
@@ -417,34 +377,26 @@ def create_admin_router(
             headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
         )
 
-    @router.get("/usage")
-    async def admin_usage(
-        request: Request,
-        days: int = Query(default=7, ge=1, le=30),
-    ) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/usage")
+    async def admin_usage(days: int = Query(default=7, ge=1, le=30)) -> dict[str, object]:
         trace_usage = await asyncio.to_thread(summarize_trace_usage, application.store.database_path, days=days)
         reply_history = application.control_store.daily_reply_history(days=days)
         return {**trace_usage, "qq_reply_history": reply_history}
 
-    @router.get("/events")
+    @protected.get("/events")
     def admin_events(
-        request: Request,
         limit: int = Query(default=60, ge=1, le=200),
         category: str | None = None,
         level: str | None = None,
     ) -> dict[str, object]:
-        auth.require(request)
         return {"items": application.control_store.list_events(limit=limit, category=category, level=level)}
 
-    @router.get("/notifications")
-    async def admin_notifications(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.get("/notifications")
+    async def admin_notifications() -> dict[str, object]:
         return await asyncio.to_thread(collect_notifications_status)
 
-    @router.post("/notifications/test")
-    async def admin_send_test_mail(request: Request) -> dict[str, object]:
-        auth.require(request)
+    @protected.post("/notifications/test")
+    async def admin_send_test_mail() -> dict[str, object]:
         try:
             return await asyncio.to_thread(send_admin_test_mail, application.control_store)
         except (ValueError, MailNotSubmittedError) as exc:
@@ -453,8 +405,9 @@ def create_admin_router(
                 detail={"error_code": "MAIL_SEND_FAILED", "message": str(exc)},
             ) from exc
 
-    mount_admin_chatgpt_routes(router, application, auth)
+    mount_admin_chatgpt_routes(protected, application)
+    router.include_router(protected)
     return router
 
 
-__all__ = ["create_admin_router"]
+__all__ = ["create_admin_router", "serve_onebot_qrcode_response"]

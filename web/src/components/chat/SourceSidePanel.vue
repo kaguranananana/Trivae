@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import type { ContextMessageDTO, SourceContextResponseDTO, SourceInspectionTarget, SourceItem } from '@/types/contracts'
-import { api } from '@/api/client'
+import { api, resolveAssistantOrdinal } from '@/api/client'
+import { errorMessage } from '@/api/http'
+import { formatDateTimeSecond } from '@/utils/format'
 import { isHttpUrl } from '@/utils/markdown'
 
 const props = defineProps<{
@@ -22,10 +24,7 @@ interface SourceContextState {
 const search = ref('')
 const detailScroll = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
-
 const contextCache = reactive<Record<string, SourceContextState>>({})
-const resolvedOrdinals = new Map<string, number>()
-const ordinalRequests = new Map<string, Promise<number>>()
 
 const filteredSources = computed(() => {
   const term = search.value.trim().toLocaleLowerCase()
@@ -63,29 +62,6 @@ const canLoadCanonical = computed(
   () => Boolean(activeSource.value?.kind === 'message' && props.target.conversationId && props.target.traceId),
 )
 
-async function resolveOrdinal(conversationId: string, traceId: string, knownOrdinal?: number): Promise<number> {
-  if (knownOrdinal !== undefined) return knownOrdinal
-  const key = `${conversationId}:${traceId}`
-  const cached = resolvedOrdinals.get(key)
-  if (cached !== undefined) return cached
-  let inflight = ordinalRequests.get(key)
-  if (!inflight) {
-    inflight = (async () => {
-      const conversation = await api.conversation(conversationId)
-      const message = conversation.messages.find((msg) => msg.role === 'assistant' && msg.trace_id === traceId)
-      if (!message) throw new Error('这一轮回答尚未保存，无法定位原消息。')
-      resolvedOrdinals.set(key, message.ordinal)
-      return message.ordinal
-    })()
-    ordinalRequests.set(key, inflight)
-  }
-  try {
-    return await inflight
-  } finally {
-    ordinalRequests.delete(key)
-  }
-}
-
 async function loadContext(sourceIndex: number, force = false): Promise<void> {
   const { turnId, conversationId, traceId, messageOrdinal } = props.target
   if (!conversationId || !traceId) return
@@ -104,7 +80,7 @@ async function loadContext(sourceIndex: number, force = false): Promise<void> {
   contextCache[key] = state
 
   try {
-    const ordinal = await resolveOrdinal(conversationId, traceId, messageOrdinal)
+    const ordinal = await resolveAssistantOrdinal(conversationId, traceId, messageOrdinal)
     const result: SourceContextResponseDTO = await api.sourceContext(conversationId, ordinal, sourceIndex, 3, 3)
     const target = result.messages.find((msg) => msg.is_target)
     if (!target) throw new Error('来源读取结果中没有对应的原消息。')
@@ -113,7 +89,7 @@ async function loadContext(sourceIndex: number, force = false): Promise<void> {
     state.outerAfter = result.outer_after ?? []
     state.loaded = true
   } catch (error) {
-    state.error = error instanceof Error ? error.message : String(error)
+    state.error = errorMessage(error)
   } finally {
     state.loading = false
   }
@@ -168,11 +144,6 @@ function sourceChipLabel(item: SourceItem): string {
 
 function relationLabel(relation: string): string {
   return ({ supports: '支持', contradicts: '相反观点', context: '背景' } as Record<string, string>)[relation] ?? relation
-}
-
-function formatTimestamp(timestampMs?: number | null): string {
-  if (timestampMs === null || timestampMs === undefined) return '未知'
-  return new Date(timestampMs).toLocaleString('zh-CN', { hour12: false })
 }
 
 function sourceFilename(path: string): string {
@@ -241,7 +212,7 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
             <span class="source-meta-author">{{ activeSource.snapshot.author_display ?? '未知发送者' }}</span>
             <span class="source-meta-sub">{{ activeSource.snapshot.session_display }}</span>
             <span class="source-meta-sub">
-              {{ activeSource.snapshot.forward ? '转发到本群：' : '' }}{{ formatTimestamp(activeSource.snapshot.timestamp_ms) }}
+              {{ activeSource.snapshot.forward ? '转发到本群：' : '' }}{{ formatDateTimeSecond(activeSource.snapshot.timestamp_ms) }}
             </span>
           </template>
           <template v-else-if="activeSource.kind === 'web'">
@@ -288,7 +259,7 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
               >
                 <div class="source-ctx-header">
                   <span class="source-ctx-sender">{{ msg.sender ?? '未知发送者' }}</span>
-                  <span class="source-ctx-time">{{ formatTimestamp(msg.timestamp) }}</span>
+                  <span class="source-ctx-time">{{ formatDateTimeSecond(msg.timestamp) }}</span>
                 </div>
                 <p class="source-ctx-body">{{ msg.content }}</p>
               </article>
@@ -307,7 +278,7 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
             >
               <div class="source-ctx-header">
                 <span class="source-ctx-sender">{{ msg.sender ?? '未知发送者' }}</span>
-                <span class="source-ctx-time">{{ formatTimestamp(msg.timestamp) }}</span>
+                <span class="source-ctx-time">{{ formatDateTimeSecond(msg.timestamp) }}</span>
                 <span v-if="msg.is_target" class="source-hit-tag">命中原消息</span>
               </div>
               <p :data-source-content="msg.is_target ? '' : undefined" class="source-ctx-body">{{ msg.content }}</p>
@@ -322,7 +293,7 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
               >
                 <div class="source-ctx-header">
                   <span class="source-ctx-sender">{{ msg.sender ?? '未知发送者' }}</span>
-                  <span class="source-ctx-time">{{ formatTimestamp(msg.timestamp) }}</span>
+                  <span class="source-ctx-time">{{ formatDateTimeSecond(msg.timestamp) }}</span>
                 </div>
                 <p class="source-ctx-body">{{ msg.content }}</p>
               </article>
@@ -333,7 +304,7 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
             <article class="source-ctx-msg is-target" data-source-target="true">
               <div class="source-ctx-header">
                 <span class="source-ctx-sender">{{ activeSource.snapshot.author_display ?? '未知发送者' }}</span>
-                <span class="source-ctx-time">{{ formatTimestamp(activeSource.snapshot.timestamp_ms) }}</span>
+                <span class="source-ctx-time">{{ formatDateTimeSecond(activeSource.snapshot.timestamp_ms) }}</span>
                 <span class="source-hit-tag">命中原消息</span>
               </div>
               <p class="source-ctx-body">{{ activeSource.snapshot.excerpt }}</p>
@@ -347,7 +318,7 @@ defineExpose({ focusClose: () => closeButton.value?.focus() })
           <details v-if="activeSource.snapshot?.forward" class="source-provenance-details">
             <summary>转发溯源详情</summary>
             <div class="source-provenance-body">
-              <p>原始发送：{{ formatTimestamp(activeSource.snapshot.forward.original_timestamp) }}</p>
+              <p>原始发送：{{ formatDateTimeSecond(activeSource.snapshot.forward.original_timestamp) }}</p>
               <p>
                 内部消息 ID：{{ activeSource.snapshot.source_message_id ?? '未知' }} · 发送者 ID：{{ activeSource.snapshot.sender_platform_id ?? '未知' }}
                 <template v-if="activeSource.snapshot.sender_uin"> · QQ：{{ activeSource.snapshot.sender_uin }}</template>

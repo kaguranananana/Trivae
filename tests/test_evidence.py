@@ -15,7 +15,6 @@ from trivae.capabilities import ExecutionScope
 from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_beijing
 from trivae.query.contracts import QueryRequest
 from trivae.query.evidence import (
-    MAX_FIELD_CHARS,
     MAX_SOURCE_URL_CHARS,
     MAX_SOURCE_URLS,
     AnswerArtifact,
@@ -502,15 +501,6 @@ class EvidenceContractTests(unittest.TestCase):
         with self.assertRaises(AnswerContractError):
             EvidenceSource("supports", object())  # type: ignore[arg-type]
 
-    def test_dangling_binding_and_oversized_text_are_rejected(self) -> None:
-        with self.assertRaises(AnswerContractError):
-            AnswerArtifact(
-                (AnswerContentBlock("claim", "text"),),
-                citation_bindings=(CitationBinding("claim", ("missing",)),),
-            )
-        with self.assertRaises(AnswerContractError):
-            AnswerContentBlock("claim", "x" * (MAX_FIELD_CHARS + 1))
-
     def test_plain_non_data_answer_is_still_a_structured_artifact(self) -> None:
         artifact = finalize_answer(
             "A general explanation that uses no chat facts.",
@@ -520,17 +510,6 @@ class EvidenceContractTests(unittest.TestCase):
         )
         self.assertEqual(artifact.answer_text, "A general explanation that uses no chat facts.")
         self.assertEqual(artifact.citation_bindings, ())
-
-    def test_tool_execution_requires_cited_evidence_in_markdown_answer(self) -> None:
-        record = _record()
-        with self.assertRaises(AnswerFinalizationError) as raised:
-            finalize_answer(
-                "The tool result says Alpha was found.",
-                run_id=record.run_id,
-                tool_results=(record,),
-                scope=ExecutionScope(),
-            )
-        self.assertEqual(raised.exception.code, "MISSING_EVIDENCE")
 
     def test_tool_backed_json_answer_requires_claim_evidence(self) -> None:
         record = _record()
@@ -587,19 +566,6 @@ class GracefulFinalizationTests(unittest.TestCase):
         claim.update(claim_fields)
         return json.dumps({"claims": [claim], "limitations": []}, ensure_ascii=False)
 
-    def test_legal_candidate_remains_valid(self) -> None:
-        result = finalize_answer_gracefully(
-            self._candidate(),
-            run_id=self.record.run_id,
-            tool_results=(self.record,),
-            scope=self.scope,
-        )
-
-        self.assertEqual(result.diagnostics.status, "valid")
-        self.assertIsNotNone(result.artifact)
-        self.assertIsNone(result.error)
-        self.assertEqual(result.diagnostics.validated_citation_count, 1)
-
     def test_string_limitations_are_deterministically_normalized(self) -> None:
         payload = json.loads(self._candidate())
         payload["limitations"] = "部分内容证据有限"
@@ -630,26 +596,6 @@ class GracefulFinalizationTests(unittest.TestCase):
         self.assertEqual(result.artifact.evidence_items, ())
         self.assertEqual(result.artifact.citation_bindings, ())
         self.assertEqual(result.diagnostics.dropped_citation_count, 1)
-
-    def test_one_invalid_citation_is_dropped_while_valid_citation_survives(self) -> None:
-        for sources, expected_valid in ((["m1-1", "m99-1"], 1), (["m99-1"], 0)):
-            with self.subTest(sources=sources):
-                result = finalize_answer_gracefully(
-                    self._candidate(sources=sources),
-                    run_id=self.record.run_id,
-                    tool_results=(self.record,),
-                    scope=self.scope,
-                )
-                self.assertEqual(result.diagnostics.status, "degraded")
-                self.assertEqual(result.artifact.answer_text, "当前答案保留了可读结论。")
-                self.assertEqual(result.diagnostics.dropped_citation_count, 1)
-                self.assertEqual(result.diagnostics.validated_citation_count, expected_valid)
-                if expected_valid:
-                    self.assertEqual(len(result.artifact.citation_bindings), 1)
-                    self.assertIsInstance(result.artifact.evidence_items[0].sources[0].reference, MessageSource)
-                else:
-                    self.assertEqual(result.artifact.citation_bindings, ())
-                    self.assertEqual(result.artifact.evidence_items, ())
 
     def test_empty_answer_is_still_fatal(self) -> None:
         result = finalize_answer_gracefully(

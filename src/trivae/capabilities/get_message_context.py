@@ -14,10 +14,15 @@ from trivae.capabilities.scope import scope_filters
 from trivae.retrieval.context import (
     MAX_CONTEXT_EXPANSION_MESSAGES,
     ContextExpander,
-    ContextReadRepository,
     MessageContextResult,
 )
-from trivae.retrieval.structured import Coverage, MessageHit, RetrievalMetadata, message_sort_key
+from trivae.retrieval.structured import (
+    CanonicalReadRepository,
+    Coverage,
+    MessageHit,
+    RetrievalMetadata,
+    message_sort_key,
+)
 
 
 class MessageContextNotFound(CapabilityContractError):
@@ -40,7 +45,7 @@ class GetMessageContextCapability:
 
     def __init__(
         self,
-        repository: ContextReadRepository,
+        repository: CanonicalReadRepository,
         context_expander: ContextExpander | None = None,
     ) -> None:
         self.repository = repository

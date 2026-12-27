@@ -14,14 +14,11 @@ function assistantItem(sources: AssistantItem['sources']): AssistantItem {
     answer: `可信链接：${trustedUrl}，错误扩展：${trustedUrl}ABC。`,
     blocks: [],
     status: 'completed',
-    degraded: false,
     sources,
     limitations: [],
     traceId: null,
     startedAt: 1_725_000_000_000,
     durationMs: null,
-    processProjection: null,
-    interrupted: false,
   }
 }
 

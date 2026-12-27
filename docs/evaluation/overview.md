@@ -25,7 +25,7 @@ Snapshot 不匹配时 Runner 会拒绝执行，而不会自动把旧 Case 绑定
 
 Finalizer 可能保留正文并移除局部无效引用，形成可交付的 `degraded` Artifact。Evaluation 将这种状态单独记录，不会把它标成证据全部通过。Runtime 完成后也可能因最终答案校验失败而没有正式 Query 答案；评测必须以整条生产链路的结果为准。
 
-当前共享的质量轴见 [quality.py](../../src/trivae/evaluation/quality.py)：
+当前共享的质量轴见 [contracts.py](../../src/trivae/evaluation/contracts.py)：
 
 | 质量轴 | 关注点 |
 | --- | --- |

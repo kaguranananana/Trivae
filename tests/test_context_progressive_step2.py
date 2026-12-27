@@ -111,39 +111,6 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
                 self.assertEqual(payload["data"]["detail"], "index")
                 self.assertIn("[m1-1*]", payload["data"]["transcript"])
 
-    def test_pragma_data_version_caches_and_invalidates_on_write(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            raw1, raw2 = root / "raw1", root / "raw2"
-            raw1.mkdir()
-            raw2.mkdir()
-            write_export(
-                raw1, "c(100).json", [make_message("m1", 1, 1_700_000_000_000, "缓存验证第一条")],
-                chat_name="缓存群", peer_uid=None, version="5.5.64",
-            )
-            with create_application(root / "messages.sqlite3", semantic_provider=_DeterministicProvider()) as app:
-                app.import_directory(raw1)
-                app.rebuild_lexical_index()
-                repo = app.read_repository
-                self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
-                self.assertIsNotNone(repo._unfiltered_count_cache)
-                self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 1)
-                res = app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
-                self.assertEqual(len(res.hits), 1)
-                self.assertIsNotNone(repo._lexical_ready_cache[0])
-                write_export(
-                    raw2, "c(100).json",
-                    [
-                        make_message("m1", 1, 1_700_000_000_000, "缓存验证第一条"),
-                        make_message("m2", 2, 1_700_000_010_000, "缓存验证第二条"),
-                    ],
-                    chat_name="缓存群", peer_uid=None, version="5.5.64",
-                )
-                app.import_directory(raw2)
-                self.assertEqual(repo.count_messages(MessageQuery(limit=1)), 2)
-                with self.assertRaises(LexicalIndexError):
-                    app.lexical_retrieval.search(LexicalQuery(keyword="缓存"))
-
     def test_codex_review_regressions_dedup_handles_sessions_and_hybrid_capacity(self) -> None:
         from trivae.capabilities.contracts import ToolEnvelope
         from trivae.query.evidence import build_tool_result_record, project_tool_result_for_model

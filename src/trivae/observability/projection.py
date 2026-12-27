@@ -88,7 +88,7 @@ def _build_metrics(stored: StoredTrace) -> TraceMetrics:
         if key.startswith("known_") and (complete_key := key.removeprefix("known_")) in usage:
             usage[key] += usage.pop(complete_key)
     return TraceMetrics(
-        total_duration_ms=_duration_between(stored.started_at, stored.terminal_at),
+        total_duration_ms=trace_duration_ms(stored.started_at, stored.terminal_at),
         stage_durations_ms=dict(sorted(stage_durations.items())),
         providers=tuple(sorted(providers)),
         models=tuple(sorted(models)),
@@ -100,11 +100,13 @@ def _build_metrics(stored: StoredTrace) -> TraceMetrics:
     )
 
 
-def _duration_between(started_at: str, terminal_at: str | None) -> float | None:
-    if terminal_at is None:
+def trace_duration_ms(started_at: str | None, terminal_at: str | None, *, ndigits: int | None = None) -> float | None:
+    if not started_at or not terminal_at:
         return None
     try:
         duration = (datetime.fromisoformat(terminal_at) - datetime.fromisoformat(started_at)).total_seconds() * 1000
     except ValueError:
         return None
-    return duration if duration >= 0 else None
+    if duration < 0:
+        return None
+    return round(duration, ndigits) if ndigits is not None else duration

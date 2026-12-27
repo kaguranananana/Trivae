@@ -53,6 +53,29 @@ def format_preview(role: str | None, content: object) -> str | None:
     return f"{label}: {text}" if text else None
 
 
+def _row_to_summary(
+    row: sqlite3.Row,
+    *,
+    decode_scope: Callable[[object], ExecutionScope | None],
+) -> ConversationSummary:
+    title = "新对话"
+    override = row["title_override"]
+    if isinstance(override, str) and override.strip():
+        title = override.strip()[:MAX_TITLE_OVERRIDE_CHARS]
+    elif isinstance(row["first_user_content"], str) and row["first_user_content"].strip():
+        title = row["first_user_content"].strip()[:MAX_TITLE_OVERRIDE_CHARS] or title
+    return ConversationSummary(
+        conversation_id=row["conversation_id"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        title=title,
+        message_count=int(row["message_count"]),
+        scope=decode_scope(row["scope_snapshot_json"]),
+        preview=format_preview(row["last_role"], row["last_content"]),
+        archived_at=row["archived_at"],
+    )
+
+
 def query_conversation_summaries(
     connection: sqlite3.Connection,
     *,
@@ -121,27 +144,7 @@ def query_conversation_summaries(
         (*selector_params, limit, offset),
     ).fetchall()
 
-    summaries: list[ConversationSummary] = []
-    for row in rows:
-        title = "新对话"
-        override = row["title_override"]
-        if isinstance(override, str) and override.strip():
-            title = override.strip()[:MAX_TITLE_OVERRIDE_CHARS]
-        elif isinstance(row["first_user_content"], str) and row["first_user_content"].strip():
-            title = row["first_user_content"].strip()[:MAX_TITLE_OVERRIDE_CHARS] or title
-        summaries.append(
-            ConversationSummary(
-                conversation_id=row["conversation_id"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
-                title=title,
-                message_count=int(row["message_count"]),
-                scope=decode_scope(row["scope_snapshot_json"]),
-                preview=format_preview(row["last_role"], row["last_content"]),
-                archived_at=row["archived_at"],
-            )
-        )
-    return tuple(summaries)
+    return tuple(_row_to_summary(row, decode_scope=decode_scope) for row in rows)
 
 
 def query_single_summary(
@@ -180,22 +183,7 @@ def query_single_summary(
     ).fetchone()
     if row is None:
         raise ConversationNotFoundError(f"conversation not found: {conversation_id}")
-    title = "新对话"
-    override = row["title_override"]
-    if isinstance(override, str) and override.strip():
-        title = override.strip()[:MAX_TITLE_OVERRIDE_CHARS]
-    elif isinstance(row["first_user_content"], str) and row["first_user_content"].strip():
-        title = row["first_user_content"].strip()[:MAX_TITLE_OVERRIDE_CHARS] or title
-    return ConversationSummary(
-        conversation_id=row["conversation_id"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-        title=title,
-        message_count=int(row["message_count"]),
-        scope=decode_scope(row["scope_snapshot_json"]),
-        preview=format_preview(row["last_role"], row["last_content"]),
-        archived_at=row["archived_at"],
-    )
+    return _row_to_summary(row, decode_scope=decode_scope)
 
 
 def query_conversation_scope(
