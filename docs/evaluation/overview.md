@@ -88,10 +88,10 @@ uv run trivae eval compare --help
 
 正式实验应直接把 master freeze 交给统一入口；入口先核验 freeze、Canonical/词法/语义版本，再在 freeze 同卷创建独立 APFS 写时复制工作库。macOS `clonefile` 不可用时会失败，不会悄悄复制整份数据库。Canonical Store 和语义索引 Store 会切换 WAL 并初始化 schema；Conversation、Trace 与 Evaluation Store 也会写入 schema，因此实验之间不能共享一个 Application 数据库。`create_application` 会拒绝直接打开 manifest 标记为 master 的 Canonical 或 semantic 文件。
 
-## 当前默认评测与调用通道（免费中转站）
+## 当前默认评测与调用通道
 
-- 现阶段云端真实查询与日常评测默认优先使用云端 `/opt/trivae/data/models.yaml` 中配置的免费第三方中转站模型 `deepseek-v4.1-flash`（`https://api.megaseek.dev/v1`，**不消耗**本地付费官方 DeepSeek API Key）。
-- 该中转站当前为 Free 档配额：**Context `200K`**、速率限制 **`10 requests / min`**、最大并发 **`3`**；批量跑多题评测时应严格串行并在相邻请求间预留退避间隔（单题多轮推理耗时较长时放宽单题超时，遇临时 `429` / 超时退避重试），避免撞限。
+- 现阶段本机评测与网页端默认问答优先使用 `data/models.yaml` 中配置的智谱 Coding Plan 模型 **`glm-5.4`**（`https://open.bigmodel.cn/api/coding/paas/v4`，**不消耗**本地付费官方 DeepSeek API Key）；`defaults.web`、`defaults.query` 与 `evaluation.agent` 均已指向 `glm-5.4`。
+- 备用通道：云端 `/opt/trivae/data/models.yaml` 中配置的免费第三方中转站模型 `deepseek-v4.1-flash`（`https://api.megaseek.dev/v1`），Free 档配额为 **Context `200K`**、速率限制 **`10 requests / min`**、最大并发 **`3`**；若改走中转站批量跑多题评测应严格串行并预留退避间隔。
 
 ```bash
 uv run trivae eval run --suite evaluation/suites/my-suite.json \
