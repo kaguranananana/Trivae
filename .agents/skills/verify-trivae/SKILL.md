@@ -15,9 +15,9 @@ description: Trivae 开发交付前按变更范围执行检查。覆盖静态检
 | Python、测试、构建配置 | `uv run ruff check src tests`、`uv run mypy`、`uv run pytest` |
 | `.github/workflows/` | 用 PyYAML 的 `BaseLoader` 解析变更文件，按目标事件核对 `on`、分支和路径过滤、作业条件及步骤顺序。在隔离环境运行受影响的本地命令，标明仅能在 GitHub 验证的部分 |
 | Web 或前后端交互 | `pnpm -C web lint && pnpm -C web test && pnpm -C web build`，并按受影响页面完成浏览器验收 |
-| 查询主链路、Prompt、工具、模型适配或校准 | 完成相应代码检查和真实模型冒烟 |
+| 查询主链路、Prompt、工具或模型适配 | 完成相应代码检查和真实模型冒烟 |
 
-[仓库测试](../../../tests/test_repo_guardrails.py)检查前后端生产模块行数、AST 分层依赖边界、静默吞错、TestCase 继承和现行文档链接。每项生产契约由一处测试主责，优先覆盖真实失败输入和相邻合法输入。对确定性缺陷检查旧实现能否复现、修后能否拦截。禁止纯文案 grep 测试，一次性实验脚本不纳入默认测试。
+[仓库测试](../../../tests/test_repo_guardrails.py)检查前后端模块行数、AST 依赖边界、静默吞错、TestCase 继承、文档链接与规则文档体量预算。每项契约由一处测试主责，优先覆盖真实失败输入与相邻合法输入；禁止纯文案 grep 测试与一次性实验脚本进入默认测试。
 
 ## 浏览器验收
 
@@ -26,7 +26,7 @@ description: Trivae 开发交付前按变更范围执行检查。覆盖静态检
 - 可选范围：`chat`（主对话页 `/`）、`admin-overview`、`admin-models`、`admin-groups`、`admin-traces`，以及组合别名 `admin`（全部已覆盖后台页）和 `all`（默认，全量）；支持逗号组合，例如 `--only admin-overview,admin-models`。
 - **局部页面改动**（如单个后台 Tab 或仅主对话页）：只跑对应 `--only` 范围，按输出中每个 `SCREENSHOT:` 路径逐张读图，关注遮挡、截断、溢出和交互状态；修正后也只重跑并复看受影响范围。
 - **公共或跨页改动**：改动后台壳层/公共样式（如 `AdminConsole.vue`、`admin.css`）用 `--only admin`；改动全局壳层、公共样式、公共接口/Store 或跨页导航时，再跑不带 `--only` 的全量验收。
-- **未内置覆盖的子页**（如 `/digests`、`setup`/`memory`/`logs`）：仅针对该单页做隔离截图自审或补一个最小范围，不必为了验单页全量重看无关页面。
+- **未内置覆盖的子页**（如 `/digests`、`setup`/`logs`）：仅针对该单页做隔离截图自审或补一个最小范围，不必为了验单页全量重看无关页面。
 - 修改引用验证时可用 `--negative-control`（默认仅跑 `chat`）确认伪造引用会触发预期失败。
 
 ## 真实模型冒烟

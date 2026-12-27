@@ -176,15 +176,15 @@ flowchart TD
     DB --> IDX["FTS5 全文 / sqlite-vec 语义增量索引"]
     CTRL[("伴生控制库 /admin")] -. 热配置与权限 .-> ORCH
 
-    WEB["Web UI & /admin"] --> ORCH["统一查询编排 (Router / SoftPlanner)"]
+    WEB["Web UI & /admin"] --> ORCH["统一查询编排 (QueryOrchestrator)"]
     QQ["QQ 群 @问答 / 私聊"] --> ORCH
     DIG["每日邮件晚报 / Eval"] --> ORCH
 
     ORCH --> RT["Agent Runtime"]
-    RT --> TOOLS["全文、混合检索、回复链上下文与只读 SQL 工具"]
+    RT --> TOOLS["全文、混合检索、回复链、只读 SQL / 沙箱 / 联网工具"]
     TOOLS --> DB
     TOOLS --> IDX
-    RT --> VER["原生 Markdown 引用编译与可选校准"]
+    RT --> VER["原生 Markdown 引用编译与终态校验"]
     VER --> OUT["带来源回答 · 右侧分栏回读 · Trace"]
 ```
 

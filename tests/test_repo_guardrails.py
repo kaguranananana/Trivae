@@ -14,29 +14,25 @@ NEW_MODULE_LINE_LIMIT = 500
 WEB_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".vue", ".js", ".jsx")
 
 LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
-    "src/trivae/query/runtime/openai_adapter.py": 930,
-    "src/trivae/bootstrap/application.py": 1166,
-    "src/trivae/query/streaming.py": 1034,
-    "src/trivae/query/runtime/openai_tools.py": 1018,
-    "src/trivae/data/storage/sqlite_read.py": 971,
-    "src/trivae/evaluation/contracts.py": 946,
-    "src/trivae/retrieval/semantic/index.py": 909,
-    "src/trivae/evaluation/capability_judge.py": 873,
-    "src/trivae/data/storage/sqlite.py": 849,
-    "src/trivae/retrieval/structured.py": 814,
-    "src/trivae/auth/chatgpt.py": 707,
-    "src/trivae/query/orchestrator.py": 700,
-    "src/trivae/retrieval/semantic/contracts.py": 675,
-    "src/trivae/capabilities/tools.py": 652,
-    "src/trivae/evaluation/checks.py": 644,
-    "src/trivae/conversation/sqlite.py": 600,
-    "src/trivae/query/runtime/chatgpt_responses.py": 600,
-    "src/trivae/observability/collector.py": 600,
-    "src/trivae/capabilities/contracts.py": 600,
-    "src/trivae/data/storage/sqlite_read_helpers.py": 600,
-    "src/trivae/observability/transcript.py": 600,
-    "src/trivae/retrieval/semantic/builder.py": 600,
-    "src/trivae/query/evidence/finalization.py": 600,
+    "src/trivae/query/runtime/openai_adapter.py": 821,
+    "src/trivae/bootstrap/application.py": 1074,
+    "src/trivae/query/runtime/openai_tools.py": 961,
+    "src/trivae/data/storage/sqlite_read.py": 872,
+    "src/trivae/evaluation/contracts.py": 868,
+    "src/trivae/retrieval/semantic/index.py": 797,
+    "src/trivae/evaluation/capability_judge.py": 831,
+    "src/trivae/data/storage/sqlite.py": 765,
+    "src/trivae/retrieval/structured.py": 712,
+    "src/trivae/auth/chatgpt.py": 658,
+    "src/trivae/retrieval/semantic/contracts.py": 571,
+    "src/trivae/capabilities/tools.py": 626,
+    "src/trivae/evaluation/checks.py": 576,
+    "src/trivae/query/runtime/chatgpt_responses.py": 514,
+    "src/trivae/observability/collector.py": 557,
+    "src/trivae/capabilities/contracts.py": 573,
+    "src/trivae/data/storage/sqlite_read_helpers.py": 514,
+    "src/trivae/retrieval/semantic/builder.py": 506,
+    "src/trivae/query/evidence/finalization.py": 565,
     "web/src/App.vue": 769,
     "web/src/components/admin/AdminGroupRow.vue": 520,
     "web/src/components/admin/AdminModelsTab.vue": 1028,
@@ -45,6 +41,14 @@ LEGACY_MODULE_LINE_LIMITS: dict[str, int] = {
     "web/src/components/digest/DigestView.vue": 1032,
     "web/src/stores/chat.ts": 773,
 }
+
+# 面向 Agent 的高频入口文档与技能体量预算（防补丁式膨胀，加新条款前先删旧或下沉为代码检查）
+AGENT_CONTEXT_BUDGETS: dict[str, tuple[int, int]] = {
+    "AGENTS.md": (15, 1200),
+    "REVIEW.md": (36, 3000),
+    "docs/PROJECT_STATUS.md": (45, 5500),
+}
+AGENT_SKILL_MD_BUDGET = (50, 4000)
 
 # 架构分层依赖禁飞名单：(源码路径前缀, 禁止引入的模块前缀, 违规原因)
 FORBIDDEN_IMPORTS: tuple[tuple[str, str, str], ...] = (
@@ -148,12 +152,15 @@ def _is_silent_broad_except(handler: ast.ExceptHandler) -> bool:
 class RepoGuardrailsTests(unittest.TestCase):
     def test_production_modules_respect_line_limits(self) -> None:
         violations: list[str] = []
+        graduated: list[str] = []
         existing_paths: set[str] = set()
 
         for path in list(sorted(SRC_ROOT.rglob("*.py"))) + _iter_web_files():
             rel = path.relative_to(REPO_ROOT).as_posix()
             existing_paths.add(rel)
             line_count = len(path.read_text(encoding="utf-8").splitlines())
+            if rel in LEGACY_MODULE_LINE_LIMITS and line_count <= NEW_MODULE_LINE_LIMIT:
+                graduated.append(f"{rel}: {line_count} <= {NEW_MODULE_LINE_LIMIT}")
             limit = LEGACY_MODULE_LINE_LIMITS.get(rel, NEW_MODULE_LINE_LIMIT)
             if line_count > limit:
                 violations.append(
@@ -163,6 +170,11 @@ class RepoGuardrailsTests(unittest.TestCase):
 
         stale_exemptions = sorted(set(LEGACY_MODULE_LINE_LIMITS) - existing_paths)
         self.assertEqual(stale_exemptions, [], f"Remove deleted files from LEGACY_MODULE_LINE_LIMITS: {stale_exemptions}")
+        self.assertEqual(
+            graduated,
+            [],
+            "Remove modules now within NEW_MODULE_LINE_LIMIT from LEGACY_MODULE_LINE_LIMITS:\n" + "\n".join(graduated),
+        )
         self.assertEqual(violations, [], "Production module size guardrail failed:\n" + "\n".join(violations))
 
     def test_import_boundaries(self) -> None:
@@ -275,6 +287,28 @@ class RepoGuardrailsTests(unittest.TestCase):
                         broken.append(f"{rel}:{lineno} -> {target}")
 
         self.assertEqual(broken, [], "Broken relative links in active docs:\n" + "\n".join(broken))
+
+    def test_agent_context_docs_stay_within_budget(self) -> None:
+        violations: list[str] = []
+
+        def check_doc(path: Path, max_lines: int, max_bytes: int) -> None:
+            raw = path.read_bytes()
+            lines = len(raw.decode("utf-8").splitlines())
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if lines > max_lines or len(raw) > max_bytes:
+                violations.append(
+                    f"{rel}: {lines} lines / {len(raw)} bytes > budget ({max_lines} lines / {max_bytes} bytes); "
+                    "先合并删旧或把历史记录移入 DEVLOG，禁止补丁式膨胀"
+                )
+
+        for rel, (max_lines, max_bytes) in AGENT_CONTEXT_BUDGETS.items():
+            check_doc(REPO_ROOT / rel, max_lines, max_bytes)
+        skills_root = REPO_ROOT / ".agents" / "skills"
+        if skills_root.exists():
+            for skill_md in sorted(skills_root.rglob("SKILL.md")):
+                check_doc(skill_md, *AGENT_SKILL_MD_BUDGET)
+
+        self.assertEqual(violations, [], "Agent context budget exceeded:\n" + "\n".join(violations))
 
 
 if __name__ == "__main__":
