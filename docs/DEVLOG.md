@@ -4,6 +4,14 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-27 · 日报引用契约统一收口为纯片段编号（根治手抄 `quote` 校验失败与 `ctx` 连坐整批）
+
+- **根因排查（云端 12-23 ~ 12-26 预览日报连续失败）**：核对云端 `/opt/trivae/data/digests/` 全部 13 次运行记录与 `trace.jsonl`，确认切用 `deepseek-v4.1-flash` 后几乎每次失败均来自同一结构性瓶颈：(1) 分批阶段要求模型在单次输出中逐字手抄 45–63 条口语群聊原文并通过 `quote in text` 字节级校验，实际只要漏抄 1 个口语字（`以为我提示词` → `以为提示词`）或中英文间多 1 个空格（`一个code agent` → `一个 code agent`）即整批作废；盲目重试未携带上次输出导致第 2 次在另一条上再错 1 个空格即整份失败（12-26 `preview-20261226-165536-241792`、12-24 多次重试）；(2) 12-25（`preview-20261225-002816-311585`）首轮仅因 1 条话题单引了带 `ctx` 标记的旧前情 `m4707` 就推翻整批其余 3 条有效话题，重试时顺眼错位 1 行（`m4870` 抄了 `m4869`）直接失败。下游 `render.py` 与 `digest_routes.py` 本身只用原文做 URL 提取与折叠原话展示，主程序已持有全部完整原文。
+- **根因修复**：
+  - **统一纯 ID 引用契约**：在 [prompts.py](../src/trivae/digest/prompts.py)、[validation.py](../src/trivae/digest/validation.py) 与 [generator.py](../src/trivae/digest/generator.py) 中，将分批与综合阶段统一收口为只输出片段编号数组 `sources: ["m1", "m2"]`，移除分批手抄 `quote` 要求与综合阶段多余的 `r1` 重编号及重复摘录传输；主程序统一校验编号有效性与范围（综合仍严格限制在分批召回候选子集内）、保序去重、拒绝旧 `{"id","quote"}` 改写形状，并从快照直接绑定真实原文写入 `report.json`（保持 `render.py`、`digest_routes.py` 与前端零破坏兼容）。
+  - **确定性过滤仅含旧前情条目**：在 [validation.py](../src/trivae/digest/validation.py) 中，对字段、来源有效性与跨群规则均合法但仅含 `context_only=True` 的条目记录日志并确定性跳过，不再连坐破坏同批其他有效话题；同步更新 [test_digest.py](../tests/test_digest.py)、[test_admin_ops_consolidation.py](../tests/test_admin_ops_consolidation.py) 与 [daily-digest.md](guides/daily-digest.md)。
+- **审查与验证**：本地 Codex CLI OAuth 返回 `401 token_revoked`，起独立只读 Medium 风险审查 Subagent 完成主审（`Found 0 Important, 1 Nit, 2 Pre-existing.`），已补齐 Nit（综合 Prompt 显式同步 `context_only` 规则说明）。复验通过：`ruff check src tests`、`mypy`（188 文件）、`pytest -q tests/test_digest.py tests/test_admin_ops_consolidation.py tests/test_repo_guardrails.py`（**69 passed**）、全量 `pytest`（**1,145 passed, 1 skipped**，仅 1 项 `main` 存量 `tests/test_web_search.py::_fake_deliver` 缺 `on_progress`）及隔离合成语料真实模型冒烟（`deepseek-flash`，`batch-1`/`batch-2`/`synthesis` 全部 1 次通过、0 重试）。无数据库迁移；回滚方式：`git revert` 本次提交并恢复云端受影响应用文件备份后重启 `trivae-web.service`。
+
 ## 2026-12-25 · 架构瘦身与死代码/注释清理（移除长期记忆沉淀、答案证据校准、Router/Planner 残留与非运行时注释）
 
 - **移除冗余子系统与死代码**：

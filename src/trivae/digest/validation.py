@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from trivae.digest.contracts import CATEGORIES, DigestExcerpt
 from trivae.query.json_repair import repair_unescaped_json_quotes
 
+logger = logging.getLogger(__name__)
 _BATCH_HANDLE_LINE_RE = re.compile(r"^(m\d+)(?=[ :])", re.MULTILINE)
 
 
@@ -27,9 +30,11 @@ def _validate_items_against_lookup(
     lookup: dict[str, tuple[str, str, bool]],
     *,
     allow_cross_group_merged: bool = False,
+    root_error_message: str = "日报模型必须返回含 items 数组的 JSON 对象",
+    unknown_source_message: str = "日报引用了本批输入之外的来源",
 ) -> list[dict[str, Any]]:
     if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
-        raise ValueError("日报模型必须返回含 items 数组的 JSON 对象")
+        raise ValueError(root_error_message)
     items: list[dict[str, Any]] = []
     for item in raw["items"]:
         if not isinstance(item, dict) or item.get("category") not in CATEGORIES:
@@ -45,21 +50,31 @@ def _validate_items_against_lookup(
             raise ValueError("日报条目必须附原文来源")
         has_new_source = False
         session_ids: set[str] = set()
+        seen_handles: set[str] = set()
+        bound_sources: list[dict[str, str]] = []
         for reference in references:
-            if not isinstance(reference, dict) or reference.get("id") not in lookup:
-                raise ValueError("日报引用了本批输入之外的来源")
-            handle = str(reference["id"])
-            text, session_id, context_only = lookup[handle]
-            quote = reference.get("quote")
-            if not isinstance(quote, str) or not quote.strip() or quote not in text:
-                raise ValueError(f"日报引用摘录与原文不符：{handle}")
+            if not isinstance(reference, str) or reference not in lookup:
+                raise ValueError(f"{unknown_source_message}：{reference!r}")
+            if reference in seen_handles:
+                continue
+            seen_handles.add(reference)
+            text, session_id, context_only = lookup[reference]
+            bound_sources.append({"id": reference, "quote": text})
             has_new_source |= not context_only
             session_ids.add(session_id)
         if len(session_ids) > 1 and not (allow_cross_group_merged and merged):
-            raise ValueError("日报条目混合了不同群的来源，请按群分别整理")
+            raise ValueError(f"日报条目「{item['title']}」混合了不同群的来源，请按群分别整理")
         if not has_new_source:
-            raise ValueError("日报条目只有旧上下文依据，不能冒充本期新增内容")
-        validated = {key: item[key] for key in ("category", "title", "summary", "why_it_matters", "action", "sources")}
+            logger.info("跳过仅含旧上下文依据的日报条目：%s（%s）", item["title"], ", ".join(sorted(seen_handles)))
+            continue
+        validated: dict[str, Any] = {
+            "category": item["category"],
+            "title": item["title"],
+            "summary": item["summary"],
+            "why_it_matters": item["why_it_matters"],
+            "action": item["action"],
+            "sources": bound_sources,
+        }
         if merged:
             validated["merged"] = True
         items.append(validated)
@@ -71,12 +86,20 @@ def _validate_items(
     sources: dict[str, DigestExcerpt],
     *,
     allow_cross_group_merged: bool = False,
+    root_error_message: str = "日报模型必须返回含 items 数组的 JSON 对象",
+    unknown_source_message: str = "日报引用了本批输入之外的来源",
 ) -> list[dict[str, Any]]:
     lookup = {
         handle: (excerpt.text, excerpt.message.session_id, excerpt.context_only)
         for handle, excerpt in sources.items()
     }
-    return _validate_items_against_lookup(raw, lookup, allow_cross_group_merged=allow_cross_group_merged)
+    return _validate_items_against_lookup(
+        raw,
+        lookup,
+        allow_cross_group_merged=allow_cross_group_merged,
+        root_error_message=root_error_message,
+        unknown_source_message=unknown_source_message,
+    )
 
 
 def parse_items(content: str | None, sources: dict[str, DigestExcerpt]) -> list[dict[str, Any]]:
@@ -86,19 +109,19 @@ def parse_items(content: str | None, sources: dict[str, DigestExcerpt]) -> list[
 def parse_synthesis(
     content: str | None,
     sources: dict[str, DigestExcerpt],
-    references: dict[str, dict[str, str]],
+    allowed_handles: Collection[str],
 ) -> list[dict[str, Any]]:
-    raw = _load_json_object(content)
-    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
-        raise ValueError("日报综合必须返回含items数组的JSON对象")
-    for item in raw["items"]:
-        if not isinstance(item, dict) or not isinstance(item.get("sources"), list):
-            raise ValueError("日报综合条目缺少引用编号数组")
-        chosen = item["sources"]
-        if any(not isinstance(reference, str) or reference not in references for reference in chosen):
-            raise ValueError("日报综合引用了候选之外的编号")
-        item["sources"] = [dict(references[reference]) for reference in chosen]
-    return _validate_items(raw, sources, allow_cross_group_merged=True)
+    missing = [handle for handle in allowed_handles if handle not in sources]
+    if missing:
+        raise ValueError(f"日报综合候选编号不在快照中：{missing[0]!r}")
+    allowed_sources = {handle: sources[handle] for handle in allowed_handles}
+    return _validate_items(
+        _load_json_object(content),
+        allowed_sources,
+        allow_cross_group_merged=True,
+        root_error_message="日报综合必须返回含items数组的JSON对象",
+        unknown_source_message="日报综合引用了候选之外的编号",
+    )
 
 
 def count_completed_batches(directory: Path) -> int:

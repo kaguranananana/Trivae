@@ -355,23 +355,25 @@ class DigestGenerator:
         *, priority_sessions: frozenset[str] = frozenset(), preferences: str = "",
         on_retry: Callable[[int, int, float, str], None] | None = None,
     ) -> list[dict[str, Any]]:
-        references: dict[str, dict[str, str]] = {}
+        allowed_handles: list[str] = []
+        seen_handles: set[str] = set()
         numbered_candidates = []
         for candidate in candidates:
-            numbered_sources = []
+            candidate_source_ids: list[str] = []
             for reference in candidate["sources"]:
-                reference_id = f"r{len(references) + 1}"
-                references[reference_id] = reference
-                numbered_sources.append({"ref": reference_id, **reference})
-            origin = source_map[candidate["sources"][0]["id"]].message
+                handle = str(reference["id"])
+                candidate_source_ids.append(handle)
+                if handle not in seen_handles:
+                    seen_handles.add(handle)
+                    allowed_handles.append(handle)
+            origin = source_map[candidate_source_ids[0]].message
             numbered_candidates.append({
                 **candidate, "group": origin.session_display, "session_id": origin.session_id,
                 "group_tier": "priority" if origin.session_id in priority_sessions else "normal",
-                "sources": numbered_sources,
+                "sources": candidate_source_ids,
             })
-        candidate_handles = dict.fromkeys(ref["id"] for cand in candidates for ref in cand["sources"])
         candidate_excerpts = []
-        for handle in candidate_handles:
+        for handle in allowed_handles:
             excerpt = source_map[handle]
             compact_excerpt: dict[str, object] = {
                 "id": excerpt.handle, "group": excerpt.message.session_display,
@@ -385,11 +387,11 @@ class DigestGenerator:
             preferences=preferences,
         )
         return await self._complete(prompt, source_map, directory, stage="synthesis",
-                                    references=references, use_reasoning=True, on_retry=on_retry)
+                                    allowed_handles=allowed_handles, use_reasoning=True, on_retry=on_retry)
 
     async def _complete(self, prompt: str, sources: dict[str, DigestExcerpt],
                         directory: Path, *, stage: str,
-                        references: dict[str, dict[str, str]] | None = None,
+                        allowed_handles: Collection[str] | None = None,
                         use_reasoning: bool = False,
                         on_retry: Callable[[int, int, float, str], None] | None = None) -> list[dict[str, Any]]:
         trace = directory / "trace.jsonl"
@@ -454,15 +456,15 @@ class DigestGenerator:
             if result.observation is not None and result.observation.finish_reason == "length":
                 raise ValueError(f"日报模型输出达到长度上限：{stage}")
             try:
-                parsed = (parse_items(result.content, sources) if references is None
-                          else parse_synthesis(result.content, sources, references))
+                parsed = (parse_items(result.content, sources) if allowed_handles is None
+                          else parse_synthesis(result.content, sources, allowed_handles))
             except ValueError as exc:
                 if attempt == 2:
                     raise
                 logger.warning("日报阶段 %s 首次校验失败（%s），带错误原因重试一次", stage, exc)
                 current_prompt = (
                     f"{prompt}\n\n[校验失败重试] 上一次输出未通过校验：{exc}。"
-                    "请仅修正该问题并重新输出完整合法 JSON，确保所有引用编号有效、quote 为对应原文连续子串；"
+                    "请仅修正该问题并重新输出完整合法 JSON，确保所有 sources 仅为输入中存在的片段编号数组（如 [\"m1\",\"m2\"]）；"
                     "普通条目不跨群混用（跨群同类清单须显式设置 merged=true）。"
                 )
             else:

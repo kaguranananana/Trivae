@@ -665,7 +665,7 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
             body = json.dumps({"items": [{
                 "category": "tools", "title": "Trivae 项目", "summary": "开源项目推荐",
                 "why_it_matters": "直接可用", "action": "",
-                "sources": [{"id": "m1", "quote": "https://github.com/example/trivae"}],
+                "sources": ["m1"],
             }]}, ensure_ascii=False)
             return CompletionResult(content=body, observation=CompletionObservation(finish_reason="stop"))
         if "当前群：二号群" in prompt:
@@ -674,7 +674,7 @@ def test_web_preview_real_generator_succeeds_resumes_and_does_not_leak_priority_
             return CompletionResult(content='{"items":[]}', observation=CompletionObservation(finish_reason="stop"))
         synth = json.dumps({"items": [{
             "category": "tools", "title": "Trivae 项目", "summary": "开源项目推荐。",
-            "why_it_matters": "直接可用。", "action": "", "sources": ["r1"],
+            "why_it_matters": "直接可用。", "action": "", "sources": ["m1"],
         }]}, ensure_ascii=False)
         return CompletionResult(content=synth, observation=CompletionObservation(finish_reason="stop"))
 

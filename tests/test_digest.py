@@ -28,10 +28,10 @@ def _import(database: Path, directory: Path, messages: list[dict], *, group: str
         assert not summary.has_errors
 
 
-def _item(handle: str, quote: str) -> dict:
+def _item(*handles: str) -> dict:
     return {"category": "practice", "title": "具体的实战经验", "summary": "部署方式有适用条件。",
             "why_it_matters": "可以结合实际项目判断。", "action": "阅读原始讨论。",
-            "sources": [{"id": handle, "quote": quote}]}
+            "sources": list(handles)}
 
 
 def test_incremental_snapshot_keeps_late_messages_and_old_reply_parent(tmp_path: Path) -> None:
@@ -77,14 +77,20 @@ def test_long_text_is_fully_partitioned_and_batches_preserve_all_excerpts(tmp_pa
     assert "最后才提到关键限制" in batches[-1][-1].text
 
 
-@pytest.mark.parametrize("kind", ["unknown_source", "invented_quote", "bad_json"])
+@pytest.mark.parametrize("kind", ["unknown_source", "rewritten_dict_source", "bad_json"])
 def test_generator_exposes_invalid_model_output_and_keeps_raw_trace(tmp_path: Path, kind: str) -> None:
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("one", 1, 1000, "真实原文")])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
-    response = "not json" if kind == "bad_json" else json.dumps({"items": [
-        _item("missing" if kind == "unknown_source" else "m1", "不存在的摘录" if kind == "invented_quote" else "真实原文")
-    ]}, ensure_ascii=False)
+    if kind == "bad_json":
+        response = "not json"
+    elif kind == "unknown_source":
+        response = json.dumps({"items": [_item("missing")]}, ensure_ascii=False)
+    else:
+        response = json.dumps(
+            {"items": [{**_item("m1"), "sources": [{"id": "m1", "quote": "改写后的摘录"}]}]},
+            ensure_ascii=False,
+        )
     directory = tmp_path / "report"
     with pytest.raises(ValueError):
         asyncio.run(DigestGenerator(lambda prompt: response).generate(snapshot, directory, run_id="test"))
@@ -114,22 +120,20 @@ def test_grouped_digest_preserves_discussion_and_prioritizes_related_links(tmp_p
                 self.in_details = False
 
     database = tmp_path / "chat.sqlite3"
-    link_quote = "支持使用 https://example.com/project?a=1&b=2"
-    original = link_quote + "\n实际参数是单进程，每次处理两百条。\n其他话题 https://example.com/unrelated"
+    original = "支持使用 https://example.com/project?a=1&b=2\n实际参数是单进程，每次处理两百条。"
     _import(database, tmp_path, [make_message("one", 1, 1000, original),
-                                 make_message("reply", 2, 1200, "暂时不推荐 <script>bad()</script>", reply_to="one")])
+                                 make_message("reply", 2, 1200, "暂时不推荐 <script>bad()</script>", reply_to="one"),
+                                 make_message("other", 3, 1300, "其他无关话题 https://example.com/unrelated")])
     _import(database, tmp_path, [make_message("two", 1, 1500, "另一群讨论了面试复盘")],
             group="67890", name="另一个群")
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
     responses = iter([
-        {"items": [{**_item("m1", link_quote), "sources": [
-            {"id": "m1", "quote": link_quote}, {"id": "m2", "quote": "暂时不推荐"}]}]},
-        {"items": [{**_item("m3", "面试复盘"), "title": "面试复盘的讨论"}]},
-        {"items": [{**_item("m1", link_quote),
+        {"items": [_item("m1", "m2")]},
+        {"items": [{**_item("m4"), "title": "面试复盘的讨论"}]},
+        {"items": [{**_item("m1", "m2"),
                     "summary": "项目用来处理消息。支持使用，但也有暂时不推荐的不同意见 <script>bad()</script>。"
-                               "\n\n实际参数是单进程，每次处理两百条。仍需按具体条件判断。",
-                    "sources": ["r1", "r2"]},
-                   {**_item("m3", "面试复盘"), "title": "面试复盘的讨论", "sources": ["r3"]}]},
+                               "\n\n实际参数是单进程，每次处理两百条。仍需按具体条件判断。"},
+                   {**_item("m4"), "title": "面试复盘的讨论"}]},
     ])
     calls: list[str] = []
 
@@ -139,6 +143,7 @@ def test_grouped_digest_preserves_discussion_and_prioritizes_related_links(tmp_p
             material = json.loads(prompt.rsplit("\n", 1)[-1])
             assert material["source_excerpts"][0]["text"] == original
             assert material["items"][0]["group"] == "技术群"
+            assert material["items"][0]["sources"] == ["m1", "m2"]
             assert material["items"][0]["session_id"] != material["items"][1]["session_id"]
         return json.dumps(next(responses), ensure_ascii=False)
 
@@ -161,7 +166,7 @@ def test_grouped_digest_preserves_discussion_and_prioritizes_related_links(tmp_p
     assert markup.details_count == 2
     for item in report["items"]:
         for reference in item["sources"]:
-            assert reference["quote"] in report["sources"][reference["id"]]["text"]
+            assert reference["quote"] == report["sources"][reference["id"]]["text"]
 
 
 def test_synthesis_rejects_mixing_sources_from_different_groups(tmp_path: Path) -> None:
@@ -170,10 +175,9 @@ def test_synthesis_rejects_mixing_sources_from_different_groups(tmp_path: Path) 
     _import(database, tmp_path, [make_message("two", 2, 1500, "反对这个方案")], group="67890", name="另一个群")
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
     sources = {item.handle: item for item in make_excerpts(snapshot)}
-    references = {"r1": {"id": "m1", "quote": "支持这个方案"}, "r2": {"id": "m2", "quote": "反对这个方案"}}
-    response = json.dumps({"items": [{**_item("m1", "支持这个方案"), "sources": ["r1", "r2"]}]})
+    response = json.dumps({"items": [_item("m1", "m2")]})
     with pytest.raises(ValueError, match="混合了不同群"):
-        parse_synthesis(response, sources, references)
+        parse_synthesis(response, sources, ("m1", "m2"))
 
 
 def test_resource_url_stops_before_chinese_text_following_domain(tmp_path: Path) -> None:
@@ -181,7 +185,7 @@ def test_resource_url_stops_before_chinese_text_following_domain(tmp_path: Path)
     original = "https://vreport.tri4t.xyz这是我的"
     _import(database, tmp_path, [make_message("one", 1, 1000, original)])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
-    report = asyncio.run(DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1", original)]})).generate(
+    report = asyncio.run(DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1")]})).generate(
         snapshot, tmp_path / "report", run_id="url"))
     _, text, document = render_digest(report)
     assert "href='https://vreport.tri4t.xyz'" in document
@@ -200,15 +204,32 @@ def test_empty_digest_makes_no_model_request(tmp_path: Path) -> None:
     assert "没有新增" in render_digest(report)[1]
 
 
-def test_old_context_cannot_be_the_only_source_for_a_new_item(tmp_path: Path) -> None:
+def test_old_context_only_items_are_filtered_deterministically_without_failing_valid_siblings(tmp_path: Path) -> None:
     database = tmp_path / "chat.sqlite3"
     _import(database, tmp_path, [make_message("old", 1, 1000, "旧方案"),
-                                 make_message("new", 2, 3000, "有新进展", reply_to="old")])
+                                 make_message("new", 2, 3000, "有新进展", reply_to="old"),
+                                 make_message("fresh", 3, 3500, "本期独立干货")])
     snapshot = read_digest_snapshot(database, start_timestamp=2000, end_timestamp=4000)
     sources = {item.handle: item for item in make_excerpts(snapshot)}
     old = next(item for item in sources.values() if item.context_only)
-    with pytest.raises(ValueError, match="只有旧上下文"):
-        parse_items(json.dumps({"items": [_item(old.handle, "旧方案")]}, ensure_ascii=False), sources)
+    new = next(item for item in sources.values() if item.message.source_message_id == "new")
+    fresh = next(item for item in sources.values() if item.message.source_message_id == "fresh")
+
+    assert parse_items(json.dumps({"items": [_item(old.handle)]}, ensure_ascii=False), sources) == []
+
+    mixed = parse_items(
+        json.dumps({"items": [
+            {**_item(old.handle), "title": "旧上下文条目"},
+            {**_item(old.handle, new.handle, new.handle), "title": "含旧上下文的新进展"},
+            {**_item(fresh.handle), "title": "本期独立条目"},
+        ]}, ensure_ascii=False),
+        sources,
+    )
+    assert [item["title"] for item in mixed] == ["含旧上下文的新进展", "本期独立条目"]
+    assert [src["id"] for src in mixed[0]["sources"]] == [old.handle, new.handle]
+
+    with pytest.raises(ValueError, match="本批输入之外的来源"):
+        parse_items(json.dumps({"items": [_item(old.handle, "m999")]}, ensure_ascii=False), sources)
 
 
 def test_failed_mail_keeps_checkpoint_and_explicit_resend_reuses_artifact(
@@ -218,7 +239,7 @@ def test_failed_mail_keeps_checkpoint_and_explicit_resend_reuses_artifact(
     _import(database, tmp_path, [make_message("one", 1, 1000, "真实原文")])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
     directory = tmp_path / "report"
-    report = asyncio.run(DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1", "真实原文")]})).generate(
+    report = asyncio.run(DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1")]})).generate(
         snapshot, directory, run_id="one"))
     state = SQLiteDigestState(tmp_path / "digest.sqlite3")
     state.create("one", "2026-10-24", 0, 2000, directory, "2026-10-24T22:33:00+08:00")
@@ -277,7 +298,7 @@ def test_daily_run_recovers_dns_failure_without_regenerating_report(
                        after_revision: int | None = None) -> dict:
         generated.append(run_id)
         snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
-        return await DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1", "真实经验")]})).generate(
+        return await DigestGenerator(lambda prompt: json.dumps({"items": [_item("m1")]})).generate(
             snapshot, directory, run_id=run_id)
 
     monkeypatch.setattr(bootstrap, "generate_report", generate)
@@ -325,10 +346,8 @@ def test_model_and_render_preserve_real_speakers_with_mention_pills(tmp_path: Pa
 
     def complete(prompt: str) -> str:
         calls.append(prompt)
-        return json.dumps({"items": [{**_item("m1", "https://example.com/guide"),
-                                     "summary": "@张三&A 推荐了部署教程，@Bob 按教程完成了部署（联系 mail@Bob.com 不应高亮）。",
-                                     "sources": [{"id": "m1", "quote": "https://example.com/guide"},
-                                                 {"id": "m2", "quote": "用教程完成了部署"}]}]}, ensure_ascii=False)
+        return json.dumps({"items": [{**_item("m1", "m2"),
+                                     "summary": "@张三&A 推荐了部署教程，@Bob 按教程完成了部署（联系 mail@Bob.com 不应高亮）。"}]}, ensure_ascii=False)
 
     report = asyncio.run(DigestGenerator(complete).generate(snapshot, tmp_path / "report", run_id="speakers"))
     assert "张三&A" in calls[0] and "Bob" in calls[0]
@@ -372,12 +391,8 @@ def test_digest_speaker_boundaries_code_exclusion_rename_and_missing_name(tmp_pa
     def complete(prompt: str) -> str:
         prompts.append(prompt)
         return json.dumps({"items": [{
-            **_item("m2", "https://example.com/tool"),
+            **_item("m2", "m3"),
             "summary": "@明哥 分享了工具，并有补充步骤。",
-            "sources": [
-                {"id": "m2", "quote": "https://example.com/tool"},
-                {"id": "m3", "quote": "匿名用户补充步骤"},
-            ],
         }]}, ensure_ascii=False)
 
     report = asyncio.run(DigestGenerator(complete).generate(snapshot, tmp_path / "out", run_id="rename"))
@@ -402,7 +417,7 @@ def test_catch_up_preserves_real_cutoff_and_leaves_today_available(tmp_path: Pat
         snapshot = read_digest_snapshot(database, start_timestamp=start, end_timestamp=end, after_revision=after_revision)
         snapshots.append(snapshot)
         excerpt = make_excerpts(snapshot)[0]
-        return await DigestGenerator(lambda prompt: json.dumps({"items": [_item(excerpt.handle, excerpt.text)]})).generate(
+        return await DigestGenerator(lambda prompt: json.dumps({"items": [_item(excerpt.handle)]})).generate(
             snapshot, directory, run_id=run_id)
 
     monkeypatch.setattr(bootstrap, "generate_report", generate)
@@ -445,7 +460,7 @@ def test_cli_resume_preserves_failed_catch_up_delivery_day(
         elif resume_failure:
             completion = Mock(side_effect=ConnectionError("observed TLS connection interrupted"))
         else:
-            completion = Mock(return_value=json.dumps({"items": [_item(excerpt.handle, excerpt.text)]}))
+            completion = Mock(return_value=json.dumps({"items": [_item(excerpt.handle)]}))
         return await DigestGenerator(completion).generate(snapshot, directory, run_id=run_id, resume=resume)
 
     monkeypatch.setattr(bootstrap, "generate_report", generate)
@@ -585,7 +600,7 @@ def test_explicit_resume_reuses_successful_batches_and_only_calls_failed_synthes
     _import(database, tmp_path, [make_message("one", 1, 1000, "实际使用体验")])
     _import(database, tmp_path, [make_message("two", 2, 1500, "另一种体验")], group="67890")
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
-    responses = iter([{"items": [_item("m1", "实际使用体验")]}, {"items": [_item("m2", "另一种体验")]}])
+    responses = iter([{"items": [_item("m1")]}, {"items": [_item("m2")]}])
 
     def complete(prompt: str) -> str:
         if "以下是完整分批阅读" in prompt:
@@ -595,7 +610,7 @@ def test_explicit_resume_reuses_successful_batches_and_only_calls_failed_synthes
     directory = tmp_path / "report"
     with pytest.raises(CompletionProviderError):
         asyncio.run(DigestGenerator(complete, retry_delays=()).generate(snapshot, directory, run_id="one"))
-    resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "实际使用体验"), "sources": ["r1"]}]}))
+    resumed = Mock(return_value=json.dumps({"items": [_item("m1")]}))
     report = asyncio.run(DigestGenerator(resumed).generate(snapshot, directory, run_id="one", resume=True))
     assert resumed.call_count == 1 and report["batch_count"] == 2
     events = [json.loads(line) for line in (directory / "trace.jsonl").read_text().splitlines()]
@@ -622,16 +637,20 @@ def test_resume_does_not_mix_saved_batches_with_a_changed_snapshot(tmp_path: Pat
 def test_synthesis_binds_original_quote_and_rejects_model_rewritten_excerpt(tmp_path: Path) -> None:
     database = tmp_path / "chat.sqlite3"
     text = "默认不应该是存浏览器缓存里吗。"
-    _import(database, tmp_path, [make_message("one", 1, 1000, text)])
+    _import(database, tmp_path, [make_message("one", 1, 1000, text), make_message("two", 2, 1500, "未被召回的消息")])
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
     sources = {item.handle: item for item in make_excerpts(snapshot)}
-    references = {"r1": {"id": "m1", "quote": text}}
-    content = json.dumps({"items": [{**_item("m1", text), "sources": ["r1"]}]}, ensure_ascii=False)
-    items = parse_synthesis(content, sources, references)
+    content = json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
+    items = parse_synthesis(content, sources, ("m1",))
     assert items[0]["sources"] == [{"id": "m1", "quote": text}]
-    old_output = json.dumps({"items": [_item("m1", text.replace("里", ""))]}, ensure_ascii=False)
+    old_output = json.dumps(
+        {"items": [{**_item("m1"), "sources": [{"id": "m1", "quote": text.replace("里", "")}]}]},
+        ensure_ascii=False,
+    )
     with pytest.raises(ValueError, match="候选之外的编号"):
-        parse_synthesis(old_output, sources, references)
+        parse_synthesis(old_output, sources, ("m1",))
+    with pytest.raises(ValueError, match="候选之外的编号"):
+        parse_synthesis(json.dumps({"items": [_item("m2")]}, ensure_ascii=False), sources, ("m1",))
 
 
 @pytest.mark.parametrize("proxy_status", [200, 503])
@@ -785,17 +804,18 @@ def test_parse_items_and_synthesis_repair_unescaped_quotes_but_reject_truncated_
     broken_batch = (
         '{"items":[{"category":"practice","title":"算力数据","summary":"正文说明。",'
         '"why_it_matters":"可作为了解算力分布的数据参考"。","action":"",'
-        '"sources":[{"id":"m1","quote":"算力对比数据参考"}]}]}'
+        '"sources":["m1"]}]}'
     )
     items = parse_items(broken_batch, sources)
     assert len(items) == 1
     assert items[0]["why_it_matters"] == '可作为了解算力分布的数据参考"。'
+    assert items[0]["sources"] == [{"id": "m1", "quote": "实测报告：算力对比数据参考"}]
 
     broken_synthesis = (
         '{"items":[{"category":"practice","title":"算力数据","summary":"综合"要点"说明。",'
-        '"why_it_matters":"有参考价值","action":"","sources":["r1"]}]}'
+        '"why_it_matters":"有参考价值","action":"","sources":["m1"]}]}'
     )
-    synthesized = parse_synthesis(broken_synthesis, sources, {"r1": {"id": "m1", "quote": "算力对比数据参考"}})
+    synthesized = parse_synthesis(broken_synthesis, sources, ("m1",))
     assert len(synthesized) == 1
     assert synthesized[0]["summary"] == '综合"要点"说明。'
 
@@ -814,19 +834,19 @@ def test_generator_retries_once_on_validation_error_and_preserves_resume(tmp_pat
     def first_run(prompt: str) -> str:
         prompts.append(prompt)
         if len(prompts) == 1:
-            return json.dumps({"items": [_item("m1", "错位摘录")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m999")]}, ensure_ascii=False)
         if len(prompts) == 2:
-            assert "日报引用摘录与原文不符：m1" in prompt
-            return json.dumps({"items": [_item("m1", "实际经验一")]}, ensure_ascii=False)
+            assert "本批输入之外的来源" in prompt and "m999" in prompt
+            return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
         if len(prompts) == 3:
-            return json.dumps({"items": [_item("m2", "实际经验二")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m2")]}, ensure_ascii=False)
         raise CompletionProviderError("HTTP 520 during synthesis")
 
     with pytest.raises(CompletionProviderError, match="520"):
         asyncio.run(DigestGenerator(first_run).generate(snapshot, directory, run_id="retry-run"))
     assert len(prompts) == 4
 
-    resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "实际经验一"), "sources": ["r1"]}]}, ensure_ascii=False))
+    resumed = Mock(return_value=json.dumps({"items": [_item("m1")]}, ensure_ascii=False))
     report = asyncio.run(DigestGenerator(resumed).generate(snapshot, directory, run_id="retry-run", resume=True))
     assert resumed.call_count == 1
     assert len(report["items"]) == 1
@@ -847,12 +867,12 @@ def test_resume_re_requests_batch_whose_retry_also_failed_while_reusing_earlier_
         nonlocal calls
         calls += 1
         if calls == 1:
-            return json.dumps({"items": [_item("m1", "实际经验一")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
         if calls == 2:
-            return json.dumps({"items": [_item("m2", "错位摘录一")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m998")]}, ensure_ascii=False)
         if second_failure == "provider":
             raise CompletionProviderError("HTTP 520 on retry")
-        return json.dumps({"items": [_item("m2", "错位摘录二")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m999")]}, ensure_ascii=False)
 
     expected_exc = CompletionProviderError if second_failure == "provider" else ValueError
     with pytest.raises(expected_exc):
@@ -864,8 +884,8 @@ def test_resume_re_requests_batch_whose_retry_also_failed_while_reusing_earlier_
     def resumed_run(prompt: str) -> str:
         resumed_calls.append(prompt)
         if len(resumed_calls) == 1:
-            return json.dumps({"items": [_item("m2", "实际经验二")]}, ensure_ascii=False)
-        return json.dumps({"items": [{**_item("m1", "实际经验一"), "sources": ["r1"]}]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m2")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
 
     report = asyncio.run(DigestGenerator(resumed_run).generate(snapshot, directory, run_id="retry-fail", resume=True))
     assert len(resumed_calls) == 2 and len(report["items"]) == 1
@@ -886,7 +906,7 @@ def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> 
         nonlocal calls
         calls += 1
         if calls == 1:
-            return json.dumps({"items": [_item("m1", "旧版记录经验")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
         raise CompletionProviderError("HTTP 520 on batch-2")
 
     with pytest.raises(CompletionProviderError):
@@ -903,8 +923,8 @@ def test_resume_reuses_legacy_trace_without_validated_events(tmp_path: Path) -> 
         nonlocal resumed_calls
         resumed_calls += 1
         if resumed_calls == 1:
-            return json.dumps({"items": [_item("m2", "第二群经验")]}, ensure_ascii=False)
-        return json.dumps({"items": [{**_item("m1", "旧版记录经验"), "sources": ["r1"]}]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m2")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
 
     report = asyncio.run(DigestGenerator(resumed_run).generate(snapshot, directory, run_id="legacy", resume=True))
     assert resumed_calls == 2 and len(report["items"]) == 1
@@ -1006,13 +1026,13 @@ def test_generate_report_disables_thinking_for_multi_batch_reads_and_keeps_it_fo
                 "is_synthesis": "以下是完整分批阅读" in prompt,
             })
             if call_idx == 0:
-                return CompletionResult(content=json.dumps({"items": [_item("m1", "不存在的摘录")]}, ensure_ascii=False))
+                return CompletionResult(content=json.dumps({"items": [_item("m999")]}, ensure_ascii=False))
             if call_idx == 1:
-                return CompletionResult(content=json.dumps({"items": [_item("m1", "实操经验甲")]}, ensure_ascii=False))
+                return CompletionResult(content=json.dumps({"items": [_item("m1")]}, ensure_ascii=False))
             if call_idx == 2:
-                return CompletionResult(content=json.dumps({"items": [_item("m2", "实操经验乙")]}, ensure_ascii=False))
+                return CompletionResult(content=json.dumps({"items": [_item("m2")]}, ensure_ascii=False))
             return CompletionResult(
-                content=json.dumps({"items": [{**_item("m1", "实操经验甲"), "sources": ["r1"]}]}, ensure_ascii=False)
+                content=json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
             )
 
         async def aclose(self) -> None:
@@ -1191,13 +1211,12 @@ def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path:
     def multi_complete(prompt: str) -> str:
         multi_prompts.append(prompt)
         if len(multi_prompts) == 1:
-            return json.dumps({"items": [{**_item("m1", "甲群项目经验：参数 timeout=30s 实测稳定"), "summary": "精炼候选摘要"}]}, ensure_ascii=False)
+            return json.dumps({"items": [{**_item("m1"), "summary": "精炼候选摘要"}]}, ensure_ascii=False)
         if len(multi_prompts) == 2:
-            return json.dumps({"items": [{**_item("m2", "乙群实操经验"), "summary": "乙群候选摘要"}]}, ensure_ascii=False)
+            return json.dumps({"items": [{**_item("m2"), "summary": "乙群候选摘要"}]}, ensure_ascii=False)
         return json.dumps({"items": [{
-            **_item("m1", "甲群项目经验：参数 timeout=30s 实测稳定"),
+            **_item("m1"),
             "summary": "最终综合精修正文：完整说明参数 timeout=30s 的适用条件与实测结果。",
-            "sources": ["r1"],
         }]}, ensure_ascii=False)
 
     multi_report = asyncio.run(DigestGenerator(multi_complete).generate(multi_snap, tmp_path / "multi-out", run_id="multi"))
@@ -1214,7 +1233,7 @@ def test_map_reduce_separates_batch_recall_from_synthesis_final_output(tmp_path:
 
     def single_complete(prompt: str) -> str:
         single_prompts.append(prompt)
-        return json.dumps({"items": [_item("m1", "单批实操经验")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
 
     asyncio.run(DigestGenerator(single_complete).generate(single_snap, tmp_path / "single-out", run_id="single"))
     assert len(single_prompts) == 1
@@ -1240,12 +1259,12 @@ def test_resume_succeeds_after_live_messages_outside_window_and_preserves_waterm
         async def complete_text_with_observation(self, prompt: str, **_kwargs: object) -> CompletionResult:
             calls.append(prompt)
             if "以下是完整分批阅读" in prompt:
-                return CompletionResult(json.dumps({"items": [{**_item("m1", "甲群有效实操经验"), "sources": ["r1"]}]}, ensure_ascii=False))
+                return CompletionResult(json.dumps({"items": [_item("m1")]}, ensure_ascii=False))
             if "乙群" in prompt:
                 if fail_second:
                     raise CompletionProviderError("transient", CompletionObservation(transport={"status_code": 502}))
-                return CompletionResult(json.dumps({"items": [_item("m2", "乙群有效工具推荐")]}, ensure_ascii=False))
-            return CompletionResult(json.dumps({"items": [_item("m1", "甲群有效实操经验")]}, ensure_ascii=False))
+                return CompletionResult(json.dumps({"items": [_item("m2")]}, ensure_ascii=False))
+            return CompletionResult(json.dumps({"items": [_item("m1")]}, ensure_ascii=False))
 
         async def aclose(self) -> None:
             return None
@@ -1366,29 +1385,29 @@ def test_priority_group_orders_batches_injects_preferences_and_sorts_output(tmp_
             assert "重点关注群（精读模式）" in prompt
             assert "关注资源链接，跳过游戏排障" in prompt
             return json.dumps({"items": [
-                {**_item("m3", "https://example.com/check"), "category": "tools", "title": "路由检测工具"},
-                {**_item("m4", "B公司秋招内推 https://example.com/b 内推码 BBB"), "category": "career", "title": "B公司内推"},
+                {**_item("m3"), "category": "tools", "title": "路由检测工具"},
+                {**_item("m4"), "category": "career", "title": "B公司内推"},
             ]}, ensure_ascii=False)
         if len(prompts) == 2:
             assert "当前群：普通群" in prompt
             assert "普通群（严审模式）" in prompt
             assert "关注资源链接，跳过游戏排障" in prompt
             return json.dumps({"items": [
-                {**_item("m1", "https://example.com/normal"), "category": "tools", "title": "普通群工具"},
-                {**_item("m2", "A公司秋招内推 https://example.com/a 内推码 AAA"), "category": "career", "title": "A公司内推"},
+                {**_item("m1"), "category": "tools", "title": "普通群工具"},
+                {**_item("m2"), "category": "career", "title": "A公司内推"},
             ]}, ensure_ascii=False)
         material = json.loads(prompt.rsplit("\n", 1)[-1])
         tiers = {cand["title"]: cand["group_tier"] for cand in material["items"]}
         assert tiers == {"路由检测工具": "priority", "B公司内推": "priority", "普通群工具": "normal", "A公司内推": "normal"}
         return json.dumps({"items": [
-            {**_item("m1", "https://example.com/normal"), "category": "tools", "title": "普通群工具", "sources": ["r3"]},
+            {**_item("m1"), "category": "tools", "title": "普通群工具"},
             {
                 "category": "career", "merged": True, "title": "秋招内推速递",
                 "summary": "- A公司：https://example.com/a 内推码 AAA\n- B公司：https://example.com/b 内推码 BBB",
                 "why_it_matters": "集中查看内推入口。", "action": "按需投递。",
-                "sources": ["r2", "r4"],
+                "sources": ["m4", "m2"],
             },
-            {**_item("m3", "https://example.com/check"), "category": "tools", "title": "路由检测工具", "sources": ["r1"]},
+            {**_item("m3"), "category": "tools", "title": "路由检测工具"},
         ]}, ensure_ascii=False)
 
     report = asyncio.run(
@@ -1414,28 +1433,30 @@ def test_synthesis_allows_cross_group_only_for_merged_and_keeps_grounding(tmp_pa
     _import(database, tmp_path, [make_message("two", 2, 1500, "B公司内推码 222")], group="222", name="群B")
     snapshot = read_digest_snapshot(database, start_timestamp=0, end_timestamp=2000)
     sources = {item.handle: item for item in make_excerpts(snapshot)}
-    references = {"r1": {"id": "m1", "quote": "A公司内推码 111"}, "r2": {"id": "m2", "quote": "B公司内推码 222"}}
 
     merged_ok = parse_synthesis(
-        json.dumps({"items": [{**_item("m1", "A公司内推码 111"), "merged": True, "sources": ["r1", "r2"]}]}, ensure_ascii=False),
+        json.dumps({"items": [{**_item("m1", "m2"), "merged": True}]}, ensure_ascii=False),
         sources,
-        references,
+        ("m1", "m2"),
     )
     assert len(merged_ok) == 1 and merged_ok[0]["merged"] is True
+    assert merged_ok[0]["sources"] == [
+        {"id": "m1", "quote": "A公司内推码 111"},
+        {"id": "m2", "quote": "B公司内推码 222"},
+    ]
 
     with pytest.raises(ValueError, match="merged 字段必须为布尔值"):
         parse_synthesis(
-            json.dumps({"items": [{**_item("m1", "A公司内推码 111"), "merged": "yes", "sources": ["r1"]}]}, ensure_ascii=False),
+            json.dumps({"items": [{**_item("m1"), "merged": "yes"}]}, ensure_ascii=False),
             sources,
-            references,
+            ("m1", "m2"),
         )
 
-    bad_refs = {"r1": {"id": "m1", "quote": "编造的摘录"}, "r2": {"id": "m2", "quote": "B公司内推码 222"}}
-    with pytest.raises(ValueError, match="摘录与原文不符"):
+    with pytest.raises(ValueError, match="候选编号不在快照中"):
         parse_synthesis(
-            json.dumps({"items": [{**_item("m1", "编造的摘录"), "merged": True, "sources": ["r1", "r2"]}]}, ensure_ascii=False),
+            json.dumps({"items": [{**_item("m1"), "merged": True}]}, ensure_ascii=False),
             sources,
-            bad_refs,
+            ("m999",),
         )
 
 
@@ -1453,11 +1474,11 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
         nonlocal calls
         calls += 1
         if calls == 1:
-            return json.dumps({"items": [_item("m1", "有效经验一")]}, ensure_ascii=False)
-        return json.dumps({"items": [_item("m2", "编造的不存在摘录")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m999")]}, ensure_ascii=False)
 
     dir_two = tmp_path / "two-batches"
-    with pytest.raises(ValueError, match="摘录与原文不符"):
+    with pytest.raises(ValueError, match="本批输入之外的来源"):
         asyncio.run(DigestGenerator(fail_second_validation).generate(snapshot, dir_two, run_id="r-two"))
     assert count_completed_batches(dir_two) == 1
 
@@ -1471,7 +1492,7 @@ def test_completed_batch_count_excludes_validation_failures_and_handles_legacy_t
     dir_first_fail = tmp_path / "first-fail"
     with pytest.raises(ValueError, match="本批输入之外的来源"):
         asyncio.run(
-            DigestGenerator(lambda _p: json.dumps({"items": [_item("m2", "有效经验二")]}, ensure_ascii=False)).generate(
+            DigestGenerator(lambda _p: json.dumps({"items": [_item("m2")]}, ensure_ascii=False)).generate(
                 snapshot, dir_first_fail, run_id="r-first-fail"
             )
         )
@@ -1525,12 +1546,12 @@ def test_normal_group_keeps_strict_tier_without_priority_groups_and_hides_unrefe
         seen_prompts.append(prompt)
         if len(seen_prompts) == 1:
             assert "普通群（严审模式）" in prompt
-            return json.dumps({"items": [_item("m1", "普通群经验")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
         if len(seen_prompts) == 2:
             assert "普通群（严审模式）" in prompt
             return '{"items":[]}'
         assert "group_tier" in prompt
-        return json.dumps({"items": [{**_item("m1", "普通群经验"), "sources": ["r1"]}]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
 
     report = asyncio.run(
         DigestGenerator(complete).generate(
@@ -1554,7 +1575,7 @@ def test_generator_emits_structured_progress_including_synthesis_and_reused_batc
         nonlocal calls
         calls += 1
         if calls == 1:
-            return json.dumps({"items": [_item("m1", "甲群项目经验")]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
         raise CompletionProviderError("HTTP 520 on batch-2")
 
     out_dir = tmp_path / "prog-run"
@@ -1570,8 +1591,8 @@ def test_generator_emits_structured_progress_including_synthesis_and_reused_batc
         nonlocal resume_calls
         resume_calls += 1
         if resume_calls == 1:
-            return json.dumps({"items": [_item("m2", "乙群实操经验")]}, ensure_ascii=False)
-        return json.dumps({"items": [{**_item("m1", "甲群项目经验"), "sources": ["r1"]}]}, ensure_ascii=False)
+            return json.dumps({"items": [_item("m2")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
 
     asyncio.run(
         DigestGenerator(complete_resume).generate(
@@ -1624,7 +1645,7 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
                 "provider stream failed (APIError)",
                 CompletionObservation(transport={"status_code": 200, "error_type": "api_error", "stream_completed": False}),
             )
-        return json.dumps({"items": [_item("m1", "甲群有效经验")]}, ensure_ascii=False)
+        return json.dumps({"items": [_item("m1")]}, ensure_ascii=False)
 
     out_ok = tmp_path / "retry-ok"
     report = asyncio.run(
@@ -1669,7 +1690,7 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
     slept.clear()
     synth_calls = 0
     synth_progress: list[dict[str, object]] = []
-    batch_responses = iter([{"items": [_item("m1", "甲群有效实践")]}, {"items": [_item("m2", "乙群有效实践")]}])
+    batch_responses = iter([{"items": [_item("m1")]}, {"items": [_item("m2")]}])
 
     def fail_synthesis(prompt: str) -> str:
         nonlocal synth_calls
@@ -1691,6 +1712,6 @@ def test_digest_retries_transient_provider_errors_with_backoff_and_fails_fast_on
     assert synth_calls == 4
     assert slept == [5.0, 15.0, 30.0]
     assert any(e.get("phase") == "synthesis" and "重试（3/3）" in str(e.get("message", "")) for e in synth_progress)
-    resumed = Mock(return_value=json.dumps({"items": [{**_item("m1", "甲群有效实践"), "sources": ["r1"]}]}, ensure_ascii=False))
+    resumed = Mock(return_value=json.dumps({"items": [_item("m1")]}, ensure_ascii=False))
     final_report = asyncio.run(DigestGenerator(resumed).generate(snap2, out_synth, run_id="synth-exhaust", resume=True))
     assert resumed.call_count == 1 and len(final_report["items"]) == 1
