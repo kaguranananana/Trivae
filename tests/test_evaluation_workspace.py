@@ -256,7 +256,6 @@ def test_formal_cli_persists_run_and_trace_before_workspace_cleanup(
         case_list=None,
         record_dir=output,
         freeze_manifest=freeze_manifest,
-        allow_prompt_variant=False,
         database=None,
         evaluation_database=None,
         keep_workspace=False,

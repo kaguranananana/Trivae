@@ -20,7 +20,6 @@ from trivae.evaluation import (
     EvaluationSuite,
 )
 from trivae.evaluation.contracts import select_suite_references
-from trivae.evaluation.review import M6_FAILURE_REGRESSION_MAP
 from trivae.evaluation.store import EvaluationStoreError
 
 
@@ -159,8 +158,6 @@ def _run_eval_suite_subcommand(args: argparse.Namespace) -> int:
     formal = args.record_dir is not None or args.freeze_manifest is not None
     if formal and (args.record_dir is None or args.freeze_manifest is None):
         raise EvaluationContractError("formal evaluation requires both --record-dir and a frozen master --freeze-manifest")
-    if args.allow_prompt_variant and (not formal or (suite.suite_id, suite.version) != ("eval", 1)):
-        raise EvaluationContractError("--allow-prompt-variant requires a recorded eval@v1 experiment")
 
     async def _invoke_suite(application: object) -> tuple[EvaluationRun, ...]:
         kwargs = {"repetitions": args.repeat}
@@ -214,7 +211,6 @@ def _run_eval_suite_subcommand(args: argparse.Namespace) -> int:
                     judge_version=args.judge_version,
                     selected_cases=selected_cases,
                     model_settings=agent_settings,
-                    allow_prompt_variant=args.allow_prompt_variant,
                     workspace_storage=workspace.record_storage(),
                     evaluation_database_path=evaluation_database,
                 )
@@ -338,9 +334,6 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
             finally:
                 store.close()
             print(json.dumps({"status": "saved", "review_id": review.review_id}))
-            return 0
-        if cmd == "regression":
-            _print_json(dict(M6_FAILURE_REGRESSION_MAP), sort_keys=True)
             return 0
         if cmd == "snapshot":
             with _cli.create_application(args.database) as application:

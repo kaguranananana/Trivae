@@ -156,14 +156,10 @@ def _serialize_value(value: object) -> object:
     return value
 
 
-def _serialize_dataclass(
-    obj: Any, *, renames: Mapping[str, str] = {}, omit_none: Sequence[str] = ()
-) -> dict[str, object]:
+def _serialize_dataclass(obj: Any, *, renames: Mapping[str, str] = {}) -> dict[str, object]:
     return {
-        renames.get(item.name, item.name): _serialize_value(val)
+        renames.get(item.name, item.name): _serialize_value(getattr(obj, item.name))
         for item in fields(obj)
-        for val in (getattr(obj, item.name),)
-        if not (val is None and item.name in omit_none)
     }
 
 

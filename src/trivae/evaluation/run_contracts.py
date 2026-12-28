@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from typing import Literal, Mapping
 
 from .contracts import (
-    ADJUDICATION_PRIORITIES,
     CheckSeverity,
     CheckStatus,
     ComparisonStatus,
@@ -18,7 +17,6 @@ from .schema_utils import (
     _require,
     _require_array,
     _require_positive_int,
-    _serialize_dataclass,
     _set_mappings,
     _set_optional_texts,
     _set_texts,
@@ -147,7 +145,7 @@ class EvaluationResult(_ContractBase):
 
 
 @dataclass(frozen=True)
-class EvaluationReview:
+class EvaluationReview(_ContractBase):
     review_id: str
     run_id: str
     reviewer_type: ReviewType
@@ -160,7 +158,6 @@ class EvaluationReview:
     created_at: str
     comparison_id: str | None = None
     diagnostics: tuple[Mapping[str, object], ...] = ()
-    adjudication_priority: str | None = None
 
     def __post_init__(self) -> None:
         _set_texts(self, ("review_id", "run_id", "rubric_version", "created_at"))
@@ -174,13 +171,9 @@ class EvaluationReview:
             "review confidence must be between 0 and 1",
         )
         _require(isinstance(self.needs_adjudication, bool), "needs_adjudication must be boolean")
-        _require(self.adjudication_priority is None or self.adjudication_priority in ADJUDICATION_PRIORITIES, "adjudication_priority is invalid")
         _require(isinstance(self.diagnostics, tuple), "review diagnostics must be a tuple")
         object.__setattr__(self, "diagnostics", tuple(_mapping(item, "review diagnostic") for item in self.diagnostics))
         _set_optional_texts(self, ("notes", "disagreement", "comparison_id"), prefix="review ")
-
-    def to_dict(self) -> dict[str, object]:
-        return _serialize_dataclass(self, omit_none=("adjudication_priority",))
 
     @classmethod
     def from_dict(cls, value: object) -> EvaluationReview:
@@ -190,7 +183,7 @@ class EvaluationReview:
         return cls(
             **_pick(
                 payload,
-                ("review_id", "run_id", "reviewer_type", "rubric_version", "confidence", "notes", "disagreement", "needs_adjudication", "created_at", "comparison_id", "adjudication_priority"),
+                ("review_id", "run_id", "reviewer_type", "rubric_version", "confidence", "notes", "disagreement", "needs_adjudication", "created_at", "comparison_id"),
                 {"needs_adjudication": False},
             ),
             quality_axes={str(key): _mapping(item, f"quality_axes.{key}") for key, item in axes.items()},

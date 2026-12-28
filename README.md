@@ -160,7 +160,7 @@ uv run trivae web --database data/trivae.sqlite3 --host 127.0.0.1 --port 8710
 
 ### 4. 统一管理后台（`/admin`）与生产链路评测
 - **热更新控制面（`/admin`）**：可在页面中添加模型并保存到 YAML。单群模型、采集与 `@` 回复权限由伴生控制库（`*.control.sqlite3`）管理，支持热更新。回复权限可选关闭、仅管理员、指定成员和全体成员。后台还可翻查全渠道思考摘要与工具调用 Trace，以及一键触发手动补采或增量向量同步。
-- **可复现评测体系**：复用真实查询入口，在隔离 APFS 工作库上通过固定快照、离线三正交维度 Judge（`eval-rubric-v3`）与换位盲比评估改动效果。
+- **可复现评测体系**：复用真实查询入口，在隔离 APFS 工作库上通过固定快照、四层确定性证据漏斗与 `eval diagnose` 原子要点核对评估改动效果。
 
 ---
 
@@ -251,7 +251,7 @@ pnpm -C web build
 .agents/skills/verify-trivae/verify-web.sh
 ```
 
-评测方法论、离线 Judge 标准与质量边界见 [Evaluation 指南](docs/evaluation/overview.md) 与 [`eval-rubric-v3`](docs/evaluation/rubric-v3.md)。
+评测方法论、隔离工作库与质量边界见 [Evaluation 指南](docs/evaluation/overview.md)。
 
 ---
 

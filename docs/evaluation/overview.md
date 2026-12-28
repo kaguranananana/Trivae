@@ -37,7 +37,7 @@ Finalizer 可能保留正文并移除局部无效引用，形成可交付的 `de
 | `overclaim_unsupported_inference` | 是否把提及升级为推荐、意愿升级为实际使用等 |
 | `user_facing_readability` | 最终回答是否清楚、可用 |
 
-这些维度不会被自动压成一个“准确率”。默认尚未评审的质量轴保留 `not_reviewed`；LLM Judge 是可注入的离线辅助评审端口，不能凭空生成已验证结论。离线能力评审现行标准为三正交维度 + 分级复核 + 换位盲比的 [Eval rubric v3](rubric-v3.md)（历史双维标准 `eval-rubric-v2` 已归档于 Git 历史）。
+这些维度不会被自动压成一个“准确率”。默认尚未评审的质量轴保留 `not_reviewed`；离线辅助裁判（如 `eval diagnose` 的原子要点核对）只产出待复核诊断，不能凭空生成已验证结论。
 
 ## Reference 的完整度决定结论强度
 
@@ -49,21 +49,26 @@ Reference 按具体 Finding 保存证据、标注方法、Snapshot、Scope 和�
 
 部分标注之外的检索结果不自动是假阳性，未列入 Reference 也不自动意味着不存在。机器辅助标注必须保留 provisional 身份，不能当作新增人工 Ground Truth。私有语料上的结果还受数据可获取性限制：克隆仓库不能完整复现未公开语料的质量实验。
 
-## 对照实验与 Planner Utility
+## 对照实验与复现边界
 
-比较前先固定 Case、Snapshot、Scope 和非实验条件，声明 Candidate 相对 Baseline 的差异。Paired Comparison 验证配对条件并随机化 A/B 身份；质量评审与后续运行成本比较分开。
+比较前先固定 Case、Snapshot、Scope、历史时钟（`as_of`）和非实验条件，声明 Candidate 相对 Baseline 的差异。Paired Comparison 验证配对条件并随机化 A/B 身份；质量评审与运行成本比较分开；Dev 调优与 Holdout 终检严格隔离。
 
-Planner Utility 使用 forced standard / forced planned 路径：绕过 Router 选择，两侧继续经过同一个 QueryOrchestrator 和 Runtime，只有 Planner 介入及其指导不同。它回答“这类问题是否值得规划”；随后才能评价 Router 是否正确识别这些问题。路由标签正确率本身不能证明 Planner 提高了答案质量。
-
-工程合同有离线回归覆盖，包括两条路径共用 Runtime、Planner 调用零次或一次、快照漂移拒绝、配对身份保存、异常持久化以及降级答案不会被误判为 grounded pass。入口见 [评测测试](../../tests/test_evaluation.py) 和 [查询执行核心测试](../../tests/test_query_execution_core.py)。
+工程合同有离线回归覆盖，包括生产链路共用 Runtime、快照漂移拒绝、历史时间防剧透截止校验、配对身份保存、异常持久化、降级答案不被误判为 grounded pass，以及四层证据漏斗与裁判缓存契约。入口见 [评测测试](../../tests/test_evaluation.py)、[证据诊断测试](../../tests/test_eval_evidence.py) 和 [查询执行核心测试](../../tests/test_query_execution_core.py)。
 
 ## 当前可以公开说明的结论
 
-当前已实现并经过确定性测试的能力包括：版本化 Case / Suite、Snapshot 校验、Controlled Variant、生产链路 Runner、独立 Evaluation Store、工程检查、盲配对（`eval-pairwise-v1`）和三轴能力评审（`eval-rubric-v3`）。真实运行覆盖过索引构建、检索对照、Planner 调查和 Prompt 候选验证，但不同实验的样本、模型与标注强度并不相同。
+当前已实现并经过确定性测试的能力包括：版本化 Case / Suite、Snapshot 校验、Controlled Variant、生产链路 Runner、APFS 隔离工作库、独立 Evaluation Store、工程确定性检查与 `eval diagnose`（`evidence-v1` 四层消息路径归因 + 缓存化原子要点核对 + 数字复查线索）。
 
 当前可确认的质量边界是：缺少广泛人工裁决的代表性 Benchmark 与穷尽 Reference；检索和工具结果受范围及预算限制，不能保证全库覆盖；模型辅助 Review 仍是 provisional。预算耗尽会以明确的预算停止结果记录，可能使模型看不到更多证据；当前 Runtime 不把它当作“已完整检索”。网络、协议、额度错误与答案质量问题应分别归因，不能混入同一个“准确率”分母。本文不发布跨模型排名、总体回答准确率或稳定提速数字。
 
-历史基线与废弃候选（如 2026-10-28 `eval-v1`、2026-10-20 回答质量候选实验及 2026-10-29 Prompt 取舍记录，均已归档于 Git 历史）仅反映各自实验条件，不代表当前默认模型表现；当前 Prompt 以 [prompt.py](../../src/trivae/query/runtime/prompt.py) 为准。
+## 历史评测踩坑与重构背景
+
+早期 `eval@v1` / `eval@v2` 及配套的开放式多维打分流水线（`eval-rubric-v1`/`v2`/`v3` 与 `eval-pairwise-v1`）已彻底下线并归档于 Git 历史，重构为现行 `evidence-v1` + `bench-v3` 体系，主要源于以下实际踩坑：
+
+1. **题集与参考事实设计粗糙**：旧题集中存在开放宽泛题、时点边界不严及参考证据未按原子事实分组的问题，难以稳定区分模型回答差异究竟是真遗漏还是口径分歧。
+2. **抽象维度打分易过载与塌缩**：`eval-rubric-v2` 阶段 91.5% 的诊断挤在 `answer_reliability` 上、分数塌缩在 2/3 分且频繁出现 `(4, 2)` 跨轴割裂；即使拆成 `eval-rubric-v3` 三维 0–4 分，主观整段打分对真实系统改进依然分辨率低、波动大且难以直接映射到具体代码根因。
+3. **重语义打分、缺客观路径漏斗**：旧流水线输入体量庞大（单题 10 万+ 字符原文时间线）且只看最终答案质量，无法在代码层客观回答“某条关键聊天记录到底是在**检索未召回**、**预算投影被裁**、**仅展示了截断预览**还是**模型看见全文却漏写**哪一层丢的”。
+4. **重构方向**：现行 `evidence-v1`（[diagnosis.py](../../src/trivae/evaluation/diagnosis.py) + [finding_judge.py](../../src/trivae/evaluation/finding_judge.py)）改为先用**零模型调用的确定性四层证据漏斗**（`returned → visible → full → cited`）精确归因每一组参考事实的流失环节，再对原子级要点做带缓存与行号回填校验的逐条核对，并配合 `as_of` 历史防剧透与 Dev/Holdout 隔离直接驱动底层根因迭代。
 
 ## 本地验证入口
 
@@ -73,15 +78,12 @@ Planner Utility 使用 forced standard / forced planned 路径：绕过 Router �
 # 检查仓库自带的版本化 Case 合同。
 uv run trivae eval cases validate evaluation/cases
 
-# 查看失败回归映射；该命令不等于重新执行真实模型评测。
-uv run trivae eval regression
+# 验证评测、证据诊断、共享执行链路和证据合同。
+uv run pytest tests/test_evaluation.py tests/test_eval_evidence.py tests/test_query_execution_core.py tests/test_evidence.py
 
-# 验证评测、共享执行链路和证据合同。
-uv run pytest tests/test_evaluation.py tests/test_query_execution_core.py tests/test_evidence.py
-
-# 查看生产链路评测命令参数。
+# 查看生产链路评测与诊断命令参数。
 uv run trivae eval run --help
-uv run trivae eval compare --help
+uv run trivae eval diagnose --help
 ```
 
 真实模型评测需要准备自己的合法数据、匹配该数据的 Snapshot / Case / Suite，以及与当前运行配置一致的 Variant。仓库中的设计 Seed 或历史 Variant 不能直接作为任意新数据的质量基准。`eval run` 会调用所配置的 Provider，模型请求的额度和费用按实际 Provider 处理。

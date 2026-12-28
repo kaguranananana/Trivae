@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import random
 import uuid
-from typing import Mapping
 
 from .contracts import (
     EvaluationCaseBundle,
@@ -63,28 +62,3 @@ def create_paired_comparison(
         blind_order=("A", "B") if baseline_first else ("B", "A"),
         blind_assignment=assignment,
     )
-
-
-M6_FAILURE_REGRESSION_MAP: Mapping[str, Mapping[str, object]] = {
-    "failure_a_deepseek_trusted_limit": {
-        "layer": "contract_regression",
-        "owner": "tool_contract",
-        "failure": "INVALID_ARGUMENT",
-        "requirement": "provider schema exposes trusted maximum; legal input succeeds and illegal input remains rejected",
-    },
-    "failure_b_mixed_provenance": {
-        "layer": "contract_regression",
-        "owner": "citation",
-        "failure": "UNRESOLVED_MESSAGE_SOURCE",
-        "requirement": "self-contained provenance succeeds; mixed locator remains rejected",
-    },
-    "failure_c_router_degraded": {"layer": "integration_regression", "owner": "router"},
-    "failure_c_planner_failed_continue": {"layer": "integration_regression", "owner": "planner"},
-    "failure_c_tool_contract_error": {"layer": "contract_regression", "owner": "tool_contract"},
-    "failure_c_retrieval_partial_unavailable": {"layer": "integration_regression", "owner": "retrieval"},
-    "failure_c_citation_failure": {"layer": "integration_regression", "owner": "citation"},
-    "failure_c_conversation_commit_failure": {"layer": "integration_regression", "owner": "conversation_commit"},
-    "failure_c_missing_trace_terminal": {"layer": "contract_regression", "owner": "evaluation_infrastructure"},
-    "failure_c_trace_store_failure": {"layer": "integration_regression", "owner": "evaluation_infrastructure"},
-    "failure_c_privacy_redaction": {"layer": "contract_regression", "owner": "evaluation_infrastructure"},
-}

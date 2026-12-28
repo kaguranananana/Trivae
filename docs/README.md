@@ -31,8 +31,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [Evaluation 与质量边界](evaluation/overview.md) | 生产链路评测原则、质量轴、APFS 工作库生命周期与本地验证命令 |
-| [Eval rubric v3](evaluation/rubric-v3.md) | 现行离线 Judge 三正交维度、输入富化、分级复核与换位盲比标准 |
+| [Evaluation 与质量边界](evaluation/overview.md) | 生产链路评测原则、APFS 工作库生命周期、`eval diagnose` 证据漏斗与历史踩坑复盘 |
 
 ## 参考与声明（`reference/`）
 

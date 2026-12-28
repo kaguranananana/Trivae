@@ -103,7 +103,7 @@ def test_run_report_separates_human_quality_and_judge_failures(tmp_path):
     case = _case()
     run = _local_run(tmp_path, case)
     store = SQLiteEvaluationStore(tmp_path / "runs.sqlite3")
-    store.save_review(EvaluationReview("review-1", run.run_id, "human", "eval-rubric-v3",
+    store.save_review(EvaluationReview("review-1", run.run_id, "human", "evidence-v1",
                                       {"evidence_grounding": {"label": "fail"}}, None, None, None, False,
                                       "2026-10-28T00:00:02+00:00"))
     store.close()
@@ -112,72 +112,6 @@ def test_run_report_separates_human_quality_and_judge_failures(tmp_path):
     counts = run_report(tmp_path / "runs.sqlite3", judgments=judgments)["counts"]
     assert counts["human_quality_failed"] == 1
     assert counts["judge_failed"] == 1
-
-
-def test_eval_v1_manifest_keeps_fixed_conditions_and_gt_identity(tmp_path, monkeypatch):
-    from trivae.config.settings import CHATGPT_PLAN_BASE_URL, ModelSettings
-    from trivae.evaluation import experiment_manifest as module
-    from trivae.evaluation.capability_conditions import (
-        FORMAL_RUNTIME,
-        FORMAL_TOOLS,
-        effective_model_treatment,
-        validate_formal_conditions,
-    )
-
-    canonical, semantic = _make_data(tmp_path)
-    freeze_data(canonical, semantic, tmp_path / "master")
-    clone_frozen(tmp_path / "master/freeze.json", tmp_path / "work")
-    snapshot = DatasetSnapshot.from_database(tmp_path / "work" / canonical.name)
-    base = _case(snapshot)
-    case = replace(base, time_context={"as_of": "2026-10-28T12:00:00+08:00"},
-                   suite_tags=(*base.suite_tags, "gt:eval-gt-v1"),
-                   review_policy=replace(base.review_policy, rubric_version="eval-rubric-v1"))
-    suite = replace(_suite(case), suite_id="eval")
-    frozen = json.loads((tmp_path / "work/freeze.json").read_text())
-    variant = replace(_variant(), code_version="commit1", provider="deepseek", model="deepseek-flash",
-                      prompt_identity="production-default", evidence_citation_version="production-default",
-                      runtime_configuration={"trace_profile": "normal"}, available_tools=FORMAL_TOOLS,
-                      retrieval_configuration={"surface": "agent-facing"},
-                      context_expansion_configuration={"context_window_limit": None}, budget=FORMAL_RUNTIME,
-                      index_identity=json.dumps(frozen["index_state"]["semantic_index"]))
-    settings = ModelSettings(api_key="key", base_url="https://example.com", provider="deepseek",
-                             model_name="deepseek-flash", **FORMAL_RUNTIME)
-    monkeypatch.setattr(module, "_git_commit", lambda: "commit1")
-    monkeypatch.setattr(module, "load_settings", lambda: settings)
-    args = dict(suite=suite, cases={case.identity: case}, variant=variant,
-                database=tmp_path / "work" / canonical.name, freeze_path=tmp_path / "work/freeze.json",
-                repetitions=1, judge_version="none")
-    manifest = prepare_experiment(**args, output_dir=tmp_path / "eval-record")
-    assert manifest["suite"]["suite_id"] == "eval"
-    assert manifest["effective_model_treatment"]["tool_transport"] == "direct"
-    assert manifest["effective_model_treatment"]["agent_reasoning_effort"] is None
-    explicit_treatment = effective_model_treatment(replace(settings, reasoning_effort="low"))
-    assert explicit_treatment["agent_reasoning_effort"] == "low"
-
-    prompt_candidate = replace(variant, prompt_identity="evidence-strength-claims-v1")
-    with pytest.raises(EvaluationContractError, match="variant conditions differ"):
-        validate_formal_conditions(prompt_candidate, FORMAL_RUNTIME, {"enabled": False})
-    validate_formal_conditions(prompt_candidate, FORMAL_RUNTIME, {"enabled": False}, allow_prompt_variant=True)
-    with pytest.raises(EvaluationContractError, match="model_context_window_tokens"):
-        validate_formal_conditions(
-            prompt_candidate, {**FORMAL_RUNTIME, "model_context_window_tokens": None},
-            {"enabled": False}, allow_prompt_variant=True,
-        )
-    with pytest.raises(EvaluationContractError, match="tool surface"):
-        validate_formal_conditions(replace(variant, available_tools=("lexical_search",)), FORMAL_RUNTIME, {"enabled": False})
-
-    subscription = replace(
-        settings, api_key="", base_url=CHATGPT_PLAN_BASE_URL, provider="chatgpt-plan",
-        model_name="gpt-6.1-sol", chatgpt_reasoning_effort="medium",
-    )
-    sub_treatment = effective_model_treatment(subscription)
-    assert sub_treatment["agent_reasoning_effort"] == "medium"
-    assert sub_treatment["tool_transport"] == "namespace"
-    assert sub_treatment["agent_max_tokens_sent"] is False
-
-    changed = replace(case, suite_tags=())
-    with pytest.raises(EvaluationContractError, match="case time or scoring identity differs"):
-        prepare_experiment(**{**args, "cases": {changed.identity: changed}}, output_dir=tmp_path / "invalid-record")
 
 
 def test_snapshot_same_id_with_different_manifest_is_rejected(tmp_path):

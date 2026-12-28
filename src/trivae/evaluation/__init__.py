@@ -24,10 +24,7 @@ from .contracts import (
     ReviewPolicy,
     scope_identity,
 )
-from .review import (
-    M6_FAILURE_REGRESSION_MAP,
-    create_paired_comparison,
-)
+from .review import create_paired_comparison
 from .runner import EvaluationRunner
 from .store import EvaluationStore, EvaluationStoreError, SQLiteEvaluationStore
 from .variant import ControlledVariant, variant_diff
@@ -48,7 +45,6 @@ __all__ = [
     "EvaluationStore",
     "EvaluationStoreError",
     "EvaluationSuite",
-    "M6_FAILURE_REGRESSION_MAP",
     "QUALITY_AXES",
     "PairedComparison",
     "ReferenceEvidence",

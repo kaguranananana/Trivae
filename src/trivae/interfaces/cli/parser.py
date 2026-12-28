@@ -54,7 +54,6 @@ def _configure_eval_parser(subparsers: Any) -> None:
     eval_run.add_argument("--record-dir", type=Path, help="Create a formal experiment record")
     eval_run.add_argument("--freeze-manifest", type=Path, help="Validated frozen master manifest for a formal run")
     eval_run.add_argument("--judge-version", default="none", help="Judge identity or none")
-    eval_run.add_argument("--allow-prompt-variant", action="store_true", help="Allow a named prompt candidate while keeping other eval@v1 conditions fixed")
     eval_run.add_argument("--keep-workspace", action="store_true", help="Retain the temporary database clone for debugging until workspace expiry")
 
     diagnose = sub.add_parser("diagnose", help="Audit message evidence in a recorded experiment")
@@ -109,8 +108,6 @@ def _configure_eval_parser(subparsers: Any) -> None:
     compare.add_argument("--seed", default=None, help="Blind randomization seed")
     _add_db(compare)
     _add_eval_db(compare)
-
-    sub.add_parser("regression", help="Show M6 failure regression coverage")
 
     snapshot = sub.add_parser("snapshot", help="Materialize a secret-free Canonical Dataset Snapshot manifest")
     _add_db(snapshot)

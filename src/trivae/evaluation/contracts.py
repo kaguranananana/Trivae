@@ -52,8 +52,6 @@ CheckSeverity = Literal["hard", "diagnostic"]
 ReviewType = Literal["human", "model_assisted"]
 ComparisonStatus = Literal["pending_review", "reviewed", "inconclusive", "invalid"]
 
-ADJUDICATION_PRIORITIES = ("high", "medium", "low", "none")
-
 
 @dataclass(frozen=True)
 class ReferenceProvenance(_ContractBase):
@@ -436,7 +434,6 @@ from .run_contracts import (  # noqa: E402
 )
 
 __all__ = [
-    "ADJUDICATION_PRIORITIES",
     "AnnotationCompleteness",
     "CaseProvenance",
     "CaseReference",
