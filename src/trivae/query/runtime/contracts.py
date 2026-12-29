@@ -23,7 +23,7 @@ from trivae.query.runtime.budget import (
     ToolResultBudgetSnapshot,
     compute_round_search_budget,
 )
-from trivae.retrieval.discussion import DiscussionSearch
+from trivae.retrieval.discussion import DiscussionSearch, discussion_subject
 from trivae.sandbox.session import RunSandboxSession
 from trivae.sandbox.slice_cache import SandboxSliceCache
 
@@ -202,7 +202,9 @@ class RuntimeContext:
         self, call_id: str | None, before: int | None, after: int | None,
     ) -> DiscussionSearch:
         extras = self.supplemental_keywords.get(call_id, ()) if call_id else ()
-        return DiscussionSearch(extras, compact_neighbors=before is None and after is None)
+        return DiscussionSearch(
+            extras, compact_neighbors=before is None and after is None, subject=discussion_subject(self.question),
+        )
 
     def time_bounds(
         self, calendar: CalendarPeriod | None, start: int | None, end: int | None,

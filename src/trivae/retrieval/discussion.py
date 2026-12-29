@@ -13,6 +13,8 @@ _URL = re.compile(r"https?://\S+", re.I)
 class DiscussionSearch:
     extra_keywords: tuple[str, ...]
     compact_neighbors: bool
+    # A request-local hint only. Don't copy question text into query snapshots.
+    subject: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.extra_keywords) > 3 or any(not word.strip() or len(word) > 64 for word in self.extra_keywords):
@@ -20,6 +22,19 @@ class DiscussionSearch:
 
     def to_dict(self) -> dict[str, object]:
         return {"extra_keywords": self.extra_keywords, "compact_neighbors": self.compact_neighbors}
+
+
+def discussion_subject(question: str) -> str | None:
+    """Only a single quoted name or standalone identifier can anchor a partial lookup."""
+    text = _URL.sub(" ", question)
+    quotes = re.compile(r'“([^”]+)”|「([^」]+)」|"([^"]+)"')
+    names = {"".join(parts).strip().casefold() for parts in quotes.findall(text)}
+    unquoted = quotes.sub(" ", text)
+    names.update(m.casefold() for m in re.findall(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.-]*", unquoted))
+    if len(names) != 1:
+        return None
+    name = names.pop()
+    return name if 2 <= len(name) <= 64 else None
 
 
 def _joined(text: str) -> str:
@@ -39,11 +54,35 @@ def _product_name(before: str, keyword: str, numbers: tuple[str, str]) -> str:
     return match[1] if (match := _LEFT.search(before)) else ""
 
 
-def discussion_keywords(question: str, keyword: str) -> tuple[str, ...]:
+def _separate_phrases(question: str, keyword: str) -> tuple[str, ...]:
+    """Recover an explicitly quoted topic and a literal from a separate question."""
+    terms = keyword.split()
+    if len(terms) < 2:
+        return ()
+    clauses = re.split(r"[。？！?!；;]", question)
+    if len(clauses) < 2:
+        return ()
+    for anchor, others in ((terms[0], terms[1:]), (terms[-1], terms[:-1])):
+        rest = " ".join(others)
+        if not (2 <= len(anchor) <= 64 and 2 <= len(rest) <= 64 and any(c.isalpha() for c in rest)):
+            continue
+        names = (f"“{anchor}”", f"「{anchor}」", f'"{anchor}"')
+        phrase = _joined(rest)
+        named = [c for c in clauses if any(name in c for name in names)]
+        if not named or any(phrase in _joined(c) for c in named):
+            continue
+        if any(phrase in _joined(c) for c in clauses):
+            return rest, anchor
+    return ()
+
+
+def discussion_keywords(question: str, keyword: str, *, allow_split: bool = True) -> tuple[str, ...]:
     question = _URL.sub(" ", question)
     key = _joined(keyword)
     if not key:
         return ()
+    if allow_split and (phrases := _separate_phrases(question, keyword)):
+        return phrases
     extra: dict[str, str] = {}
     for version in _VERSION.finditer(question):
         before, after = question[:version.start()], question[version.end():]

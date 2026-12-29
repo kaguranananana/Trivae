@@ -39,7 +39,7 @@ from trivae.query.runtime.empty_recovery import (
     recover_empty_final_output,
 )
 from trivae.query.runtime.openai_tools import core_tool_specs
-from trivae.query.runtime.prompt import build_runtime_dynamic_instructions, build_system_prompt
+from trivae.query.runtime.prompt import build_runtime_dynamic_instructions, build_system_prompt, evidence_reminder
 from trivae.query.runtime.provider_models import (
     _PROVIDER_RESPONSE_OBSERVER,
     _ObservedChatCompletionsModel,
@@ -207,16 +207,17 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
 
             def filter_model_input(call_data: CallModelData[RuntimeContext]) -> ModelInputData:
                 note = build_runtime_dynamic_instructions(
+                    query_time=context.query_time,
                     consumed_tool_rounds=state.tool_rounds, max_tool_rounds=self.max_tool_rounds,
                     tool_results=tuple(context.tool_results), finalizing=state.finalizing,
                     tool_result_budget_exhausted=context.tool_result_budget_exhausted,
                 )
-                return ModelInputData(
-                    instructions=call_data.model_data.instructions,
-                    input=[*call_data.model_data.input, {
-                        "role": "developer" if self._provider_name == "chatgpt-plan" else "system", "content": note,
-                    }],
-                )
+                items = list(call_data.model_data.input)
+                if reminder := evidence_reminder(context):
+                    items.append({"role": "user", "content": reminder})
+                return ModelInputData(instructions=call_data.model_data.instructions, input=[*items, {
+                    "role": "developer" if self._provider_name == "chatgpt-plan" else "system", "content": note,
+                }])
 
             streamed_result = Runner.run_streamed(
                 agent, cast(Any, self._build_input(request)), context=context, max_turns=self.max_turns,
@@ -265,6 +266,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
             ):
                 try:
                     recovered_text, usage = await recover_empty_final_output(
+                        query_time=context.query_time,
                         query=request.query, prior_context=request.model_context,
                         tool_results=tuple(context.tool_results),
                         complete_fn=self.complete_recovery_text_with_observation, usage=usage,

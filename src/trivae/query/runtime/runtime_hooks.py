@@ -57,10 +57,12 @@ def _supplemental_keywords(question: str, output: tuple[dict[str, object], ...])
         options = {k: v for k, v in args.items() if k != "keyword"}
         scope = json.dumps([name, options], sort_keys=True)
         covered.setdefault(scope, set()).add(keyword.strip().casefold())
-        searches.append((call_id, scope, keyword))
+        compact = args.get("context_before") is None and args.get("context_after") is None
+        searches.append((call_id, scope, keyword, compact))
     plan = {}
-    for call_id, scope, keyword in searches:
-        extra = tuple(word for word in discussion_keywords(question, keyword) if word.casefold() not in covered[scope])
+    for call_id, scope, keyword, compact in searches:
+        candidates = discussion_keywords(question, keyword, allow_split=compact)
+        extra = tuple(word for word in candidates if word.casefold() not in covered[scope])
         covered[scope].update(word.casefold() for word in extra)
         plan[call_id] = extra
     return plan

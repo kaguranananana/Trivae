@@ -398,6 +398,8 @@ def build_tool_result_record(
             content_limit=MAX_MESSAGE_CONTENT_PAGE_CHARS if data.query.discussion else MAX_SAFE_EXCERPT_CHARS,
         )
         query_snapshot = data.query.to_dict()
+        if fallback := data.metadata.details.get("discussion_fallback"):
+            query_snapshot = {**query_snapshot, "discussion_fallback": fallback}
     elif isinstance(data, SemanticRetrievalResult):
         preferred_ids = _semantic_literal_ids(data)
         by_id = {m.internal_message_id: m for m in data.expanded_messages}

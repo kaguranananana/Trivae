@@ -45,6 +45,27 @@ def discussion_selection(record: ToolResultRecord, *, index: bool) -> tuple[set[
     return expand, hidden
 
 
+def discussion_hit_priority(lines: list[TranscriptLine]) -> list[TranscriptLine]:
+    """Choose what fits without changing source handles or transcript order."""
+    def already_shown(line: TranscriptLine) -> bool:
+        return line.previous is not None and line.previous.shown >= line.shown
+
+    if len({line.date[:7] for line in lines}) <= 1:
+        return sorted(lines, key=already_shown)
+
+    # Short repeats can crowd out other months. Keep each bucket's top-ranked
+    # hit, then prefer fuller previews (already capped by the budget pass).
+    buckets: dict[tuple[bool, str, str], list[TranscriptLine]] = defaultdict(list)
+    for line in lines:
+        buckets[already_shown(line), line.item.message.session_id, line.date[:7]].append(line)
+
+    ranked: list[tuple[bool, int, TranscriptLine]] = []
+    for (reused, _, _), group in buckets.items():
+        group[1:] = sorted(group[1:], key=lambda line: -line.shown)
+        ranked.extend((reused, position, line) for position, line in enumerate(group))
+    return [line for _, _, line in sorted(ranked, key=lambda entry: entry[:2])]
+
+
 def add_resource_index(
     data: dict[str, object],
     entries: Sequence[TranscriptLine],

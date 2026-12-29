@@ -173,7 +173,8 @@ class HybridRetrieval:
 
         timer.mark("prepare")
         with ThreadPoolExecutor(max_workers=2) as executor:
-            lex_future = executor.submit(self.lexical_retrieval.search, lex_query)
+            # Candidate overfetch for RRF must not widen the user's discussion fallback.
+            lex_future = executor.submit(self.lexical_retrieval.search, lex_query, fallback_limit=query.limit)
             sem_future = executor.submit(search_semantic)
             lex_result = lex_future.result()
             try:
@@ -288,8 +289,9 @@ class HybridRetrieval:
         }
         if sem_result is not None:
             details["semantic_ordering"] = sem_result.metadata.ordering
-        if lex_result.total_hits == 0 and (term_counts := lex_result.metadata.details.get("zero_hit_term_counts")) is not None:
-            details["zero_hit_term_counts"] = term_counts
+        for key in ("zero_hit_term_counts", "discussion_fallback"):
+            if key in lex_result.metadata.details:
+                details[key] = lex_result.metadata.details[key]
         if semantic_error is not None:
             details["semantic_degraded"] = True
             details["semantic_error_code"] = semantic_error.error_code

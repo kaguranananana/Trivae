@@ -22,7 +22,7 @@ from trivae.query.runtime.openai_tools import (
     LexicalSearchSDKToolAdapter,
 )
 from trivae.query.streaming import project_tool_result_structure
-from trivae.retrieval.discussion import discussion_keywords
+from trivae.retrieval.discussion import discussion_keywords, discussion_subject
 from trivae.retrieval.semantic.contracts import SemanticIndexUnavailable
 from trivae.retrieval.structured import MessageQuery, ScopeFilters
 
@@ -72,8 +72,9 @@ def discussion(indexed_chat):
     return indexed_chat(items, other=[make_message("other", 1, MIDNIGHT + 33000, "另一群")])
 
 
-def invoke(registry, name, args, *, scope=None, context_window_limit=None):
+def invoke(registry, name, args, *, scope=None, context_window_limit=None, question=""):
     ctx = RuntimeContext(
+        question=question,
         scope=scope or ExecutionScope(),
         capability_registry=registry,
         available_capabilities=(name,),
@@ -849,3 +850,199 @@ def test_lexical_default_runs_version_expansion_and_partial_recent_reports_shown
     full_recent, _ = invoke(registry, "get_recent_messages", {"calendar": "today", "limit": 10})
     assert full_recent["status"] == "ok"
     assert "shown_time_span" not in full_recent["data"]
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_discussion_can_recover_a_single_selective_term_without_broadening_scope(indexed_chat, name):
+    rows = [
+        make_message("old", 1, MIDNIGHT - 1, "轮班 值守表"),
+        make_message("current", 2, MIDNIGHT, "轮班明天换人"),
+        make_message("future", 3, MIDNIGHT + 1, "轮班之后再议"),
+    ]
+    registry = indexed_chat(rows, other=[make_message("private", 1, MIDNIGHT, "轮班 值守表")])
+    scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=MIDNIGHT, end_timestamp=MIDNIGHT + 1)
+    args = {"keyword": "轮班 值守表", "limit": 3}
+    if name == "hybrid_search":
+        args["query"] = "谁负责？"
+    with patch(
+        "trivae.retrieval.semantic.retrieval.SemanticRetrieval.search", side_effect=SemanticIndexUnavailable("offline")
+    ):
+        payload, ctx = invoke(registry, name, args, scope=scope, question="“轮班”值守表怎么安排？")
+        strict, _ = invoke(registry, name, {**args, "discussion": False}, scope=scope)
+    assert strict["data"]["total_hits"] == 0
+    assert strict["data"]["zero_hit_term_counts"] == {"轮班": 1, "值守表": 0}
+    data = payload["data"]
+    assert data["total_hits"] == 1
+    assert data["discussion_fallback"] == "轮班"
+    assert data["search_keywords"] == ("轮班 值守表", "轮班")
+    snapshot = ctx.tool_results[0].query_scope_snapshot
+    assert snapshot["keyword"] == "轮班 值守表"
+    assert snapshot["discussion_fallback"] == "轮班"
+    assert data["zero_hit_term_counts"] == {"轮班": 1, "值守表": 0}
+    assert {item.message.source_message_id for item in ctx.tool_results[0].message_items} == {"current"}
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_discussion_never_broadens_exact_ambiguous_or_large_queries(indexed_chat, name):
+    registry = indexed_chat([
+        make_message("a", 1, MIDNIGHT, "轮班 早班"),
+        make_message("b", 2, MIDNIGHT + 10, "轮班 晚班"),
+        make_message("c", 3, MIDNIGHT + 20, "另一个话题 0123"),
+    ])
+    params = {"query": "谁负责？"} if name == "hybrid_search" else {}
+    with patch(
+        "trivae.retrieval.semantic.retrieval.SemanticRetrieval.search", side_effect=SemanticIndexUnavailable("offline")
+    ):
+        for keyword, overrides, expected in (
+            ("轮班 早班", {}, 1),
+            ("早班 晚班", {}, 0),
+            ("轮班 未知", {"limit": 1}, 0),
+            ("轮班 未知", {"context_before": 0}, 0),
+            ("轮班 未知", {"context_after": 1}, 0),
+            ("轮班 一二 三四 五六 七八 九十 未知", {}, 0),
+            ("轮 未知", {}, 0),
+            ("0123 未知", {}, 0),
+        ):
+            args = {**params, "keyword": keyword, **overrides}
+            data = invoke(registry, name, args, question="“轮班”值守表怎么安排？")[0]["data"]
+            assert data["total_hits"] == expected, args
+            assert "discussion_fallback" not in data
+
+
+def test_overlapping_discussion_searches_keep_unseen_hits_before_repeating_text(indexed_chat):
+    rows = [
+        make_message(str(i), i, MIDNIGHT + i * 1000, f"Nova 第{i:02d}期的读书会已经确定日期了")
+        for i in range(1, 41)
+    ]
+    registry = indexed_chat(rows)
+    params = {"keyword": "Nova", "limit": 40}
+    model = ScriptedModel([
+        ModelStep(output=[
+            function_call("lexical_search", params, call_id="a"),
+            function_call("lexical_search", {**params, "start_timestamp": MIDNIGHT}, call_id="b"),
+        ]),
+        ModelStep(output=[assistant_message("有读书会。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings(8_000))
+    result = asyncio.run(runtime.run(AgentRunRequest(
+        "查查 Nova 的读书会", ExecutionScope(), available_capabilities=("lexical_search",),
+    )))
+    assert result.termination == "completed"
+    first, second = result.tool_results
+    ids = [{item.message.source_message_id for _, item in record.model_messages()} for record in (first, second)]
+    assert all(0 < len(batch) < len(rows) // 2 for batch in ids)
+    assert ids[0].isdisjoint(ids[1])
+    # Reranking for space must not renumber the retained handles or make omissions citable.
+    for record in (first, second):
+        handles = dict(record.model_messages())
+        for i, item in enumerate(record.message_items, 1):
+            handle = f"m{record.model_scope_id}-{i}"
+            if handle in handles:
+                assert record.resolve_source_handle(handle) == ("message", item)
+            else:
+                assert record.resolve_source_handle(handle) is None
+
+
+@pytest.mark.parametrize("name", ["lexical_search", "hybrid_search"])
+def test_discussion_retries_only_one_unambiguous_anchor_in_a_compound_search(indexed_chat, name):
+    rows = [
+        make_message("a", 1, MIDNIGHT, "Orchid 工具的清单"),
+        make_message("b", 2, MIDNIGHT + 5_000, "Orchid 工具账目"),
+        make_message("c", 3, MIDNIGHT + 10_000, "交接单今天生效"),
+    ]
+    registry = indexed_chat(rows)
+    args = {"keyword": "Orchid 工具 交接单"}
+    if name == "hybrid_search":
+        args["query"] = "谁在接手？"
+    with patch(
+        "trivae.retrieval.semantic.retrieval.SemanticRetrieval.search", side_effect=SemanticIndexUnavailable("offline")
+    ):
+        payload, ctx = invoke(registry, name, args)
+    assert payload["data"]["discussion_fallback"] == "交接单"
+    assert payload["data"]["zero_hit_term_counts"] == {"Orchid": 2, "工具": 2, "交接单": 1}
+    assert [i.message.source_message_id for i in ctx.tool_results[0].message_items if i.is_hit] == ["c"]
+
+
+@pytest.mark.parametrize("keyword", ["开源日 报名人数", "报名 人数 开源日"])
+def test_discussion_keeps_two_explicit_questions_in_scope(indexed_chat, keyword):
+    rows = [
+        make_message("event", 1, MIDNIGHT, "开源日的主题是图形学"),
+        make_message("count", 2, MIDNIGHT + 1, "上一场报名人数是23"),
+        make_message("other", 3, MIDNIGHT + 2, "另有报名链接"),
+        make_message("later", 4, MIDNIGHT + 3, "报名人数更新"),
+    ]
+    registry = indexed_chat(rows, other=[make_message("outside", 1, MIDNIGHT, "开源日 报名人数")])
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": keyword}, call_id="search")]),
+        ModelStep(output=[assistant_message("按活动记录核对。")]),
+    ])
+    scope = ExecutionScope(allowed_session_ids=("qq:100",), end_timestamp=MIDNIGHT + 3)
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings())
+    question = "“开源日”讲了什么？两次活动的报名人数相差多少？"
+    result = asyncio.run(runtime.run(AgentRunRequest(question, scope, available_capabilities=("lexical_search",))))
+    record, = result.tool_results
+    assert {i.message.source_message_id for i in record.message_items if i.is_hit} == {"event", "count"}
+    assert "报名人数更新" not in str(model.calls[-1].input)
+    assert "开源日 报名人数" not in {it.message.normalized_content for _, it in record.model_messages()}
+
+
+@pytest.mark.parametrize(("question", "keyword"), [
+    ("搜同时提到“开源日”和报名人数的原文", "开源日 报名人数"),
+    ("“开源日”讲什么？上次多少人报名？", "开源日 报名人数"),
+    ("开源日讲了什么？报名人数呢？", "开源日 报名人数"),
+    ("“开源日”讲什么？2026年的呢？", "开源日 2026"),
+])
+def test_separate_phrase_expansion_requires_a_quoted_name_and_an_independent_literal(question, keyword):
+    assert discussion_keywords(question, keyword) == ()
+
+
+def test_tight_discussion_budget_keeps_months_and_substantive_hits(indexed_chat):
+    day = 86_400_000
+    rows = [make_message(f"ping{i}", i, MIDNIGHT + i * 1000, "Nova") for i in range(1, 36)]
+    rows += [
+        make_message("first", 36, MIDNIGHT + day, "Nova 第一期的主题是能源调度"),
+        make_message("later", 37, MIDNIGHT + 60 * day, "Nova 第二期主题变更成环境保护"),
+    ]
+    registry = indexed_chat(rows)
+    model = ScriptedModel([
+        ModelStep(output=[function_call("lexical_search", {"keyword": "Nova"}, call_id="a")]),
+        ModelStep(output=[assistant_message("按各期通知核对。")]),
+    ])
+    runtime = OpenAIAgentsRuntimeAdapter(registry, model=model, settings=_dynamic_settings(3_200))
+    result = asyncio.run(runtime.run(AgentRunRequest(
+        "Nova 两次分别讲什么？", ExecutionScope(), available_capabilities=("lexical_search",),
+    )))
+    record, = result.tool_results
+    shown = {i.message.source_message_id for _, i in record.model_messages()}
+    assert len(shown) < len(rows)
+    assert {"ping1", "first", "later"} <= shown
+    data = next(json.loads(m["output"]) for m in model.calls[-1].input if m.get("type") == "function_call_output")
+    metrics = data["model_projection"]
+    assert metrics["estimated_tokens"] <= metrics["token_budget"]
+    assert metrics["omitted_hit_messages"] == len(rows) - len(shown)
+    transcript = data["data"]["transcript"]
+    assert transcript.index("能源调度") < transcript.index("环境保护")
+
+
+def test_missing_named_topic_does_not_turn_unrelated_activity_into_evidence(indexed_chat):
+    from trivae.query.evidence.zero_result import classify_empty_result
+
+    registry = indexed_chat([make_message("a", 1, MIDNIGHT, "另一个组件部署成功")])
+    for keyword in ("Atlas 部署", "部署 Atlas", "星船 部署", "星船 部署 步骤"):
+        question = "Atlas 部署过吗？" if "Atlas" in keyword else "“星船”的部署有进展吗？"
+        payload, ctx = invoke(registry, "lexical_search", {"keyword": keyword}, question=question)
+        assert payload["data"]["total_hits"] == 0
+        assert payload["data"]["zero_hit_term_counts"]["部署"] == 1
+        assert classify_empty_result(tuple(ctx.tool_results)) == "no_result"
+
+
+@pytest.mark.parametrize(("text", "subject"), [
+    ("“轮班”在哪里查？", "轮班"),
+    ("目前 Orion 服务由谁维护？", "orion"),
+    ("Orion 和 Lyra 的上线计划", None),
+    ("Atlas 的“部署”呢？", None),
+    ("部署进度如何？", None),
+    ("https://example.org/alpha", None),
+])
+def test_only_one_user_supplied_literal_can_anchor_missing_terms(text, subject):
+    assert discussion_subject(text) == subject

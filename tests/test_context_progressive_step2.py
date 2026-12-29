@@ -220,7 +220,7 @@ class ContextProgressiveStep2Tests(unittest.TestCase):
             read_message_replies_for_anchors=lambda *a, **kw: (),
         )
         hybrid = HybridRetrieval(
-            SimpleNamespace(repository=fake_repo, search=lambda _q: lex_res),  # type: ignore[arg-type]
+            SimpleNamespace(repository=fake_repo, search=lambda _q, *, fallback_limit: lex_res),  # type: ignore[arg-type]
             SimpleNamespace(search=lambda _q: sem_res),  # type: ignore[arg-type]
         )
         h_res = hybrid.search(HybridQuery(query="msg", keyword="msg", limit=101, context_before=0, context_after=1))

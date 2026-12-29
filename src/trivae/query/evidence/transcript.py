@@ -30,6 +30,7 @@ _KEEP_META_DETAIL_KEYS = frozenset({
     "lexical_candidates",
     "semantic_candidates",
     "zero_hit_term_counts",
+    "discussion_fallback",
 })
 
 
