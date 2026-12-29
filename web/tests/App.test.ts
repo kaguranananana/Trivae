@@ -100,6 +100,48 @@ describe('App source scope navigation', () => {
 
   afterEach(() => vi.unstubAllGlobals())
 
+  it('requires a single explicit WeFlow group, even with a saved all scope', async () => {
+    const pinia = createPinia()
+    const wx = ['100', '200'].map(id => ({
+      session_id: `wechat:${id}@chatroom`, platform: 'wechat', adapter: 'weflow_chatlab', name: '读书会', chat_type: 'group',
+    }))
+    const original = fetch
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === '/api/source-sessions') return Promise.resolve(new Response(JSON.stringify(wx)))
+      if (url.startsWith('/api/conversations?')) return Promise.resolve(new Response('[]'))
+      return original(input, init)
+    }))
+    window.history.replaceState(null, '', '/?scope=all')
+    const wrapper = mount(App, { global: { plugins: [pinia] } })
+    await flushPromises()
+    const scopeStore = useScopeStore(pinia)
+    expect(scopeStore.scope).toBeNull()
+    expect(wrapper.get('textarea').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="weflow-disclosure"]').text()).toContain('当前模型')
+    expect(wrapper.find('[data-testid="open-admin-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-digest-btn"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="weflow-start"] button').trigger('click')
+    expect(wrapper.find('[data-testid="scope-all"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="scope-manage"]').exists()).toBe(false)
+    for (const id of ['100', '200']) {
+      const option = wrapper.get(`[data-testid="scope-session-wechat:${id}@chatroom"]`)
+      expect(option.text()).toContain(id)
+      await option.trigger('click')
+      await flushPromises()
+      expect(scopeStore.scope).toEqual({ mode: 'sessions', session_ids: [`wechat:${id}@chatroom`] })
+      expect(wrapper.get('[data-testid="current-scope"]').text()).toContain(`微信 · ${id} · 读书会`)
+      expect(wrapper.get('textarea').attributes('disabled')).toBeUndefined()
+      await wrapper.get('[data-testid="current-scope"]').trigger('click')
+    }
+    expect(calls.some(url => url.includes('scope_mode=all'))).toBe(false)
+    scopeStore.select({ kind: 'session', sessionId: 'qq:100' })
+    expect(scopeStore.scope).toBeNull()
+    wrapper.unmount()
+  })
+
   it('defaults to all-chats on initial open so the user can type immediately, and remembers last scope', async () => {
     const pinia = createPinia()
     const wrapper = mount(App, { global: { plugins: [pinia] } })

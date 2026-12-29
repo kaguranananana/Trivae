@@ -10,6 +10,7 @@ const STORAGE_VERSION = 2
 const props = defineProps<{
   fallbackModel?: string | null
   fallbackStatus?: string | null
+  weflowMode?: boolean
   disabled?: boolean
 }>()
 
@@ -313,7 +314,7 @@ defineExpose({ refresh, close })
             </svg>
           </button>
         </div>
-        <p v-else class="model-popover-empty">{{ loading ? '正在读取模型…' : '暂无可用模型，请前往后台添加。' }}</p>
+        <p v-else class="model-popover-empty">{{ loading ? '正在读取模型…' : weflowMode ? '请先配置本机问答模型。' : '暂无可用模型，请前往后台添加。' }}</p>
         <p v-if="loadError" class="model-option-error" role="alert">{{ loadError }}</p>
       </div>
 
@@ -339,7 +340,7 @@ defineExpose({ refresh, close })
         <button type="button" class="model-popover-link subtle" :disabled="loading" @click="refresh">
           {{ loading ? '刷新中…' : '刷新状态' }}
         </button>
-        <button type="button" class="model-popover-link" data-testid="chat-model-settings" @click="openAdmin">
+        <button v-if="!weflowMode" type="button" class="model-popover-link" data-testid="chat-model-settings" @click="openAdmin">
           后台模型管理 →
         </button>
       </div>

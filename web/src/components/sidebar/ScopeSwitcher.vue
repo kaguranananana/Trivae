@@ -16,7 +16,7 @@ const emit = defineEmits<{
 }>()
 
 const scopeStore = useScopeStore()
-const { sessions, selectedSourceScope, catalogLoading, catalogError } = storeToRefs(scopeStore)
+const { sessions, weflowMode, selectedSourceScope, catalogLoading, catalogError } = storeToRefs(scopeStore)
 
 const open = ref(false)
 const search = ref('')
@@ -25,6 +25,18 @@ const triggerEl = ref<HTMLButtonElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
 
 const isAllSelected = computed(() => navigationSelectionsEqual(selectedSourceScope.value, { kind: 'all' }))
+
+function groupId(sessionId: string): string {
+  return sessionId.replace(/^wechat:/, '').replace(/@chatroom$/, '')
+}
+
+const currentGroup = computed(() => {
+  if (!weflowMode.value) return props.label
+  const selection = selectedSourceScope.value
+  if (selection?.kind !== 'session') return '选择微信群'
+  const duplicate = sessions.value.some(s => s.name === props.label && s.session_id !== selection.sessionId)
+  return duplicate ? `微信 · ${groupId(selection.sessionId)} · ${props.label}` : `微信 · ${props.label}`
+})
 
 const filteredSessions = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
@@ -35,6 +47,8 @@ const filteredSessions = computed(() => {
 function toggle(): void {
   open.value = !open.value
 }
+
+defineExpose({ toggle })
 
 function close(restoreFocus = false): void {
   if (!open.value) return
@@ -84,7 +98,7 @@ useEventListener(
       class="scope-chip"
       :class="{ open }"
       data-testid="current-scope"
-      :title="props.title"
+      :title="weflowMode ? currentGroup : props.title"
       aria-haspopup="dialog"
       :aria-expanded="open"
       @click="toggle"
@@ -96,7 +110,7 @@ useEventListener(
       <svg v-else class="scope-chip-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
         <path d="M6.5 4.5 5 15.5M14 4.5l-1.5 11M3.5 8h13M2.8 12.5h13" />
       </svg>
-      <span class="scope-chip-label">{{ props.label }}</span>
+      <span class="scope-chip-label">{{ currentGroup }}</span>
       <svg class="scope-chip-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
         <path d="m4.5 6.5 3.5 3.5 3.5-3.5" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
@@ -125,6 +139,7 @@ useEventListener(
 
       <nav class="scope-popover-list" aria-label="聊天范围列表">
         <button
+          v-if="!weflowMode"
           type="button"
           class="scope-option"
           :class="{ selected: isCurrent({ kind: 'all' }) }"
@@ -144,7 +159,7 @@ useEventListener(
           </svg>
         </button>
 
-        <div v-if="sessions.length > 0" class="scope-popover-divider" />
+        <div v-if="!weflowMode && sessions.length > 0" class="scope-popover-divider" />
 
         <button
           v-for="session in filteredSessions"
@@ -153,13 +168,14 @@ useEventListener(
           class="scope-option"
           :class="{ selected: isCurrent({ kind: 'session', sessionId: session.session_id }) }"
           :aria-pressed="isCurrent({ kind: 'session', sessionId: session.session_id })"
-          :title="session.name"
+          :title="weflowMode ? `${session.name} · ${session.session_id}` : session.name"
           :data-testid="`scope-session-${session.session_id}`"
           @click="choose({ kind: 'session', sessionId: session.session_id })"
         >
           <span class="scope-option-glyph" aria-hidden="true">#</span>
           <span class="truncate">{{ session.name }}</span>
-          <small v-if="session.platform === 'qq' && session.name !== session.session_id.slice(3)" class="scope-number">{{ session.session_id.slice(3) }}</small>
+          <small v-if="weflowMode" class="scope-number truncate">{{ groupId(session.session_id) }}</small>
+          <small v-else-if="session.platform === 'qq' && session.name !== session.session_id.slice(3)" class="scope-number">{{ session.session_id.slice(3) }}</small>
           <svg
             v-if="isCurrent({ kind: 'session', sessionId: session.session_id })"
             class="scope-check"
@@ -181,7 +197,7 @@ useEventListener(
       </nav>
       <div class="scope-manage">
         <span>已入库 {{ sessions.length }} 个群聊</span>
-        <button type="button" data-testid="scope-manage" @click="close(); emit('manage')">管理群聊与采集 →</button>
+        <button v-if="!weflowMode" type="button" data-testid="scope-manage" @click="close(); emit('manage')">管理群聊与采集 →</button>
       </div>
     </div>
   </div>
