@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from trivae.bootstrap.application import TrivaeApplication
 from trivae.capabilities.contracts import ExecutionScope
 from trivae.conversation.contracts import ConversationNotFoundError
-from trivae.query.contracts import QueryRequest, QueryResult
+from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
 from trivae.query.streaming import QueryStreamEvent
 
 from .contracts import QueryStreamRequest, WebScopeError
@@ -77,7 +77,8 @@ def encode_stream_event(event: QueryStreamEvent) -> bytes:
 def _validate_request(application: TrivaeApplication, payload: QueryStreamRequest) -> ExecutionScope:
     try:
         scope = payload.scope.to_scope()
-    except WebScopeError as exc:
+        application.validate_query_scope(scope)
+    except (WebScopeError, QueryContractError) as exc:
         raise HTTPException(status_code=422, detail={"error_code": "SCOPE_INVALID", "message": str(exc)}) from exc
 
     if payload.conversation_id is None:

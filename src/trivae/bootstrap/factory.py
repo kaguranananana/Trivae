@@ -33,6 +33,7 @@ from trivae.conversation import ConversationStore, SQLiteConversationStore
 from trivae.data.ingestion.importer import SharedImporter
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
+from trivae.data.storage.sqlite_weflow import SQLiteWeFlowQueryStore, WeFlowTargetError
 from trivae.evaluation import EvaluationContractError, EvaluationStore
 from trivae.observability.contracts import TraceStore
 from trivae.query.runtime.contracts import AgentRuntime
@@ -78,6 +79,7 @@ def create_application(
     semantic_provider: EmbeddingProvider | None = None,
     control_store: RuntimeControlStore | None = None,
     runtime_channel: Literal["web", "onebot"] = "web",
+    weflow: bool = False,
 ) -> TrivaeApplication:
     from trivae.bootstrap.application import TrivaeApplication
 
@@ -94,31 +96,45 @@ def create_application(
     _reject_frozen_master_write(resolved_database_path, "canonical_file", "Canonical")
     _reject_frozen_master_write(resolved_semantic_index_path, "semantic_file", "semantic-index")
 
-    store = SQLiteCanonicalStore(database_path)
+    if weflow and (runtime_channel != "web" or semantic_index_path or semantic_index or semantic_provider):
+        raise WeFlowTargetError("微信问答仅支持本地 Web 和消息检索，不接入 OneBot 或语义索引。")
+    store = SQLiteWeFlowQueryStore(database_path) if weflow else SQLiteCanonicalStore(database_path)
     importer = SharedImporter(store)
-    read_repository = SQLiteCanonicalReadRepository(database_path)
+    read_repository = SQLiteCanonicalReadRepository(store.database_path)
     structured_retrieval = StructuredRetrieval(read_repository)
     lexical_retrieval = LexicalRetrieval(read_repository)
-    owned_semantic_provider = semantic_provider or create_embedding_provider()
-    owned_semantic_index = semantic_index if semantic_index is not None else SQLiteSemanticIndex(resolved_semantic_path)
-    semantic_builder = SemanticIndexBuilder(read_repository, owned_semantic_index, owned_semantic_provider, database_identity=database_path.name)
-    semantic_retrieval = SemanticRetrieval(read_repository, owned_semantic_index, owned_semantic_provider, database_identity=database_path.name)
-
     registry = CapabilityRegistry()
     for tool in (
         SearchMessagesTool(SearchMessagesCapability(lexical_retrieval)),
         LexicalSearchTool(LexicalSearchCapability(lexical_retrieval)),
-        SemanticSearchTool(SemanticSearchCapability(semantic_retrieval)),
-        HybridSearchTool(HybridSearchCapability(HybridRetrieval(lexical_retrieval, semantic_retrieval))),
         RecentMessagesTool(RecentMessagesCapability(structured_retrieval)),
         GetMessageContextTool(GetMessageContextCapability(read_repository)),
-        FindMembersTool(FindMembersCapability(read_repository)),
-        GetSchemaTool(GetSchemaCapability(read_repository)),
-        ExecuteSQLTool(ExecuteSQLCapability(read_repository)),
     ):
         registry.register(tool)
-    register_web_tools(registry, database_path)
-    register_sandbox_tool(registry, database_path, read_repository)
+
+    # WeFlow only exposes scoped message tools. Keep separate histories and never
+    # register external, account-wide or side-effecting tools on this path.
+    conversation_path = database_path
+    semantic_builder = None
+    semantic_retrieval = None
+    if isinstance(store, SQLiteWeFlowQueryStore):
+        conversation_path = store.state_path
+    else:
+        semantic_provider = semantic_provider or create_embedding_provider()
+        semantic_index = semantic_index if semantic_index is not None else SQLiteSemanticIndex(resolved_semantic_path)
+        semantic_builder = SemanticIndexBuilder(
+            read_repository, semantic_index, semantic_provider, database_identity=database_path.name,
+        )
+        semantic_retrieval = SemanticRetrieval(
+            read_repository, semantic_index, semantic_provider, database_identity=database_path.name,
+        )
+        registry.register(SemanticSearchTool(SemanticSearchCapability(semantic_retrieval)))
+        registry.register(HybridSearchTool(HybridSearchCapability(HybridRetrieval(lexical_retrieval, semantic_retrieval))))
+        registry.register(FindMembersTool(FindMembersCapability(read_repository)))
+        registry.register(GetSchemaTool(GetSchemaCapability(read_repository)))
+        registry.register(ExecuteSQLTool(ExecuteSQLCapability(read_repository)))
+        register_web_tools(registry, database_path)
+        register_sandbox_tool(registry, database_path, read_repository)
 
     resolved_agent_runtime = agent_runtime
     if agent_settings is not None:
@@ -128,11 +144,11 @@ def create_application(
     return TrivaeApplication(
         store=store, importer=importer, read_repository=read_repository,
         structured_retrieval=structured_retrieval, lexical_retrieval=lexical_retrieval,
-        capability_registry=registry, semantic_index=owned_semantic_index,
-        semantic_provider=owned_semantic_provider, semantic_retrieval=semantic_retrieval,
+        capability_registry=registry, semantic_index=semantic_index,
+        semantic_provider=semantic_provider, semantic_retrieval=semantic_retrieval,
         semantic_builder=semantic_builder,
-        conversation_store=SQLiteConversationStore(database_path) if conversation_store is None else conversation_store,
+        conversation_store=SQLiteConversationStore(conversation_path) if conversation_store is None else conversation_store,
         agent_runtime=resolved_agent_runtime, trace_store=trace_store, evaluation_store=evaluation_store,
-        evaluation_database_path=evaluation_database_path or database_path.with_name(f"{database_path.stem}.evaluation.sqlite3"),
+        evaluation_database_path=evaluation_database_path or conversation_path.with_suffix(".evaluation.sqlite3"),
         control_store=control_store, runtime_channel=runtime_channel,
     )

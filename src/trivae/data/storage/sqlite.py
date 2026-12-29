@@ -47,7 +47,7 @@ class SQLiteCanonicalStore:
         # 在自动导入登记原路径、失败批次或任何迁移之前拦住误选的专库。
         if is_weflow_store(self.connection) != self._weflow_only:
             self.connection.close()
-            raise IngestionError("微信专用库仅支持 import-weflow，请核对 --database。")
+            raise IngestionError("微信专用库需要显式启用，导入请用 import-weflow，问答请用 web --weflow。")
         configure_sqlite_connection(self.connection, readonly=False)
         journal = self.connection.execute("PRAGMA journal_mode = WAL").fetchone()
         if journal is None or str(journal[0]).lower() != "wal":

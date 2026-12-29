@@ -6,17 +6,13 @@ from pathlib import Path
 
 from trivae.data.storage.sqlite_lexical_read import ensure_lexical_ready, lexical_match_union
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
-from trivae.data.storage.sqlite_weflow import WeFlowTargetError, check_marker, check_platforms
+from trivae.data.storage.sqlite_weflow import WeFlowTargetError, check_platforms, existing_database
 from trivae.retrieval.structured import LexicalQuery, ScopeFilters
 
 
 class SQLiteWeFlowReader(SQLiteCanonicalReadRepository):
     def __init__(self, database: Path) -> None:
-        if database.is_symlink() or not database.is_file() or database.stat().st_nlink != 1:
-            raise WeFlowTargetError("请选择已导入的微信专库文件。")
-        resolved = database.resolve()
-        check_marker(resolved)
-        super().__init__(resolved)
+        super().__init__(existing_database(database))
 
     def search_scope(self, group_id: str | None, end_ms: int | None) -> ScopeFilters:
         db = self._connection

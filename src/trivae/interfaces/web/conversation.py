@@ -71,6 +71,8 @@ def list_conversations(
 ) -> list[dict[str, object]]:
     try:
         selector = compile_conversation_list_selector(scope_mode, session_id)
+        if application.weflow_mode and selector.allowed_session_ids is None:
+            raise WebScopeError("请选择一个微信群查看对话。")
     except WebScopeError as exc:
         raise HTTPException(
             status_code=422,

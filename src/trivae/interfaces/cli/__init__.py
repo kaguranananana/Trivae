@@ -21,6 +21,7 @@ from trivae.retrieval.structured import RetrievalError
 
 _WEB_CLASSIFIED_ERRORS = (
     DotenvError,
+    IngestionError,
     CapabilityContractError,
     ConversationError,
     QueryContractError,
@@ -40,6 +41,7 @@ def _run_web_command(args: argparse.Namespace) -> int:
                 host=args.host,
                 port=args.port,
                 open_browser=not args.no_open,
+                weflow=args.weflow,
             )
         )
     except KeyboardInterrupt:

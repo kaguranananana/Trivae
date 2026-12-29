@@ -187,6 +187,12 @@ async def execute_query_turn(
     provisional_answer_streaming: bool = False,
     model_group_id: str | None = None,
 ) -> QueryResult:
+    app.validate_query_scope(request.scope)
+    if app.weflow_mode:
+        tools = tuple(name for name in request.available_capabilities if app.capability_registry.get(name))
+        if not tools:
+            raise QueryContractError("微信问答需要启用本地消息检索工具。")
+        request = replace(request, available_capabilities=tools, web_search_enabled=False, sandbox_enabled=False)
     request_id = request.request_id or f"request-{uuid.uuid4().hex}"
     trace_id = f"trace-{uuid.uuid4().hex}"
     traced_request = with_sandbox_capability(

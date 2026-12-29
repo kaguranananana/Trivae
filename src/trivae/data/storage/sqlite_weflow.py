@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -10,6 +11,9 @@ from pathlib import Path
 from trivae.data.ingestion.weflow_chatlab import ADAPTER, WeFlowSource
 from trivae.data.model import IngestionError, SourceDescriptor
 from trivae.data.storage.sqlite import SQLiteCanonicalStore, is_weflow_store
+from trivae.data.storage.sqlite_lexical_read import ensure_lexical_ready
+from trivae.data.storage.sqlite_pragmas import _readonly_uri, configure_sqlite_connection, read_snapshot
+from trivae.retrieval.structured import LexicalIndexError
 
 
 class WeFlowTargetError(IngestionError):
@@ -17,6 +21,18 @@ class WeFlowTargetError(IngestionError):
 
 
 _INITIALIZING = ".weflow-init-"
+
+
+def _check_files(path: Path, *, initializing: bool = False) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal", ".import-once.lock"):
+        candidate = path.with_name(path.name + suffix)
+        # During first publication the database briefly has two links. The
+        # importer checks it again under the lock before opening for writes.
+        allow_publication = initializing and not suffix
+        if candidate.is_symlink() or (candidate.exists() and (
+            not candidate.is_file() or (not allow_publication and candidate.stat().st_nlink != 1)
+        )):
+            raise WeFlowTargetError("目标或辅助文件非独立普通文件。")
 
 
 def private_database(path: Path) -> Path:
@@ -35,12 +51,7 @@ def private_database(path: Path) -> Path:
     if (path.parent / "freeze.json").exists():
         raise WeFlowTargetError("请在评测和冻结目录之外选择独立的微信库。")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm", "-journal", ".import-once.lock"):
-        candidate = path.with_name(path.name + suffix)
-        if candidate.is_symlink() or (candidate.exists() and (
-            not candidate.is_file() or (suffix and candidate.stat().st_nlink != 1)
-        )):
-            raise WeFlowTargetError("目标或辅助文件非独立普通文件。")
+    _check_files(path, initializing=True)
     if path.exists():
         check_marker(path)
     else:
@@ -57,9 +68,12 @@ def private_database(path: Path) -> Path:
 def check_marker(path: Path) -> None:
     # 即使 mode=ro 也可能为普通 WAL 库创建 -shm/-wal。仅检查初始化时已落盘的
     # 表标记，不用 immutable 读取任何可能仍留在 WAL 中的账号或消息。
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        if not is_weflow_store(db):
-            raise WeFlowTargetError("目标不是由 import-weflow 创建的专用库。")
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            if not is_weflow_store(db):
+                raise WeFlowTargetError("目标不是由 import-weflow 创建的专用库。")
+    except sqlite3.Error as exc:
+        raise WeFlowTargetError("无法读取微信专库，请检查数据库文件。") from exc
 
 
 def check_platforms(db: sqlite3.Connection) -> None:
@@ -68,10 +82,75 @@ def check_platforms(db: sqlite3.Connection) -> None:
     if db.execute(
         """SELECT 1 FROM sources s LEFT JOIN weflow_sources w USING(source_id)
            WHERE s.platform != 'wechat' OR s.adapter != ? OR w.source_id IS NULL
-           UNION ALL SELECT 1 FROM chat_sessions WHERE platform != 'wechat' OR chat_type != 'group'
-           UNION ALL SELECT 1 FROM messages WHERE platform != 'wechat' LIMIT 1""", (ADAPTER,)
+           UNION ALL SELECT 1 FROM chat_sessions
+           WHERE platform != 'wechat' OR chat_type != 'group' OR session_id != 'wechat:' || external_chat_id
+           UNION ALL SELECT 1 FROM messages m LEFT JOIN sources s ON m.canonical_source_id=s.source_id
+           LEFT JOIN chat_sessions c USING(session_id)
+           WHERE m.platform != 'wechat' OR c.session_id IS NULL OR s.external_chat_id IS NOT c.external_chat_id
+           LIMIT 1""", (ADAPTER,)
     ).fetchone():
         raise WeFlowTargetError("目标含其他来源，拒绝混用。")
+
+
+def existing_database(database: Path) -> Path:
+    if database.is_symlink() or not database.is_file():
+        raise WeFlowTargetError("请选择已导入的微信专库文件。")
+    resolved = database.resolve()
+    _check_files(resolved)
+    check_marker(resolved)
+    return resolved
+
+
+def check_weflow_index(db: sqlite3.Connection) -> None:
+    def revision() -> int:
+        row = db.execute("SELECT value FROM trivae_derived_meta WHERE key='canonical_revision'").fetchone()
+        if row is None:
+            raise LexicalIndexError("missing canonical revision")
+        return int(row[0])
+
+    ensure_lexical_ready(db, get_canonical_revision=revision)
+
+
+def _query_state_path(database: Path, db: sqlite3.Connection) -> Path:
+    # The first committed batch is stable across merges and replays. Replacing a
+    # database at the same path must not reuse the previous user's chat history.
+    first = db.execute("SELECT batch_id FROM import_batches WHERE inserted_count>0 ORDER BY rowid LIMIT 1").fetchone()
+    if first is None or not re.fullmatch("[0-9a-f]{32}", str(first[0])):
+        raise WeFlowTargetError("微信专库中没有可用的导入批次。")
+    directory = database.parent / f"weflow-history-{first[0]}"
+    if directory.is_symlink() or (directory / "traces").is_symlink():
+        raise WeFlowTargetError("微信问答记录目录不能是符号链接。")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    for entry in directory.iterdir():
+        if entry.is_symlink() or (entry.is_file() and entry.stat().st_nlink != 1):
+            raise WeFlowTargetError("微信问答记录不能与其他文件共用链接。")
+    return directory / "chat.sqlite3"
+
+
+class SQLiteWeFlowQueryStore(SQLiteCanonicalStore):
+    """Open an existing import read-only, without schema changes or WAL configuration."""
+
+    _weflow_only = True
+
+    def __init__(self, database: Path) -> None:
+        self.database_path = existing_database(database)
+        try:
+            self.connection = sqlite3.connect(_readonly_uri(self.database_path), uri=True, check_same_thread=False)
+            try:
+                configure_sqlite_connection(self.connection, readonly=True)
+                with read_snapshot(self.connection):
+                    check_platforms(self.connection)
+                    if not self.connection.execute("SELECT 1 FROM messages LIMIT 1").fetchone():
+                        raise WeFlowTargetError("微信专库没有有效消息，请先核对导入结果。")
+                    check_weflow_index(self.connection)
+                    self.state_path = _query_state_path(self.database_path, self.connection)
+            except (sqlite3.Error, OSError, IngestionError, ValueError, LexicalIndexError):
+                self.connection.close()
+                raise
+        except LexicalIndexError as exc:
+            raise WeFlowTargetError("微信全文索引未就绪，请用 import-weflow 重放原文件补建索引。") from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise WeFlowTargetError("无法打开微信问答，请检查专库与问答记录目录。") from exc
 
 
 def _validate_existing(database: Path, source: WeFlowSource, account: str | None, merge: bool) -> None:

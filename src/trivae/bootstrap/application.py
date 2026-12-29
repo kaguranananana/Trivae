@@ -14,19 +14,9 @@ from trivae.bootstrap.factory import create_application
 from trivae.bootstrap.query_lifecycle import execute_query_turn
 from trivae.bootstrap.runtime_manager import DynamicRuntimeManager
 from trivae.bootstrap.status import ApplicationReadiness
-from trivae.capabilities.contracts import (
-    ExecuteSQLInput,
-    ExecutionScope,
-    FindMembersInput,
-    GetMessageContextInput,
-    GetSchemaInput,
-    HybridSearchInput,
-    SearchMessagesInput,
-    SemanticSearchInput,
-    ToolEnvelope,
-)
+from trivae.capabilities.contracts import ExecutionScope, ToolEnvelope
 from trivae.capabilities.python_sandbox import aclose_sandbox_tool
-from trivae.capabilities.registry import CapabilityRegistry
+from trivae.capabilities.registry import CapabilityRegistry, ToolRequest
 from trivae.capabilities.scope import scope_filters
 from trivae.config.runtime_control import default_control_database_path
 from trivae.config.runtime_control_store import RuntimeControlStore
@@ -41,6 +31,7 @@ from trivae.data.model import ChatSession, ImportRunSummary
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_lexical import LexicalIndexStats, SQLiteLexicalIndex
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
+from trivae.data.storage.sqlite_weflow import SQLiteWeFlowQueryStore, WeFlowTargetError
 from trivae.evaluation import (
     ControlledVariant,
     DatasetSnapshot,
@@ -58,7 +49,7 @@ from trivae.observability.projection import project_trace
 from trivae.observability.sqlite import SQLiteImportDiagnosticsReader, SQLiteTraceStore, TraceStoreError
 from trivae.observability.text import TraceTextLogError, TraceTextLogWriter, TraceTextView
 from trivae.observability.transcript import TranscriptContextMode
-from trivae.query.contracts import QueryRequest, QueryResult
+from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
 from trivae.query.evidence import MessageSource, SourceInspectionError
 from trivae.query.runtime.contracts import AgentRunRequest, AgentRuntime, RuntimeResult
 from trivae.query.streaming import QueryStreamEventHandler
@@ -104,6 +95,7 @@ class TrivaeApplication:
         if conversation_store is None:
             raise ValueError("conversation_store is required")
         self.store = store
+        self.weflow_mode = isinstance(store, SQLiteWeFlowQueryStore)
         self.importer = importer
         self.read_repository = read_repository
         self.structured_retrieval = structured_retrieval
@@ -113,8 +105,9 @@ class TrivaeApplication:
         self.semantic_retrieval = semantic_retrieval
         self._semantic_builder = semantic_builder
         self.conversation_store = conversation_store
-        self._trace_store = SQLiteTraceStore.for_canonical_database(store.database_path) if trace_store is None else trace_store
-        self._trace_log_writer = TraceTextLogWriter(store.database_path.parent / "traces")
+        state_path = store.state_path if isinstance(store, SQLiteWeFlowQueryStore) else store.database_path
+        self._trace_store = SQLiteTraceStore.for_canonical_database(state_path) if trace_store is None else trace_store
+        self._trace_log_writer = TraceTextLogWriter(state_path.parent / "traces")
         self._import_diagnostics_reader = import_diagnostics_reader or SQLiteImportDiagnosticsReader(store.database_path)
         self._evaluation_database_path = (
             evaluation_database_path or store.database_path.with_name(f"{store.database_path.stem}.evaluation.sqlite3")
@@ -122,7 +115,7 @@ class TrivaeApplication:
         self._evaluation_store = evaluation_store
         self._lexical_index = lexical_index
         self._semantic_index = semantic_index
-        self._control_database_path = default_control_database_path(store.database_path)
+        self._control_database_path = default_control_database_path(state_path)
         self._control_store = control_store
         self._owns_control_store = control_store is None
         self._runtime_manager = DynamicRuntimeManager(
@@ -214,11 +207,12 @@ class TrivaeApplication:
 
         semantic: SemanticIndexStatusReport | None = None
         semantic_error_code = semantic_message = None
-        try:
-            semantic = self.semantic_index_status()
-        except (SemanticError, RuntimeError) as exc:
-            semantic_error_code = getattr(exc, "error_code", type(exc).__name__)
-            semantic_message = str(exc)
+        if not self.weflow_mode:
+            try:
+                semantic = self.semantic_index_status()
+            except (SemanticError, RuntimeError) as exc:
+                semantic_error_code = getattr(exc, "error_code", type(exc).__name__)
+                semantic_message = str(exc)
 
         return ApplicationReadiness(
             database_status=database_status, session_count=session_count, message_count=message_count,
@@ -228,6 +222,8 @@ class TrivaeApplication:
         )
 
     def rebuild_lexical_index(self) -> LexicalIndexStats:
+        if self.weflow_mode:
+            raise WeFlowTargetError("微信问答只读，请用 import-weflow 重放原文件来补建索引。")
         if self._lexical_index is None:
             self._lexical_index = SQLiteLexicalIndex(self.store.database_path)
         return self._lexical_index.rebuild()
@@ -295,19 +291,20 @@ class TrivaeApplication:
         self._ensure_open()
         return DatasetSnapshot.from_database(self.store.database_path)
 
-    def invoke_tool(
-        self,
-        name: str,
-        request: (
-            SearchMessagesInput | SemanticSearchInput | HybridSearchInput
-            | GetMessageContextInput | FindMembersInput | GetSchemaInput | ExecuteSQLInput
-        ),
-        scope: ExecutionScope,
-    ) -> ToolEnvelope:
+    def validate_query_scope(self, scope: ExecutionScope | None) -> None:
+        if not self.weflow_mode:
+            return
+        ids = scope.allowed_session_ids if scope else None
+        if not ids or len(ids) != 1 or not any(s.session_id == ids[0] for s in self.list_sessions()):
+            raise QueryContractError("微信问答需要明确选择一个已导入的微信群。")
+
+    def invoke_tool(self, name: str, request: ToolRequest, scope: ExecutionScope) -> ToolEnvelope:
+        self.validate_query_scope(scope)
         return self.capability_registry.invoke(name, request, scope)
 
     def create_conversation(self, scope: ExecutionScope | None = None) -> Conversation:
         self._ensure_open()
+        self.validate_query_scope(scope)
         return self.conversation_store.create_conversation(scope)
 
     def read_conversation(self, conversation_id: str) -> Conversation:
@@ -339,6 +336,7 @@ class TrivaeApplication:
         self, source: MessageSource, scope: ExecutionScope, *, before: int = 2, after: int = 2,
     ) -> tuple[MessageProjection, ...]:
         self._ensure_open()
+        self.validate_query_scope(scope)
         if not isinstance(source, MessageSource):
             raise SourceInspectionError("source inspection requires a message source")
         if source.snapshot is None:
@@ -422,6 +420,7 @@ class TrivaeApplication:
 
     async def run_agent(self, request: AgentRunRequest) -> RuntimeResult:
         self._ensure_open()
+        self.validate_query_scope(request.scope)
         return await self._get_agent_runtime().run(request)
 
     async def query(

@@ -15,8 +15,7 @@ from trivae.data.ingestion.weflow_chatlab import WeFlowChatLabParser, WeFlowExpo
 from trivae.data.model import RecordValidationError, SourceIdentityError
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_lexical import SQLiteLexicalIndex
-from trivae.data.storage.sqlite_lexical_read import ensure_lexical_ready
-from trivae.data.storage.sqlite_weflow import SQLiteWeFlowStore, private_database
+from trivae.data.storage.sqlite_weflow import SQLiteWeFlowStore, check_weflow_index, private_database
 from trivae.retrieval.structured import LexicalIndexError, RetrievalError
 
 
@@ -90,13 +89,8 @@ def check_weflow(path: Path, compare: Path | None = None) -> dict[str, object]:
 def _index(store: SQLiteCanonicalStore, inserted: int) -> str:
     if not inserted:
         # 无新增也可能是上次提交后中断，按读端的完整性规则判断能否直接复用。
-        def revision() -> int:
-            return int(store.connection.execute(
-                "SELECT value FROM trivae_derived_meta WHERE key='canonical_revision'"
-            ).fetchone()[0])
-
         try:
-            ensure_lexical_ready(store.connection, get_canonical_revision=revision)
+            check_weflow_index(store.connection)
             return "reused"
         except LexicalIndexError:
             pass

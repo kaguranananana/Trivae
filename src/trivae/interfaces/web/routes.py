@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from trivae.bootstrap.application import TrivaeApplication
 from trivae.capabilities.web_search import is_web_capability_ready
+from trivae.data.ingestion.weflow_chatlab import ADAPTER as WEFLOW_ADAPTER
 from trivae.observability.contracts import TraceProjection
 from trivae.observability.sqlite import TraceStoreError
 
@@ -40,9 +41,10 @@ def create_api_router(
     admin_password: str | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
-    resolved_status_config = (
-        system_status_config if system_status_config is not None else SystemStatusConfig.from_environment()
-    )
+    if application.weflow_mode:
+        resolved_status_config = SystemStatusConfig()
+    else:
+        resolved_status_config = system_status_config or SystemStatusConfig.from_environment()
 
     @router.get("/readiness")
     def readiness() -> dict[str, object]:
@@ -97,7 +99,11 @@ def create_api_router(
 
     @router.get("/source-sessions")
     def source_sessions() -> list[dict[str, object]]:
-        return project_sessions(application.list_sessions())
+        sessions = project_sessions(application.list_sessions())
+        if application.weflow_mode:
+            for session in sessions:
+                session["adapter"] = WEFLOW_ADAPTER
+        return sessions
 
     @router.get("/conversations")
     def conversations(
@@ -214,6 +220,9 @@ def create_api_router(
             status_code=status_by_code.get(exc.error_code, 500),
             detail={"error_code": exc.error_code, "message": exc.message},
         )
+
+    if application.weflow_mode:
+        return router
 
     mount_digest_routes(router, application)
     router.include_router(
