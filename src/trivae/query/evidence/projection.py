@@ -5,7 +5,7 @@ from dataclasses import asdict
 
 from trivae.capabilities.contracts import ToolEnvelope, format_timestamp_beijing
 from trivae.config.limits import DEFAULT_TOOL_RESULT_TOKEN_BUDGET, MAX_MESSAGE_CONTENT_PAGE_CHARS
-from trivae.query.evidence.discussion import add_resource_index, discussion_selection
+from trivae.query.evidence.discussion import add_resource_index, discussion_hit_priority, discussion_selection
 from trivae.query.evidence.projection_metrics import _projected_source_ids, _set_projection_metrics
 from trivae.query.evidence.tool_records import (
     ReplyKey,
@@ -323,7 +323,8 @@ def project_tool_result_for_model(
         return try_context(_binary_search_min(len(candidates), try_context))
 
     if not (fits() or trim_context(linked=False) or fit_previews() or trim_context(linked=True)):
-        original = lines.copy()
+        compact = isinstance(discussion, Mapping) and discussion.get("compact_neighbors")
+        original = discussion_hit_priority(lines) if compact and detail == "index" else lines.copy()
 
         def try_hits(count: int) -> bool:
             nonlocal omitted_hits

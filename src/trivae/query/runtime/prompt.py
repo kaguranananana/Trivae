@@ -1,9 +1,13 @@
 from collections.abc import Collection
+from datetime import datetime
 
+from trivae.capabilities.contracts import BEIJING_TIMEZONE, format_timestamp_beijing
 from trivae.query.evidence.models import INSUFFICIENT_EVIDENCE_KIND, NO_RESULT_KIND
 from trivae.query.evidence.tool_records import ToolResultRecord
 from trivae.query.evidence.web_evidence import has_web_tool_results
 from trivae.query.evidence.zero_result import classify_empty_result
+from trivae.query.runtime.contracts import RuntimeContext
+from trivae.query.runtime.day_bounds import day_conditions
 
 SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes group chat history using the available tools.
 
@@ -15,13 +19,13 @@ SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes gro
 
 ## 1. Tool Selection & Retrieval Strategy
 
-### Choose the time and subject together, from the FIRST call
-- All message searches and get_recent_messages support `calendar` for Beijing calendar periods: 今天 → "today", 昨天 → "yesterday", 本周 → "this_week", 上周 → "last_week". Use it on each new search without timestamps or time_range. For continuation pages pass the exact cursor alone with the desired limit, omitting calendar. Do not probe unrelated recent messages just to learn today's date.
-- For rolling archive periods use `time_range` (e.g. {"kind":"relative","amount":24,"unit":"hour","anchor":"archive_latest"}). For explicit bounds use start_timestamp/end_timestamp from the host. Use only one time mode. Keep the requested window when refining the search.
-- If the user names a specific topic or asks what people think of something, investigate that topic inside the window. Browse by time alone only for general overviews, activity or topic discovery.
+### Time scope and topic
+- Search the full permitted history by default. Only use time filters if the user asks for a period. A number of events is NOT a duration. A current rule may have been announced long ago.
+- For named Beijing calendar periods use `calendar`: 今天 → "today", 昨天 → "yesterday", 本周 → "this_week", 上周 → "last_week". For rolling archive periods use `time_range` (kind "relative", amount and unit, anchor "archive_latest"). For explicit bounds use host timestamps. Use only one time mode. Preserve the requested period on follow-ups. For continuation pages use the exact cursor and optional limit alone.
+- Investigate a named topic inside the requested window. Browse by time alone only for general overviews, activity or topic discovery.
 
 ### Discussion, opinions, recommendations and follow-up
-- For a named product, version, course or error, start with lexical_search (discussion=true by default). Prefer distinctive terms people actually type. For a bounded discussion, omit limit to scan broadly, and omit context_before/context_after to get compact discussion neighbors. Discussion search reports search_keywords, including name/version alternatives derived from the question. Check coverage and follow up on missing terms or aliases found in the conversation. Within each keyword, space-separated terms require ALL terms in one message; if a multi-term search returns 0 hits, check `zero_hit_term_counts` and split or search the terms that have hits.
+- For a named topic, use lexical_search (discussion=true by default). Start with a distinctive literal or identifier, optionally paired with the action. Space means AND within ONE message. Search independent facts with separate calls in the same round. Omit limit and context counts for broad recall and compact discussion. Review search_keywords for automatic name/version alternatives. On zero hits split the terms using zero_hit_term_counts. discussion_fallback marks a lead from a single term after the AND search failed. Check the other terms and the actual text before answering.
 - Use hybrid_search for vague memories, advice, and discussions with varied wording. Use a natural-language query and a distinctive short keyword when available. It includes discussion context by default.
 - Discussion mode includes nearby turns and linked replies. filtered_neighbors counts distant context intentionally left out of the index. Use get_message_context on unfinished discussions. A nearby message can be unrelated.
 - Read important threads together with get_message_context(source_id=..., include_replies=true). For direct replies alone use context_before=0, context_after=0. For a short opinion, a question without a linked answer, or a missing outcome, read nearby messages as well. A link or long review alone does not tell you how people reacted.
@@ -66,6 +70,7 @@ SYSTEM_PROMPT = """You are Trivae, an assistant that searches and summarizes gro
 
 - 像给没跟上聊天的朋友讲这件事。用提问者的语言，第一句就讲一个能回答问题的具体发现，带上来源。除非用户问时间或范围会改变理解，省掉检索时间、群名和话题目录。讲完最后一件有用的事就停。
 - 问「群里怎么看」时，先讲群友自己试了什么、结果如何、意见分歧在哪。能说明效果的作品、可访问的演示、耗时和成本优先于笼统评价和无关玩笑。测评、公告和机器人整理中的例子、数据、链接也值得讲，提到具体群友的实测、分享或明确观点时，写出真实昵称并用 `@昵称` 标注（`@昵称` 后留空格或接标点，例如 `@Alice 反馈……`），让读者一眼区分人名与正文内容。只有转述时写「视频里说能做到」，不要写成「群友试过，确实能做到」。
+- 问当前状态时，第一句直接给出提问时刻已生效的安排和引用，区分通知日、生效日和临时例外。比较多次事件时，逐场核实各项事实，分别引用原文，再做计算。
 - 留意前面交代的条件和后来的补充、转折、更正。有人问了问题，尽量把得到的答复、尝试过的办法、适用条件和最后有没有解决一起讲。原文只说到哪一步就写到哪一步。
 - 比如同一个人先说「装起来挺麻烦」，随后说「不过配好以后一个月都没掉线」，可以写成「有位群友觉得第一次配置挺费事，好在配好后稳定跑了一个月 [m1-2, m1-3]。」这里的例子只说明写法，内容和引用必须来自本轮群聊。
 - 把内容讲全。不同方案、关键细节、例外和反对意见都值得留，少数人提到但能改变判断的细节尤其重要。合并刷屏、重复感叹和多次转发。不要用几句叫好推断多数人的实际体验。
@@ -123,8 +128,67 @@ def build_system_prompt(available_capabilities: Collection[str]) -> str:
     return "\n".join(parts)
 
 
+def query_clock(query_time: datetime) -> str:
+    local = query_time.astimezone(BEIJING_TIMEZONE)
+    stamp = local.isoformat(sep=" ", timespec="milliseconds")
+    return f"本次提问时间（北京时间）{stamp}。今天是{local.month}月{local.day}日。用户另指定判断时点时以其要求为准。"
+
+
+def _visible_months(records: tuple[ToolResultRecord, ...]) -> str:
+    months = sorted({
+        format_timestamp_beijing(item.message.timestamp)[:7]
+        for record in records for _, item in record.model_messages()
+    })
+    if len(months) > 6:
+        return ", ".join(months[:3] + ["..."] + months[-3:])
+    return ", ".join(months)
+
+
+def evidence_reminder(context: RuntimeContext) -> str | None:
+    """Keep a short question with its clock near the evidence, never in privileged instructions."""
+    query, query_time, records = context.question, context.query_time, context.tool_results
+    if not query or len(query) > 512:
+        return None
+    count = sum(bool(part.strip()) for part in query.replace("？", "?").split("?")[:-1])
+    multiple = 2 <= count <= 3 and "://" not in query
+    if not records:
+        if "lexical_search" not in context.available_capabilities:
+            return None
+        if multiple:
+            return (
+                f"本轮共 {count} 问。如果需要检索主题，首轮只发起 {count} 次词法检索，每问各查一次。"
+                "每次直接从对应问句中摘取一个不同的原词作为 keyword，不要另造同义词。未限定时段时省略其余参数。"
+            )
+        if count and "回复" in query and "get_message_context" in context.available_capabilities:
+            return (
+                "查直接回复时，先调用 lexical_search，只传原话的 keyword，保留默认讨论上下文。"
+                "核实回复正文及其指向，若只有回复数，调用 get_message_context 并传 include_replies=true。"
+                "引用实际回复的编号，不能用被回复的原话代替。"
+            )
+        return None
+    if not any(r.query_scope_snapshot.get("discussion") and next(r.model_messages(), None) for r in records):
+        return None
+    today = query_time.astimezone(BEIJING_TIMEZONE).date()
+    if facts := day_conditions(records, today):
+        conditions = "".join(fact.describe(today) for fact in facts)
+        return (
+            f"原问题：{query}\n{query_clock(query_time)}\n日历核对：{conditions}\n"
+            f"如果问目前，用“截至{today.month}月{today.day}日”开头，一句话回答当天有效的安排，不展开沿革。"
+            "必须同时引用说明生效日期和具体安排的原文，分散在不同消息时合并写成 [mN-K, mN-J]。"
+        )
+    if not multiple:
+        return None
+    return (
+        f"原问题：{query}\n{query_clock(query_time)}\n"
+        "以每个问句为小标题，逐问作答。每次事件用一行，只写所问的事实，不补充未问的人名、地点或计划。"
+        "每项先核对直接支持结论的原句，在该项后抄录同一行开头的编号 [mN-K]，不要引用相邻行。"
+        "比较时分别列出各次的原始数值和来源，再给出算式与结论。缺少证据就说明。"
+    )
+
+
 def build_runtime_dynamic_instructions(
     *,
+    query_time: datetime,
     consumed_tool_rounds: int,
     max_tool_rounds: int,
     tool_results: tuple[ToolResultRecord, ...],
@@ -133,13 +197,19 @@ def build_runtime_dynamic_instructions(
 ) -> str:
     remaining_tool_rounds = max(0, max_tool_rounds - consumed_tool_rounds)
     lines = [
+        query_clock(query_time),
         "Tool-round budget: "
         f"{consumed_tool_rounds} consumed, {remaining_tool_rounds} remaining, "
         f"of {max_tool_rounds} total. Multiple tool calls from one model turn "
         "consume one round. The finalizing synthesis turn uses no tools and consumes "
         "no additional round."
     ]
-    if tool_results:
+    if not tool_results:
+        lines.append(
+            "对主题提问，先调用工具，不要写检索计划。问题未限制时段时只传 keyword。多个事实分开查，"
+            "如问两版游戏的特色和售价，就并行检索游戏名和“售价”。需要查某个项目的操作时，用项目标识加动作短词，如“Atlas 部署”。"
+        )
+    else:
         outcome = classify_empty_result(tool_results)
         eligibility = "allowed" if outcome == NO_RESULT_KIND else "unavailable"
         status_line = f"Host-verified no_result eligibility: {eligibility}. "
@@ -156,7 +226,14 @@ def build_runtime_dynamic_instructions(
                 f"Synthesize available facts in Markdown with inline handles ({handles_hint}); "
                 "mention gaps only when relevant to the answer."
             )
+        if outcome == NO_RESULT_KIND:
+            status_line += "Only the applied filters returned zero hits. Do not generalize to unsearched periods or terms."
         lines.append(status_line)
+        if months := _visible_months(tool_results):
+            lines.append(f"已展示消息的发言月份为 {months}，以原文中的事件日期为准。回答当前状态时先比较生效日与本次提问时间，“从某日起”包含当天。")
+            lines.append("先简短回答用户的每个问题，每个事实后标 [mN-K]。姓名、日期、数额分散在多条发言时，逐条标记实际提供该信息的编号，包含未标星号的上下文。不要把几条发言拼成一条引语。")
+        if outcome == NO_RESULT_KIND and not finalizing and remaining_tool_rounds > 0:
+            lines.append("若检索范围过窄，保留用户的筛选条件，去掉自行增加的时间限制。若 zero_hit_term_counts 有正数，分开检索命中的词。")
     if finalizing:
         exhausted_budget = "Tool Result token budget" if tool_result_budget_exhausted else "Tool budget"
         handles_hint = "`[mN-K]`/`[sN-K]`/`[wN-K]`" if has_web_tool_results(tool_results) else "`[mN-K]`/`[sN-K]`"

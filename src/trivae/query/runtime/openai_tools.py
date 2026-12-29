@@ -67,11 +67,11 @@ class SearchMessagesSDKToolAdapter(_SDKToolAdapter):
         )
         default_discussion = self.tool_name == "lexical_search"
         description = (
-            "Exact FTS5 lexical search in Trivae messages. Best for names, URLs, repos, code, errors, and exact terms. "
+            "Search one literal per call. Search independent facts in parallel. Default: keyword only, all accessible history. "
             "Includes discussion context, linked replies, and name/version expansion by default (discussion=true); "
             "omit context_before/context_after for compact discussion neighbors, pass 0 for hits only, "
             "or pass explicit counts for raw neighbors. Set discussion=false for pure literal hits. "
-            "Use calendar for named days. For bounded topics omit limit for broad recall. Limit counts hits only."
+            "Space means AND. A discussion_fallback is a lead only. Omit limit for broad recall."
             if default_discussion
             else "Legacy exact lexical search; prefer lexical_search."
         )

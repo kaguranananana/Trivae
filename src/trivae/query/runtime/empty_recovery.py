@@ -25,6 +25,7 @@ from trivae.query.evidence.transcript import project_resolved_time_range_for_mod
 from trivae.query.evidence.web_evidence import structured_handle_prefix
 from trivae.query.evidence.zero_result import classify_empty_result
 from trivae.query.runtime.budget import ToolResultBudgetError, ToolResultBudgetExhausted
+from trivae.query.runtime.prompt import query_clock
 from trivae.query.runtime.usage import aggregate_usage
 from trivae.retrieval.structured import message_sort_key
 
@@ -310,10 +311,13 @@ async def recover_empty_final_output(
     complete_fn: Callable[[str], Awaitable[CompletionResult]],
     usage: dict[str, int | float] | None,
     abort_event: object | None,
+    query_time: datetime | None = None,
     timeout: float = _DEFAULT_RECOVERY_TIMEOUT_SECONDS,
     transport_observer: Callable[[Mapping[str, object]], None] | None = None,
 ) -> tuple[str | None, dict[str, int | float] | None]:
     prompt = build_empty_output_recovery_prompt(query, prior_context, tool_results)
+    if query_time is not None:
+        prompt = f"{query_clock(query_time)}\n{prompt}"
     try:
         recovered = await await_with_abort_and_timeout(complete_fn(prompt), timeout=timeout, abort_event=abort_event)
     except CompletionAborted:
