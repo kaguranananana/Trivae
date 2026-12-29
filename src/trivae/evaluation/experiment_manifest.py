@@ -90,7 +90,6 @@ def prepare_experiment(*, suite: EvaluationSuite, cases: Mapping[str, Evaluation
         settings = model_settings or load_settings()
         if (settings.provider, settings.model_name) != (variant.provider, variant.model):
             raise EvaluationContractError("declared variant provider/model differs from actual runtime settings")
-        router_settings: dict[str, object] = {"enabled": False, "mode": "existing_llm"}
         commit = _git_commit()
         if variant.code_version not in (commit, commit[:len(variant.code_version)]):
             raise EvaluationContractError("declared variant code_version differs from checked-out commit")
@@ -106,7 +105,7 @@ def prepare_experiment(*, suite: EvaluationSuite, cases: Mapping[str, Evaluation
             "freeze_manifest_version": frozen["schema_version"],
             "snapshot": frozen["snapshot"], "index_state": frozen["index_state"], "git_commit": commit,
             "variant": variant.to_dict(), "runtime_settings": settings.to_safe_dict(),
-            "router_settings": router_settings, "judge_version": judge_version,
+            "judge_version": judge_version,
             "python": platform.python_version(), "openai_agents_version": metadata.version("openai-agents"),
             "repetitions": repetitions, "runs": [],
         }
@@ -142,14 +141,22 @@ def finish_experiment(output_dir: Path, manifest: dict[str, Any], runs: tuple[Ev
     write_manifest(output_dir, manifest)
 
 
-def compare_experiments(baseline_path: Path, candidate_path: Path) -> dict[str, Any]:
+def compare_experiments(
+    baseline_path: Path,
+    candidate_path: Path,
+    *,
+    allow_judge_version_change: bool = False,
+) -> dict[str, Any]:
     try:
         a = json.loads(baseline_path.read_text(encoding="utf-8"))
         b = json.loads(candidate_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise EvaluationContractError("experiment manifest cannot be read") from exc
     reasons = []
-    for key in ("suite", "cases", "freeze_id", "snapshot", "index_state", "judge_version", "repetitions"):
+    required_keys = ["suite", "cases", "freeze_id", "snapshot", "index_state", "repetitions"]
+    if not allow_judge_version_change:
+        required_keys.append("judge_version")
+    for key in required_keys:
         if a.get(key) != b.get(key):
             reasons.append(key + " differs")
     if a.get("status") != "completed" or b.get("status") != "completed":
@@ -170,7 +177,7 @@ def compare_experiments(baseline_path: Path, candidate_path: Path) -> dict[str, 
     candidate_ids = {run.get("run_id") for run in b.get("runs", [])}
     if baseline_ids & candidate_ids:
         reasons.append("baseline and candidate share run IDs")
-    changed = [key for key in ("git_commit", "variant", "runtime_settings", "router_settings", "python",
+    changed = [key for key in ("git_commit", "variant", "runtime_settings", "judge_version", "python",
                                 "openai_agents_version") if a.get(key) != b.get(key)]
     return {"comparable": not reasons, "reasons": reasons, "changed_conditions": changed,
             "baseline_runs": a.get("runs", []), "candidate_runs": b.get("runs", [])}

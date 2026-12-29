@@ -1,3 +1,4 @@
+from .calibration import export_calibration_sheet, score_calibration
 from .checks import (
     build_evaluation_result,
     operational_measurements,
@@ -24,6 +25,8 @@ from .contracts import (
     ReviewPolicy,
     scope_identity,
 )
+from .diff import diff_diagnoses
+from .diff_render import render_diff_html, render_diff_markdown
 from .review import create_paired_comparison
 from .runner import EvaluationRunner
 from .store import EvaluationStore, EvaluationStoreError, SQLiteEvaluationStore
@@ -54,9 +57,14 @@ __all__ = [
     "SQLiteEvaluationStore",
     "build_evaluation_result",
     "create_paired_comparison",
+    "diff_diagnoses",
+    "export_calibration_sheet",
     "operational_measurements",
     "query_result_snapshot",
+    "render_diff_html",
+    "render_diff_markdown",
     "run_deterministic_checks",
     "scope_identity",
+    "score_calibration",
     "variant_diff",
 ]

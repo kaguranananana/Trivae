@@ -55,9 +55,12 @@ Reference 按具体 Finding 保存证据、标注方法、Snapshot、Scope 和�
 
 工程合同有离线回归覆盖，包括生产链路共用 Runtime、快照漂移拒绝、历史时间防剧透截止校验、配对身份保存、异常持久化、降级答案不被误判为 grounded pass，以及四层证据漏斗与裁判缓存契约。入口见 [评测测试](../../tests/test_evaluation.py)、[证据诊断测试](../../tests/test_eval_evidence.py) 和 [查询执行核心测试](../../tests/test_query_execution_core.py)。
 
+- 现行完整闭环包含：**隔离执行**（`eval run`，原生支持 `sandbox_enabled` 与 `--repeat N`）→ **四层漏斗与双轴诊断**（`eval diagnose`，支持 Recall 原子要点核对 + 可选 `--check-faithfulness` Precision 引用忠实度核验 + `--agent-rates-cny`/`--judge-rates-cny` 异构模型定价）→ **自动化 A/B 对照与回归门禁**（`eval diff`，支持可比性校验、按 `suite_tags` 分桶、`Pass@k`/`Pass^k` 稳定性与 `json`/`md`/`html` 单文件报告）→ **裁判人机盲标校准**（`eval calibrate export|score`，计算 Exact Agreement、Cohen's Kappa、线性加权 Kappa 与宽严偏差）。
+- 公开脱敏基准见 [evaluation/synthetic/README.md](../../evaluation/synthetic/README.md)（零隐私 6 维度合成语料，支持零 API Key 确定性全链路演示与真实模型端到端运行）。
+
 ## 当前可以公开说明的结论
 
-当前已实现并经过确定性测试的能力包括：版本化 Case / Suite、Snapshot 校验、Controlled Variant、生产链路 Runner、APFS 隔离工作库、独立 Evaluation Store、工程确定性检查与 `eval diagnose`（`evidence-v1` 四层消息路径归因 + 缓存化原子要点核对 + 数字复查线索）。
+当前已实现并经过确定性测试的能力包括：版本化 Case / Suite、Snapshot 校验、Controlled Variant（含 `sandbox_enabled`）、生产链路 Runner、APFS 隔离工作库、独立 Evaluation Store、工程确定性检查、`eval diagnose`（`evidence-v1` 四层消息路径归因 + 缓存化原子要点核对 + 可选引用忠实度核验 + 数字复查线索）、`eval diff`（A/B 对比、回归门禁与 HTML/Markdown 报告）与 `eval calibrate`（盲标导出与 Cohen's Kappa 校准）。
 
 当前可确认的质量边界是：缺少广泛人工裁决的代表性 Benchmark 与穷尽 Reference；检索和工具结果受范围及预算限制，不能保证全库覆盖；模型辅助 Review 仍是 provisional。预算耗尽会以明确的预算停止结果记录，可能使模型看不到更多证据；当前 Runtime 不把它当作“已完整检索”。网络、协议、额度错误与答案质量问题应分别归因，不能混入同一个“准确率”分母。本文不发布跨模型排名、总体回答准确率或稳定提速数字。
 
@@ -125,12 +128,33 @@ uv run trivae eval diagnose --record-dir data/evaluation/my-experiment \
   --freeze-manifest data/evaluation/frozen-my-data/freeze.json \
   --output data/evaluation/paths.json
 
-# 明确允许对未缓存的完整回答计费。按实际模型和时段填写每百万 token 价格。
+# 核对原子要点 + 引用语义忠实度（Precision 轴），支持 Agent 与 Judge 使用不同模型独立定价。
 uv run trivae eval diagnose --record-dir data/evaluation/my-experiment \
   --freeze-manifest data/evaluation/frozen-my-data/freeze.json \
   --judge-model deepseek-flash --cache-dir data/evaluation/answer-cache --live \
-  --rates-cny 0.02 1 4 --output data/evaluation/findings.json
+  --check-faithfulness \
+  --agent-rates-cny 0.1 1 2 --judge-rates-cny 0.02 1 4 \
+  --output data/evaluation/findings.json
+
+# 对比 Baseline 与 Candidate，生成单文件 HTML 报告并启用回归门禁（发生关键回归返回退出码 2）。
+uv run trivae eval diff \
+  --baseline data/evaluation/baseline-findings.json \
+  --candidate data/evaluation/candidate-findings.json \
+  --baseline-record-dir data/evaluation/baseline-exp \
+  --candidate-record-dir data/evaluation/candidate-exp \
+  --format html --output data/evaluation/diff.html --fail-on-regression
+
+# 导出隐藏 Judge 判定的匿名盲标表，人工填完 human_state 后计算 Exact Agreement 与 Cohen's Kappa。
+uv run trivae eval calibrate export \
+  --report data/evaluation/findings.json --sample 30 --seed 42 \
+  --output data/evaluation/calibration-blind-sheet.json
+uv run trivae eval calibrate score \
+  --report data/evaluation/findings.json \
+  --annotations data/evaluation/calibration-blind-sheet.json \
+  --output data/evaluation/calibration-score.json
 ```
+
+`--check-faithfulness` 仅在显式开启时从已交付回答提取带 `[[cite:N]]` 的核心论断，在只读冻结快照内回读其真实绑定的原消息正文，核查每条论断为 `supported`、`overclaimed`、`contradicted` 或 `unverifiable`（同样走内容哈希原子缓存），补齐参考清单之外的 Precision（忠实度）检查。`diagnose` 顶层同时产出 `summary`（聚合交付率、严格 `valid` 率、四层漏斗、延迟 P50/P95、Token 与缓存命中率、按 `suite_tags` 分桶、重复运行的 `Pass@k`/`Pass^k` 稳定性及忠实度汇总）。
 
 第二条命令去掉 `--live` 并指定新输出文件即可只读缓存复查，缺少缓存时报错。缓存键包含模型设置、裁判提示、问题、时点、参考语义、回答行。供应商后台更换同名模型后请更换缓存目录。裁判只看问题、时点、参考语义和分行回答。同一个本地缓存目录按键互斥。供应商返回的回执先原子写入缓存，再检查 JSON。即使正文为空或输出截断也保留回执与可得的用量，标为 `invalid` 并以非零状态退出。同键重跑复用无效回执，确需重新请求时显式使用新的缓存目录。诊断输出文件在创建时仅允许所有者读写。离线只读，不创建锁。若在收到响应后、缓存发布前进程中断，重跑仍可能再次付费。额度或授权阻断后，保留已完成的结果，后续未缓存项标为 `skipped`，命令以非零状态退出。未交付的题单列。行号回填原文，只验证引文位置，判断是否忠实仍需抽查。报告、缓存、Case 与实验目录含隐私，限本地保管。
 

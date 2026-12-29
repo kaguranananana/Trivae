@@ -65,7 +65,43 @@ def _configure_eval_parser(subparsers: Any) -> None:
     diagnose.add_argument("--cache-dir", type=Path, help="Private judge responses, required with --judge-model")
     diagnose.add_argument("--rates-cny", nargs=3, type=float, metavar=("HIT", "MISS", "OUTPUT"),
                           help="Optional single-model CNY prices per million cached, uncached and output tokens")
+    diagnose.add_argument("--agent-rates-cny", nargs=3, type=float, metavar=("HIT", "MISS", "OUTPUT"),
+                          help="Optional agent-model CNY prices per million cached, uncached and output tokens")
+    diagnose.add_argument("--judge-rates-cny", nargs=3, type=float, metavar=("HIT", "MISS", "OUTPUT"),
+                          help="Optional judge-model CNY prices per million cached, uncached and output tokens")
+    diagnose.add_argument("--check-faithfulness", action="store_true",
+                          help="Verify cited answer claims against bound original messages (requires --judge-model and --cache-dir)")
     diagnose.add_argument("--live", action="store_true", help="Allow paid calls for uncached answers")
+
+    diff_parser = sub.add_parser("diff", help="Compare baseline and candidate diagnosis reports")
+    diff_parser.add_argument("--baseline", type=Path, required=True, help="Baseline evidence-v1 diagnosis JSON")
+    diff_parser.add_argument("--candidate", type=Path, required=True, help="Candidate evidence-v1 diagnosis JSON")
+    diff_parser.add_argument("--baseline-label", default=None, help="Optional display label for baseline")
+    diff_parser.add_argument("--candidate-label", default=None, help="Optional display label for candidate")
+    diff_parser.add_argument("--baseline-record-dir", type=Path, default=None,
+                             help="Optional baseline experiment directory to verify comparability")
+    diff_parser.add_argument("--candidate-record-dir", type=Path, default=None,
+                             help="Optional candidate experiment directory to verify comparability")
+    diff_parser.add_argument("--allow-judge-version-change", action="store_true",
+                             help="Allow differing judge_version in experiment manifests during comparability check")
+    diff_parser.add_argument("--format", choices=("json", "md", "html"), default="json",
+                             help="Output format (json, md, or standalone html)")
+    diff_parser.add_argument("--output", type=Path, default=None, help="Create-only output path; prints to stdout if omitted")
+    diff_parser.add_argument("--fail-on-regression", action="store_true",
+                             help="Exit non-zero if critical, hard-check, or delivery regressions are detected")
+
+    cal_parser = sub.add_parser("calibrate", help="Blind human calibration for LLM-as-a-Judge verdicts")
+    cal_sub = cal_parser.add_subparsers(dest="calibrate_command", required=True)
+    cal_export = cal_sub.add_parser("export", help="Export a blind human annotation sheet from a diagnosis report")
+    cal_export.add_argument("--report", type=Path, required=True, help="Diagnosis JSON with completed judge verdicts")
+    cal_export.add_argument("--output", type=Path, required=True, help="New private blind calibration sheet JSON")
+    cal_export.add_argument("--sample", type=int, default=None, help="Optional stratified sample size")
+    cal_export.add_argument("--seed", type=int, default=42, help="Random seed for stratified sampling")
+    cal_export.add_argument("--only-critical", action="store_true", help="Only include critical findings")
+    cal_score = cal_sub.add_parser("score", help="Score completed human blind annotations against Judge verdicts")
+    cal_score.add_argument("--report", type=Path, required=True, help="Original diagnosis JSON with judge verdicts")
+    cal_score.add_argument("--annotations", type=Path, required=True, help="Filled judge-calibration-sheet-v1 JSON")
+    cal_score.add_argument("--output", type=Path, default=None, help="Optional create-only calibration report JSON path")
 
     freeze = sub.add_parser("freeze-data", help="Freeze private canonical and index databases")
     freeze.add_argument("--database", type=Path, required=True)

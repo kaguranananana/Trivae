@@ -1,6 +1,6 @@
 # Trivae 当前状态
 
-> 核验日期：2026-12-28。本文件仅保留当前能力与核心边界；历史变更与评测细节见 [DEVLOG.md](DEVLOG.md)，配置见 [configuration.md](guides/configuration.md)，架构见 [overview.md](architecture/overview.md)。
+> 核验日期：2026-12-29。本文件仅保留当前能力与核心边界；历史变更与评测细节见 [DEVLOG.md](DEVLOG.md)，配置见 [configuration.md](guides/configuration.md)，架构见 [overview.md](architecture/overview.md)。
 
 ## 当前能力
 
@@ -10,7 +10,7 @@
   - **联网检索**：配 `TINYFISH_API_KEY` 后开放 `web_search` / `web_fetch`（含 X/Twitter `fxtwitter` 快通道与本地缓存），正文支持 `[wN-K]` 与严格 URL 防幻觉校验。
   - **隔离 Python 分析沙箱（`run_python_analysis`）**：设 `TRIVAE_SANDBOX_ENABLED=true`（支持 `runsc` gVisor）后仅向 Web 与 OneBot 私聊开放，按 `ExecutionScope` 导出只读 SQLite 切片在断网只读容器内执行，输出映射为 `[sN-1]`，不污染 `trivae eval run`。
 - **日报与自动化**：前台 `/digests` 支持只读浏览与管理员任务中心（预览/正式发送、断点续跑、偏好编辑与跨群合卡）；分批与综合阶段统一采用纯片段编号引用契约，由主程序绑定原文并确定性跳过仅含旧前情的条目。云端每日 22:00（UTC+8）通过 [trivae-daily-digest.timer](../deploy/systemd/trivae-daily-digest.timer) 发晚报，每 15 分钟通过 [trivae-semantic-update.timer](../deploy/systemd/trivae-semantic-update.timer) 做向量增量更新（03:00 后首轮全检）；本机支持 [QCE 定时导入](guides/qce-auto-import.md) 与 [邮件晚报](guides/daily-digest.md)。
-- **正式评测**：Runner 复用应用查询，Suite 在独立 APFS 工作库运行后自动清理；现行评测体系为 138 万快照上的 `bench-v3`（Dev 10 题 + Holdout 5 题）与 `evidence-v1` 四层证据漏斗 / 原子要点核对（`eval run` + `eval diagnose`，见 [evaluation/overview.md](evaluation/overview.md)）。
+- **正式评测**：Runner 复用应用查询（原生支持 `sandbox_enabled` 与 `--repeat`），Suite 在独立 APFS 工作库运行后自动清理；现行 `evidence-v1` 体系提供四层证据漏斗 / 原子要点核对 / 可选引用忠实度核验（`eval diagnose --check-faithfulness`）、A/B 差异对比与回归门禁（`eval diff`，支持 `json`/`md`/`html` 与 `Pass@k`/`Pass^k`）、盲标人机校准（`eval calibrate`）及公开脱敏合成基准（[evaluation/synthetic/](../evaluation/synthetic/README.md)），详见 [evaluation/overview.md](evaluation/overview.md)。
 
 ## 关键边界
 

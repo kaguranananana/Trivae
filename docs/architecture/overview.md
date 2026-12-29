@@ -61,7 +61,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 | 工具 | 适合的问题 | 实现边界 |
 | --- | --- | --- |
-| `lexical_search` | 精确名称、链接、术语和原话 | FTS5 词法检索；默认 `detail="index"`（单行预览 + `[replies=N]`）与 `context=0` |
+| `lexical_search` | 精确名称、链接、术语和原话 | FTS5 词法检索；默认 `discussion=true`、`detail="index"`（紧凑讨论前后文 + 单行预览 + `[replies=N]`），传 `discussion=false` 或显式 `context=0` 切回纯命中 |
 | `hybrid_search` | 主题讨论、观点总结、口语或模糊回忆 | 单次工具调用内并行结合 FTS5 与 Dense 向量并以 RRF 融合排序，语义不可用时自动降级为词法；默认 `detail="index"` |
 | `get_recent_messages` | 指定时间段浏览、近期主题发现 | 有界分页，显式返回时间锚点与覆盖情况 |
 | `get_message_context` | 回看回复、后续反馈、讨论来龙去脉与长消息分页 | 围绕消息锚点读取有界上下文、直接回复（`include_replies`）或长正文分页 |
@@ -73,7 +73,7 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 **按时间查话题**。搜索和 `get_recent_messages` 的 SDK 接口接受 `calendar`，可选 `today`、`yesterday`、`this_week`、`last_week`。同一次提问固定北京时间，周一为一周起点，今天和本周只读到提问时刻。系统把日期转成左闭右开的毫秒区间，再检查访问范围。该选项与显式时间戳、`time_range`、分页游标互斥。续页沿用返回的游标。滚动时段如“最近 24 小时”仍以所选范围内的归档最新消息为锚点。
 
-**读懂对话**。SDK 的 `lexical_search` 和旧名 `search_messages` 默认只查命中，讨论问题可用 `discussion=true`。`hybrid_search` 默认开启讨论模式。两侧窗口都为零时，讨论模式沿用原文回读的默认宽度，前后各 8 条。任意一侧指定正数就按指定的两侧窗口读取。如果只需要命中，关闭讨论模式并将两侧设为零。指定发言人或消息类型只筛选命中，其他人的回答可以作为上下文。每条消息独立引用。
+**读懂对话**。SDK 的 `lexical_search` 与 `hybrid_search` 均默认开启讨论模式（`discussion=true`），旧名 `search_messages` 保持默认关闭。未显式传 `context_before`/`context_after` 时，讨论模式沿用原文回读的默认宽度（前后各 8 条）并折叠无关远距邻居；显式指定正数则按指定两侧窗口原样读取。如果只需要纯命中，关闭讨论模式并将两侧设为零。指定发言人或消息类型只筛选命中，其他人的回答可以作为上下文。每条消息独立引用。
 
 讨论模式在用户问题中识别与搜索词相符、相邻的名称和点分版本号。同轮里，使用相同工具且字面词 `keyword` 以外参数一致的讨论请求共享已搜词。混合检索还要匹配相同的语义问题 `query`。每个请求最多补三个字面词，沿用原群、时间、发言人和消息类型限制。各路独立匹配，轮流按排名取消息，去重后共用一个命中上限。模型可通过 `search_keywords` 查看实际搜索词。混合检索只扩展字面一路。关闭讨论模式后，原精确匹配和多词 AND 规则不变。
 

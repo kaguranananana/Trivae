@@ -194,6 +194,7 @@ class EvaluationRunner:
                 **time_snapshot,
             },
             available_capabilities=variant.available_tools,
+            sandbox_enabled=variant.sandbox_enabled,
             trace_profile=self._trace_profile(variant),
             execution_override=variant.execution_override,
         )
@@ -270,6 +271,7 @@ class EvaluationRunner:
                 "scope": scope_snapshot(request.scope),
                 "data_snapshot": dict(request.data_snapshot),
                 "available_capabilities": list(request.available_capabilities),
+                "sandbox_enabled": request.sandbox_enabled,
                 "diagnostic_expectations": None
                 if case.diagnostic_expectations is None
                 else dict(case.diagnostic_expectations),

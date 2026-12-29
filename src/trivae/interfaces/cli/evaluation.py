@@ -160,6 +160,14 @@ def _run_eval_suite_subcommand(args: argparse.Namespace) -> int:
         raise EvaluationContractError("formal evaluation requires both --record-dir and a frozen master --freeze-manifest")
 
     async def _invoke_suite(application: object) -> tuple[EvaluationRun, ...]:
+        if variant.sandbox_enabled:
+            from trivae.capabilities.python_sandbox import is_sandbox_capability_ready
+
+            registry = getattr(application, "capability_registry", None)
+            if registry is None or not is_sandbox_capability_ready(registry):
+                raise EvaluationContractError(
+                    "variant requires sandbox_enabled=True, but sandbox capability is not ready (set TRIVAE_SANDBOX_ENABLED=true)"
+                )
         kwargs = {"repetitions": args.repeat}
         if selected_cases is not None:
             kwargs["selected_cases"] = selected_cases
@@ -253,12 +261,113 @@ def _run_eval_suite_subcommand(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_exclusive_text(path: Path, text: str, error_message: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as exc:
+        raise EvaluationContractError(error_message) from exc
+
+
+def _run_diff_subcommand(args: argparse.Namespace) -> int:
+    from trivae.evaluation.diff import diff_diagnoses
+    from trivae.evaluation.diff_render import render_diff_html, render_diff_markdown
+    from trivae.evaluation.experiment_manifest import compare_experiments
+
+    if (args.baseline_record_dir is None) != (args.candidate_record_dir is None):
+        raise EvaluationContractError("Specify both --baseline-record-dir and --candidate-record-dir together")
+    comparability = None
+    if args.baseline_record_dir is not None and args.candidate_record_dir is not None:
+        comparability = compare_experiments(
+            args.baseline_record_dir / "experiment.json",
+            args.candidate_record_dir / "experiment.json",
+            allow_judge_version_change=args.allow_judge_version_change,
+        )
+        if not comparability["comparable"]:
+            raise EvaluationContractError(
+                "Experiments are not comparable: " + "; ".join(comparability["reasons"])
+            )
+    try:
+        baseline_report = json.loads(args.baseline.read_text(encoding="utf-8"))
+        candidate_report = json.loads(args.candidate.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationContractError("Diagnosis report JSON cannot be read") from exc
+    diff = diff_diagnoses(
+        baseline_report,
+        candidate_report,
+        baseline_label=args.baseline_label or args.baseline.stem,
+        candidate_label=args.candidate_label or args.candidate.stem,
+        comparability=comparability,
+    )
+    if args.format == "md":
+        rendered = render_diff_markdown(diff)
+    elif args.format == "html":
+        rendered = render_diff_html(diff)
+    else:
+        rendered = json.dumps(diff, ensure_ascii=False, indent=2) + "\n"
+    if args.output is not None:
+        _write_exclusive_text(args.output, rendered, "Cannot create diff output")
+        _print_json({
+            "status": "created",
+            "format": args.format,
+            "output": str(args.output),
+            "regression_gate": diff["regression_gate"],
+        })
+    else:
+        print(rendered, end="")
+    if args.fail_on_regression and not diff["regression_gate"]["passed"]:
+        return 2
+    return 0
+
+
+def _run_calibrate_subcommand(args: argparse.Namespace) -> int:
+    from trivae.evaluation.calibration import export_calibration_sheet, score_calibration
+
+    try:
+        report = json.loads(args.report.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationContractError("Diagnosis report JSON cannot be read") from exc
+    if args.calibrate_command == "export":
+        sheet = export_calibration_sheet(
+            report,
+            sample=args.sample,
+            seed=args.seed,
+            only_critical=args.only_critical,
+        )
+        _write_exclusive_json(args.output, sheet, "Cannot create calibration sheet")
+        _print_json({"status": "exported", "total_items": sheet["total_items"], "output": str(args.output)})
+        return 0
+    try:
+        annotations = json.loads(args.annotations.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationContractError("Annotations JSON cannot be read") from exc
+    scored = score_calibration(report, annotations)
+    if args.output is not None:
+        _write_exclusive_json(args.output, scored, "Cannot create calibration score report")
+        _print_json({
+            "status": "scored",
+            "total_items": scored["total_items"],
+            "exact_agreement": scored["five_class"]["exact_agreement"],
+            "cohens_kappa": scored["five_class"]["cohens_kappa"],
+            "binary_f1": scored["binary_covered"]["f1"],
+            "output": str(args.output),
+        })
+    else:
+        _print_json(scored)
+    return 0
+
+
 def _run_evaluation_command(args: argparse.Namespace) -> int:
     try:
         _cli.load_environment_file(getattr(args, "env_file", None))
         cmd = args.evaluation_command
         if cmd == "cases":
             return _run_cases_subcommand(args)
+        if cmd == "diff":
+            return _run_diff_subcommand(args)
+        if cmd == "calibrate":
+            return _run_calibrate_subcommand(args)
         if cmd == "diagnose":
             from trivae.evaluation.finding_judge import diagnose
 
@@ -271,6 +380,9 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
                 report = asyncio.run(diagnose(
                     args.record_dir, args.freeze_manifest, judge=settings, cache=args.cache_dir, live=args.live,
                     prices=args.rates_cny,
+                    agent_prices=args.agent_rates_cny,
+                    judge_prices=args.judge_rates_cny,
+                    check_faithfulness=args.check_faithfulness,
                 ))
             except EvaluationContractError:
                 raise
@@ -278,9 +390,19 @@ def _run_evaluation_command(args: argparse.Namespace) -> int:
                 raise EvaluationContractError("Invalid evaluation records, workspace or judge cache") from exc
             _write_exclusive_json(args.output, report, "Cannot create diagnosis output")
             failed = sum(row["judge"]["status"] != "completed" for row in report["runs"] if "judge" in row)
+            faith_failed = sum(
+                row["faithfulness"]["status"] not in ("completed", "not_applicable", "empty")
+                for row in report["runs"] if "faithfulness" in row
+            )
             summary = {k: v for k, v in report.items() if k != "runs"}
-            _print_json({**summary, "runs": len(report["runs"]), "judge_failures": failed, "output": str(args.output)})
-            return 1 if failed else 0
+            _print_json({
+                **summary,
+                "runs": len(report["runs"]),
+                "judge_failures": failed,
+                "faithfulness_failures": faith_failed,
+                "output": str(args.output),
+            })
+            return 1 if (failed or faith_failed) else 0
         if cmd == "freeze-data":
             from trivae.evaluation.frozen_data import freeze_data
             frozen = freeze_data(args.database, args.semantic_index, args.output_dir)

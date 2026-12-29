@@ -231,6 +231,8 @@ def agent_tool_behavior_projection(result: QueryResult | None) -> dict[str, obje
         "member_tool_sequence": [n for n in names if n == "find_members"],
         "schema_tool_sequence": [n for n in names if n == "get_schema"],
         "sql_tool_sequence": [n for n in names if n == "execute_sql"],
+        "sandbox_tool_sequence": [n for n in names if n == "run_python_analysis"],
+        "web_tool_sequence": [n for n in names if n in {"web_search", "web_fetch"}],
         "tool_call_count": len(calls),
         "tool_rounds": 0 if result is None else result.runtime_result.tool_rounds,
         "tool_errors": [
@@ -257,6 +259,7 @@ def operational_measurements(result: QueryResult | None, trace: TraceProjection 
         "coverage_statuses": (),
         "scope_enforcement": (),
         "structured_sql": None if trace is None else _structured_sql_measurements(trace),
+        "sandbox": None if trace is None else _sandbox_measurements(trace),
         "tool_result_facts": tool_result_facts,
         "tool_result_budget": _tool_result_budget_measurements(result, trace),
         "agent_tool_behavior": agent_tool_behavior_projection(result),
@@ -305,9 +308,11 @@ def _tool_result_facts(trace: TraceProjection) -> tuple[dict[str, object], ...]:
         if item.phase not in {"completed", "failed", "skipped"}:
             continue
         category = next((cat for prefix, cat in _TOOL_RESULT_OPERATION_CATEGORIES if item.operation.startswith(prefix)), None)
+        raw_name = item.payload.get("tool_name")
+        if category is None and item.operation in {"tool.call.completed", "tool.call.failed"} and raw_name == "run_python_analysis":
+            category = "sandbox"
         if category is None:
             continue
-        raw_name = item.payload.get("tool_name")
         tool_name = raw_name if isinstance(raw_name, str) and raw_name else tool_names.get(item.parent_operation_id or "")
         if tool_name is None:
             continue
@@ -320,6 +325,10 @@ def _tool_result_facts(trace: TraceProjection) -> tuple[dict[str, object], ...]:
         for name in _TOOL_FACT_FIELDS:
             if (val := item.payload.get(name)) is not None:
                 fact[name] = val
+        if category == "sandbox":
+            for name in ("execution_mode", "slice_cache_hit", "slice_truncated", "exported_messages", "total_matching_messages"):
+                if (val := item.payload.get(name)) is not None:
+                    fact[name] = val
         facts.append(fact)
     return tuple(facts)
 
@@ -415,4 +424,28 @@ def _structured_sql_measurements(trace: TraceProjection) -> dict[str, object]:
         "sql_truncated": tuple(i.payload.get("truncated") is True for i in sql_events),
         "sql_scope_enforcement": tuple(v for i in sql_events if isinstance(v := i.payload.get("scope_enforcement"), str)),
         "sql_errors": tuple(v for i in sql_failures if isinstance(v := i.payload.get("error_code"), str)),
+    }
+
+
+def _sandbox_measurements(trace: TraceProjection) -> dict[str, object] | None:
+    completed = tuple(
+        i for i in trace.timeline
+        if i.operation == "tool.call.completed" and i.payload.get("tool_name") == "run_python_analysis"
+    )
+    failed = tuple(
+        i for i in trace.timeline
+        if i.operation == "tool.call.failed" and i.payload.get("tool_name") == "run_python_analysis"
+    )
+    if not completed and not failed:
+        return None
+    return {
+        "calls": len(completed) + len(failed),
+        "completed": len(completed),
+        "failed": len(failed),
+        "execution_modes": tuple(
+            v for i in completed if isinstance(v := i.payload.get("execution_mode"), str)
+        ),
+        "slice_cache_hits": sum(1 for i in completed if i.payload.get("slice_cache_hit") is True),
+        "slice_truncated_calls": sum(1 for i in completed if i.payload.get("slice_truncated") is True),
+        "errors": tuple(v for i in failed if isinstance(v := i.payload.get("error_code"), str)),
     }

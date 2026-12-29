@@ -282,6 +282,8 @@ class EvaluationContractTests(unittest.TestCase):
                 "member_tool_sequence": ["find_members"],
                 "schema_tool_sequence": [],
                 "sql_tool_sequence": [],
+                "sandbox_tool_sequence": [],
+                "web_tool_sequence": [],
                 "tool_call_count": 4,
                 "tool_rounds": 4,
                 "tool_errors": [
