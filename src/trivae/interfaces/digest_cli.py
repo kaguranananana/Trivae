@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import sqlite3
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from trivae.bootstrap.digest import (
     run_daily_digest,
 )
 from trivae.config.dotenv import load_environment_file
+from trivae.data.model import IngestionError
+from trivae.data.storage.sqlite_digest import check_digest_database
 from trivae.digest.contracts import TIMEZONE
 from trivae.digest.mail import MailSettings
 
@@ -64,13 +67,25 @@ def resolve_scheduled_delivery_day(
 
 
 def run_digest_command(args: argparse.Namespace) -> int:
+    try:
+        if args.digest_command != "status":
+            check_digest_database(args.database)
+        return _execute_digest(args)
+    except sqlite3.Error:
+        print(json.dumps({"status": "error", "error": "无法读取日报数据库。"}, ensure_ascii=False))
+        return 1
+    except IngestionError as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+def _execute_digest(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     state_path = args.state_database or args.database.with_name(args.database.stem + ".digest.sqlite3")
     if args.digest_command == "status":
         if not state_path.is_file():
             print(json.dumps({"status": "not_initialized"}, ensure_ascii=False))
             return 0
-        import sqlite3
         from contextlib import closing
 
         with closing(sqlite3.connect(state_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:

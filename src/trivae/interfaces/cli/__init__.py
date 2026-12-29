@@ -57,6 +57,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         from trivae.interfaces.digest_cli import run_digest_command
 
         return run_digest_command(args)
+    if args.command == "search-weflow":
+        from trivae.interfaces.weflow_cli import run_weflow_search
+
+        return run_weflow_search(args)
+    if args.command == "import-weflow":
+        from trivae.interfaces.weflow_cli import run_weflow_command
+
+        return run_weflow_command(args)
     if args.command == "import-once":
         from trivae.interfaces.import_once_cli import run_import_once_command
 
@@ -99,12 +107,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if (args.command == "import" and getattr(args, "import_command", None) == "diagnostics") or args.command == "import-diagnostics":
+        from trivae.bootstrap.ingestion import read_import_diagnostics
+
         try:
-            with create_application(args.database) as application:
-                import_projection = application.read_import_diagnostics(
-                    source_file=args.source_file,
-                    batch_id=args.batch_id,
-                )
+            import_projection = read_import_diagnostics(
+                args.database, source_file=args.source_file, batch_id=args.batch_id,
+            )
         except ImportDiagnosticsError as exc:
             print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
             return 1

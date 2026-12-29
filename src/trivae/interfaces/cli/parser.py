@@ -187,9 +187,11 @@ def build_parser() -> argparse.ArgumentParser:
     from trivae.interfaces.digest_cli import configure_digest_parser
     from trivae.interfaces.import_once_cli import configure_import_once_parser
     from trivae.interfaces.onebot_cli import configure_onebot_parser
+    from trivae.interfaces.weflow_cli import configure_weflow_parser
 
     configure_auth_parser(subparsers)
     configure_import_once_parser(subparsers)
+    configure_weflow_parser(subparsers)
     configure_digest_parser(subparsers)
     configure_onebot_parser(subparsers)
 

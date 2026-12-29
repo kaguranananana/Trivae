@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import fcntl
 import math
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterator
 
@@ -13,8 +15,10 @@ from trivae.data.ingestion.auto_import_contracts import (
     IncrementalIndexUpdater,
 )
 from trivae.data.ingestion.importer import SharedImporter
-from trivae.data.storage.sqlite import SQLiteCanonicalStore
+from trivae.data.storage.sqlite import SQLiteCanonicalStore, is_weflow_store
 from trivae.data.storage.sqlite_auto_import import SQLiteAutoImportState
+from trivae.observability.contracts import ImportDiagnosticsProjection
+from trivae.observability.sqlite import ImportDiagnosticsError, SQLiteImportDiagnosticsReader
 
 
 @contextmanager
@@ -51,3 +55,18 @@ def run_import_once(
 
 def read_import_status(database_path: Path) -> dict[str, object]:
     return SQLiteAutoImportState.read_status(database_path)
+
+
+def read_import_diagnostics(
+    database_path: Path, *, source_file: str | None, batch_id: str | None,
+) -> ImportDiagnosticsProjection:
+    """诊断仅使用现有只读 Reader，避免构造可写 Application 或生成伴随库。"""
+
+    try:
+        with closing(SQLiteImportDiagnosticsReader(database_path)) as reader:
+            result = reader.read(source_file=source_file, batch_id=batch_id)
+            if is_weflow_store(reader.connection):
+                return replace(result, batches=tuple(replace(batch, session_id=None) for batch in result.batches))
+            return result
+    except (sqlite3.Error, OSError) as exc:
+        raise ImportDiagnosticsError("无法只读打开导入数据库。") from exc

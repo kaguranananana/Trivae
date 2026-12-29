@@ -15,16 +15,16 @@ from trivae.data.ingestion.auto_import_contracts import (
     FileVersion,
     IncrementalIndexUpdater,
 )
-from trivae.data.ingestion.importer import SharedImporter
-from trivae.data.ingestion.qq_export import QQExportParser
+from trivae.data.ingestion.importer import ExportParser, SharedImporter
 from trivae.data.model import CanonicalMessage, ImportBatchSummary, IngestionError, ParsedExport
 from trivae.data.storage.sqlite_auto_import import SQLiteAutoImportState
 
 logger = logging.getLogger(__name__)
 
 
-class _ParsedSnapshotParser(QQExportParser):
-    def __init__(self, parser: QQExportParser, result: ParsedExport | IngestionError) -> None:
+class _ParsedSnapshotParser:
+    def __init__(self, parser: ExportParser, result: ParsedExport | IngestionError) -> None:
+        self.adapter_name = parser.adapter_name
         self.parser = parser
         self.result = result
 
@@ -48,6 +48,7 @@ class IncrementalImporter:
         sleep: Callable[[float], None] = time.sleep,
         now_ns: Callable[[], int] = time.time_ns,
     ) -> None:
+        importer.require_directory_import()
         self.importer = importer
         self.state = SQLiteAutoImportState(importer.store.connection)
         self.index_updater = index_updater
@@ -105,7 +106,7 @@ class IncrementalImporter:
                     snapshot = Path(temporary) / path.name
                     self._snapshot(path, snapshot, version)
                     original_parser = self.importer.parser
-                    cached_parser: QQExportParser = original_parser
+                    cached_parser: ExportParser = original_parser
                     if historical is not None:
                         parsed_result: ParsedExport | IngestionError
                         try:
