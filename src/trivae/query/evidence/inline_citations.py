@@ -24,7 +24,10 @@ from trivae.query.evidence.types import (
 from trivae.query.evidence.web_evidence import structured_handle_prefix
 
 _HANDLE_ATOM = r"[msw]\d+-\d+"
-_HANDLE_LIST = rf"{_HANDLE_ATOM}(?:\s*[,，、;；…]\s*{_HANDLE_ATOM})*"
+# The transcript marks direct message hits as [mN-K*]. Only the bracket
+# grammar consumes the star. Lookup still verifies the exact mN-K handle.
+_BRACKETED_ATOM = rf"(?:{_HANDLE_ATOM}|m\d+-\d+\*)"
+_HANDLE_LIST = rf"{_BRACKETED_ATOM}(?:\s*[,，、;；…]\s*{_BRACKETED_ATOM})*"
 _BRACKETED_HANDLES_RE = re.compile(
     rf"[ \t]*(?:"
     rf"\[\s*(?:(?:来源|见)\s*[:：]?\s*)?{_HANDLE_LIST}\s*\]"

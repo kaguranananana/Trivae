@@ -280,3 +280,74 @@ def test_query_rejects_linked_history_and_corrupt_store(db, tmp_path, capsys):
     broken.write_bytes(b"not SQLite" * 32)
     assert main(["web", "--weflow", "--database", str(broken), "--no-open"]) == 1
     assert "微信专库" in capsys.readouterr().out
+
+
+def test_follow_up_resolves_last_citation_only_through_a_fresh_scoped_tool_call(db):
+    scope = ExecutionScope(allowed_session_ids=(SID,), end_timestamp=CUTOFF)
+    with create_application(db, weflow=True) as app:
+        model = ScriptedModel([
+            ModelStep(output=[function_call("lexical_search", {"keyword": "北门"}, call_id="first")]),
+            ModelStep(output=[assistant_message("在北门等 [m1-1]。")]),
+            ModelStep(output=[function_call("get_message_context", {
+                "message_id": "previous-1", "context_before": 0, "context_after": 0,
+            }, call_id="reread")]),
+            ModelStep(output=[assistant_message("答复的原话是「在北门等」[m1-1]。")]),
+            ModelStep(output=[assistant_message("沿用上次编号 [m1-1]。")]),
+            ModelStep(output=[assistant_message("请说明要核实哪一天的通知。")]),
+        ])
+        app._agent_runtime = OpenAIAgentsRuntimeAdapter(app.capability_registry, model=model, max_turns=4)
+        first = asyncio.run(app.query(QueryRequest("在哪里等？", scope)))
+        cid = first.conversation_id
+        second = asyncio.run(app.query(QueryRequest("请核对上一条原话", scope, conversation_id=cid)))
+        assert second.is_successful and second.finalization_status == "valid"
+        assert [r.tool_name for r in second.runtime_result.tool_results] == ["get_message_context"]
+        seen = str(model.calls[2].input)
+        assert "previous-1" in seen and SID not in seen and REPLY not in seen
+        ref = second.answer_artifact.evidence_items[0].sources[0].reference
+        assert ref.internal_message_id == f"{SID}:{REPLY}"
+        assert second.runtime_result.run_id != first.runtime_result.run_id
+        assert "未来通知" not in str(model.calls[3].input)
+        assert app.read_conversation(cid).messages[-2].content == "请核对上一条原话"
+        stale = asyncio.run(app.query(QueryRequest("再引用一次", scope, conversation_id=cid)))
+        assert not stale.is_successful and stale.finalization_status == "failed"
+        assert len(app.read_conversation(cid).messages) == 4
+        clarification = asyncio.run(app.query(QueryRequest("还有吗？", scope, conversation_id=cid)))
+        assert clarification.is_successful and len(app.read_conversation(cid).messages) == 6
+
+
+def test_quoted_older_turn_uses_its_own_lookup_without_disclosing_platform_ids(db):
+    async def run():
+        async with create_application(db, weflow=True) as app:
+            model = ScriptedModel([
+                ModelStep(output=[function_call("lexical_search", {"keyword": "北门"}, call_id="reply")]),
+                ModelStep(output=[assistant_message("在北门等 [m1-1]。")]),
+                ModelStep(output=[function_call("lexical_search", {"keyword": "集合"}, call_id="question")]),
+                ModelStep(output=[assistant_message("有人询问集合地点 [m1-1]。")]),
+                ModelStep(output=[function_call("get_message_context", {
+                    "message_id": "previous-1", "context_before": 0, "context_after": 0,
+                }, call_id="old")]),
+                ModelStep(output=[assistant_message("原话是「在北门等」[m1-1*]。")]),
+            ])
+            app._agent_runtime = OpenAIAgentsRuntimeAdapter(app.capability_registry, model=model, max_turns=4)
+            scope = {"mode": "sessions", "session_ids": [SID], "end_timestamp": CUTOFF}
+            transport = httpx.ASGITransport(app=create_web_app(app))
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+                async def ask(question, **kwargs):
+                    body = {"query": question, "scope": scope, **kwargs}
+                    stream = await client.post("/api/query/stream", json=body)
+                    last = json.loads(stream.text.splitlines()[-1])
+                    assert last["status"] == "completed"
+                    return last
+
+                first = await ask("在哪儿？")
+                cid = first["conversation_id"]
+                second = await ask("刚开始问了什么？", conversation_id=cid)
+                assert second["sources"][0]["internal_message_id"] == f"{SID}:{ANCHOR}"
+                quote = {"text": "在北门等", "source_message_ordinal": first["message_ordinal"], "source_indices": [1]}
+                third = await ask("再核实这句", conversation_id=cid, quote=quote)
+                assert third["sources"][0]["internal_message_id"] == f"{SID}:{REPLY}"
+                assert "previous-1" in str(model.calls[4].input)
+                for call in model.calls:
+                    assert all(k not in str(call.input) for k in (SID, ANCHOR, REPLY, "另一个群", "未来通知"))
+
+    asyncio.run(run())

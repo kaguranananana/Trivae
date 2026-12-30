@@ -93,6 +93,8 @@ class QueryRequest:
     reasoning_effort: str | None = None
     web_search_enabled: bool = False
     sandbox_enabled: bool = False
+    # Host-only message lookup aliases. They carry no permission or evidence.
+    message_locators: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, str) or not self.query.strip():
@@ -144,6 +146,7 @@ class QueryRequest:
             scope=self.scope,
             available_capabilities=self.available_capabilities,
             model_context=self.prior_context,
+            message_locators=self.message_locators,
             request_id=self.request_id,
             trace_context=trace_context,
             context_window_limit=self.execution_override.context_window_limit,

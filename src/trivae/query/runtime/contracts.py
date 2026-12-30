@@ -62,6 +62,7 @@ class AgentRunRequest:
     trace_context: object | None = None
     context_window_limit: int | None = None
     evaluation_time: datetime | None = None
+    message_locators: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, str) or not self.query.strip():
@@ -149,6 +150,7 @@ class RuntimeContext:
     sandbox_slice_cache: SandboxSliceCache = field(default_factory=SandboxSliceCache, repr=False)
     sandbox_session: RunSandboxSession = field(default_factory=RunSandboxSession, repr=False)
 
+    message_locators: dict[str, str] = field(default_factory=dict, repr=False)
     question: str = ""
     query_time: datetime = field(default_factory=lambda: datetime.now(BEIJING_TIMEZONE))
     supplemental_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -266,6 +268,10 @@ class RuntimeContext:
         locator = message_id.strip()
         if re.fullmatch(r"[ms][0-9]+-[0-9]+", locator):
             return self.resolve_message_source_handle(locator)
+        if re.fullmatch(r"previous-[0-9]+", locator):
+            if locator not in self.message_locators:
+                raise CapabilityContractError("previous message is unavailable for this turn")
+            return self.message_locators[locator]
         return locator
 
     def resolve_message_source_handle(self, source_id: str) -> str:

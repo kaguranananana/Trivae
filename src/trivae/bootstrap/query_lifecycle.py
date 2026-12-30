@@ -13,7 +13,7 @@ from trivae.observability.collector import TraceCollector
 from trivae.observability.contracts import FailureInfo, TraceStage
 from trivae.query.completion import CompletionProviderError
 from trivae.query.contracts import QueryContractError, QueryRequest, QueryResult
-from trivae.query.evidence import scope_snapshot
+from trivae.query.evidence import MessageSource, answer_source_summaries, scope_snapshot
 from trivae.query.streaming import (
     DEFAULT_THINKING_VISIBILITY_POLICY,
     QueryStreamAdapter,
@@ -45,6 +45,39 @@ def _conversation_for_request(app: TrivaeApplication, request: QueryRequest) -> 
     if conversation.scope != request.scope:
         raise QueryContractError("conversation scope does not match the current trusted scope")
     return conversation
+
+
+def _weflow_follow_up(request: QueryRequest, conversation: Conversation) -> QueryRequest:
+    """Offer scoped lookups for the latest answer, never a reusable citation."""
+    if request.exploration_hint or not request.prior_context or "get_message_context" not in request.available_capabilities:
+        return request
+    previous = conversation.messages[-1].answer_artifact
+    if previous is None:
+        return request
+    locators: list[tuple[str, str]] = []
+    linked = True
+    for source in answer_source_summaries(previous)[:10]:
+        ref = source.reference
+        if not isinstance(ref, MessageSource) or ref.session_id not in (request.scope.allowed_session_ids or ()):
+            continue
+        locators.append((f"previous-{source.index}", ref.internal_message_id))
+        if ref.snapshot is None or not ref.snapshot.source_message_id:
+            linked = False
+    if not locators:
+        return request
+    options = ", ".join(f'message_id="{key}"' for key, _ in locators)
+    reply_hint = (
+        "Use include_replies=true to follow a direct reply in either direction. "
+        if linked else "These messages lack platform IDs. Do not request direct replies. "
+    )
+    hint = (
+        "[Previous answer sources in citation order: " + options + "]\n"
+        "For a question about these messages, first call get_message_context with the relevant message_id. "
+        + reply_hint
+        + "Use context_before=0 and context_after=0 to omit unrelated neighbors. "
+        "There are no valid citation handles until a tool returns."
+    )
+    return replace(request, message_locators=tuple(locators), exploration_hint=hint)
 
 
 def _commit_successful_turn(
@@ -236,6 +269,8 @@ async def execute_query_turn(
             if traced_request.prior_context:
                 raise QueryContractError("prior_context cannot be combined with a persisted conversation_id")
             effective_request = replace(traced_request, prior_context=conversation.to_model_context())
+            if app.weflow_mode:
+                effective_request = _weflow_follow_up(effective_request, conversation)
         trace.emit(
             stage="context", operation="context.prepared", phase="completed",
             operation_id="context", parent_operation_id="query", outcome="ok",

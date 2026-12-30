@@ -196,7 +196,7 @@ async def _event_generator(
         "conversation_id": conversation_id,
     })
 
-    exploration_hint = build_follow_up_exploration_hint(
+    exploration_hint, locators = build_follow_up_exploration_hint(
         application,
         payload.conversation_id,
         getattr(payload, "quote", None),
@@ -210,7 +210,7 @@ async def _event_generator(
                 scope=scope,
                 conversation_id=payload.conversation_id,
                 request_id=None,
-                exploration_hint=exploration_hint,
+                exploration_hint=exploration_hint, message_locators=locators,
                 model_profile_id=getattr(payload, "model_profile_id", None),
                 reasoning_effort=getattr(payload, "reasoning_effort", None),
                 web_search_enabled=bool(getattr(payload, "web_search_enabled", False)),

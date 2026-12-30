@@ -336,6 +336,7 @@ class OpenAIAgentsRuntimeAdapter(AgentRuntime):
         context = RuntimeContext(
             run_id=run_id or f"run-{uuid.uuid4().hex}", tool_identity_prefix=request.request_id,
             question=request.query, scope=request.scope, capability_registry=self.capability_registry,
+            message_locators=dict(request.message_locators),
             available_capabilities=request.available_capabilities, abort_event=abort_event,
             trace_context=request.trace_context, tool_result_budget_policy=self._tool_result_budget_config.new_policy(),
             max_tool_rounds=self.max_tool_rounds, context_window_limit=request.context_window_limit,
