@@ -336,3 +336,16 @@ def test_digest_status_only_reads_its_independent_state(tmp_path, capsys):
     SQLiteDigestState(state).close()
     assert main(["digest", "status", "--database", str(main_path), "--state-database", str(state)]) == 0
     assert json.loads(capsys.readouterr().out)["runs"] == []
+
+
+def test_import_checks_all_resolved_ancestors_before_creating_directories(cli, tmp_path):
+    database, run = cli
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    (frozen / "freeze.json").write_text(json.dumps({"role": "master", "canonical_file": "other.sqlite3"}))
+    alias = tmp_path / "link-to-frozen"
+    alias.symlink_to(frozen, target_is_directory=True)
+    for root in (frozen, alias):
+        assert run(target=root / "nested" / "deeper" / "wx.sqlite3", expected=1)["error_code"] == "WEFLOW_TARGET_INVALID"
+        assert not (frozen / "nested").exists()
+    assert run(target=database)["inserted_count"] == 1

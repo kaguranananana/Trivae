@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -21,6 +22,24 @@ class WeFlowTargetError(IngestionError):
 
 
 _INITIALIZING = ".weflow-init-"
+
+
+def _check_freeze_tree(
+    path: Path, *, is_working_copy: Callable[[Path, Path], bool] | None = None,
+) -> None:
+    """Check the resolved path before creating directories, lock files or WAL sidecars."""
+    candidates = (parent / "freeze.json" for parent in path.parents)
+    markers = [marker for marker in candidates if marker.is_symlink() or marker.exists()]
+    if not markers:
+        return
+    # An EvaluationWorkspace places its own manifest below its source master.
+    # Only that active clone can host ephemeral query state. Never import there.
+    if (
+        is_working_copy is not None and len(markers) == 2 and markers[0].parent == path.parent
+        and is_working_copy(path, markers[1])
+    ):
+        return
+    raise WeFlowTargetError("请在评测和冻结目录之外选择独立的微信库。")
 
 
 def _check_files(path: Path, *, initializing: bool = False) -> None:
@@ -47,9 +66,7 @@ def private_database(path: Path) -> Path:
         raise WeFlowTargetError("无法解析目录，请检查符号链接。") from exc
     if path.is_relative_to(reserved):
         raise WeFlowTargetError("不能写入默认数据目录，请为微信单独建目录。")
-    # 整个评测目录都不属于个人导入工作区。冻结副本连同专库标记一起被复制。
-    if (path.parent / "freeze.json").exists():
-        raise WeFlowTargetError("请在评测和冻结目录之外选择独立的微信库。")
+    _check_freeze_tree(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _check_files(path, initializing=True)
     if path.exists():
@@ -92,10 +109,13 @@ def check_platforms(db: sqlite3.Connection) -> None:
         raise WeFlowTargetError("目标含其他来源，拒绝混用。")
 
 
-def existing_database(database: Path) -> Path:
+def existing_database(
+    database: Path, *, is_working_copy: Callable[[Path, Path], bool] | None = None,
+) -> Path:
     if database.is_symlink() or not database.is_file():
         raise WeFlowTargetError("请选择已导入的微信专库文件。")
     resolved = database.resolve()
+    _check_freeze_tree(resolved, is_working_copy=is_working_copy)
     _check_files(resolved)
     check_marker(resolved)
     return resolved
@@ -120,6 +140,8 @@ def _query_state_path(database: Path, db: sqlite3.Connection) -> Path:
     directory = database.parent / f"weflow-history-{first[0]}"
     if directory.is_symlink() or (directory / "traces").is_symlink():
         raise WeFlowTargetError("微信问答记录目录不能是符号链接。")
+    if (directory / "freeze.json").exists() or (directory / "freeze.json").is_symlink():
+        raise WeFlowTargetError("不能在冻结目录中创建微信问答记录。")
     directory.mkdir(mode=0o700, exist_ok=True)
     for entry in directory.iterdir():
         if entry.is_symlink() or (entry.is_file() and entry.stat().st_nlink != 1):
@@ -132,8 +154,10 @@ class SQLiteWeFlowQueryStore(SQLiteCanonicalStore):
 
     _weflow_only = True
 
-    def __init__(self, database: Path) -> None:
-        self.database_path = existing_database(database)
+    def __init__(
+        self, database: Path, *, is_working_copy: Callable[[Path, Path], bool] | None = None,
+    ) -> None:
+        self.database_path = existing_database(database, is_working_copy=is_working_copy)
         try:
             self.connection = sqlite3.connect(_readonly_uri(self.database_path), uri=True, check_same_thread=False)
             try:
@@ -202,6 +226,7 @@ class SQLiteWeFlowStore(SQLiteCanonicalStore):
     def __init__(self, database: Path, source: WeFlowSource, account: str | None, merge: bool) -> None:
         self.account = account
         self._approved_source = source
+        _check_freeze_tree(database.resolve())
         if not database.exists():
             _initialize(database)
         _validate_existing(database, source, account, merge)

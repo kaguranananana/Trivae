@@ -351,3 +351,53 @@ def test_quoted_older_turn_uses_its_own_lookup_without_disclosing_platform_ids(d
                     assert all(k not in str(call.input) for k in (SID, ANCHOR, REPLY, "另一个群", "未来通知"))
 
     asyncio.run(run())
+
+
+def test_weflow_web_refuses_nested_frozen_tree_before_creating_history(db, tmp_path):
+    root = tmp_path / "freeze"
+    nested = root / "nested" / "unused"
+    nested.mkdir(parents=True)
+    (root / "freeze.json").write_text(json.dumps({"role": "master", "canonical_file": "other.sqlite3"}))
+    other = nested / db.name
+    shutil.copyfile(db, other)
+    with pytest.raises(IngestionError):
+        with create_application(other, weflow=True):
+            pass
+    assert set(nested.iterdir()) == {other}
+    # A local role flag alone cannot make this a working copy.
+    (nested / "freeze.json").write_text(json.dumps({"role": "working_copy", "canonical_file": db.name}))
+    with pytest.raises(IngestionError):
+        with create_application(other, weflow=True):
+            pass
+    assert not list(nested.glob("weflow-history-*"))
+
+
+def test_only_managed_working_copy_of_frozen_import_can_host_weflow_history(db, tmp_path):
+    from trivae.evaluation.frozen_data import freeze_data
+    from trivae.evaluation.workspace import EvaluationWorkspace
+
+    frozen = tmp_path / "frozen"
+    freeze_data(db, None, frozen)
+    master = frozen / db.name
+    digest = hashlib.sha256(master.read_bytes()).digest()
+    with pytest.raises(IngestionError):
+        create_application(master, weflow=True)
+    with EvaluationWorkspace.create(frozen / "freeze.json") as run:
+        # Copying just the structure and metadata, without an active lease, is not enough.
+        fake = run.root / "run-inactive"
+        fake.mkdir()
+        marker = json.loads((run.directory / "workspace.json").read_text())
+        (fake / "workspace.json").write_text(json.dumps({**marker, "workspace_id": fake.name}))
+        (fake / ".lease").touch()
+        shutil.copytree(run.data_directory, fake / "data")
+        with pytest.raises(IngestionError):
+            create_application(fake / "data" / db.name, weflow=True)
+        assert not list((fake / "data").glob("weflow-history-*"))
+        with create_application(run.database_path, weflow=True) as app:
+            assert app.conversation_store.database_path.is_relative_to(run.directory)
+            assert app.readiness().message_count == 4
+        with pytest.raises(IngestionError):
+            import_weflow(tmp_path / "a1.json", run.database_path, account="synthetic", merge=False, progress=lambda _: None)
+        run.mark_results_persisted()
+    assert not list(frozen.glob("weflow-history-*"))
+    assert hashlib.sha256(master.read_bytes()).digest() == digest

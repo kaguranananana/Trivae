@@ -19,7 +19,7 @@ uv run trivae import-weflow --file "$A" --check
 - **snapshot_only** 表示至少一条记录缺消息 ID。整份文件按内容摘要和从零开始的原下标定位。同秒同人同文的两条消息都会保留。该库只接受这一份文件的逐字节重放，原始 ID 只留在原记录，不建立回复关系。
 - **account_required** 为真时必须提供 `--account`。建议始终使用固定的本地别名，每个导出账号单独一库。别名和文件中的 `ownerId` 都须与首次导入一致。后者可能表示群所有者，不能据此确认谁在导出或哪条消息属于本人。
 
-首次使用请选择新目录或空目录，数据库文件名以 `.sqlite3` 结尾。不要放在当前目录的 `data/` 下或评测冻结目录内。确认样本和账号后写入。
+首次使用请选择新目录或空目录，数据库文件名以 `.sqlite3` 结尾。不要放在当前目录的 `data/` 下，也不要放在有 `freeze.json` 的评测目录或其任何子目录内。确认样本和账号后写入。
 
 ```bash
 uv run trivae import-weflow --file "$A" --database "$DB" --account test-account

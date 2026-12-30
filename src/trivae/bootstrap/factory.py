@@ -35,6 +35,7 @@ from trivae.data.storage.sqlite import SQLiteCanonicalStore
 from trivae.data.storage.sqlite_read import SQLiteCanonicalReadRepository
 from trivae.data.storage.sqlite_weflow import SQLiteWeFlowQueryStore, WeFlowTargetError
 from trivae.evaluation import EvaluationContractError, EvaluationStore
+from trivae.evaluation.workspace import is_active_canonical_copy
 from trivae.observability.contracts import TraceStore
 from trivae.query.runtime.contracts import AgentRuntime
 from trivae.retrieval.hybrid import HybridRetrieval
@@ -93,12 +94,15 @@ def create_application(
     resolved_semantic_index_path = semantic_index.database_path.resolve() if semantic_index is not None else resolved_semantic_path
     if resolved_semantic_index_path == resolved_database_path:
         raise ValueError("semantic index must use a separate database path")
-    _reject_frozen_master_write(resolved_database_path, "canonical_file", "Canonical")
-    _reject_frozen_master_write(resolved_semantic_index_path, "semantic_file", "semantic-index")
-
-    if weflow and (runtime_channel != "web" or semantic_index_path or semantic_index or semantic_provider):
-        raise WeFlowTargetError("微信问答仅支持本地 Web 和消息检索，不接入 OneBot 或语义索引。")
-    store = SQLiteWeFlowQueryStore(database_path) if weflow else SQLiteCanonicalStore(database_path)
+    store: SQLiteCanonicalStore
+    if weflow:
+        if runtime_channel != "web" or semantic_index_path or semantic_index or semantic_provider:
+            raise WeFlowTargetError("微信问答仅支持本地 Web 和消息检索，不接入 OneBot 或语义索引。")
+        store = SQLiteWeFlowQueryStore(database_path, is_working_copy=is_active_canonical_copy)
+    else:
+        _reject_frozen_master_write(resolved_database_path, "canonical_file", "Canonical")
+        _reject_frozen_master_write(resolved_semantic_index_path, "semantic_file", "semantic-index")
+        store = SQLiteCanonicalStore(database_path)
     importer = SharedImporter(store)
     read_repository = SQLiteCanonicalReadRepository(store.database_path)
     structured_retrieval = StructuredRetrieval(read_repository)
