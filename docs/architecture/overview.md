@@ -9,6 +9,7 @@ Trivae 将群聊历史的导入、检索、Agent 调查和证据回溯接成同�
 ```mermaid
 flowchart TB
     Export[QQ 聊天导出 JSON] --> Import[解析与规范化导入]
+    WeFlow[微信群 ChatLab JSON] -->|显式导入独立库| Import
     Import --> Canonical[(SQLite Canonical Store)]
     Canonical --> Index[FTS5 / sqlite-vec 派生索引]
 
@@ -53,7 +54,9 @@ Canonical Store 是事实来源。FTS5 和 sqlite-vec 是可重建的派生索�
 
 语义索引记录模型、维度、切块配置及 Canonical 数据状态。缺失、构建中、失败或过期状态会显式报告；语义检索不会静默切换成词法检索。增量构建使用消息位置日志、受影响范围重切、精确输入复用和事务发布，细节见 [语义增量索引](semantic-incremental-index.md)。
 
-当前导入接入面向已支持的 QQ 导出格式；不同导出来源进入统一模型，不代表已经支持任意聊天平台。定时增量导入见 [QCE 自动导入](../guides/qce-auto-import.md)。
+[QCE 自动导入](../guides/qce-auto-import.md)处理 QQ 历史。[WeFlow 微信群历史](../guides/weflow.md)通过 `import-weflow` 进入独立的 Canonical 库，按群和字符串消息 ID 确定身份。缺 ID 的整份快照只能按原文件重放，不能跨文件合并或补全回复。
+
+`web --weflow` 用只读连接打开专库，复用相同的 `TrivaeApplication.query`、会话、流式输出和来源校验。服务端在调用模型前验证单群范围，按会话原有的 `ExecutionScope` 绑定群和时间范围。只注册原文检索、近期消息和上下文工具。会话与 Trace 使用随首次写入批次隔离的本机目录，QQ 入口不读取该目录。
 
 ## 让检索方式服从问题
 

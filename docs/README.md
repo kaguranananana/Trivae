@@ -17,6 +17,7 @@
 | [本地安装与使用](guides/getting-started.md) | 首次安装、导入 QQChatExporter JSON、构建索引、启动 Web / CLI |
 | [配置、索引与故障定位](guides/configuration.md) | 调整模型 profile、OAuth、运行预算与排障 |
 | [Mac 云端入口与工具失败巡检](guides/cloud-access.md) | 打开、退出、停用专用入口与检查新增工具失败 |
+| [微信群历史导入和问答](guides/weflow.md) | WeFlow ChatLab JSON 预检、重叠合并、离线查找与本机 Web 单群问答 |
 | [QCE 本地增量导入与 macOS 调度](guides/qce-auto-import.md) | 配置本机 QCE 增量导出、去重入库与 launchd 定时任务 |
 | [群聊邮件晚报](guides/daily-digest.md) | 生成群聊晚报样稿、配置 SMTP / 隧道代理与补发恢复 |
 
