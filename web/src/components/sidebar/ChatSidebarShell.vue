@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { useScopeStore } from '@/stores/scope'
 import ConversationSidebar from '@/components/sidebar/ConversationSidebar.vue'
 import SystemStatusBar from '@/components/sidebar/SystemStatusBar.vue'
 import type { SystemStatusDTO } from '@/types/contracts'
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   statusChange: [status: SystemStatusDTO | null]
 }>()
 
+const scopeStore = useScopeStore()
 const navigation = ref<HTMLElement | null>(null)
 const sidebarClose = ref<HTMLButtonElement | null>(null)
 const systemStatusBar = ref<InstanceType<typeof SystemStatusBar> | null>(null)
@@ -56,7 +58,8 @@ defineExpose({
         <img src="/favicon.svg" alt="" aria-hidden="true" class="brand-icon" />
         <span class="brand-wordmark">Trivae</span>
       </span>
-      <div class="sidebar-brand-actions">
+      <span v-if="scopeStore.weflowMode" class="weflow-badge">微信历史</span>
+      <div v-else class="sidebar-brand-actions">
         <button type="button" class="sidebar-nav-btn" data-testid="open-digest-btn" title="查看每日精选日报" @click="emit('openDigest')">
           日报
         </button>

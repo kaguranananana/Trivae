@@ -2,6 +2,7 @@
 import { ref, toRef, watch } from 'vue'
 import AssistantTurn from '@/components/chat/AssistantTurn.vue'
 import ScopeSwitcher from '@/components/sidebar/ScopeSwitcher.vue'
+import { useScopeStore } from '@/stores/scope'
 import { useFollowTail } from '@/composables/useFollowTail'
 import type { ChatItem, ConversationBuffer } from '@/stores/chat'
 import type { FollowUpQuote, SourceInspectionTarget } from '@/types/contracts'
@@ -41,6 +42,8 @@ const emit = defineEmits<{
   'fill-suggestion': [query: string]
 }>()
 
+const scopeStore = useScopeStore()
+const switcher = ref<InstanceType<typeof ScopeSwitcher> | null>(null)
 const suggestions = [
   {
     title: '近 24 小时有价值的讨论',
@@ -97,6 +100,7 @@ defineExpose({
 
       <div class="header-scope-wrap">
         <ScopeSwitcher
+          ref="switcher"
           :label="scopeDisplay.label"
           :title="scopeDisplay.title"
           @select="emit('select-scope', $event)"
@@ -135,6 +139,11 @@ defineExpose({
           <button type="button" class="welcome-start" data-testid="start-setup" @click="emit('open-admin-setup')">
             开始设置与导入 →
           </button>
+        </div>
+        <div v-else-if="!currentBuffer && scopeStore.weflowMode" class="welcome welcome-fallback" data-testid="weflow-start">
+          <h1>查找微信群里的原话</h1>
+          <p class="weflow-note">选择已导入的微信群，每次对话只查询一个群。</p>
+          <button type="button" class="welcome-start" @click="switcher?.toggle()">选择微信群</button>
         </div>
         <div v-else-if="!currentBuffer" class="welcome welcome-fallback" data-testid="unselected-state">
           <h1>今天想了解什么？</h1>
@@ -175,6 +184,9 @@ defineExpose({
     </div>
 
     <slot name="composer" />
+    <p v-if="scopeStore.weflowMode" class="weflow-note" data-testid="weflow-disclosure">
+      提问时，所选群的相关消息会发送给当前模型。请只使用已获授权的记录。
+    </p>
 
     <div v-if="isCenteredEmpty && hasSessions" class="empty-suggestions-wrap">
       <div class="suggestions">

@@ -10,6 +10,7 @@ export interface ScopeRequest {
 }
 
 export interface SessionDTO {
+  adapter?: string
   session_id: string
   platform: string
   name: string

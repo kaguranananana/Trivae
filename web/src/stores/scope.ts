@@ -16,6 +16,7 @@ export const useScopeStore = defineStore('scope', () => {
   const catalogLoaded = ref(false)
   const catalogError = ref<string | null>(null)
 
+  const weflowMode = computed(() => sessions.value.some(s => s.adapter === 'weflow_chatlab'))
   const scope = computed<ScopeRequest | null>(() => compileNavigationScope(selectedSourceScope.value))
 
   async function load(): Promise<void> {
@@ -32,17 +33,23 @@ export const useScopeStore = defineStore('scope', () => {
   }
 
   function select(selection: SelectedSourceScope): void {
+    if (weflowMode.value && (selection?.kind !== 'session'
+      || !sessions.value.some(s => s.session_id === selection.sessionId))) {
+      selectedSourceScope.value = null
+      return
+    }
     selectedSourceScope.value = selection
   }
 
   function restoreFromConversationScope(conversationScope: ScopeRequest | null): SelectedSourceScope {
     const restored = restoreNavigationScope(conversationScope, sessions.value)
-    selectedSourceScope.value = restored
-    return restored
+    select(restored)
+    return selectedSourceScope.value
   }
 
   return {
     sessions,
+    weflowMode,
     selectedSourceScope,
     catalogLoading,
     catalogLoaded,

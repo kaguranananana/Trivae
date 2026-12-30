@@ -111,7 +111,7 @@ async function handleDigestAsk(payload: { sessionId: string | null; prompt: stri
   const selection: SelectedSourceScope = payload.sessionId
     ? { kind: 'session', sessionId: payload.sessionId }
     : { kind: 'all' }
-  saveLastScope(selection)
+  if (!scopeStore.weflowMode) saveLastScope(selection)
   writeNavigationToUrl(null, selection)
   await returnToChat()
   if (!scopeStore.catalogLoaded) await scopeStore.load()
@@ -124,7 +124,7 @@ async function handleDigestAsk(payload: { sessionId: string | null; prompt: stri
 async function exitAdminConsole(sessionId?: string): Promise<void> {
   if (sessionId) {
     const selection = { kind: 'session', sessionId } as const
-    saveLastScope(selection)
+    if (!scopeStore.weflowMode) saveLastScope(selection)
     writeNavigationToUrl(null, selection)
     await returnToChat()
     return
@@ -182,7 +182,7 @@ async function focusComposer(): Promise<void> {
 }
 
 function resolveDefaultSelection(): SelectedSourceScope {
-  if (!scopeStore.catalogLoaded) return null
+  if (!scopeStore.catalogLoaded || scopeStore.weflowMode) return null
   const saved = savedScope.value
   if (saved?.kind === 'session' && scopeStore.sessions.some((s) => s.session_id === saved.sessionId)) {
     return saved
@@ -207,7 +207,7 @@ async function restoreUrl(allowDefault = false): Promise<void> {
     scopeStore.select(selection)
     const scope = scopeStore.scope
     if (scope) chat.newChat(scope)
-    await conversationsStore.refresh(selection)
+    await conversationsStore.refresh(scopeStore.selectedSourceScope)
   } catch (error) {
     if (generation === navigationGeneration) navigationError.value = errorMessage(error)
   }
@@ -297,7 +297,7 @@ function dismissError(): void {
 }
 
 async function handleScopeSelect(selection: SelectedSourceScope): Promise<void> {
-  saveLastScope(selection)
+  if (!scopeStore.weflowMode) saveLastScope(selection)
   if (navigationSelectionsEqual(selectedSourceScope.value, selection) && !conversationsStore.showArchived) {
     await focusComposer()
     return
@@ -312,7 +312,7 @@ async function handleScopeSelect(selection: SelectedSourceScope): Promise<void> 
   const scope = scopeStore.scope
   if (scope !== null) chat.newChat(scope)
   try {
-    await conversationsStore.refresh(selection)
+    await conversationsStore.refresh(scopeStore.selectedSourceScope)
   } catch (error) {
     if (generation === navigationGeneration) navigationError.value = errorMessage(error)
   }
@@ -325,7 +325,7 @@ async function openConversation(conversationId: string, fromHistory = false): Pr
   const opened = await chat.openConversation(conversationId)
   if (!opened || generation !== navigationGeneration) return false
   const restored = scopeStore.restoreFromConversationScope(chat.currentBuffer?.scope ?? null)
-  if (restored !== null) saveLastScope(restored)
+  if (restored !== null && !scopeStore.weflowMode) saveLastScope(restored)
   if (!fromHistory) writeNavigationToUrl(conversationId, restored)
   if (!navigationSelectionsEqual(previousSelection, restored)) {
     await conversationsStore.refresh(restored)
@@ -447,6 +447,7 @@ function handleArchived(payload: { conversationId: string; title: string }): voi
         >
           <ModelPicker
             ref="modelPicker"
+            :weflow-mode="scopeStore.weflowMode"
             :fallback-model="systemStatus?.provider.model"
             :fallback-status="systemStatus?.provider.status"
             :disabled="chat.busy || chat.activeStreamRequestId !== null"

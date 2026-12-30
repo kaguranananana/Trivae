@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import webbrowser
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from trivae.bootstrap.application import TrivaeApplication, create_application
 from trivae.capabilities.python_sandbox import aclose_sandbox_tool, warmup_sandbox_tool
 from trivae.config.dotenv import load_environment_file
+from trivae.data.storage.sqlite_weflow import WeFlowTargetError
 
 from .routes import create_api_router
 from .streaming import QueryStopRegistry
@@ -36,6 +38,27 @@ class WebServerSettings:
     host: str = DEFAULT_WEB_HOST
     port: int = DEFAULT_WEB_PORT
     open_browser: bool = True
+    weflow: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_binding(self.weflow, self.host)
+
+
+def _validate_binding(weflow: bool, host: str) -> None:
+    if weflow and host not in LOCAL_HOSTS:
+        raise WeFlowTargetError("微信问答只允许本机访问，请使用 127.0.0.1。")
+
+
+def _local_request(request: Request) -> bool:
+    # Check the browser origin and Host too. A loopback bind by itself does
+    # not guarantee a request came from the local UI.
+    if request.client is None or request.client.host not in LOCAL_HOSTS:
+        return False
+    host = request.headers.get("host", "").lower()
+    if not re.fullmatch(r"(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]+)?", host):
+        return False
+    origin = request.headers.get("origin")
+    return origin is None or origin == f"{request.url.scheme}://{host}"
 
 
 def _resolve_dist_directory() -> Path | None:
@@ -53,6 +76,8 @@ def create_web_app(
     system_status_config: SystemStatusConfig | None = None,
     admin_password: str | None = None,
 ) -> FastAPI:
+    _validate_binding(application.weflow_mode, host)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if enable_warmup:
@@ -64,7 +89,7 @@ def create_web_app(
             await aclose_sandbox_tool(application.capability_registry)
 
     app = FastAPI(title="Trivae Local Web", docs_url=None, redoc_url=None, lifespan=lifespan)
-    allow_reveal = host in LOCAL_HOSTS
+    allow_reveal = host in LOCAL_HOSTS and not application.weflow_mode
     registry = QueryStopRegistry()
 
     @app.middleware("http")
@@ -72,6 +97,8 @@ def create_web_app(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        if application.weflow_mode and not _local_request(request):
+            return Response(status_code=403)
         response = await call_next(request)
         if request.url.path.startswith("/assets/"):
             response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
@@ -90,13 +117,14 @@ def create_web_app(
     if dist is not None:
         index_html = dist / "index.html"
 
-        @app.get("/admin")
-        @app.get("/admin/{subpath:path}")
-        @app.get("/digests")
-        @app.get("/digests/{subpath:path}")
-        def serve_admin_spa(subpath: str = "") -> FileResponse:
-            _ = subpath
-            return FileResponse(index_html)
+        if not application.weflow_mode:
+            @app.get("/admin")
+            @app.get("/admin/{subpath:path}")
+            @app.get("/digests")
+            @app.get("/digests/{subpath:path}")
+            def serve_admin_spa(subpath: str = "") -> FileResponse:
+                _ = subpath
+                return FileResponse(index_html)
 
         app.mount("/", StaticFiles(directory=dist, html=True), name="web")
     else:
@@ -118,9 +146,12 @@ def run_web_server(settings: WebServerSettings) -> int:
     import uvicorn
 
     load_environment_file(None)
-    url = f"http://{settings.host}:{settings.port}"
-    with create_application(settings.database_path) as application:
-        app = create_web_app(application, host=settings.host, enable_warmup=True)
+    host = f"[{settings.host}]" if settings.host == "::1" else settings.host
+    url = f"http://{host}:{settings.port}"
+    if settings.weflow:
+        print("微信问答仅限本机。提问时，所选群的相关消息会发送给当前配置的模型。")
+    with create_application(settings.database_path, weflow=settings.weflow) as application:
+        app = create_web_app(application, host=settings.host, enable_warmup=not settings.weflow)
         if settings.open_browser:
             timer = threading.Timer(1.0, _open_browser, args=(url,))
             timer.daemon = True

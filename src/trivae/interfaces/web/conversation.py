@@ -71,6 +71,8 @@ def list_conversations(
 ) -> list[dict[str, object]]:
     try:
         selector = compile_conversation_list_selector(scope_mode, session_id)
+        if application.weflow_mode and selector.allowed_session_ids is None:
+            raise WebScopeError("请选择一个微信群查看对话。")
     except WebScopeError as exc:
         raise HTTPException(
             status_code=422,
@@ -277,9 +279,9 @@ def build_follow_up_exploration_hint(
     conversation_id: str | None,
     quote: FollowUpQuoteRequest | None,
     scope: ExecutionScope,
-) -> str | None:
+) -> tuple[str | None, tuple[tuple[str, str], ...]]:
     if quote is None or not conversation_id:
-        return None
+        return None, ()
     message = None
     try:
         if quote.source_message_ordinal is not None:
@@ -296,6 +298,7 @@ def build_follow_up_exploration_hint(
         message = None
 
     anchor_lines: list[str] = []
+    locators: list[tuple[str, str]] = []
     if message is not None and message.answer_artifact is not None and quote.source_indices:
         summaries_by_idx = {s.index: s for s in answer_source_summaries(message.answer_artifact)}
         for idx in quote.source_indices:
@@ -310,7 +313,11 @@ def build_follow_up_exploration_hint(
             ts_text = format_timestamp_beijing(snap.timestamp_ms) if snap is not None else "unknown-time"
             has_platform_id = bool(snap is not None and snap.source_message_id)
             reply_note = "replies supported" if has_platform_id else "no platform id; do not set include_replies=true"
-            line = f'- message_id="{ref.internal_message_id}" ({author}, {ts_text}; {reply_note})'
+            locator = ref.internal_message_id
+            if application.weflow_mode:
+                locator = f"previous-{idx}"
+                locators.append((locator, ref.internal_message_id))
+            line = f'- message_id="{locator}" ({author}, {ts_text}; {reply_note})'
             if snap is not None and snap.forward is not None and snap.forward.root_message_id != ref.internal_message_id:
                 root_reply = (
                     "replies supported" if snap.forward.root_source_message_id else "do not set include_replies=true"
@@ -333,7 +340,7 @@ def build_follow_up_exploration_hint(
         lines.append(
             "Search and read the original chat messages relevant to this quoted excerpt in this run before answering."
         )
-    return "\n".join(lines)
+    return "\n".join(lines), tuple(locators)
 
 
 __all__ = [

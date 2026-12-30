@@ -7,6 +7,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from trivae.data.model import IngestionError
+from trivae.data.storage.sqlite import is_weflow_store
 from trivae.data.storage.sqlite_read import ORDER_BY_SQL, PROJECTION_COLUMNS, _row_to_forward_tree
 from trivae.digest.contracts import DigestSnapshot
 from trivae.retrieval.structured import MessageProjection
@@ -93,6 +95,18 @@ def non_resumable_reason(run: dict[str, Any], all_runs: Collection[dict[str, Any
     return None
 
 
+def _check_digest_source(connection: sqlite3.Connection) -> None:
+    if is_weflow_store(connection):
+        raise IngestionError("微信专库不参与日报生成、续跑或投递。")
+
+
+def check_digest_database(database: Path) -> None:
+    # 在读取邮件配置、恢复待发送任务或创建日报运行记录之前先判定目标。
+    if database.is_file():
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            _check_digest_source(db)
+
+
 def read_digest_snapshot(
     database: Path,
     *,
@@ -106,6 +120,7 @@ def read_digest_snapshot(
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN")
+        _check_digest_source(connection)
         revision = int(connection.execute(
             "SELECT value FROM trivae_derived_meta WHERE key = 'canonical_revision'"
         ).fetchone()[0])
@@ -176,6 +191,11 @@ class SQLiteDigestState:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path)
+        try:
+            _check_digest_source(self.connection)
+        except Exception:
+            self.connection.close()
+            raise
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("""CREATE TABLE IF NOT EXISTS digest_runs (
             run_id TEXT PRIMARY KEY, day TEXT NOT NULL, status TEXT NOT NULL,

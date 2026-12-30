@@ -947,6 +947,21 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   width: 100%;
   margin: 0 auto;
 }
+.weflow-badge {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.weflow-note {
+  color: var(--ink-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 10px 20px 14px;
+  text-align: center;
+}
 .welcome-fallback { padding: 80px 0 32px; }
 
 .welcome h1 {

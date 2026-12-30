@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from trivae.data.ingestion.qq_forward import classify_forward_change
+from trivae.data.ingestion.weflow_chatlab import ADAPTER as WEFLOW_ADAPTER
 from trivae.data.model import (
     CanonicalMessage,
     ChatSession,
@@ -30,11 +31,23 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def is_weflow_store(connection: sqlite3.Connection) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='weflow_sources'"
+    ).fetchone() is not None
+
+
 class SQLiteCanonicalStore:
+    _weflow_only = False
+
     def __init__(self, database_path: Path) -> None:
         database_path.parent.mkdir(parents=True, exist_ok=True)
         self.database_path = database_path
         self.connection = sqlite3.connect(str(database_path), check_same_thread=False)
+        # 在自动导入登记原路径、失败批次或任何迁移之前拦住误选的专库。
+        if is_weflow_store(self.connection) != self._weflow_only:
+            self.connection.close()
+            raise IngestionError("微信专用库需要显式启用，导入请用 import-weflow，问答请用 web --weflow。")
         configure_sqlite_connection(self.connection, readonly=False)
         journal = self.connection.execute("PRAGMA journal_mode = WAL").fetchone()
         if journal is None or str(journal[0]).lower() != "wal":
@@ -145,7 +158,13 @@ class SQLiteCanonicalStore:
             self.rollback()
             raise
 
+    @property
+    def requires_snapshot(self) -> bool:
+        return self._weflow_only
+
     def upsert_source(self, source: SourceDescriptor) -> None:
+        if (source.platform == "wechat") != self._weflow_only or (source.adapter == WEFLOW_ADAPTER) != self._weflow_only:
+            raise IngestionError("微信来源和普通库不能混用。")
         existing = self.connection.execute(
             "SELECT * FROM sources WHERE file_name = ?", (source.file_name,),
         ).fetchone()

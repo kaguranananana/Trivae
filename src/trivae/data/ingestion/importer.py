@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Protocol
 
 from trivae.data.ingestion.qq_export import QQExportParser
 from trivae.data.model import (
+    CanonicalMessage,
     ImportBatchSummary,
     ImportRunSummary,
     IngestionError,
@@ -14,8 +15,21 @@ from trivae.data.model import (
 from trivae.data.storage.sqlite import SQLiteCanonicalStore
 
 
+class ExportParser(Protocol):
+    """规范化时每条输入必须产出一条消息或抛出 RecordValidationError。"""
+
+    @property
+    def adapter_name(self) -> str: ...
+
+    def parse(self, path: Path) -> ParsedExport: ...
+
+    def iter_normalized_messages(
+        self, parsed: ParsedExport, record_index_offset: int = 0
+    ) -> Iterable[tuple[int, CanonicalMessage]]: ...
+
+
 class SharedImporter:
-    def __init__(self, store: SQLiteCanonicalStore, parser: QQExportParser | None = None) -> None:
+    def __init__(self, store: SQLiteCanonicalStore, parser: ExportParser | None = None) -> None:
         self.store = store
         self.parser = parser or QQExportParser()
 
@@ -25,29 +39,20 @@ class SharedImporter:
         if not raw_directory.is_dir():
             raise IngestionError(f"Raw path is not a directory: {raw_directory}")
 
-        paths = sorted(path for path in raw_directory.iterdir() if path.is_file() and path.suffix == ".json")
+        paths = [path for path in raw_directory.iterdir() if path.is_file() and path.suffix == ".json"]
         if not paths:
             raise IngestionError(f"Raw directory contains no JSON files: {raw_directory}")
 
-        batches: list[ImportBatchSummary] = []
-        for path in paths:
-            try:
-                parsed = self.parser.parse(path)
-            except IngestionError as exc:
-                batches.append(
-                    self.store.record_file_failure(
-                        source_file=path.name,
-                        error_code=self._error_code(exc),
-                        error_message=str(exc),
-                    )
-                )
-                continue
+        return self.import_paths(paths)
 
-            batches.append(self.import_parsed_export(parsed))
-
-        return ImportRunSummary(batches=tuple(batches))
+    def require_directory_import(self) -> None:
+        # Directory, incremental and file-failure paths persist raw filenames. WeFlow only accepts
+        # a pre-validated ParsedExport, including when the source is malformed.
+        if self.parser.adapter_name != QQExportParser.adapter_name or self.store.requires_snapshot:
+            raise IngestionError("目录和自动导入仅支持 QQ。微信文件请使用 import-weflow。")
 
     def import_paths(self, paths: Iterable[Path]) -> ImportRunSummary:
+        self.require_directory_import()
         batches: list[ImportBatchSummary] = []
         for path in sorted(paths):
             try:

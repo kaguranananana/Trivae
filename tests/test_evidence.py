@@ -1627,6 +1627,19 @@ class RuntimeEvidenceIntegrationTests(unittest.TestCase):
         self.assertIsInstance(result.artifact.evidence_items[0].sources[0].reference, MessageSource)
         self.assertIsInstance(result.artifact.evidence_items[0].sources[1].reference, StructuredSource)
 
+    def test_transcript_hit_marker_preserves_the_current_message_reference(self) -> None:
+        scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
+        record = _record(scope=scope)
+        for marker in ("[m1-1*]", "（m1-1*、m1-1）"):
+            artifact = finalize_answer(f"群里提到的方案{marker}。", run_id=record.run_id, tool_results=(record,), scope=scope)
+            self.assertEqual(artifact.answer_text, "群里提到的方案[[cite:1]]。")
+            self.assertEqual(len(artifact.evidence_items[0].sources), 1)
+        with self.assertRaises(AnswerFinalizationError) as forged:
+            finalize_answer("错误来源 [m99-8*]。", run_id=record.run_id, tool_results=(record,), scope=scope)
+        self.assertEqual(forged.exception.code, "UNRESOLVED_SOURCE_HANDLE")
+        no_tools = finalize_answer_gracefully("沿用旧来源 [m1-1*]。", run_id=None, tool_results=(), scope=scope)
+        self.assertEqual(no_tools.diagnostics.status, "failed")
+
     def test_inline_only_forged_handle_is_rejected_strictly_and_stripped_on_degraded_recovery(self) -> None:
         scope = ExecutionScope(allowed_session_ids=("qq:100",), start_timestamp=900, end_timestamp=1_100)
         record = _record(scope=scope)

@@ -15,6 +15,7 @@
 | 你想做什么 | 需要什么 | 从哪里开始 |
 | --- | --- | --- |
 | 在网页里查历史 | [QQ Chat Exporter（QCE）](https://github.com/shuakami/qq-chat-exporter) 导出的 JSON 和一个对话模型 | 推荐 [Docker 启动](#用-docker-启动)，没有文件也可先试示例 |
+| 在对话页查询微信群历史 | 已授权的 WeFlow 群聊 ChatLab JSON 和一个对话模型 | [用源码导入并开启微信问答](docs/guides/weflow.md)，仅限本机单群 |
 | 偶尔补几天或每天自动更新 | 手动再导出一次，或让脚本调用本机 QCE | [增量导入](#增量导入) |
 | 在线接收新消息，可选群内 @ 问答 | [NapCat](https://github.com/NapNeko/NapCatQQ) 登录 QQ，通过 [OneBot 11](https://11.onebot.dev/) 协议连接 Trivae | [实时接收](#实时接收)，可以跳过历史导入 |
 

@@ -187,9 +187,11 @@ def build_parser() -> argparse.ArgumentParser:
     from trivae.interfaces.digest_cli import configure_digest_parser
     from trivae.interfaces.import_once_cli import configure_import_once_parser
     from trivae.interfaces.onebot_cli import configure_onebot_parser
+    from trivae.interfaces.weflow_cli import configure_weflow_parser
 
     configure_auth_parser(subparsers)
     configure_import_once_parser(subparsers)
+    configure_weflow_parser(subparsers)
     configure_digest_parser(subparsers)
     configure_onebot_parser(subparsers)
 
@@ -222,6 +224,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     web = subparsers.add_parser("web", help="Start the local ChatLab-style Web UI (primary interaction surface)")
     _add_db(web)
+    web.add_argument(
+        "--weflow", action="store_true",
+        help="仅在本机对指定微信专库问答。提问时所选群的相关原文会发送给当前模型。",
+    )
     web.add_argument("--host", default="127.0.0.1", help="Bind host; non-localhost disables local OS integrations")
     web.add_argument("--port", type=int, default=8710, help="Bind port")
     web.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")

@@ -392,6 +392,8 @@ def finalize_artifact_surface(artifact: AnswerArtifact, tool_results: tuple[Tool
         attached = _attach_execution_facts(artifact, tool_results)
         if tool_results:
             return compile_artifact_inline_citations(attached, tool_results=tool_results)
+        if any(extract_inline_citation_handles(block.text) for block in attached.content_blocks):
+            raise _model_error("INVALID_FINAL_OUTPUT", "source handles require evidence from this turn")
         new_blocks = tuple(
             AnswerContentBlock(b.block_id, cleaned) if (cleaned := strip_injected_inline_citations(b.text)) != b.text else b
             for b in attached.content_blocks

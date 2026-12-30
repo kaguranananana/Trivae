@@ -234,6 +234,10 @@ def project_tool_result_for_model(
     if hidden:
         header["filtered_neighbors"] = len(hidden)
     meta = {k: v for k, v in envelope.meta.items() if k not in header or header[k] != v}
+    if isinstance(data, MessageContextResult) and data.message_id.startswith("wechat:"):
+        # The transcript already exposes anchor_source_id. The canonical key
+        # would also disclose the original group and platform message IDs.
+        meta.pop("message_id", None)
     if meta.get("resolved_time_range") is not None and meta["resolved_time_range"] == data.metadata.details.get("resolved_time_range"):
         meta.pop("resolved_time_range")
     payload: dict[str, object] = {

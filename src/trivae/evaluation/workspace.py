@@ -57,6 +57,47 @@ def _workspace_root(manifest_path: Path) -> Path:
     return manifest_path.resolve().parent / WORKSPACE_ROOT_NAME
 
 
+def _has_active_lease(directory: Path) -> bool:
+    # An interrupted run can leave a marker claiming it is still active.
+    lease = directory / ".lease"
+    if lease.is_symlink() or not lease.is_file():
+        return False
+    with lease.open("rb") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True  # EvaluationWorkspace still holds its exclusive lease.
+    return False
+
+
+def is_active_canonical_copy(database: Path, source_manifest: Path) -> bool:
+    """Recognize a managed working copy without opening the master database."""
+    directory = database.parent.parent
+    manifest = database.parent / "freeze.json"
+    if (
+        source_manifest.is_symlink() or not source_manifest.is_file()
+        or manifest.is_symlink() or not manifest.is_file()
+        or database.parent.name != "data" or directory.parent != _workspace_root(source_manifest)
+    ):
+        return False
+    try:
+        marker = _read_marker(directory / WORKSPACE_MARKER)
+        if not _has_active_lease(directory):
+            return False
+        clone = json.loads(manifest.read_text(encoding="utf-8"))
+        master = json.loads(source_manifest.read_text(encoding="utf-8"))
+    except (EvaluationContractError, OSError, ValueError):
+        return False
+    return (
+        isinstance(clone, dict) and isinstance(master, dict) and master.get("role") == "master"
+        and clone.get("role") == "working_copy" and marker.get("status") == "active"
+        and marker.get("source_freeze_manifest") == str(source_manifest)
+        and isinstance(marker.get("freeze_id"), str)
+        and marker["freeze_id"] == clone.get("freeze_id") == master.get("freeze_id")
+        and database.name == clone.get("canonical_file") == master.get("canonical_file")
+    )
+
+
 def _safe_workspace_directory(root: Path, directory: Path) -> None:
     if root.is_symlink() or not root.is_dir() or directory.is_symlink() or not directory.is_dir():
         raise EvaluationContractError("workspace cleanup target is not a managed directory")
