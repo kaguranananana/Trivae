@@ -39,6 +39,13 @@ from trivae.interfaces.onebot_directory import (
     directory_signature,
     fetch_group_list,
 )
+from trivae.interfaces.onebot_forward_resolver import (
+    DEFAULT_BACKFILL_DELAY_SECONDS,
+    DEFAULT_LIVE_FORWARD_CONCURRENCY,
+    backfill_unresolved_forwards,
+    event_has_unresolved_forward,
+    resolve_event_forwards,
+)
 from trivae.interfaces.onebot_group_reply import OneBotGroupReplyHandler
 from trivae.interfaces.onebot_monitor import configure_onebot_check_health_parser, run_onebot_check_health
 from trivae.interfaces.onebot_reply import OneBotPrivateReplyHandler, parse_id_allowlist
@@ -115,6 +122,8 @@ def create_onebot_app(
         else OneBotBackfillSettings.from_environment()
     )
     backfill_lock = asyncio.Lock()
+    forward_backfill_lock = asyncio.Lock()
+    live_forward_sem = asyncio.Semaphore(DEFAULT_LIVE_FORWARD_CONCURRENCY)
     active_action_clients: list[OneBotWsActionClient] = []
 
     def _record_control_event(level: str, message: str, detail: dict[str, Any] | None = None) -> None:
@@ -189,6 +198,64 @@ def create_onebot_app(
                 "inserted": summary.inserted,
                 "duplicate": summary.duplicate,
                 "errors": summary.errors,
+            }
+
+    @app.post("/admin/backfill-forwards")
+    async def trigger_forward_backfill(request: Request) -> dict[str, Any]:
+        raw_body = await request.body()
+        if not _verify_http_auth(request.headers, raw_body, expected_token):
+            raise HTTPException(status_code=401, detail="Unauthorized OneBot request")
+        if not active_action_clients:
+            raise HTTPException(status_code=409, detail="NapCat WebSocket is not connected")
+        if forward_backfill_lock.locked():
+            raise HTTPException(status_code=409, detail="Forward backfill is already running")
+        body: dict[str, Any] = {}
+        if raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+            body = parsed
+        limit = int(body.get("limit", 200))
+        since_ts_ms = int(body["since_ts_ms"]) if body.get("since_ts_ms") is not None else None
+        group_id = str(body["group_id"]).strip() if body.get("group_id") is not None else None
+        delay_seconds = float(body.get("delay_seconds", DEFAULT_BACKFILL_DELAY_SECONDS))
+        if limit <= 0 or delay_seconds < 0:
+            raise HTTPException(status_code=400, detail="Invalid limit or delay_seconds")
+        action_client = active_action_clients[-1]
+        async with forward_backfill_lock:
+            summary = await backfill_unresolved_forwards(
+                service,
+                action_client,
+                limit=limit,
+                since_ts_ms=since_ts_ms,
+                group_id=group_id,
+                delay_seconds=delay_seconds,
+            )
+            _record_control_event(
+                "info",
+                f"合并转发补采完成：候选 {summary.candidates} 条，拆解 {summary.enriched} 条，空 {summary.empty} 条，失败 {summary.failed} 条",
+                {
+                    "candidates": summary.candidates,
+                    "attempted": summary.attempted,
+                    "enriched": summary.enriched,
+                    "unchanged": summary.unchanged,
+                    "empty": summary.empty,
+                    "failed": summary.failed,
+                    "api_calls": summary.api_calls,
+                },
+            )
+            return {
+                "status": "ok",
+                "candidates": summary.candidates,
+                "attempted": summary.attempted,
+                "enriched": summary.enriched,
+                "unchanged": summary.unchanged,
+                "empty": summary.empty,
+                "failed": summary.failed,
+                "api_calls": summary.api_calls,
             }
 
     @app.post("/onebot/v11/events")
@@ -271,10 +338,31 @@ def create_onebot_app(
                     logger.warning("ONEBOT_BACKFILL_FAILED error=%s", type(exc).__name__)
 
         backfill_task: asyncio.Task[None] | None = None
+        forward_tasks: set[asyncio.Task[None]] = set()
         offline_baselines: dict[str, int | None] | None = None
         if resolved_backfill.enabled and service.allowed_group_ids:
             initial_baselines = await asyncio.to_thread(capture_group_baselines, service)
             backfill_task = asyncio.create_task(_run_reconnect_backfill(initial_baselines))
+
+        async def _enrich_live_forward(event_payload: dict[str, Any], message_id: str | None) -> None:
+            try:
+                async with live_forward_sem:
+                    resolved = await resolve_event_forwards(event_payload, action_client)
+                    if resolved.resolved_forwards == 0:
+                        return
+                    enriched_outcome = await asyncio.to_thread(service.ingest_event, resolved.event)
+                    logger.info(
+                        "ONEBOT_FORWARD_ENRICHED id=%s resolved=%d api_calls=%d enriched=%s lexical_synced=%s",
+                        message_id,
+                        resolved.resolved_forwards,
+                        resolved.api_calls,
+                        enriched_outcome.enriched,
+                        enriched_outcome.lexical_synced,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except (sqlite3.OperationalError, RecordValidationError, ValueError) as exc:
+                logger.warning("ONEBOT_FORWARD_ENRICH_FAILED id=%s error=%s", message_id, exc)
 
         logger.info("ONEBOT_WS_CONNECTED")
         try:
@@ -330,6 +418,10 @@ def create_onebot_app(
                         outcome.session_id,
                         outcome.lexical_synced,
                     )
+                if outcome.status == "inserted" and event_has_unresolved_forward(payload):
+                    ftask = asyncio.create_task(_enrich_live_forward(payload, outcome.internal_message_id))
+                    forward_tasks.add(ftask)
+                    ftask.add_done_callback(forward_tasks.discard)
                 if group_reply_handler is not None and outcome.status != "duplicate":
                     group_reply_handler.schedule_reply(
                         payload,
@@ -349,6 +441,10 @@ def create_onebot_app(
             action_client.cancel_all()
             if backfill_task is not None and not backfill_task.done():
                 backfill_task.cancel()
+            for ftask in list(forward_tasks):
+                if not ftask.done():
+                    ftask.cancel()
+            forward_tasks.clear()
             counters.add_ws(-1)
             _record_control_event("warning", "NapCat WebSocket 已断开连接")
 

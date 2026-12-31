@@ -45,6 +45,7 @@ class OneBotIngestOutcome:
     session_id: str | None = None
     internal_message_id: str | None = None
     lexical_synced: bool = False
+    enriched: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,46 @@ class OneBotIngestService:
             return None
         return int(row["latest_ts"])
 
+    def list_unresolved_forward_events(
+        self,
+        *,
+        limit: int = 200,
+        since_ts_ms: int | None = None,
+        group_id: str | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        params: list[Any] = []
+        clauses = [
+            "m.canonical_source_id LIKE 'onebot11:%'",
+            "instr(m.content_json, '\"type\":\"forward\"') > 0",
+            "NOT EXISTS (SELECT 1 FROM forwarded_messages f WHERE f.root_message_id = m.internal_message_id)",
+        ]
+        if since_ts_ms is not None:
+            clauses.append("m.timestamp >= ?")
+            params.append(since_ts_ms)
+        if group_id is not None:
+            clauses.append("m.session_id = ?")
+            params.append(f"{ONEBOT_PLATFORM}:{group_id}")
+        params.append(max(1, limit))
+
+        sql = f"""
+            SELECT m.internal_message_id, m.raw_payload_json
+            FROM messages m
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.timestamp DESC
+            LIMIT ?
+        """
+        with self._lock:
+            fetched = self._store.connection.execute(sql, params).fetchall()
+        rows: list[tuple[str, dict[str, Any]]] = []
+        for row in fetched:
+            try:
+                payload = json.loads(row["raw_payload_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(payload, dict):
+                rows.append((str(row["internal_message_id"]), payload))
+        return rows
+
     def ingest_event(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:
         if not isinstance(event, Mapping):
             raise RecordValidationError("OneBot event must be a JSON object")
@@ -357,6 +398,7 @@ class OneBotIngestService:
             session_id=session.session_id,
             internal_message_id=message.internal_message_id,
             lexical_synced=lexical_synced,
+            enriched=result.enriched,
         )
 
     def _ingest_group_recall(self, event: Mapping[str, Any]) -> OneBotIngestOutcome:

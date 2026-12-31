@@ -4,6 +4,20 @@
 
 记录原则：仅记录真实落地改动、实际验证命令/结果与下一步；闲聊或琐碎修改不写入；不把历史待办自动视为当前计划。
 
+## 2026-12-31 · OneBot 实时合并转发自动拆解（`get_forward_msg`）与云端近期补采
+
+- **问题根因**：云端库 `1,213` 条 `onebot11` 合并转发中 `1,194` 条 `content_json` 仅含 `data.id`（无内嵌 `content`/`messages`），而接收链路未调用 `get_forward_msg`，导致 `content_text` 仅存 `[合并转发]` 且 `forwarded_messages` 为 0。
+- **改动**：
+  - 新增 [onebot_forward_resolver.py](../src/trivae/interfaces/onebot_forward_resolver.py)：复用 `OneBotWsActionClient.call_action("get_forward_msg")`、`normalize_onebot_forward_nodes` 递归拉取缺失的 `forward` 段（带深度上限 `8`、单事件调用上限 `8`、循环 ID 去重及失败容错）。
+  - [onebot.py](../src/trivae/data/ingestion/onebot.py)：`OneBotIngestOutcome` 增加 `enriched: bool = False`，新增公开查询 `list_unresolved_forward_events(...)`。
+  - [onebot_cli.py](../src/trivae/interfaces/onebot_cli.py)：WS 收到含无正文 `forward` 的新消息时先立即落库，再通过 `asyncio.create_task` + `Semaphore(2)` 在后台调用 `resolve_event_forwards` 并复用 `service.ingest_event` 走 `enriched` + `sync_lexical_enriched_forward_message`（不阻塞 WS 读循环）；新增鉴权端点 `POST /admin/backfill-forwards`（带锁防重入）。
+  - 新增回归测试 [test_onebot_forward_resolver.py](../tests/test_onebot_forward_resolver.py)，覆盖扁平/嵌套递归拆解、FTS 同步、循环引用与 WS 端到端异步补全。
+- **验证与云端上线**：
+  - 本地：`uv run pytest -q tests/test_onebot_forward_resolver.py tests/test_forward_enrichment.py tests/test_onebot_ingestion.py`（`32 passed`）、`ruff check` 与 `mypy`（3 文件）0 错。
+  - 云端：备份旧版至 `/opt/trivae/backups/before-onebot-forward/`，仅部署上述 3 个文件并重启 `trivae-onebot`（`trivae-web` 零中断）。核对 `Web /: 200`、`OneBot ws_connections=1, bot_online=true, errors=0`。
+  - 存量试补（最近 48h 共 `55` 条）：成功拆解 **3 条**（共补出 **40 条**子消息：`12-31 09:58` 6 条、`12-30 16:38` 30 条、`12-29 16:34` 4 条），`forwarded_messages` 由 `24,924` 增至 `24,964`（`canonical_revision == lexical_canonical_revision == 682305`）；其余 53 条 NapCat 返回 `消息已过期或者为内层消息，无法获取转发消息`（QQNT 硬限制，未盲目高频刷更早 1,194 条，历史缺口建议用 `qq_chat_exporter` 导出文件覆盖补齐）。
+  - 回滚方式：恢复 `/opt/trivae/backups/before-onebot-forward/` 并重启 `trivae-onebot`（无数据库迁移）。
+
 ## 2026-12-29 · 评测体系闭环升级：`eval diff` 回归门禁、`eval calibrate` 盲标校准、引用忠实度核验、沙箱打通与公开合成基准
 
 - **评测引擎补齐与收口**：
